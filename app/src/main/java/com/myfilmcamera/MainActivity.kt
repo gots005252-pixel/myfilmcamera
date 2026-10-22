@@ -177,7 +177,10 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val t0 = System.currentTimeMillis()
             runCatching { controller.capture(deviceOrientation) }
-                .onSuccess { showMessage("保存しました（${System.currentTimeMillis() - t0} ms）") }
+                .onSuccess { r ->
+                    val ms = System.currentTimeMillis() - t0
+                    showMessage("保存：${if (r.portrait) "縦" else "横"}位置（端末${r.deviceOrientation}°・回転${r.rotation}°）$ms ms")
+                }
                 .onFailure { showMessage("撮影エラー：${it.message}") }
             busy = false
         }

@@ -2,7 +2,9 @@ package com.myfilmcamera.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -45,6 +47,10 @@ import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
+import kotlin.math.pow
+
+/** 保存結果。向きの確認用に、検出した端末の向きと回転角も返す */
+data class SaveResult(val uri: Uri, val portrait: Boolean, val deviceOrientation: Int, val rotation: Int)
 
 /** プレビュー中に画面へ出す撮影情報 */
 data class LiveInfo(
@@ -93,8 +99,15 @@ class CameraController(private val context: Context) {
 
     var tone: ToneParams = ToneParams.STANDARD_NEGA
 
-    /** 現在の露出の割り振りでアプリ側が掛けるゲイン */
-    val digitalGain: Float get() = isp.splitExposure(userEv, headroomEv).second
+    /**
+     * 明るさ基準 [EV]。PixelのAEは18%グレーより暗めに露出を決める（標準カメラは後段の処理で持ち上げる）ため、
+     * その分をアプリ側のゲインで補う。ISPの露出は変えないので、ハイライトのヘッドルームは減らさない。
+     */
+    var calibrationEv: Float = 0.7f
+
+    /** 現在の露出の割り振りでアプリ側が掛けるゲイン（ヘッドルーム分＋明るさ基準） */
+    val digitalGain: Float
+        get() = isp.splitExposure(userEv, headroomEv).second * 2f.pow(calibrationEv)
 
     init {
         cameraId = manager.cameraIdList.first {
@@ -212,12 +225,14 @@ class CameraController(private val context: Context) {
      * 撮影 → トーン処理 → 保存。
      * @param deviceOrientation OrientationEventListener の角度（端末の物理的な向き）
      */
-    suspend fun capture(deviceOrientation: Int): Uri = captureMutex.withLock {
+    suspend fun capture(deviceOrientation: Int): SaveResult = captureMutex.withLock {
         val s = session ?: error("カメラが開いていません")
         val dev = device ?: error("カメラが開いていません")
         val r = reader ?: error("カメラが開いていません")
         val tone = this.tone
-        val (steps, gain) = isp.splitExposure(userEv, headroomEv)
+        val (steps, ispGain) = isp.splitExposure(userEv, headroomEv)
+        val calibration = calibrationEv
+        val gain = ispGain * 2f.pow(calibration)
         val userEvNow = userEv
 
         // 1. AF：トリガーして合焦（またはタイムアウト）を待つ
@@ -271,37 +286,50 @@ class CameraController(private val context: Context) {
             YuvToneProcessor(ToneCurve(tone), isp.transfer, gain).process(frame, (takenAt and 0x7FFFFFFF).toInt())
         }
 
-        // 5. 保存
+        // 5. 向き：画素そのものを回転し、EXIFの向きは「標準」で保存する（ビューアによる解釈の違いをなくす）
+        val rotation = jpegRotation(deviceOrientation)
+        val upright = if (rotation == 0) bitmap else try {
+            withContext(Dispatchers.Default) {
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, false)
+            }
+        } finally {
+            bitmap.recycle()
+        }
+
+        // 6. 保存
+        val portrait = upright.height > upright.width
         val meta = ShotMeta(
             tone = tone,
             userEv = userEvNow,
             ispEv = isp.ispEvOf(steps),
             digitalGain = gain,
+            calibrationEv = calibration,
             transferLabel = isp.transfer.name,
             tonemapLabel = isp.tonemapLabel,
             exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
             iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
             aperture = result.get(CaptureResult.LENS_APERTURE),
             focalLengthMm = result.get(CaptureResult.LENS_FOCAL_LENGTH),
-            exifOrientation = exifOrientation(deviceOrientation),
+            exifOrientation = ExifInterface.ORIENTATION_NORMAL,
             takenAtMillis = takenAt,
         )
-        try {
-            withContext(Dispatchers.IO) { PhotoSaver.saveJpeg(context, bitmap, meta) }
+        val uri = try {
+            withContext(Dispatchers.IO) { PhotoSaver.saveJpeg(context, upright, meta) }
         } finally {
-            bitmap.recycle()
+            upright.recycle()
         }
+        SaveResult(uri, portrait = portrait, deviceOrientation = deviceOrientation, rotation = rotation)
     }
 
-    private fun exifOrientation(deviceOrientation: Int): Int {
+    /**
+     * センサーの画像を、撮影時の端末の向きで正立させるための回転角（時計回り）。
+     * 背面カメラ：(センサー向き + 端末の向き) mod 360
+     */
+    private fun jpegRotation(deviceOrientation: Int): Int {
         val dev = if (deviceOrientation == OrientationEventListener.ORIENTATION_UNKNOWN) 0
         else ((deviceOrientation + 45) / 90 * 90) % 360
-        return when ((sensorOrientation + dev) % 360) {
-            90 -> ExifInterface.ORIENTATION_ROTATE_90
-            180 -> ExifInterface.ORIENTATION_ROTATE_180
-            270 -> ExifInterface.ORIENTATION_ROTATE_270
-            else -> ExifInterface.ORIENTATION_NORMAL
-        }
+        return (sensorOrientation + dev) % 360
     }
 
     companion object {

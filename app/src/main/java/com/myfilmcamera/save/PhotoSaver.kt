@@ -18,6 +18,7 @@ data class ShotMeta(
     val userEv: Float,
     val ispEv: Float,
     val digitalGain: Float,
+    val calibrationEv: Float,
     val transferLabel: String,
     val tonemapLabel: String,
     val exposureTimeNs: Long?,
@@ -102,6 +103,7 @@ object PhotoSaver {
             append(" mfc:UserEv=\"${f(m.userEv)}\"")
             append(" mfc:IspEv=\"${f(m.ispEv)}\"")
             append(" mfc:DigitalGain=\"${f(m.digitalGain)}\"")
+            append(" mfc:CalibrationEv=\"${f(m.calibrationEv)}\"")
             append(" mfc:InputTransfer=\"${ascii(m.transferLabel)}\"")
             append(" mfc:IspTonemap=\"${ascii(m.tonemapLabel)}\"")
             append("/></rdf:RDF></x:xmpmeta>")
