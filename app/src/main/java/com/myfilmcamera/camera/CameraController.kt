@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -15,6 +16,7 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -23,6 +25,7 @@ import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Range
 import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -31,7 +34,6 @@ import com.myfilmcamera.process.YuvToneProcessor
 import com.myfilmcamera.save.PhotoSaver
 import com.myfilmcamera.save.ShotMeta
 import com.myfilmcamera.tone.ToneCurve
-import com.myfilmcamera.tone.ToneParams
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -48,6 +50,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /** 保存結果。向きの確認用に、検出した端末の向きと回転角も返す */
 data class SaveResult(val uri: Uri, val portrait: Boolean, val deviceOrientation: Int, val rotation: Int)
@@ -57,11 +60,19 @@ data class LiveInfo(
     val exposureTimeNs: Long? = null,
     val iso: Int? = null,
     val afLocked: Boolean = false,
+    val aeLocked: Boolean = false,
+    /** タッチAFの位置（プレビュー上の 0〜1）。null = 中央・コンティニュアス */
+    val afPoint: Pair<Float, Float>? = null,
 )
 
 /**
- * Camera2の制御（フェーズ1）。
- * 背面カメラ1台、プレビュー（SurfaceTexture）＋YUV最大サイズの2出力。
+ * Camera2の制御。背面カメラ1台、プレビュー（SurfaceTexture）＋YUV最大サイズの2出力。
+ *
+ * 露出の決め方：
+ *  - P・ISOオート：ISPのAE（露出補正はヘッドルーム分を引いて渡す）
+ *  - それ以外（Tv、M、ISO固定）：ISPのAEを止め、アプリ側の測光値（onMeter）で
+ *    固定されていない方（ISOかシャッター速度）を決める。M・ISO固定は何も動かさない
+ * どのモードでも、ISPの出力は「素の明るさが −ヘッドルーム」付近を狙い、仕上げの明るさはアプリ側のゲインで決める。
  */
 class CameraController(private val context: Context) {
 
@@ -77,6 +88,14 @@ class CameraController(private val context: Context) {
     val sensorOrientation: Int
     val previewSize: Size
     val captureSize: Size
+    val supportsManual: Boolean
+    val isoRange: Range<Int>
+    val exposureRange: Range<Long>
+    val shutterChoices: List<Long>
+    val isoChoices: List<Int>
+    private val activeArray: Rect
+    private val awbModes: IntArray
+    private val maxAfRegions: Int
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -89,15 +108,18 @@ class CameraController(private val context: Context) {
     private val _live = MutableStateFlow(LiveInfo())
     val live: StateFlow<LiveInfo> = _live
 
-    /** ユーザーの露出補正 [EV] */
-    var userEv: Float = 0f
-        set(value) { field = value; updateRepeating() }
+    /** 撮影設定。変えるとプレビューの要求に反映する */
+    @Volatile var settings: CameraSettings = CameraSettings()
+        set(value) { field = value; handler.post { updateRepeating() } }
 
-    /** ISPで暗めに撮ってアプリで戻す量 [EV]。8bitでも白点Hまでの情報を残すため */
-    var headroomEv: Float = 1f
-        set(value) { field = value; updateRepeating() }
+    /** アプリ側AEが決めている現在の露出（マニュアル系のモードで使う） */
+    @Volatile private var autoExposureNs: Long = 1_000_000_000L / 60
+    @Volatile private var autoIso: Int = 200
 
-    var tone: ToneParams = ToneParams.STANDARD_NEGA
+    @Volatile private var aeLocked = false
+    @Volatile private var afHeld = false
+    @Volatile private var afRegion: MeteringRectangle? = null
+    @Volatile private var afPointView: Pair<Float, Float>? = null
 
     init {
         cameraId = manager.cameraIdList.first {
@@ -115,7 +137,21 @@ class CameraController(private val context: Context) {
             .filter { is4by3(it) }
             .maxByOrNull { it.width * it.height }
             ?: map.getOutputSizes(ImageFormat.YUV_420_888).maxBy { it.width * it.height }
+
+        val caps = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        supportsManual = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+        isoRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) ?: Range(100, 3200)
+        exposureRange = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            ?: Range(100_000L, 1_000_000_000L)
+        shutterChoices = CameraSettings.shutterChoices(exposureRange.lower, exposureRange.upper)
+        isoChoices = CameraSettings.isoChoices(isoRange.lower, isoRange.upper)
+        activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            ?: Rect(0, 0, captureSize.width, captureSize.height)
+        awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
+        maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
     }
+
+    // ---------------------------------------------------------------- 開閉
 
     @SuppressLint("MissingPermission")
     suspend fun open(st: SurfaceTexture) {
@@ -162,6 +198,7 @@ class CameraController(private val context: Context) {
         runCatching { reader?.close() }
         previewSurface?.release()
         session = null; device = null; reader = null; previewSurface = null
+        aeLocked = false; afHeld = false
         while (true) { images.tryReceive().getOrNull()?.close() ?: break }
     }
 
@@ -171,16 +208,79 @@ class CameraController(private val context: Context) {
         thread.quitSafely()
     }
 
+    // ---------------------------------------------------------------- 露出
+
+    /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
+    private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
+        if (!s.manualSensor || !supportsManual) return null
+        val t = when (s.mode) {
+            ExposureMode.TV, ExposureMode.M -> s.shutterNs
+            ExposureMode.P -> autoExposureNs
+        }
+        val iso = s.iso ?: autoIso
+        return t.coerceIn(exposureRange.lower, exposureRange.upper) to iso.coerceIn(isoRange.lower, isoRange.upper)
+    }
+
+    /**
+     * レンダラーの測光結果（素の輝度の対数平均 [EV]）。GLスレッドから呼ばれる。
+     * マニュアル系のモードで、固定されていない方（ISO か シャッター速度）を動かす。
+     */
+    fun onMeter(meanRawEv: Float) {
+        handler.post {
+            val s = settings
+            if (!s.manualSensor || !supportsManual || aeLocked) return@post
+            val shutterFixed = s.mode != ExposureMode.P
+            val isoFixed = s.iso != null
+            if (shutterFixed && isoFixed) return@post
+
+            val target = s.userEv - HEADROOM_EV
+            val delta = (target - meanRawEv).coerceIn(-2f, 2f)
+            if (abs(delta) < 0.1f) return@post
+            val factor = 2.0.pow(delta * 0.5)
+
+            val t0 = if (shutterFixed) s.shutterNs else autoExposureNs
+            val iso0 = s.iso ?: autoIso
+            val e = t0.toDouble() * iso0 * factor
+            if (!isoFixed) {
+                autoIso = (e / t0).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+            } else {
+                val maxT = minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS)
+                autoExposureNs = (e / iso0).toLong().coerceIn(exposureRange.lower, maxT)
+            }
+            updateRepeating()
+        }
+    }
+
     private fun applyCommon(b: CaptureRequest.Builder) {
-        val (steps, _) = isp.splitExposure(userEv, headroomEv)
+        val s = settings
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
-        b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+
+        val manual = manualExposure(s)
+        if (manual != null) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manual.first)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, manual.second)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(manual.first, 33_333_333L))
+        } else {
+            val (steps, _) = isp.splitExposure(s.userEv, HEADROOM_EV)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+        }
+
+        b.set(CaptureRequest.CONTROL_AWB_MODE,
+            if (s.wb.awbMode in awbModes) s.wb.awbMode else CameraMetadata.CONTROL_AWB_MODE_AUTO)
+
+        val region = afRegion
         val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
-        b.set(CaptureRequest.CONTROL_AF_MODE,
-            if (CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-            else CameraMetadata.CONTROL_AF_MODE_AUTO)
+        if (region != null && maxAfRegions > 0) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+        } else {
+            b.set(CaptureRequest.CONTROL_AF_MODE,
+                if (CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                else CameraMetadata.CONTROL_AF_MODE_AUTO)
+        }
         isp.applyTo(b)
     }
 
@@ -192,6 +292,8 @@ class CameraController(private val context: Context) {
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                 iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
                 afLocked = afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED,
+                aeLocked = aeLocked,
+                afPoint = afPointView,
             )
         }
     }
@@ -211,107 +313,215 @@ class CameraController(private val context: Context) {
         runCatching { s.setRepeatingRequest(b.build(), repeatingCallback, handler) }
     }
 
+    // ---------------------------------------------------------------- AF・ロック
+
+    private suspend fun triggerAfAndWait(): Boolean {
+        val s = session ?: return false
+        previewRequest()?.let { b ->
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            runCatching { s.capture(b.build(), repeatingCallback, handler) }
+        }
+        val deadline = System.currentTimeMillis() + 1200
+        while (System.currentTimeMillis() < deadline) {
+            val st = lastResult?.get(CaptureResult.CONTROL_AF_STATE)
+            if (st == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED) return true
+            if (st == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) return false
+            delay(30)
+        }
+        return false
+    }
+
+    private fun cancelAf() {
+        val s = session ?: return
+        previewRequest()?.let { b ->
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            runCatching { s.capture(b.build(), repeatingCallback, handler) }
+        }
+    }
+
+    /** シャッター半押し：AEをロックしてAFを合わせる。合焦したら true */
+    suspend fun halfPress(): Boolean {
+        aeLocked = true
+        updateRepeating()
+        val ok = triggerAfAndWait()
+        afHeld = true
+        return ok
+    }
+
+    /** 半押しを離した（撮影せずに） */
+    fun releaseHalfPress() {
+        if (!afHeld && !aeLocked) return
+        afHeld = false
+        aeLocked = false
+        cancelAf()
+        updateRepeating()
+    }
+
+    /** AE/AFロックの状態（UIのロック表示とゲインの固定に使う） */
+    val isAeLocked: Boolean get() = aeLocked
+
     /**
-     * 撮影 → トーン処理 → 保存。
-     * @param deviceOrientation OrientationEventListener の角度（端末の物理的な向き）
+     * タッチAF。プレビュー上の位置（0〜1、左上原点）を指定する。
+     * @param displayDeg 画面の回転角（Surface.ROTATION_* を度にしたもの）
      */
+    fun focusAt(vx: Float, vy: Float, displayDeg: Int) {
+        if (maxAfRegions <= 0) return
+        // センサー画像を (センサー向き − 画面回転) だけ時計回りに回すと画面の向きになる。その逆変換
+        val rel = (sensorOrientation - displayDeg + 360) % 360
+        val (sx, sy) = when (rel) {
+            90 -> vy to 1f - vx
+            180 -> 1f - vx to 1f - vy
+            270 -> 1f - vy to vx
+            else -> vx to vy
+        }
+        val half = (activeArray.width() * 0.06f).toInt()
+        val cx = activeArray.left + (sx * activeArray.width()).toInt()
+        val cy = activeArray.top + (sy * activeArray.height()).toInt()
+        val left = (cx - half).coerceIn(activeArray.left, activeArray.right - 2 * half)
+        val top = (cy - half).coerceIn(activeArray.top, activeArray.bottom - 2 * half)
+        afRegion = MeteringRectangle(left, top, 2 * half, 2 * half, MeteringRectangle.METERING_WEIGHT_MAX)
+        afPointView = vx to vy
+        handler.post {
+            updateRepeating()
+            val s = session ?: return@post
+            previewRequest()?.let { b ->
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+                runCatching { s.capture(b.build(), repeatingCallback, handler) }
+            }
+        }
+    }
+
+    /** タッチAFを解除して中央・コンティニュアスAFに戻す */
+    fun clearFocusPoint() {
+        afRegion = null
+        afPointView = null
+        handler.post { cancelAf(); updateRepeating() }
+    }
+
+    // ---------------------------------------------------------------- 撮影
+
     /**
-     * @param appGainEv アプリ側で掛けるデジタルゲイン [EV]。プレビューの測光で決めた値を渡す（見たままに写る）
+     * 撮影 → トーン処理 → 向き・縦横比 → 保存。
+     * @param deviceOrientation OrientationEventListener の角度（端末の物理的な向き）
+     * @param appGainEv アプリ側で掛けるデジタルゲイン [EV]。プレビューの測光で決めた値（見たままに写る）
      */
     suspend fun capture(deviceOrientation: Int, appGainEv: Float): SaveResult = captureMutex.withLock {
         val s = session ?: error("カメラが開いていません")
         val dev = device ?: error("カメラが開いていません")
         val r = reader ?: error("カメラが開いていません")
-        val tone = this.tone
-        val (steps, _) = isp.splitExposure(userEv, headroomEv)
+        val set = settings
         val gain = 2f.pow(appGainEv)
-        val userEvNow = userEv
+        val manual = manualExposure(set)
+        val (steps, _) = isp.splitExposure(set.userEv, HEADROOM_EV)
 
-        // 1. AF：トリガーして合焦（またはタイムアウト）を待つ
-        previewRequest()?.let { b ->
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            s.capture(b.build(), repeatingCallback, handler)
-        }
-        val deadline = System.currentTimeMillis() + 1200
-        while (System.currentTimeMillis() < deadline) {
-            val st = lastResult?.get(CaptureResult.CONTROL_AF_STATE)
-            if (st == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                st == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) break
-            delay(30)
-        }
+        try {
+            // 1. AF（半押し済みならそのまま）
+            if (!afHeld) triggerAfAndWait()
 
-        // 2. 本撮影（YUV）
-        while (true) { images.tryReceive().getOrNull()?.close() ?: break }
-        val done = CompletableDeferred<TotalCaptureResult>()
-        val still = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(r.surface)
-            applyCommon(this)
-        }
-        sound.play(MediaActionSound.SHUTTER_CLICK)
-        s.capture(still.build(), object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
-                done.complete(result)
+            // 2. 本撮影（YUV）
+            while (true) { images.tryReceive().getOrNull()?.close() ?: break }
+            val done = CompletableDeferred<TotalCaptureResult>()
+            val still = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(r.surface)
+                applyCommon(this)
             }
-            override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, failure: CaptureFailure) {
-                done.completeExceptionally(IllegalStateException("撮影に失敗（${failure.reason}）"))
+            sound.play(MediaActionSound.SHUTTER_CLICK)
+            s.capture(still.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
+                    done.complete(result)
+                }
+                override fun onCaptureFailed(s: CameraCaptureSession, req: CaptureRequest, failure: CaptureFailure) {
+                    done.completeExceptionally(IllegalStateException("撮影に失敗（${failure.reason}）"))
+                }
+            }, handler)
+            val exposureTimeout = 4000L + (manual?.first ?: 0L) / 1_000_000L
+            val result = withTimeout(exposureTimeout) { done.await() }
+            val image = withTimeout(exposureTimeout) { images.receive() }
+
+            // 3. 生データを写し取ってすぐ Image を返す（一時停止でリーダーが閉じても安全なように）
+            val frame = try {
+                YuvToneProcessor.YuvFrame.copyOf(image)
+            } finally {
+                image.close()
             }
-        }, handler)
-        val result = withTimeout(4000) { done.await() }
-        val image = withTimeout(4000) { images.receive() }
 
-        // 3. AFのロックを解いてプレビューへ戻す
-        previewRequest()?.let { b ->
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-            runCatching { s.capture(b.build(), repeatingCallback, handler) }
-        }
+            // 4. AF・AEのロックを解いてプレビューへ戻す
+            afHeld = false
+            aeLocked = false
+            afRegion = null
+            afPointView = null
+            cancelAf()
+            updateRepeating()
 
-        // 4. 生データを写し取ってすぐ Image を返す（一時停止でリーダーが閉じても安全なように）
-        val frame = try {
-            YuvToneProcessor.YuvFrame.copyOf(image)
-        } finally {
-            image.close()
-        }
-
-        // トーン処理（CPU）
-        val takenAt = System.currentTimeMillis()
-        val bitmap = withContext(Dispatchers.Default) {
-            YuvToneProcessor(ToneCurve(tone), isp.transfer, gain).process(frame, (takenAt and 0x7FFFFFFF).toInt())
-        }
-
-        // 5. 向き：画素そのものを回転し、EXIFの向きは「標準」で保存する（ビューアによる解釈の違いをなくす）
-        val rotation = jpegRotation(deviceOrientation)
-        val upright = if (rotation == 0) bitmap else try {
-            withContext(Dispatchers.Default) {
-                val m = Matrix().apply { postRotate(rotation.toFloat()) }
-                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, false)
+            // 5. トーン処理（CPU）
+            val takenAt = System.currentTimeMillis()
+            val toned = withContext(Dispatchers.Default) {
+                YuvToneProcessor(ToneCurve(set.tone), isp.transfer, gain).process(frame, (takenAt and 0x7FFFFFFF).toInt())
             }
-        } finally {
-            bitmap.recycle()
-        }
 
-        // 6. 保存
-        val portrait = upright.height > upright.width
-        val meta = ShotMeta(
-            tone = tone,
-            userEv = userEvNow,
-            ispEv = isp.ispEvOf(steps),
-            digitalGain = gain,
-            meteredGainEv = appGainEv,
-            transferLabel = isp.transfer.name,
-            tonemapLabel = isp.tonemapLabel,
-            exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
-            iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
-            aperture = result.get(CaptureResult.LENS_APERTURE),
-            focalLengthMm = result.get(CaptureResult.LENS_FOCAL_LENGTH),
-            exifOrientation = ExifInterface.ORIENTATION_NORMAL,
-            takenAtMillis = takenAt,
-        )
-        val uri = try {
-            withContext(Dispatchers.IO) { PhotoSaver.saveJpeg(context, upright, meta) }
+            // 6. 向きと縦横比：画素そのものを回転・切り出し、EXIFの向きは「標準」で保存する
+            val rotation = jpegRotation(deviceOrientation)
+            val finalBitmap = withContext(Dispatchers.Default) { orientAndCrop(toned, rotation, set.aspect) }
+
+            // 7. 保存
+            val portrait = finalBitmap.height > finalBitmap.width
+            val meta = ShotMeta(
+                tone = set.tone,
+                userEv = set.userEv,
+                ispEv = if (manual == null) isp.ispEvOf(steps) else 0f,
+                digitalGain = gain,
+                meteredGainEv = appGainEv,
+                transferLabel = isp.transfer.name,
+                tonemapLabel = isp.tonemapLabel,
+                exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
+                aperture = result.get(CaptureResult.LENS_APERTURE),
+                focalLengthMm = result.get(CaptureResult.LENS_FOCAL_LENGTH),
+                exifOrientation = ExifInterface.ORIENTATION_NORMAL,
+                takenAtMillis = takenAt,
+                mode = set.mode.label,
+                whiteBalance = set.wb.name,
+                metering = set.metering.name,
+            )
+            val uri = try {
+                withContext(Dispatchers.IO) { PhotoSaver.saveJpeg(context, finalBitmap, meta) }
+            } finally {
+                finalBitmap.recycle()
+            }
+            SaveResult(uri, portrait = portrait, deviceOrientation = deviceOrientation, rotation = rotation)
         } finally {
-            upright.recycle()
+            if (afHeld || aeLocked) {
+                afHeld = false
+                aeLocked = false
+                cancelAf()
+                updateRepeating()
+            }
         }
-        SaveResult(uri, portrait = portrait, deviceOrientation = deviceOrientation, rotation = rotation)
+    }
+
+    /** 回転してから、長辺:短辺 が指定の比になるよう中央を切り出す。元のBitmapは解放する */
+    private fun orientAndCrop(src: Bitmap, rotation: Int, aspect: Aspect): Bitmap {
+        val w = src.width
+        val h = src.height
+        val landscapeSrc = w >= h
+        // 回転前の座標で、切り出す範囲（回転後の長辺/短辺の比を保つ）を決める
+        val long = if (landscapeSrc) w else h
+        val short = if (landscapeSrc) h else w
+        var cl = long
+        var cs = (long.toLong() * aspect.short / aspect.long).toInt()
+        if (cs > short) {
+            cs = short
+            cl = (short.toLong() * aspect.long / aspect.short).toInt()
+        }
+        val cw = if (landscapeSrc) cl else cs
+        val ch = if (landscapeSrc) cs else cl
+        val x = (w - cw) / 2
+        val y = (h - ch) / 2
+        if (rotation == 0 && cw == w && ch == h) return src
+        val m = Matrix().apply { if (rotation != 0) postRotate(rotation.toFloat()) }
+        val out = Bitmap.createBitmap(src, x, y, cw, ch, m, false)
+        if (out != src) src.recycle()
+        return out
     }
 
     /**
@@ -325,6 +535,11 @@ class CameraController(private val context: Context) {
     }
 
     companion object {
+        /** ISPで暗めに撮ってアプリで戻す量 [EV]。8bitでも白点Hまでの情報を残すため */
+        const val HEADROOM_EV = 1f
+        /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
+        private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
+
         private fun is4by3(s: Size) = abs(s.width * 3 - s.height * 4) <= s.width / 100
     }
 }

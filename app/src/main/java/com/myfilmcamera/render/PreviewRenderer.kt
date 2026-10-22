@@ -5,15 +5,21 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.Log
+import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.tone.Transfer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.pow
+
+/** ヒストグラム（仕上がりの輝度）と、標準露出からのずれ [EV] */
+class MeterInfo(val histogram: IntArray = IntArray(0), val offsetEv: Float = 0f)
 
 /**
  * カメラのプレビューを受け取り、撮影と同じトーン処理をかけて表示する。
@@ -35,6 +41,19 @@ class PreviewRenderer(
     @Volatile var rotationDegrees: Int = 0
     /** ユーザーの露出補正 [EV]。測光の目標に足す */
     @Volatile var userEv: Float = 0f
+
+    /** 測光モード */
+    @Volatile var metering: Metering = Metering.EVALUATIVE
+    /** M モードなど、ゲインを測光で動かさず固定するときの値 [EV]。null = 測光で決める */
+    @Volatile var fixedGainEv: Float? = null
+    /** AEロック中はゲインを止める */
+    @Volatile var gainLocked: Boolean = false
+    /** 測光のたびに素の輝度の対数平均 [EV] を渡す（GLスレッドから呼ぶ） */
+    @Volatile var onMeter: ((Float) -> Unit)? = null
+
+    private val _meterInfo = MutableStateFlow(MeterInfo())
+    /** ヒストグラムと露出メーター（UI表示用） */
+    val meterInfo: StateFlow<MeterInfo> = _meterInfo
 
     /** 測光で決めたデジタルゲイン [EV]。撮影時もこの値を使う */
     @Volatile var meteredGainEv: Float = INITIAL_GAIN_EV
@@ -151,15 +170,59 @@ class PreviewRenderer(
         GLES30.glReadPixels(0, 0, METER_W, METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, meterPixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
+        val weights = weightsFor(metering)
         var sum = 0f
+        var wsum = 0f
         for (i in 0 until METER_W * METER_H) {
-            sum += (meterPixels.get(i * 4).toInt() and 0xFF) / 255f
+            val v = (meterPixels.get(i * 4).toInt() and 0xFF) / 255f
+            sum += v * weights[i]
+            wsum += weights[i]
         }
-        val meanEv = sum / (METER_W * METER_H) * 14f - 10f
+        val meanEv = sum / wsum * 14f - 10f
         lastMeterEv = meanEv
+        onMeter?.invoke(meanEv)
 
-        val target = (userEv - meanEv).coerceIn(MIN_GAIN_EV, MAX_GAIN_EV)
-        meteredGainEv += (target - meteredGainEv) * SMOOTHING
+        val fixed = fixedGainEv
+        if (fixed != null) {
+            meteredGainEv = fixed
+        } else if (!gainLocked) {
+            val target = (userEv - meanEv).coerceIn(MIN_GAIN_EV, MAX_GAIN_EV)
+            meteredGainEv += (target - meteredGainEv) * SMOOTHING
+        }
+
+        // ヒストグラム：仕上がり（トーンカーブ後）の輝度で数える
+        val c = curve
+        val bins = IntArray(HIST_BINS)
+        val g = meteredGainEv
+        for (i in 0 until METER_W * METER_H) {
+            val ev = (meterPixels.get(i * 4).toInt() and 0xFF) / 255f * 14f - 10f
+            val out = c.outputEncoded(0.18f * 2f.pow(ev + g))
+            bins[(out * HIST_BINS).toInt().coerceIn(0, HIST_BINS - 1)]++
+        }
+        _meterInfo.value = MeterInfo(
+            histogram = bins,
+            offsetEv = meanEv + g - userEv,
+        )
+    }
+
+    private var weightCache: Pair<Metering, FloatArray>? = null
+
+    /** 測光モードごとの重み（FBOの画素ごと）。画面の中心＝FBOの中心 */
+    private fun weightsFor(m: Metering): FloatArray {
+        weightCache?.let { if (it.first == m) return it.second }
+        val w = FloatArray(METER_W * METER_H) { i ->
+            val x = (i % METER_W + 0.5f) / METER_W - 0.5f
+            val y = ((i / METER_W) + 0.5f) / METER_H - 0.5f
+            val dx = x * METER_W / METER_H // 縦横比をそろえた距離
+            val d2 = dx * dx + y * y
+            when (m) {
+                Metering.EVALUATIVE -> 1f
+                Metering.CENTER -> kotlin.math.exp(-d2 / (2 * 0.22f * 0.22f)) + 0.05f
+                Metering.SPOT -> if (d2 < 0.06f * 0.06f) 1f else 0f
+            }
+        }
+        weightCache = m to w
+        return w
     }
 
     private fun bindCommon(p: Int, cache: HashMap<String, Int>) {
@@ -221,5 +284,6 @@ class PreviewRenderer(
         private const val INITIAL_GAIN_EV = 1.5f
         private const val MIN_GAIN_EV = -1f
         private const val MAX_GAIN_EV = 4f       // 暗い場面でノイズを持ち上げすぎない上限
+        const val HIST_BINS = 48
     }
 }

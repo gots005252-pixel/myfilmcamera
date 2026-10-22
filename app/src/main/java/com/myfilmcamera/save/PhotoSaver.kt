@@ -27,6 +27,9 @@ data class ShotMeta(
     val focalLengthMm: Float?,
     val exifOrientation: Int,
     val takenAtMillis: Long,
+    val mode: String,
+    val whiteBalance: String,
+    val metering: String,
 )
 
 object PhotoSaver {
@@ -73,7 +76,7 @@ object PhotoSaver {
         exif.setAttribute(ExifInterface.TAG_ORIENTATION, m.exifOrientation.toString())
         exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
         exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "MyFilmCamera 0.1 (phase1)")
+        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "MyFilmCamera 0.2 (phase2)")
         exif.setAttribute(ExifInterface.TAG_DATETIME, dt)
         exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dt)
         m.exposureTimeNs?.let { exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (it / 1e9).toString()) }
@@ -104,6 +107,9 @@ object PhotoSaver {
             append(" mfc:IspEv=\"${f(m.ispEv)}\"")
             append(" mfc:DigitalGain=\"${f(m.digitalGain)}\"")
             append(" mfc:MeteredGainEv=\"${f(m.meteredGainEv)}\"")
+            append(" mfc:Mode=\"${ascii(m.mode)}\"")
+            append(" mfc:WhiteBalance=\"${ascii(m.whiteBalance)}\"")
+            append(" mfc:Metering=\"${ascii(m.metering)}\"")
             append(" mfc:InputTransfer=\"${ascii(m.transferLabel)}\"")
             append(" mfc:IspTonemap=\"${ascii(m.tonemapLabel)}\"")
             append("/></rdf:RDF></x:xmpmeta>")

@@ -1,0 +1,123 @@
+package com.myfilmcamera.camera
+
+import android.content.Context
+import android.hardware.camera2.CameraMetadata
+import com.myfilmcamera.tone.ToneParams
+import java.util.Locale
+
+/** 撮影モード。Pixel は絞り固定なので Av は持たない */
+enum class ExposureMode(val label: String) {
+    P("P"), TV("Tv"), M("M");
+}
+
+enum class WhiteBalance(val label: String, val awbMode: Int) {
+    AUTO("AWB", CameraMetadata.CONTROL_AWB_MODE_AUTO),
+    DAYLIGHT("晴天", CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT),
+    SHADE("日陰", CameraMetadata.CONTROL_AWB_MODE_SHADE),
+    CLOUDY("くもり", CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+    TUNGSTEN("電球", CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT),
+    FLUORESCENT("蛍光灯", CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT);
+}
+
+enum class Metering(val label: String) {
+    EVALUATIVE("評価"), CENTER("中央重点"), SPOT("スポット");
+}
+
+enum class Drive(val label: String, val delaySec: Int) {
+    SINGLE("1枚", 0), TIMER2("2秒", 2), TIMER10("10秒", 10);
+}
+
+/** 写真の縦横比（長辺 : 短辺） */
+enum class Aspect(val label: String, val long: Int, val short: Int) {
+    R3_2("3:2", 3, 2), R4_3("4:3", 4, 3), R16_9("16:9", 16, 9), R1_1("1:1", 1, 1);
+}
+
+/** 画面の情報表示（DISPで切り替え） */
+enum class Disp(val label: String) {
+    BASIC("基本"), FULL("詳細"), NONE("なし");
+}
+
+data class CameraSettings(
+    val mode: ExposureMode = ExposureMode.P,
+    val userEv: Float = 0f,
+    /** null = ISO AUTO */
+    val iso: Int? = null,
+    /** Tv / M のシャッター速度 [ns] */
+    val shutterNs: Long = 1_000_000_000L / 125,
+    val wb: WhiteBalance = WhiteBalance.AUTO,
+    val metering: Metering = Metering.EVALUATIVE,
+    val drive: Drive = Drive.SINGLE,
+    val aspect: Aspect = Aspect.R3_2,
+    val disp: Disp = Disp.BASIC,
+    val tone: ToneParams = ToneParams.STANDARD_NEGA,
+) {
+    /** ISPのAEを止めてアプリ側で露出を決めるか */
+    val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
+
+    fun save(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("mode", mode.name)
+            .putFloat("userEv", userEv)
+            .putInt("iso", iso ?: 0)
+            .putLong("shutterNs", shutterNs)
+            .putString("wb", wb.name)
+            .putString("metering", metering.name)
+            .putString("drive", drive.name)
+            .putString("aspect", aspect.name)
+            .putString("disp", disp.name)
+            .putString("tone", tone.id)
+            .apply()
+    }
+
+    companion object {
+        private const val PREFS = "camera_settings"
+
+        fun load(context: Context): CameraSettings {
+            val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val d = CameraSettings()
+            fun <E : Enum<E>> pick(values: Array<E>, key: String, def: E): E =
+                values.firstOrNull { it.name == p.getString(key, null) } ?: def
+            return CameraSettings(
+                mode = pick(ExposureMode.entries.toTypedArray(), "mode", d.mode),
+                userEv = p.getFloat("userEv", d.userEv),
+                iso = p.getInt("iso", 0).takeIf { it > 0 },
+                shutterNs = p.getLong("shutterNs", d.shutterNs),
+                wb = pick(WhiteBalance.entries.toTypedArray(), "wb", d.wb),
+                metering = pick(Metering.entries.toTypedArray(), "metering", d.metering),
+                drive = pick(Drive.entries.toTypedArray(), "drive", d.drive),
+                aspect = pick(Aspect.entries.toTypedArray(), "aspect", d.aspect),
+                disp = pick(Disp.entries.toTypedArray(), "disp", d.disp),
+                tone = ToneParams.PRESETS.firstOrNull { it.id == p.getString("tone", null) } ?: d.tone,
+            )
+        }
+
+        /** 1/3段刻みのシャッター速度 [s]（長い順） */
+        private val SHUTTER_SECONDS = listOf(
+            1.0, 0.8, 0.6, 0.5, 0.4, 0.3, 1 / 4.0, 1 / 5.0, 1 / 6.0, 1 / 8.0, 1 / 10.0, 1 / 13.0, 1 / 15.0,
+            1 / 20.0, 1 / 25.0, 1 / 30.0, 1 / 40.0, 1 / 50.0, 1 / 60.0, 1 / 80.0, 1 / 100.0, 1 / 125.0,
+            1 / 160.0, 1 / 200.0, 1 / 250.0, 1 / 320.0, 1 / 400.0, 1 / 500.0, 1 / 640.0, 1 / 800.0,
+            1 / 1000.0, 1 / 1250.0, 1 / 1600.0, 1 / 2000.0, 1 / 2500.0, 1 / 3200.0, 1 / 4000.0,
+        )
+
+        private val ISO_VALUES = listOf(50, 64, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800,
+            1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400)
+
+        /** 端末が対応する範囲に絞ったシャッター速度 [ns] */
+        fun shutterChoices(minNs: Long, maxNs: Long): List<Long> =
+            SHUTTER_SECONDS.map { (it * 1e9).toLong() }.filter { it in minNs..maxNs }
+
+        fun isoChoices(min: Int, max: Int): List<Int> = ISO_VALUES.filter { it in min..max }
+
+        fun shutterLabel(ns: Long?): String {
+            if (ns == null || ns <= 0) return "-"
+            val sec = ns / 1e9
+            return if (sec >= 0.3) String.format(Locale.US, "%.1f\"", sec).replace(".0\"", "\"")
+            else "1/${Math.round(1 / sec)}"
+        }
+
+        fun evLabel(ev: Float): String {
+            val r = Math.round(ev * 3) / 3f
+            return if (kotlin.math.abs(r) < 0.01f) "±0" else String.format(Locale.US, "%+.1f", r)
+        }
+    }
+}
