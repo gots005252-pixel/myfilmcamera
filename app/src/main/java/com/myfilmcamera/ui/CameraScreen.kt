@@ -442,6 +442,7 @@ private fun BackPanel(
     onMenu: () -> Unit,
 ) {
     BoxWithConstraints(modifier.background(Body).padding(horizontal = 10.dp, vertical = 8.dp)) {
+        val wheel = min(min(maxWidth, maxHeight * 0.48f), 176.dp)
         Column(
             Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -458,7 +459,6 @@ private fun BackPanel(
             }
 
             // 中：コントロールホイール＋FUNC/SET
-            val wheel = min(min(maxWidth, maxHeight * 0.48f), 176.dp)
             ControlWheel(wheel, funcOpen, onWheelStep, onWheelDir, onFuncSet)
 
             // 下：DISP・AEロック・MENU
