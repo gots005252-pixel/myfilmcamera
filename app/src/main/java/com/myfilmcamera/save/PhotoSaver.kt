@@ -18,7 +18,7 @@ data class ShotMeta(
     val userEv: Float,
     val ispEv: Float,
     val digitalGain: Float,
-    val calibrationEv: Float,
+    val meteredGainEv: Float,
     val transferLabel: String,
     val tonemapLabel: String,
     val exposureTimeNs: Long?,
@@ -92,7 +92,7 @@ object PhotoSaver {
             append("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">")
             append("<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">")
             append("<rdf:Description rdf:about=\"\" xmlns:mfc=\"$NS\"")
-            append(" mfc:Pipeline=\"yuv-cpu-v1\"")
+            append(" mfc:Pipeline=\"yuv-cpu-v2\"")
             append(" mfc:Preset=\"${t.id}\"")
             append(" mfc:HighlightEv=\"${f(t.highlightEv)}\"")
             append(" mfc:ShadowEv=\"${f(t.shadowEv)}\"")
@@ -103,7 +103,7 @@ object PhotoSaver {
             append(" mfc:UserEv=\"${f(m.userEv)}\"")
             append(" mfc:IspEv=\"${f(m.ispEv)}\"")
             append(" mfc:DigitalGain=\"${f(m.digitalGain)}\"")
-            append(" mfc:CalibrationEv=\"${f(m.calibrationEv)}\"")
+            append(" mfc:MeteredGainEv=\"${f(m.meteredGainEv)}\"")
             append(" mfc:InputTransfer=\"${ascii(m.transferLabel)}\"")
             append(" mfc:IspTonemap=\"${ascii(m.tonemapLabel)}\"")
             append("/></rdf:RDF></x:xmpmeta>")

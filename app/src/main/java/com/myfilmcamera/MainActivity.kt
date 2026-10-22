@@ -176,7 +176,7 @@ class MainActivity : ComponentActivity() {
         busy = true
         lifecycleScope.launch {
             val t0 = System.currentTimeMillis()
-            runCatching { controller.capture(deviceOrientation) }
+            runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv) }
                 .onSuccess { r ->
                     val ms = System.currentTimeMillis() - t0
                     showMessage("保存：${if (r.portrait) "縦" else "横"}位置（端末${r.deviceOrientation}°・回転${r.rotation}°）$ms ms")
@@ -189,7 +189,7 @@ class MainActivity : ComponentActivity() {
     private fun applyToneToPreview() {
         renderer.curve = ToneCurve(controller.tone)
         renderer.transfer = controller.isp.transfer
-        renderer.digitalGain = controller.digitalGain
+        renderer.userEv = controller.userEv
         glView.requestRender()
     }
 
@@ -202,7 +202,7 @@ class MainActivity : ComponentActivity() {
         }
         // SurfaceTexture の変換行列は、センサーの向きを補正して「端末の自然な向き（縦）」で正立する映像を返す。
         // 横向きの画面では、その上で画面の回転分だけ戻せばよい（センサーの向きは使わない）。
-        renderer.rotationDegrees = displayDeg
+        renderer.rotationDegrees = (360 - displayDeg) % 360
         glView.requestRender()
     }
 

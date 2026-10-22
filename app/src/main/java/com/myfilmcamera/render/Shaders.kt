@@ -21,6 +21,34 @@ void main() {
 }
 """
 
+    /**
+     * 測光用：ISPの出力を線形に戻した輝度を EV にし、[-10, +4] を 0〜1 に詰めて R に書く。
+     * 小さなFBO（64×48）に描いて読み戻し、対数平均を求める。デジタルゲインは掛けない（素の明るさを測る）。
+     */
+    const val METER_FRAGMENT = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform samplerExternalOES uTex;
+uniform int uTransfer;
+
+float decodeIn(float v) {
+    v = clamp(v, 0.0, 1.0);
+    if (uTransfer == 1) return pow(v, 2.2);
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+void main() {
+    vec3 e = texture(uTex, vUv).rgb;
+    float y = dot(vec3(decodeIn(e.r), decodeIn(e.g), decodeIn(e.b)), vec3(0.2126, 0.7152, 0.0722));
+    float ev = log2(max(y, 1e-6) / 0.18);
+    fragColor = vec4(clamp((ev + 10.0) / 14.0, 0.0, 1.0), 0.0, 0.0, 1.0);
+}
+"""
+
     const val FRAGMENT = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;

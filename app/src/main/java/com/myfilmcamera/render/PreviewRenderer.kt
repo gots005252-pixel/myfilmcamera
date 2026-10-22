@@ -6,36 +6,58 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.Log
 import com.myfilmcamera.tone.ToneCurve
+import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.tone.Transfer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.pow
 
 /**
  * カメラのプレビューを受け取り、撮影と同じトーン処理をかけて表示する。
+ * あわせてアプリ側の測光を行い、デジタルゲインを決める。
+ *
+ * 測光：ISPの出力を線形に戻した輝度の対数平均を測り、それが「18%グレー × 2^露出補正」に
+ * 来るようゲインを決める。PixelのAEが暗めに露出を決めても、明るい被写体に引っ張られても、
+ * 画面全体の明るさがそろう。ISPの露出は変えないので、ハイライトのヘッドルームは減らない。
  *
  * GLスレッドで SurfaceTexture を作り、onSurfaceTextureReady でメインスレッド側へ渡す。
- * GLSurfaceView が一時停止→再開するとEGLコンテキストが作り直されるので、そのたびに新しい
- * SurfaceTexture が渡される（カメラはそれを使って開き直す）。
  */
 class PreviewRenderer(
     private val view: GLSurfaceView,
     private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
 ) : GLSurfaceView.Renderer {
 
-    @Volatile var curve: ToneCurve = ToneCurve(com.myfilmcamera.tone.ToneParams.STANDARD_NEGA)
+    @Volatile var curve: ToneCurve = ToneCurve(ToneParams.STANDARD_NEGA)
     @Volatile var transfer: Transfer = Transfer.SRGB
-    @Volatile var digitalGain: Float = 1f
     @Volatile var rotationDegrees: Int = 0
+    /** ユーザーの露出補正 [EV]。測光の目標に足す */
+    @Volatile var userEv: Float = 0f
+
+    /** 測光で決めたデジタルゲイン [EV]。撮影時もこの値を使う */
+    @Volatile var meteredGainEv: Float = INITIAL_GAIN_EV
+        private set
+    /** 直近の測光値（素の輝度の対数平均）[EV] */
+    @Volatile var lastMeterEv: Float = Float.NaN
+        private set
+
+    val digitalGain: Float get() = 2f.pow(meteredGainEv)
 
     private var surfaceTexture: SurfaceTexture? = null
     private var texId = 0
     private var program = 0
+    private var meterProgram = 0
+    private var meterFbo = 0
+    private var meterTex = 0
+    private val meterPixels: ByteBuffer = ByteBuffer.allocateDirect(METER_W * METER_H * 4).order(ByteOrder.nativeOrder())
+    private var viewW = 1
+    private var viewH = 1
     private val texMatrix = FloatArray(16)
     private var frame = 0
     private val loc = HashMap<String, Int>()
+    private val meterLoc = HashMap<String, Int>()
 
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -43,7 +65,9 @@ class PreviewRenderer(
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         program = buildProgram(Shaders.VERTEX, Shaders.FRAGMENT)
+        meterProgram = buildProgram(Shaders.VERTEX, Shaders.METER_FRAGMENT)
         loc.clear()
+        meterLoc.clear()
 
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
@@ -54,6 +78,20 @@ class PreviewRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
+        // 測光用の小さなFBO
+        GLES30.glGenTextures(1, ids, 0)
+        meterTex = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, meterTex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, METER_W, METER_H, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        meterFbo = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, meterTex, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
         surfaceTexture?.release()
         val st = SurfaceTexture(texId)
         st.setOnFrameAvailableListener { view.requestRender() }
@@ -62,6 +100,8 @@ class PreviewRenderer(
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewW = width
+        viewH = height
         GLES30.glViewport(0, 0, width, height)
     }
 
@@ -74,39 +114,73 @@ class PreviewRenderer(
         }
         st.getTransformMatrix(texMatrix)
 
+        if (frame % METER_EVERY == 0) meter()
+
+        GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(program)
-
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
-        GLES30.glUniform1i(u("uTex"), 0)
-        GLES30.glUniformMatrix4fv(u("uTexMatrix"), 1, false, texMatrix, 0)
-        GLES30.glUniform1f(u("uRotation"), Math.toRadians(rotationDegrees.toDouble()).toFloat())
+        bindCommon(program, loc)
 
         val c = curve.uniforms()
-        GLES30.glUniform1i(u("uTransfer"), transfer.glslId)
-        GLES30.glUniform1f(u("uGain"), digitalGain)
-        GLES30.glUniform1f(u("uH"), c[0])
-        GLES30.glUniform1f(u("uS"), c[1])
-        GLES30.glUniform1f(u("uLb"), c[2])
-        GLES30.glUniform1f(u("uLw"), c[3])
-        GLES30.glUniform1f(u("uT0"), c[4])
-        GLES30.glUniform1f(u("uM"), c[5])
-        GLES30.glUniform1f(u("uKToe"), c[6])
-        GLES30.glUniform1f(u("uKMid"), c[7])
-        GLES30.glUniform1f(u("uKShoulder"), c[8])
-        GLES30.glUniform1f(u("uSat"), c[9])
-        GLES30.glUniform1f(u("uSeed"), (frame++ % 64).toFloat())
+        GLES30.glUniform1f(u(program, loc, "uGain"), digitalGain)
+        GLES30.glUniform1f(u(program, loc, "uH"), c[0])
+        GLES30.glUniform1f(u(program, loc, "uS"), c[1])
+        GLES30.glUniform1f(u(program, loc, "uLb"), c[2])
+        GLES30.glUniform1f(u(program, loc, "uLw"), c[3])
+        GLES30.glUniform1f(u(program, loc, "uT0"), c[4])
+        GLES30.glUniform1f(u(program, loc, "uM"), c[5])
+        GLES30.glUniform1f(u(program, loc, "uKToe"), c[6])
+        GLES30.glUniform1f(u(program, loc, "uKMid"), c[7])
+        GLES30.glUniform1f(u(program, loc, "uKShoulder"), c[8])
+        GLES30.glUniform1f(u(program, loc, "uSat"), c[9])
+        GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
+        draw(program)
+        frame++
+    }
 
-        val aPos = GLES30.glGetAttribLocation(program, "aPos")
+    /** 小さなFBOに素の輝度（EV）を描き、読み戻して対数平均を求め、ゲインをなめらかに追従させる */
+    private fun meter() {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
+        GLES30.glViewport(0, 0, METER_W, METER_H)
+        GLES30.glUseProgram(meterProgram)
+        bindCommon(meterProgram, meterLoc)
+        draw(meterProgram)
+
+        meterPixels.clear()
+        GLES30.glReadPixels(0, 0, METER_W, METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, meterPixels)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        var sum = 0f
+        for (i in 0 until METER_W * METER_H) {
+            sum += (meterPixels.get(i * 4).toInt() and 0xFF) / 255f
+        }
+        val meanEv = sum / (METER_W * METER_H) * 14f - 10f
+        lastMeterEv = meanEv
+
+        val target = (userEv - meanEv).coerceIn(MIN_GAIN_EV, MAX_GAIN_EV)
+        meteredGainEv += (target - meteredGainEv) * SMOOTHING
+    }
+
+    private fun bindCommon(p: Int, cache: HashMap<String, Int>) {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+        GLES30.glUniform1i(u(p, cache, "uTex"), 0)
+        GLES30.glUniformMatrix4fv(u(p, cache, "uTexMatrix"), 1, false, texMatrix, 0)
+        GLES30.glUniform1f(u(p, cache, "uRotation"), Math.toRadians(rotationDegrees.toDouble()).toFloat())
+        GLES30.glUniform1i(u(p, cache, "uTransfer"), transfer.glslId)
+    }
+
+    private fun draw(p: Int) {
+        val aPos = GLES30.glGetAttribLocation(p, "aPos")
         GLES30.glEnableVertexAttribArray(aPos)
         GLES30.glVertexAttribPointer(aPos, 2, GLES30.GL_FLOAT, false, 0, quad)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glDisableVertexAttribArray(aPos)
     }
 
-    private fun u(name: String): Int = loc.getOrPut(name) { GLES30.glGetUniformLocation(program, name) }
+    private fun u(p: Int, cache: HashMap<String, Int>, name: String): Int =
+        cache.getOrPut(name) { GLES30.glGetUniformLocation(p, name) }
 
     private fun buildProgram(vs: String, fs: String): Int {
         val v = compile(GLES30.GL_VERTEX_SHADER, vs)
@@ -140,5 +214,12 @@ class PreviewRenderer(
 
     companion object {
         private const val TAG = "PreviewRenderer"
+        private const val METER_W = 64
+        private const val METER_H = 48
+        private const val METER_EVERY = 6        // 30fps で毎秒5回
+        private const val SMOOTHING = 0.25f      // 1秒ほどで追従
+        private const val INITIAL_GAIN_EV = 1.5f
+        private const val MIN_GAIN_EV = -1f
+        private const val MAX_GAIN_EV = 4f       // 暗い場面でノイズを持ち上げすぎない上限
     }
 }

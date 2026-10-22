@@ -99,16 +99,6 @@ class CameraController(private val context: Context) {
 
     var tone: ToneParams = ToneParams.STANDARD_NEGA
 
-    /**
-     * 明るさ基準 [EV]。PixelのAEは18%グレーより暗めに露出を決める（標準カメラは後段の処理で持ち上げる）ため、
-     * その分をアプリ側のゲインで補う。ISPの露出は変えないので、ハイライトのヘッドルームは減らさない。
-     */
-    var calibrationEv: Float = 0.7f
-
-    /** 現在の露出の割り振りでアプリ側が掛けるゲイン（ヘッドルーム分＋明るさ基準） */
-    val digitalGain: Float
-        get() = isp.splitExposure(userEv, headroomEv).second * 2f.pow(calibrationEv)
-
     init {
         cameraId = manager.cameraIdList.first {
             manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
@@ -225,14 +215,16 @@ class CameraController(private val context: Context) {
      * 撮影 → トーン処理 → 保存。
      * @param deviceOrientation OrientationEventListener の角度（端末の物理的な向き）
      */
-    suspend fun capture(deviceOrientation: Int): SaveResult = captureMutex.withLock {
+    /**
+     * @param appGainEv アプリ側で掛けるデジタルゲイン [EV]。プレビューの測光で決めた値を渡す（見たままに写る）
+     */
+    suspend fun capture(deviceOrientation: Int, appGainEv: Float): SaveResult = captureMutex.withLock {
         val s = session ?: error("カメラが開いていません")
         val dev = device ?: error("カメラが開いていません")
         val r = reader ?: error("カメラが開いていません")
         val tone = this.tone
-        val (steps, ispGain) = isp.splitExposure(userEv, headroomEv)
-        val calibration = calibrationEv
-        val gain = ispGain * 2f.pow(calibration)
+        val (steps, _) = isp.splitExposure(userEv, headroomEv)
+        val gain = 2f.pow(appGainEv)
         val userEvNow = userEv
 
         // 1. AF：トリガーして合焦（またはタイムアウト）を待つ
@@ -304,7 +296,7 @@ class CameraController(private val context: Context) {
             userEv = userEvNow,
             ispEv = isp.ispEvOf(steps),
             digitalGain = gain,
-            calibrationEv = calibration,
+            meteredGainEv = appGainEv,
             transferLabel = isp.transfer.name,
             tonemapLabel = isp.tonemapLabel,
             exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
