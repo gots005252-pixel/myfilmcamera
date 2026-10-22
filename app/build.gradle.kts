@@ -17,6 +17,17 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // デバッグ署名の鍵を固定する（CIで毎回新しい鍵になると、上書きインストールできないため）。
+    // 公開しても問題のない、標準のデバッグ鍵と同じ形式の鍵。リリース用には使わない。
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
