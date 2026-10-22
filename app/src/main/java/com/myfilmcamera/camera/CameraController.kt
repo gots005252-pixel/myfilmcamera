@@ -117,6 +117,8 @@ class CameraController(private val context: Context) {
     @Volatile private var autoIso: Int = 200
 
     @Volatile private var aeLocked = false
+    /** AEロックボタン（✱）による固定。撮影しても解除しない */
+    @Volatile private var aeLockUser = false
     @Volatile private var afHeld = false
     @Volatile private var afRegion: MeteringRectangle? = null
     @Volatile private var afPointView: Pair<Float, Float>? = null
@@ -228,7 +230,7 @@ class CameraController(private val context: Context) {
     fun onMeter(meanRawEv: Float) {
         handler.post {
             val s = settings
-            if (!s.manualSensor || !supportsManual || aeLocked) return@post
+            if (!s.manualSensor || !supportsManual || aeLocked || aeLockUser) return@post
             val shutterFixed = s.mode != ExposureMode.P
             val isoFixed = s.iso != null
             if (shutterFixed && isoFixed) return@post
@@ -265,7 +267,7 @@ class CameraController(private val context: Context) {
             val (steps, _) = isp.splitExposure(s.userEv, HEADROOM_EV)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
-            b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked || aeLockUser)
         }
 
         b.set(CaptureRequest.CONTROL_AWB_MODE,
@@ -292,7 +294,7 @@ class CameraController(private val context: Context) {
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                 iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
                 afLocked = afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED,
-                aeLocked = aeLocked,
+                aeLocked = aeLocked || aeLockUser,
                 afPoint = afPointView,
             )
         }
@@ -358,7 +360,13 @@ class CameraController(private val context: Context) {
     }
 
     /** AE/AFロックの状態（UIのロック表示とゲインの固定に使う） */
-    val isAeLocked: Boolean get() = aeLocked
+    val isAeLocked: Boolean get() = aeLocked || aeLockUser
+
+    /** AEロックボタン（✱）。もう一度押すまで露出を固定する */
+    fun setAeLock(on: Boolean) {
+        aeLockUser = on
+        handler.post { updateRepeating() }
+    }
 
     /**
      * タッチAF。プレビュー上の位置（0〜1、左上原点）を指定する。

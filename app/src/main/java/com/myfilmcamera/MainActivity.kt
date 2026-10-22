@@ -3,10 +3,12 @@ package com.myfilmcamera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
 import android.opengl.GLSurfaceView
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -42,6 +44,8 @@ import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.ui.CameraScreen
 import com.myfilmcamera.ui.CapabilityScreen
+import com.myfilmcamera.ui.DialTarget
+import com.myfilmcamera.ui.WheelDir
 import com.myfilmcamera.ui.FuncItem
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -67,6 +71,11 @@ class MainActivity : ComponentActivity() {
     private var settings by mutableStateOf(CameraSettings())
     private var funcOpen by mutableStateOf(false)
     private var funcIndex by mutableStateOf(0)
+    private var dialTarget by mutableStateOf(DialTarget.EV)
+    private var aeLockOn by mutableStateOf(false)
+    private val aperture: Float? by lazy {
+        controller.characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+    }
     private var busy by mutableStateOf(false)
     private var countdown by mutableStateOf<Int?>(null)
     private var message by mutableStateOf<String?>(null)
@@ -101,6 +110,7 @@ class MainActivity : ComponentActivity() {
         var loaded = CameraSettings.load(this)
         if (!controller.supportsManual) loaded = loaded.copy(mode = ExposureMode.P, iso = null)
         applySettings(loaded)
+        dialTarget = defaultDialTarget(loaded.mode)
 
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) { deviceOrientation = orientation }
@@ -124,21 +134,26 @@ class MainActivity : ComponentActivity() {
                         live = live,
                         meter = meter,
                         settings = settings,
+                        aperture = aperture,
                         funcItems = items,
                         funcOpen = funcOpen,
                         funcIndex = funcIndex,
-                        wheelLabel = wheelLabel(settings),
+                        dialTarget = dialTarget,
+                        aeLockOn = aeLockOn,
                         busy = busy,
                         countdown = countdown,
                         message = message,
                         onFuncItem = { i -> funcIndex = i; funcOpen = true },
-                        onFunc = { funcOpen = !funcOpen },
+                        onFuncSet = { funcOpen = !funcOpen },
                         onDisp = {
                             val all = Disp.entries
                             applySettings(settings.copy(disp = all[(all.indexOf(settings.disp) + 1) % all.size]))
                         },
                         onMode = { m -> setMode(m) },
-                        onWheel = { d -> wheel(d) },
+                        onDialTarget = { t -> selectDialTarget(t) },
+                        onWheelStep = { d -> dial(d, haptic = false) },
+                        onWheelDir = { dir -> wheelDir(dir) },
+                        onAeLock = { toggleAeLock() },
                         onHalfPress = { halfPress() },
                         onFullPress = { fullPress() },
                         onCancelPress = { cancelHalfPress() },
@@ -147,7 +162,7 @@ class MainActivity : ComponentActivity() {
                             else controller.focusAt(x, y, displayDeg)
                         },
                         onLongPressPreview = { controller.clearFocusPoint() },
-                        onCapabilities = {
+                        onMenu = {
                             capabilityRows = CapabilityReport.build(getSystemService(CameraManager::class.java))
                         },
                     )
@@ -192,25 +207,24 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    /** 音量下キー＝シャッター（押す＝半押し、離す＝撮影）、音量上キー＝FUNCの開閉 */
+    /**
+     * 音量キー＝ダイヤル。上で＋（明るく）、下で−。押し続けると連続で動く。
+     * FUNC中は値の選択、それ以外は下端で選んだ項目（シャッター速度・露出補正・ISO）を動かす。
+     * 電源ボタンはアプリに届かないため、シャッターには使えない。
+     */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
-            KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                if (event?.repeatCount == 0) halfPress()
-                return true
-            }
-            KeyEvent.KEYCODE_VOLUME_UP -> {
-                if (event?.repeatCount == 0) funcOpen = !funcOpen
-                return true
-            }
+            KeyEvent.KEYCODE_VOLUME_UP -> { dial(+1, haptic = true); return true }
+            KeyEvent.KEYCODE_VOLUME_DOWN -> { dial(-1, haptic = true); return true }
+            KeyEvent.KEYCODE_CAMERA -> { if (event?.repeatCount == 0) halfPress(); return true }
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
-            KeyEvent.KEYCODE_VOLUME_DOWN -> { fullPress(); return true }
-            KeyEvent.KEYCODE_VOLUME_UP -> return true
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> return true
+            KeyEvent.KEYCODE_CAMERA -> { fullPress(); return true }
         }
         return super.onKeyUp(keyCode, event)
     }
@@ -238,59 +252,107 @@ class MainActivity : ComponentActivity() {
         // Tv / M のシャッター速度を、選べる値に合わせる
         if (m != ExposureMode.P) s = s.copy(shutterNs = nearest(controller.shutterChoices, s.shutterNs))
         applySettings(s)
+        dialTarget = defaultDialTarget(m)
     }
 
-    /** ホイール（＋−）：FUNC中は選択中の項目、それ以外は P＝露出補正、Tv/M＝シャッター速度 */
-    private fun wheel(d: Int) {
+    private fun defaultDialTarget(m: ExposureMode) = when (m) {
+        ExposureMode.P -> DialTarget.EV
+        ExposureMode.TV, ExposureMode.M -> DialTarget.SHUTTER
+    }
+
+    private fun selectDialTarget(t: DialTarget) {
+        when {
+            t == DialTarget.SHUTTER && settings.mode == ExposureMode.P ->
+                showMessage("シャッター速度は Tv か M で設定します")
+            t == DialTarget.EV && settings.mode == ExposureMode.M ->
+                showMessage("M では露出レベルの表示です（補正はできません）")
+            else -> dialTarget = t
+        }
+    }
+
+    private fun toggleAeLock() {
+        aeLockOn = !aeLockOn
+        controller.setAeLock(aeLockOn)
+        renderer.gainLocked = aeLockOn
+        showMessage(if (aeLockOn) "AEロック" else "AEロック解除")
+    }
+
+    /** ホイールの上下左右：FUNC中は項目（上下）と値（左右）、それ以外は各機能へ */
+    private fun wheelDir(dir: WheelDir) {
+        if (funcOpen) {
+            val n = funcItems(settings).size
+            when (dir) {
+                WheelDir.UP -> funcIndex = (funcIndex - 1 + n) % n
+                WheelDir.DOWN -> funcIndex = (funcIndex + 1) % n
+                WheelDir.LEFT -> dial(-1, haptic = false)
+                WheelDir.RIGHT -> dial(+1, haptic = false)
+            }
+            return
+        }
+        fun openAt(name: String) {
+            funcIndex = funcItems(settings).indexOfFirst { it.name == name }.coerceAtLeast(0)
+            funcOpen = true
+        }
+        when (dir) {
+            WheelDir.UP -> if (settings.mode != ExposureMode.M) { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
+                else { dialTarget = DialTarget.ISO; showMessage("音量キー：ISO") }
+            WheelDir.RIGHT -> openAt("ホワイトバランス")
+            WheelDir.DOWN -> openAt("ドライブ")
+            WheelDir.LEFT -> openAt("測光")
+        }
+    }
+
+    /** ダイヤル（音量キー・ホイール）を d 目盛り動かす。＋で明るく */
+    private fun dial(d: Int, haptic: Boolean) {
+        if (haptic) window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (funcOpen) {
             val item = funcItems(settings).getOrNull(funcIndex) ?: return
             val next = (item.selected + d).coerceIn(0, item.options.size - 1)
             if (next != item.selected) item.onSelect(next)
             return
         }
-        when (settings.mode) {
-            ExposureMode.P -> applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
-            ExposureMode.TV, ExposureMode.M -> {
-                // ＋で明るく（遅く）する
-                val list = controller.shutterChoices
+        when (dialTarget) {
+            DialTarget.EV -> if (settings.mode != ExposureMode.M) applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
+            DialTarget.SHUTTER -> if (settings.mode != ExposureMode.P) {
+                val list = controller.shutterChoices   // 長い順
                 val i = list.indexOf(nearest(list, settings.shutterNs))
-                val j = (i - d).coerceIn(0, list.size - 1)
-                applySettings(settings.copy(shutterNs = list[j]))
+                applySettings(settings.copy(shutterNs = list[(i - d).coerceIn(0, list.size - 1)]))
+            }
+            DialTarget.ISO -> {
+                val options = listOf<Int?>(null) + controller.isoChoices
+                val i = options.indexOf(settings.iso).coerceAtLeast(0)
+                val next = options[(i + d).coerceIn(0, options.size - 1)]
+                if (next != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
+                else applySettings(settings.copy(iso = next))
             }
         }
-    }
-
-    private fun wheelLabel(s: CameraSettings): String = when {
-        funcOpen -> funcItems(s).getOrNull(funcIndex)?.name ?: ""
-        s.mode == ExposureMode.P -> "補正 ${CameraSettings.evLabel(s.userEv)}"
-        else -> CameraSettings.shutterLabel(s.shutterNs)
     }
 
     private fun funcItems(s: CameraSettings): List<FuncItem> {
         val evSteps = (-9..9).map { it / 3f }
         val isoOptions = listOf<Int?>(null) + controller.isoChoices
         return listOf(
-            FuncItem("トーン", s.tone.name, ToneParams.PRESETS.map { it.name },
+            FuncItem("トーン", "トーン", s.tone.name, ToneParams.PRESETS.map { it.name },
                 ToneParams.PRESETS.indexOf(s.tone)) { i -> applySettings(s.copy(tone = ToneParams.PRESETS[i])) },
-            FuncItem("露出補正", CameraSettings.evLabel(s.userEv), evSteps.map { CameraSettings.evLabel(it) },
+            FuncItem("露出補正", "補正", CameraSettings.evLabel(s.userEv), evSteps.map { CameraSettings.evLabel(it) },
                 evSteps.indexOfFirst { kotlin.math.abs(it - s.userEv) < 0.05f }.coerceAtLeast(0)) { i ->
                 applySettings(s.copy(userEv = evSteps[i]))
             },
-            FuncItem("ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
+            FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
                 isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
                 if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
                 else applySettings(s.copy(iso = isoOptions[i]))
             },
-            FuncItem("WB", s.wb.label, WhiteBalance.entries.map { it.label }, s.wb.ordinal) { i ->
+            FuncItem("ホワイトバランス", "WB", s.wb.label, WhiteBalance.entries.map { it.label }, s.wb.ordinal) { i ->
                 applySettings(s.copy(wb = WhiteBalance.entries[i]))
             },
-            FuncItem("測光", s.metering.label, Metering.entries.map { it.label }, s.metering.ordinal) { i ->
+            FuncItem("測光", "測光", s.metering.label, Metering.entries.map { it.label }, s.metering.ordinal) { i ->
                 applySettings(s.copy(metering = Metering.entries[i]))
             },
-            FuncItem("ドライブ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
+            FuncItem("ドライブ", "ドライブ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
                 applySettings(s.copy(drive = Drive.entries[i]))
             },
-            FuncItem("縦横比", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
+            FuncItem("縦横比", "比率", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
                 applySettings(s.copy(aspect = Aspect.entries[i]))
             },
         )
@@ -308,7 +370,7 @@ class MainActivity : ComponentActivity() {
     private fun cancelHalfPress() {
         halfJob?.cancel()
         halfJob = null
-        renderer.gainLocked = false
+        renderer.gainLocked = aeLockOn
         controller.releaseHalfPress()
     }
 
@@ -335,7 +397,7 @@ class MainActivity : ComponentActivity() {
             } finally {
                 countdown = null
                 halfJob = null
-                renderer.gainLocked = false
+                renderer.gainLocked = aeLockOn
                 busy = false
             }
         }
