@@ -1,10 +1,14 @@
 package com.myfilmcamera.render
 
 import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.Log
+import android.view.Surface
 import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
@@ -14,6 +18,7 @@ import kotlinx.coroutines.flow.StateFlow
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.pow
@@ -30,13 +35,16 @@ class MeterInfo(val histogram: IntArray = IntArray(0), val offsetEv: Float = 0f)
  * 画面全体の明るさがそろう。ISPの露出は変えないので、ハイライトのヘッドルームは減らない。
  *
  * GLスレッドで SurfaceTexture を作り、onSurfaceTextureReady でメインスレッド側へ渡す。
+ *
+ * 動画：録画中は、画面に描いたのと同じ仕上がりを録画用のサーフェス（MediaRecorder）にも描く。
+ * 4:3 の映像の上下を切り落として 16:9 にする。
  */
 class PreviewRenderer(
     private val view: GLSurfaceView,
     private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
 ) : GLSurfaceView.Renderer {
 
-    @Volatile var curve: ToneCurve = ToneCurve(ToneParams.STANDARD_NEGA)
+    @Volatile var curve: ToneCurve = ToneCurve(ToneParams.STANDARD)
     @Volatile var transfer: Transfer = Transfer.SRGB
     @Volatile var rotationDegrees: Int = 0
     /** ユーザーの露出補正 [EV]。測光の目標に足す */
@@ -78,6 +86,10 @@ class PreviewRenderer(
     private val loc = HashMap<String, Int>()
     private val meterLoc = HashMap<String, Int>()
 
+    /** 録画先（MediaRecorder の入力）。GLスレッドだけが触る */
+    private class Encoder(val surface: EGLSurface, val width: Int, val height: Int)
+    private var encoder: Encoder? = null
+
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
@@ -110,6 +122,8 @@ class PreviewRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, meterTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        encoder = null   // コンテキストが作り直されたので、以前の録画先は使えない
 
         surfaceTexture?.release()
         val st = SurfaceTexture(texId)
@@ -155,7 +169,59 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uSat"), c[9])
         GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
         draw(program)
+        encoder?.let { drawToEncoder(it, st.timestamp) }
         frame++
+    }
+
+    /** 画面と同じ仕上がりを録画先にも描く（4:3 の上下を切り落として録画の縦横比に合わせる） */
+    private fun drawToEncoder(enc: Encoder, timestampNs: Long) {
+        val dpy = EGL14.eglGetCurrentDisplay()
+        val ctx = EGL14.eglGetCurrentContext()
+        val draw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
+        val read = EGL14.eglGetCurrentSurface(EGL14.EGL_READ)
+        if (!EGL14.eglMakeCurrent(dpy, enc.surface, enc.surface, ctx)) return
+        GLES30.glViewport(0, 0, enc.width, enc.height)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        val sy = (enc.width.toFloat() / enc.height) / (4f / 3f)
+        GLES30.glUniform2f(u(program, loc, "uScale"), 1f, sy)
+        draw(program)
+        GLES30.glUniform2f(u(program, loc, "uScale"), 1f, 1f)
+        EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, timestampNs)
+        EGL14.eglSwapBuffers(dpy, enc.surface)
+        EGL14.eglMakeCurrent(dpy, draw, read, ctx)
+        GLES30.glViewport(0, 0, viewW, viewH)
+    }
+
+    /** 録画を始める：surface（MediaRecorder の入力）を録画先にする。結果は GL スレッドから返す */
+    fun attachEncoder(surface: Surface, width: Int, height: Int, onResult: (Boolean) -> Unit) {
+        view.queueEvent {
+            val ok = runCatching {
+                val dpy = EGL14.eglGetCurrentDisplay()
+                // 画面用と同じ設定（録画可能な設定を選んである）でサーフェスを作る
+                val id = IntArray(1)
+                EGL14.eglQueryContext(dpy, EGL14.eglGetCurrentContext(), EGL14.EGL_CONFIG_ID, id, 0)
+                val configs = arrayOfNulls<android.opengl.EGLConfig>(1)
+                val num = IntArray(1)
+                EGL14.eglChooseConfig(dpy, intArrayOf(EGL14.EGL_CONFIG_ID, id[0], EGL14.EGL_NONE), 0, configs, 0, 1, num, 0)
+                val cfg = configs[0] ?: error("EGLの設定が見つかりません")
+                val es = EGL14.eglCreateWindowSurface(dpy, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
+                if (es == null || es == EGL14.EGL_NO_SURFACE) error("録画用サーフェスを作れません（${EGL14.eglGetError()}）")
+                encoder = Encoder(es, width, height)
+            }.onFailure { Log.e(TAG, "attachEncoder", it) }.isSuccess
+            onResult(ok)
+        }
+    }
+
+    /** 録画を止める：録画先への描画をやめてサーフェスを捨てる。終わったらラッチが下りる */
+    fun detachEncoder(): CountDownLatch {
+        val latch = CountDownLatch(1)
+        view.queueEvent {
+            encoder?.let { runCatching { EGL14.eglDestroySurface(EGL14.eglGetCurrentDisplay(), it.surface) } }
+            encoder = null
+            latch.countDown()
+        }
+        return latch
     }
 
     /** 小さなFBOに素の輝度（EV）を描き、読み戻して対数平均を求め、ゲインをなめらかに追従させる */
@@ -232,6 +298,7 @@ class PreviewRenderer(
         GLES30.glUniformMatrix4fv(u(p, cache, "uTexMatrix"), 1, false, texMatrix, 0)
         GLES30.glUniform1f(u(p, cache, "uRotation"), Math.toRadians(rotationDegrees.toDouble()).toFloat())
         GLES30.glUniform1i(u(p, cache, "uTransfer"), transfer.glslId)
+        GLES30.glUniform2f(u(p, cache, "uScale"), 1f, 1f)
     }
 
     private fun draw(p: Int) {

@@ -10,6 +10,7 @@ in vec2 aPos;
 out vec2 vUv;
 uniform mat4 uTexMatrix;   // SurfaceTexture.getTransformMatrix()
 uniform float uRotation;   // センサーと画面の向きの差 [rad]
+uniform vec2 uScale;       // 描く四角形の拡大率。動画（16:9）では上下をはみ出させて切り落とす
 void main() {
     vec2 uv = aPos * 0.5 + 0.5;
     vec2 c = uv - 0.5;
@@ -17,7 +18,7 @@ void main() {
     float sn = sin(uRotation);
     uv = vec2(cs * c.x - sn * c.y, sn * c.x + cs * c.y) + 0.5;
     vUv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
-    gl_Position = vec4(aPos, 0.0, 1.0);
+    gl_Position = vec4(aPos * uScale, 0.0, 1.0);
 }
 """
 

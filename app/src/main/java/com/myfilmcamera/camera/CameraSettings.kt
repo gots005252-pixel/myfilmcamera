@@ -49,10 +49,21 @@ data class CameraSettings(
     val drive: Drive = Drive.SINGLE,
     val aspect: Aspect = Aspect.R3_2,
     val disp: Disp = Disp.BASIC,
-    val tone: ToneParams = ToneParams.STANDARD_NEGA,
+    val tone: ToneParams = ToneParams.STANDARD,
+    /** 動画モード（露出は P・ISOオート、画角は 16:9） */
+    val video: Boolean = false,
+    val videoFps: Int = 30,
+    /** 動画に音を入れるか */
+    val audio: Boolean = true,
 ) {
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
+
+    /** 実際に使う設定：動画では露出を P・ISOオートにする */
+    fun effective(): CameraSettings = if (video) copy(mode = ExposureMode.P, iso = null) else this
+
+    /** 画面・記録の縦横比 */
+    val frameAspect: Aspect get() = if (video) Aspect.R16_9 else aspect
 
     fun save(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -66,11 +77,17 @@ data class CameraSettings(
             .putString("aspect", aspect.name)
             .putString("disp", disp.name)
             .putString("tone", tone.id)
+            .putBoolean("video", video)
+            .putInt("videoFps", videoFps)
+            .putBoolean("audio", audio)
+            .putInt("ver", VERSION)
             .apply()
     }
 
     companion object {
         private const val PREFS = "camera_settings"
+        /** 設定の版。3：推奨の絵作り（スタンダード）を初期値にした */
+        private const val VERSION = 3
 
         fun load(context: Context): CameraSettings {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -87,7 +104,12 @@ data class CameraSettings(
                 drive = pick(Drive.entries.toTypedArray(), "drive", d.drive),
                 aspect = pick(Aspect.entries.toTypedArray(), "aspect", d.aspect),
                 disp = pick(Disp.entries.toTypedArray(), "disp", d.disp),
-                tone = ToneParams.PRESETS.firstOrNull { it.id == p.getString("tone", null) } ?: d.tone,
+                // 版が古い設定のトーンは引き継がず、推奨の絵作りから始める
+                tone = if (p.getInt("ver", 0) < VERSION) d.tone
+                    else ToneParams.PRESETS.firstOrNull { it.id == p.getString("tone", null) } ?: d.tone,
+                video = p.getBoolean("video", d.video),
+                videoFps = p.getInt("videoFps", d.videoFps),
+                audio = p.getBoolean("audio", d.audio),
             )
         }
 

@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
 import android.opengl.GLSurfaceView
 import android.os.Bundle
@@ -33,23 +32,27 @@ import androidx.lifecycle.lifecycleScope
 import com.myfilmcamera.camera.Aspect
 import com.myfilmcamera.camera.CameraController
 import com.myfilmcamera.camera.CameraSettings
-import com.myfilmcamera.camera.CapabilityReport
 import com.myfilmcamera.camera.Disp
 import com.myfilmcamera.camera.Drive
 import com.myfilmcamera.camera.ExposureMode
 import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.camera.WhiteBalance
+import com.myfilmcamera.record.VideoRecorder
 import com.myfilmcamera.render.PreviewRenderer
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.ui.CameraScreen
-import com.myfilmcamera.ui.CapabilityScreen
+import com.myfilmcamera.ui.MenuScreen
 import com.myfilmcamera.ui.DialTarget
 import com.myfilmcamera.ui.WheelDir
 import com.myfilmcamera.ui.FuncItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
+import javax.microedition.khronos.egl.EGL10
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -79,11 +82,26 @@ class MainActivity : ComponentActivity() {
     private var busy by mutableStateOf(false)
     private var countdown by mutableStateOf<Int?>(null)
     private var message by mutableStateOf<String?>(null)
-    private var capabilityRows by mutableStateOf<List<Pair<String, String>>?>(null)
+    private var menuOpen by mutableStateOf(false)
+
+    // 動画
+    private var recorder: VideoRecorder? = null
+    private var recording by mutableStateOf(false)
+    private var recSeconds by mutableStateOf(0)
+    private var recTimer: Job? = null
+
+    private val version: String by lazy {
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
+    }
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) maybeOpenCamera() else showMessage("カメラの権限が必要です")
+        }
+
+    private val audioPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) showMessage("マイクの権限がないため、音なしで録画します")
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -104,6 +122,21 @@ class MainActivity : ComponentActivity() {
         }
         renderer.onMeter = { controller.onMeter(it) }
         glView.setEGLContextClientVersion(3)
+        // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
+        glView.setEGLConfigChooser { egl, display ->
+            fun choose(recordable: Boolean): javax.microedition.khronos.egl.EGLConfig? {
+                val attribs = mutableListOf(
+                    EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8, EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8,
+                    EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                )
+                if (recordable) attribs += listOf(EGL_RECORDABLE_ANDROID, 1)
+                attribs += EGL10.EGL_NONE
+                val configs = arrayOfNulls<javax.microedition.khronos.egl.EGLConfig>(1)
+                val num = IntArray(1)
+                return if (egl.eglChooseConfig(display, attribs.toIntArray(), configs, 1, num) && num[0] > 0) configs[0] else null
+            }
+            choose(true) ?: choose(false) ?: error("EGLの設定が見つかりません")
+        }
         glView.setRenderer(renderer)
         glView.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
 
@@ -133,7 +166,7 @@ class MainActivity : ComponentActivity() {
                         glView = glView,
                         live = live,
                         meter = meter,
-                        settings = settings,
+                        settings = settings.effective(),
                         aperture = aperture,
                         funcItems = items,
                         funcOpen = funcOpen,
@@ -141,6 +174,8 @@ class MainActivity : ComponentActivity() {
                         dialTarget = dialTarget,
                         aeLockOn = aeLockOn,
                         busy = busy,
+                        recording = recording,
+                        recSeconds = recSeconds,
                         countdown = countdown,
                         message = message,
                         onFuncItem = { i -> funcIndex = i; funcOpen = true },
@@ -150,6 +185,7 @@ class MainActivity : ComponentActivity() {
                             applySettings(settings.copy(disp = all[(all.indexOf(settings.disp) + 1) % all.size]))
                         },
                         onMode = { m -> setMode(m) },
+                        onVideo = { setVideo() },
                         onDialTarget = { t -> selectDialTarget(t) },
                         onWheelStep = { d -> dial(d, haptic = false) },
                         onWheelDir = { dir -> wheelDir(dir) },
@@ -162,12 +198,10 @@ class MainActivity : ComponentActivity() {
                             else controller.focusAt(x, y, displayDeg)
                         },
                         onLongPressPreview = { controller.clearFocusPoint() },
-                        onMenu = {
-                            capabilityRows = CapabilityReport.build(getSystemService(CameraManager::class.java))
-                        },
+                        onMenu = { funcOpen = false; menuOpen = true },
                     )
-                    capabilityRows?.let { rows ->
-                        CapabilityScreen(rows, CapabilityReport.asText(rows)) { capabilityRows = null }
+                    if (menuOpen) {
+                        MenuScreen(menuItems(settings), version) { menuOpen = false }
                     }
                 }
             }
@@ -190,6 +224,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        stopRecordingNow()
         resumed = false
         openJob?.cancel()
         halfJob?.cancel()
@@ -213,6 +248,7 @@ class MainActivity : ComponentActivity() {
      * 電源ボタンはアプリに届かないため、シャッターには使えない。
      */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && menuOpen) { menuOpen = false; return true }
         when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> { dial(+1, haptic = true); return true }
             KeyEvent.KEYCODE_VOLUME_DOWN -> { dial(-1, haptic = true); return true }
@@ -233,26 +269,40 @@ class MainActivity : ComponentActivity() {
 
     private fun applySettings(s: CameraSettings) {
         settings = s
-        controller.settings = s
-        renderer.curve = ToneCurve(s.tone)
+        val e = s.effective()
+        controller.settings = e
+        renderer.curve = ToneCurve(e.tone)
         renderer.transfer = controller.isp.transfer
-        renderer.userEv = s.userEv
-        renderer.metering = s.metering
+        renderer.userEv = e.userEv
+        renderer.metering = e.metering
         // M は「設定した露出がそのまま写る」ので、測光でゲインを動かさない
-        renderer.fixedGainEv = if (s.mode == ExposureMode.M) CameraController.HEADROOM_EV else null
+        renderer.fixedGainEv = if (e.mode == ExposureMode.M) CameraController.HEADROOM_EV else null
         glView.requestRender()
     }
 
     private fun setMode(m: ExposureMode) {
+        if (recording) return
         if (m != ExposureMode.P && !controller.supportsManual) {
             showMessage("この端末はマニュアル露出に対応していません")
             return
         }
-        var s = settings.copy(mode = m)
+        var s = settings.copy(mode = m, video = false)
         // Tv / M のシャッター速度を、選べる値に合わせる
         if (m != ExposureMode.P) s = s.copy(shutterNs = nearest(controller.shutterChoices, s.shutterNs))
         applySettings(s)
         dialTarget = defaultDialTarget(m)
+    }
+
+    /** 動画モードへ。露出は P・ISOオート、画角は 16:9 になる */
+    private fun setVideo() {
+        if (recording || settings.video) return
+        funcOpen = false
+        val fps = if (settings.videoFps in controller.videoFpsChoices) settings.videoFps else controller.videoFpsChoices.last()
+        applySettings(settings.copy(video = true, videoFps = fps))
+        dialTarget = DialTarget.EV
+        if (settings.audio && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     private fun defaultDialTarget(m: ExposureMode) = when (m) {
@@ -262,6 +312,8 @@ class MainActivity : ComponentActivity() {
 
     private fun selectDialTarget(t: DialTarget) {
         when {
+            settings.video && t != DialTarget.EV ->
+                showMessage("動画は露出補正だけを動かせます")
             t == DialTarget.SHUTTER && settings.mode == ExposureMode.P ->
                 showMessage("シャッター速度は Tv か M で設定します")
             t == DialTarget.EV && settings.mode == ExposureMode.M ->
@@ -294,16 +346,17 @@ class MainActivity : ComponentActivity() {
             funcOpen = true
         }
         when (dir) {
-            WheelDir.UP -> if (settings.mode != ExposureMode.M) { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
+            WheelDir.UP -> if (settings.effective().mode != ExposureMode.M) { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
                 else { dialTarget = DialTarget.ISO; showMessage("音量キー：ISO") }
             WheelDir.RIGHT -> openAt("ホワイトバランス")
-            WheelDir.DOWN -> openAt("ドライブ")
+            WheelDir.DOWN -> if (!settings.video) openAt("ドライブ")
             WheelDir.LEFT -> openAt("測光")
         }
     }
 
     /** ダイヤル（音量キー・ホイール）を d 目盛り動かす。＋で明るく */
     private fun dial(d: Int, haptic: Boolean) {
+        if (menuOpen) return
         if (haptic) window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if (funcOpen) {
             val item = funcItems(settings).getOrNull(funcIndex) ?: return
@@ -311,8 +364,9 @@ class MainActivity : ComponentActivity() {
             if (next != item.selected) item.onSelect(next)
             return
         }
-        when (dialTarget) {
-            DialTarget.EV -> if (settings.mode != ExposureMode.M) applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
+        val target = if (settings.video) DialTarget.EV else dialTarget
+        when (target) {
+            DialTarget.EV -> if (settings.effective().mode != ExposureMode.M) applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
             DialTarget.SHUTTER -> if (settings.mode != ExposureMode.P) {
                 val list = controller.shutterChoices   // 長い順
                 val i = list.indexOf(nearest(list, settings.shutterNs))
@@ -331,14 +385,14 @@ class MainActivity : ComponentActivity() {
     private fun funcItems(s: CameraSettings): List<FuncItem> {
         val evSteps = (-9..9).map { it / 3f }
         val isoOptions = listOf<Int?>(null) + controller.isoChoices
-        return listOf(
-            FuncItem("トーン", "トーン", s.tone.name, ToneParams.PRESETS.map { it.name },
+        return listOfNotNull(
+            FuncItem("絵作り", "絵作り", s.tone.name, ToneParams.PRESETS.map { it.name },
                 ToneParams.PRESETS.indexOf(s.tone)) { i -> applySettings(s.copy(tone = ToneParams.PRESETS[i])) },
             FuncItem("露出補正", "補正", CameraSettings.evLabel(s.userEv), evSteps.map { CameraSettings.evLabel(it) },
                 evSteps.indexOfFirst { kotlin.math.abs(it - s.userEv) < 0.05f }.coerceAtLeast(0)) { i ->
                 applySettings(s.copy(userEv = evSteps[i]))
             },
-            FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
+            if (s.video) null else FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
                 isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
                 if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
                 else applySettings(s.copy(iso = isoOptions[i]))
@@ -349,11 +403,34 @@ class MainActivity : ComponentActivity() {
             FuncItem("測光", "測光", s.metering.label, Metering.entries.map { it.label }, s.metering.ordinal) { i ->
                 applySettings(s.copy(metering = Metering.entries[i]))
             },
-            FuncItem("ドライブ", "ドライブ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
+            if (s.video) null else FuncItem("ドライブ", "ドライブ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
                 applySettings(s.copy(drive = Drive.entries[i]))
             },
-            FuncItem("縦横比", "比率", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
+            if (s.video) null else FuncItem("縦横比", "比率", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
                 applySettings(s.copy(aspect = Aspect.entries[i]))
+            },
+        )
+    }
+
+    /** MENU：撮影中にあまり変えない設定 */
+    private fun menuItems(s: CameraSettings): List<FuncItem> {
+        val fpsList = controller.videoFpsChoices
+        return listOf(
+            FuncItem("写真の縦横比", "", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
+                applySettings(settings.copy(aspect = Aspect.entries[i]))
+            },
+            FuncItem("動画のコマ数", "", "${s.videoFps}p", fpsList.map { "FHD ${it}p" },
+                fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
+                if (!recording) applySettings(settings.copy(videoFps = fpsList[i]))
+            },
+            FuncItem("動画の音声", "", if (s.audio) "あり" else "なし", listOf("あり", "なし"), if (s.audio) 0 else 1) { i ->
+                applySettings(settings.copy(audio = i == 0))
+                if (i == 0 && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            },
+            FuncItem("画面の表示", "", s.disp.label, Disp.entries.map { it.label }, s.disp.ordinal) { i ->
+                applySettings(settings.copy(disp = Disp.entries[i]))
             },
         )
     }
@@ -361,6 +438,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------ シャッター
 
     private fun halfPress() {
+        if (settings.video || menuOpen) return
         if (busy || halfJob?.isActive == true) return
         funcOpen = false
         renderer.gainLocked = true
@@ -375,6 +453,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun fullPress() {
+        if (menuOpen) return
+        if (settings.video) { if (recording) stopRecording() else startRecording(); return }
         if (busy) return
         busy = true
         val pending = halfJob
@@ -401,6 +481,70 @@ class MainActivity : ComponentActivity() {
                 busy = false
             }
         }
+    }
+
+    // ------------------------------------------------------------ 動画
+
+    private fun startRecording() {
+        if (recording || busy) return
+        val audio = settings.audio && hasPermission(Manifest.permission.RECORD_AUDIO)
+        val rec = VideoRecorder(this)
+        val surface = try {
+            rec.start(VideoRecorder.WIDTH, VideoRecorder.HEIGHT, settings.videoFps, audio, videoOrientationHint())
+        } catch (e: Exception) {
+            showMessage("録画を始められません：${e.message}")
+            return
+        }
+        recorder = rec
+        recording = true
+        recSeconds = 0
+        controller.playRecordSound(true)
+        renderer.attachEncoder(surface, VideoRecorder.WIDTH, VideoRecorder.HEIGHT) { ok ->
+            if (!ok) runOnUiThread {
+                showMessage("録画用の描画を準備できません")
+                stopRecording()
+            }
+        }
+        val t0 = System.currentTimeMillis()
+        recTimer = lifecycleScope.launch {
+            while (true) {
+                recSeconds = ((System.currentTimeMillis() - t0) / 1000).toInt()
+                delay(250)
+            }
+        }
+    }
+
+    private fun stopRecording() {
+        val rec = recorder ?: return
+        recorder = null
+        recording = false
+        recTimer?.cancel()
+        controller.playRecordSound(false)
+        val latch = renderer.detachEncoder()
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                latch.await(1, TimeUnit.SECONDS)
+                rec.stop()
+            }
+            showMessage(if (uri != null) "動画を保存しました" else "録画に失敗しました")
+        }
+    }
+
+    /** 一時停止のとき：その場で止めて保存する（GLのコンテキストが消える前に描画をやめる） */
+    private fun stopRecordingNow() {
+        val rec = recorder ?: return
+        recorder = null
+        recording = false
+        recTimer?.cancel()
+        renderer.detachEncoder().await(1, TimeUnit.SECONDS)
+        rec.stop()
+    }
+
+    /** 再生時に回す角度。画面の向きに描いた絵を、撮影時の端末の向きに合わせる */
+    private fun videoOrientationHint(): Int {
+        if (deviceOrientation == OrientationEventListener.ORIENTATION_UNKNOWN) return 0
+        val dev = ((deviceOrientation + 45) / 90 * 90) % 360
+        return (dev + displayDeg) % 360
     }
 
     // ------------------------------------------------------------ その他
@@ -436,10 +580,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun hasCameraPermission() =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    private fun hasCameraPermission() = hasPermission(Manifest.permission.CAMERA)
+
+    private fun hasPermission(p: String) =
+        ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
     companion object {
+        private const val EGL_OPENGL_ES3_BIT = 0x40
+        private const val EGL_RECORDABLE_ANDROID = 0x3142
+
         private fun nearest(list: List<Long>, v: Long): Long =
             list.minByOrNull { kotlin.math.abs(kotlin.math.ln(it.toDouble() / v)) } ?: v
 

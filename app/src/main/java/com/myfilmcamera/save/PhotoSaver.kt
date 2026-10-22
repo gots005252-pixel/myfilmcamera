@@ -57,7 +57,7 @@ object PhotoSaver {
 
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
-                writeExif(exif, meta)
+                writeExif(exif, meta, appVersion(context))
                 exif.saveAttributes()
             }
 
@@ -71,12 +71,15 @@ object PhotoSaver {
         }
     }
 
-    private fun writeExif(exif: ExifInterface, m: ShotMeta) {
+    private fun appVersion(context: Context): String =
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
+
+    private fun writeExif(exif: ExifInterface, m: ShotMeta, version: String) {
         val dt = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date(m.takenAtMillis))
         exif.setAttribute(ExifInterface.TAG_ORIENTATION, m.exifOrientation.toString())
         exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
         exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
-        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "MyFilmCamera 0.2 (phase2)")
+        exif.setAttribute(ExifInterface.TAG_SOFTWARE, "MyFilmCamera $version")
         exif.setAttribute(ExifInterface.TAG_DATETIME, dt)
         exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, dt)
         m.exposureTimeNs?.let { exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, (it / 1e9).toString()) }

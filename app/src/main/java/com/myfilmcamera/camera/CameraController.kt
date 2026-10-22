@@ -80,7 +80,11 @@ class CameraController(private val context: Context) {
     private val thread = HandlerThread("camera").apply { start() }
     private val handler = Handler(thread.looper)
     private val executor = Executor { handler.post(it) }
-    private val sound = MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) }
+    private val sound = MediaActionSound().apply {
+        load(MediaActionSound.SHUTTER_CLICK)
+        load(MediaActionSound.START_VIDEO_RECORDING)
+        load(MediaActionSound.STOP_VIDEO_RECORDING)
+    }
 
     val cameraId: String
     val characteristics: CameraCharacteristics
@@ -96,6 +100,9 @@ class CameraController(private val context: Context) {
     private val activeArray: Rect
     private val awbModes: IntArray
     private val maxAfRegions: Int
+    private val fpsRanges: Array<Range<Int>>
+    /** 動画で選べるフレームレート（AEの目標範囲として固定できるもの） */
+    val videoFpsChoices: List<Int>
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -151,6 +158,15 @@ class CameraController(private val context: Context) {
             ?: Rect(0, 0, captureSize.width, captureSize.height)
         awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
         maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+        videoFpsChoices = listOf(24, 30).filter { f -> fpsRanges.any { it.upper == f } }.ifEmpty { listOf(30) }
+    }
+
+    /** 動画のフレームレート f に合うAEの目標範囲（下限が高いほどコマ落ちしにくい） */
+    private fun videoFpsRange(f: Int): Range<Int>? = fpsRanges.filter { it.upper == f }.maxByOrNull { it.lower }
+
+    fun playRecordSound(start: Boolean) {
+        sound.play(if (start) MediaActionSound.START_VIDEO_RECORDING else MediaActionSound.STOP_VIDEO_RECORDING)
     }
 
     // ---------------------------------------------------------------- 開閉
@@ -268,6 +284,7 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
             b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked || aeLockUser)
+            if (s.video) videoFpsRange(s.videoFps)?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         }
 
         b.set(CaptureRequest.CONTROL_AWB_MODE,
@@ -279,9 +296,10 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
             b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
         } else {
+            val continuous = if (s.video) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             b.set(CaptureRequest.CONTROL_AF_MODE,
-                if (CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                else CameraMetadata.CONTROL_AF_MODE_AUTO)
+                if (continuous in afModes) continuous else CameraMetadata.CONTROL_AF_MODE_AUTO)
         }
         isp.applyTo(b)
     }

@@ -1,27 +1,28 @@
 # myfilmcamera
 
-オリジナル設定のフィルム調カメラ（Android / Pixel 9a 向け）。
+キヤノンのコンデジのように操作できる Android カメラ（Pixel 9a 向け）。
 
-ハイライトを肩でなだらかに寝かせ、シャドウの黒を少し浮かせ、不要なダイナミックレンジは切り捨てて、
-窓の中を単調で滑らかなトーンカーブ1本で描く。スマホ標準のローカルトーンマッピングは使わない。
+絵作りは「ピクチャースタイル」で選ぶ。推奨（初期値）はスタンダード。フィルム調のプリセットも残してある。
+どの絵作りも、窓の中を単調で滑らかなトーンカーブ1本で描き、スマホ標準のローカルトーンマッピングは使わない。
 
 仕様書：[フィルム調カメラアプリ 仕様書](https://claude.ai/artifact/SocjfLzTqozpCrNg2pBkH8)
 
-## 現在の段階：フェーズ2
+## 現在の段階：0.3.0
 
 | 項目 | 内容 |
 | --- | --- |
-| トーン | プリセット4種（ソフトネガ／スタンダードネガ／プリント／モノクロ）。プレビューと撮影で同じ式 |
-| 撮影モード | P／Tv／M（絞り固定のためAvなし）。ISO AUTO・固定、シャッター速度1/3段 |
+| 絵作り | スタンダード（推奨）／ポートレート／風景／ソフトネガ／スタンダードネガ／プリント／モノクロ。プレビュー・写真・動画で同じ式 |
+| 撮影モード | P／Tv／M（絞り固定のためAvなし）／動画。ISO AUTO・固定、シャッター速度1/3段 |
+| 動画 | FHD（1920×1080）24p・30p、H.264 20Mbps＋AAC。画面と同じ絵作りで記録。露出は P＋露出補正 |
 | 露出 | アプリ側の測光（評価／中央重点／スポット）で明るさを決める。Mは露出メーター表示 |
 | WB | オート／晴天／日陰／くもり／電球／蛍光灯 |
-| AF | 中央コンティニュアス、タッチAF（長押しで解除）、半押しでAF・AEロック |
+| AF | コンティニュアス、タッチAF（長押しで解除）、半押しでAF・AEロック |
 | ドライブ | 1枚／セルフタイマー2秒・10秒 |
-| 縦横比 | 3:2／4:3／16:9／1:1（プレビューにマスク） |
-| 表示 | DISPで 基本／詳細（ヒストグラム・グリッド）／なし |
-| 保存 | `DCIM/MyFilmCamera` にJPEG。向きは画素を回転して保存。XMPに設定を記録 |
-| 操作 | FUNC：左に項目、下に値。＋−はホイール代わり（FUNC中は値、P＝露出補正、Tv/M＝シャッター速度） |
-| キー | 音量下＝シャッター（押す＝半押し、離す＝撮影）、音量上＝FUNC |
+| 縦横比 | 3:2／4:3／16:9／1:1（動画は16:9） |
+| 保存 | 写真は `DCIM/MyFilmCamera` にJPEG（XMPに設定を記録）、動画は `Movies/MyFilmCamera` にMP4 |
+| 画面 | 左は映像だけ。右に操作部：右上に露出表示、その下に設定の状態、モード・シャッター・ホイール、DISP・✱・MENU |
+| キー | 音量キー＝ダイヤル（右上の露出表示でタップした項目を動かす。FUNC中は値） |
+| MENU | 写真の縦横比、動画のコマ数、動画の音声、画面の表示、バージョン |
 
 未実装：顔・瞳検出、RAW経路、10bit HEIF、粒状、ハイライト／シャドウ／コントラストの個別調整。
 
@@ -43,11 +44,6 @@ Android Studio がプラグインやライブラリの更新を提案した場�
 
 単体テスト（トーンカーブの単調性・18%グレーの出力）：`./gradlew test`
 
-## 最初に確かめること
-
-1. 起動して右下の「機能確認」→「コピー」。結果を貼ってもらえれば、YUV中心で進めるかRAW中心にするかを決める
-2. 一覧の「→ 本アプリの選択」に「（トーンは近似）」と出ていたら、ISPのトーンを既知の曲線に固定できていない。その場合はプレビューと撮影の階調が仕様どおりにならない
-
 ## 検証のしかた（仕様書「開発フェーズと検証方法」）
 
 - **カーブ**：グレースケールチャートを撮り、各段の出力値を `ToneCurve.outputEncoded()` の計算値と比べる
@@ -64,6 +60,9 @@ Android Studio がプラグインやライブラリの更新を提案した場�
 **ISPのトーン**：アプリ側で正確に線形へ戻せるよう、ISPのトーンを既知の曲線に固定する。
 `PRESET_CURVE(sRGB)` → `CONTRAST_CURVE`（sRGB相当を自作）→ `GAMMA_VALUE(2.2)` の順に、使えるものを選ぶ（`IspConfig`）。
 
+**動画**：プレビューで仕上げた絵を、同じGLコンテキストで MediaRecorder の入力サーフェスにも描く。
+4:3 の映像の上下を切り落として 16:9 にする。録画中もカメラのセッションは組み替えない。
+
 **同じ式を2か所に書いている**：プレビューは `render/Shaders.kt`（GLSL）、撮影は `process/YuvToneProcessor.kt`（Kotlin）。
 片方を変えたら必ず両方を揃えること。フェーズ3でRAW経路をGPUに移す際に一本化する。
 
@@ -74,14 +73,14 @@ app/src/main/java/com/myfilmcamera/
   MainActivity.kt            画面・権限・音量キー・ライフサイクル
   camera/CameraController.kt Camera2の制御、AF→撮影→処理→保存
   camera/IspConfig.kt        ISPのトーン・NR・シャープの選択、露出の割り振り
-  camera/CapabilityReport.kt 実機の対応状況の一覧
   tone/ToneParams.kt         プリセット
   tone/ToneCurve.kt          トーンカーブ（単調3次エルミート）
   tone/Transfer.kt           sRGB・ガンマ2.2の変換
-  render/PreviewRenderer.kt  GLSurfaceView のレンダラー
+  render/PreviewRenderer.kt  GLSurfaceView のレンダラー（動画の録画先にも描く）
+  record/VideoRecorder.kt    動画の書き出し（MediaRecorder）
   render/Shaders.kt          プレビュー用シェーダ
   process/YuvToneProcessor.kt 撮影画像のトーン処理（CPU）
   save/PhotoSaver.kt         MediaStore保存、EXIF・XMP
   ui/CameraScreen.kt         撮影画面
-  ui/CapabilityScreen.kt     機能確認画面
+  ui/MenuScreen.kt           MENU画面
 ```

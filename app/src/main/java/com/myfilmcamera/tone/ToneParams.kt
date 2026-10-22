@@ -21,11 +21,20 @@ data class ToneParams(
     val saturation: Float,
 ) {
     companion object {
+        // ピクチャースタイル：素直な絵作り。黒と白は出し切り、白の手前だけなだらかに丸める
+        /** 推奨・初期値。sRGBに近い明るさで、中間をわずかに締める */
+        val STANDARD = ToneParams("standard", "スタンダード", 3.0f, 6.5f, 0.00f, 1.00f, 1.40f, 1.10f)
+        /** 肌向き：コントラストと彩度を抑える */
+        val PORTRAIT = ToneParams("portrait", "ポートレート", 3.5f, 6.5f, 0.00f, 1.00f, 1.15f, 0.95f)
+        /** 風景向き：くっきり、鮮やか */
+        val LANDSCAPE = ToneParams("landscape", "風景", 2.8f, 6.0f, 0.00f, 1.00f, 1.55f, 1.25f)
+
+        // フィルム調：黒を浮かせ、白を抑えて、ダイナミックレンジを詰める
         val SOFT_NEGA = ToneParams("soft_nega", "ソフトネガ", 3.5f, 5.5f, 0.07f, 0.93f, 0.90f, 0.85f)
         val STANDARD_NEGA = ToneParams("standard_nega", "スタンダードネガ", 3.0f, 5.0f, 0.05f, 0.95f, 1.00f, 0.90f)
         val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.03f, 0.97f, 1.15f, 1.00f)
         val MONO_SOFT = ToneParams("mono_soft", "モノクロ", 3.5f, 6.0f, 0.06f, 0.94f, 1.00f, 0.00f)
 
-        val PRESETS = listOf(SOFT_NEGA, STANDARD_NEGA, PRINT, MONO_SOFT)
+        val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, SOFT_NEGA, STANDARD_NEGA, PRINT, MONO_SOFT)
     }
 }
