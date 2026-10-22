@@ -200,7 +200,9 @@ class MainActivity : ComponentActivity() {
             Surface.ROTATION_270 -> 270
             else -> 0
         }
-        renderer.rotationDegrees = (controller.sensorOrientation - displayDeg + 360) % 360
+        // SurfaceTexture の変換行列は、センサーの向きを補正して「端末の自然な向き（縦）」で正立する映像を返す。
+        // 横向きの画面では、その上で画面の回転分だけ戻せばよい（センサーの向きは使わない）。
+        renderer.rotationDegrees = displayDeg
         glView.requestRender()
     }
 
