@@ -1,0 +1,113 @@
+package com.myfilmcamera.render
+
+/**
+ * プレビュー用シェーダ。式は process/YuvToneProcessor.kt と同じ。片方を変えたら両方を揃えること。
+ */
+object Shaders {
+
+    const val VERTEX = """#version 300 es
+in vec2 aPos;
+out vec2 vUv;
+uniform mat4 uTexMatrix;   // SurfaceTexture.getTransformMatrix()
+uniform float uRotation;   // センサーと画面の向きの差 [rad]
+void main() {
+    vec2 uv = aPos * 0.5 + 0.5;
+    vec2 c = uv - 0.5;
+    float cs = cos(uRotation);
+    float sn = sin(uRotation);
+    uv = vec2(cs * c.x - sn * c.y, sn * c.x + cs * c.y) + 0.5;
+    vUv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"""
+
+    const val FRAGMENT = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform samplerExternalOES uTex;
+uniform int uTransfer;      // 0: sRGB, 1: ガンマ2.2（ISPに設定できたカーブ）
+uniform float uGain;        // デジタルゲイン（ヘッドルーム分）
+uniform float uH;           // 白点 [EV]
+uniform float uS;           // 黒点 [EV]
+uniform float uLb;          // 出力の黒
+uniform float uLw;          // 出力の白
+uniform float uT0;          // 18%グレーの位置
+uniform float uM;           // 18%グレーでの f
+uniform float uKToe;
+uniform float uKMid;
+uniform float uKShoulder;
+uniform float uSat;
+uniform float uSeed;
+
+const float DESAT_START = 0.8;
+const float DESAT_MIN = 0.4;
+
+float decodeIn(float v) {
+    v = clamp(v, 0.0, 1.0);
+    if (uTransfer == 1) return pow(v, 2.2);
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+float decodeSrgb(float v) {
+    v = clamp(v, 0.0, 1.0);
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+float encodeSrgb(float v) {
+    v = clamp(v, 0.0, 1.0);
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+float hermite(float t, float x0, float x1, float y0, float y1, float k0, float k1) {
+    float hw = x1 - x0;
+    float u = (t - x0) / hw;
+    float u2 = u * u;
+    float u3 = u2 * u;
+    return (2.0 * u3 - 3.0 * u2 + 1.0) * y0
+         + (u3 - 2.0 * u2 + u) * hw * k0
+         + (-2.0 * u3 + 3.0 * u2) * y1
+         + (u3 - u2) * hw * k1;
+}
+
+float curveF(float t) {
+    t = clamp(t, 0.0, 1.0);
+    if (t <= uT0) return hermite(t, 0.0, uT0, 0.0, uM, uKToe, uKMid);
+    return hermite(t, uT0, 1.0, uM, 1.0, uKMid, uKShoulder);
+}
+
+float rand(vec2 p) {
+    return fract(sin(dot(p + uSeed, vec2(12.9898, 78.233))) * 43758.5453);
+}
+
+void main() {
+    vec3 enc = texture(uTex, vUv).rgb;
+    vec3 lin = vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) * uGain;
+    float yIn = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+
+    float ev = log2(max(yIn, 1e-7) / 0.18);
+    float t = clamp((ev + uS) / (uS + uH), 0.0, 1.0);
+    float yOut = decodeSrgb(uLb + (uLw - uLb) * curveF(t));
+
+    vec3 rgb = yIn > 1e-7 ? lin * (yOut / yIn) : vec3(yOut);
+
+    float sat = uSat;
+    if (t > DESAT_START) {
+        float a = (t - DESAT_START) / (1.0 - DESAT_START);
+        sat *= mix(1.0, DESAT_MIN, a);
+    }
+    float hi = max(rgb.r, max(rgb.g, rgb.b)) - yOut;
+    float lo = yOut - min(rgb.r, min(rgb.g, rgb.b));
+    if (hi > 1e-7) sat = min(sat, (1.0 - yOut) / hi);
+    if (lo > 1e-7) sat = min(sat, yOut / lo);
+    rgb = vec3(yOut) + (rgb - vec3(yOut)) * sat;
+
+    vec3 outEnc = vec3(encodeSrgb(rgb.r), encodeSrgb(rgb.g), encodeSrgb(rgb.b));
+    float d = (rand(gl_FragCoord.xy) + rand(gl_FragCoord.yx + 17.0) - 1.0) / 255.0;
+    fragColor = vec4(outEnc + d, 1.0);
+}
+"""
+}

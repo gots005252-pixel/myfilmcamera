@@ -1,0 +1,31 @@
+package com.myfilmcamera.tone
+
+/**
+ * トーンを決めるパラメータ（仕様書「トーンカーブ設計」）。
+ *
+ * @param highlightEv H：18%グレーから白点までの幅 [EV]。大きいほどハイライトが下がる
+ * @param shadowEv    S：18%グレーから黒点までの幅 [EV]。これより暗い情報は捨てる
+ * @param outBlack    Lb：出力の黒（sRGBエンコード後の値）。純黒を出さない
+ * @param outWhite    Lw：出力の白（同上）。純白を出さない
+ * @param midSlope    c：中間点の傾き。1未満で軟調、1超で硬調
+ * @param saturation  彩度の倍率。0でモノクロ
+ */
+data class ToneParams(
+    val id: String,      // XMPなどに書くASCIIの識別子
+    val name: String,
+    val highlightEv: Float,
+    val shadowEv: Float,
+    val outBlack: Float,
+    val outWhite: Float,
+    val midSlope: Float,
+    val saturation: Float,
+) {
+    companion object {
+        val SOFT_NEGA = ToneParams("soft_nega", "ソフトネガ", 3.5f, 5.5f, 0.07f, 0.93f, 0.90f, 0.85f)
+        val STANDARD_NEGA = ToneParams("standard_nega", "スタンダードネガ", 3.0f, 5.0f, 0.05f, 0.95f, 1.00f, 0.90f)
+        val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.03f, 0.97f, 1.15f, 1.00f)
+        val MONO_SOFT = ToneParams("mono_soft", "モノクロ", 3.5f, 6.0f, 0.06f, 0.94f, 1.00f, 0.00f)
+
+        val PRESETS = listOf(SOFT_NEGA, STANDARD_NEGA, PRINT, MONO_SOFT)
+    }
+}
