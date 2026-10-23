@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -322,10 +323,10 @@ private fun LcdArea(
         if (funcOpen) {
             FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, bottom = 40.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
-                val filters: (@Composable RowScope.() -> Unit)? = if (item.icon == Picto.STYLE) {
+                val filters: (@Composable ColumnScope.() -> Unit)? = if (item.icon == Picto.STYLE) {
                     {
-                        FilterToggle(Picto.NEGA, null, settings.nega, Modifier.weight(1f), onNega)
-                        FilterToggle(Picto.MONO, null, settings.mono, Modifier.weight(1f), onMono)
+                        FilterToggle(Picto.NEGA, null, settings.nega, Modifier.size(40.dp, 36.dp), onNega)
+                        FilterToggle(Picto.MONO, null, settings.mono, Modifier.size(40.dp, 36.dp), onMono)
                     }
                 } else null
                 FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp), filters)
@@ -406,14 +407,14 @@ private fun FilterToggle(kind: Picto, label: String?, on: Boolean, modifier: Mod
  * つまみを上下にドラッグ、または目盛りをタップして選ぶ。目盛りが多いときは名前を間引いて出す。
  */
 @Composable
-private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composable RowScope.() -> Unit)? = null) {
+private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composable ColumnScope.() -> Unit)? = null) {
     val haptic = LocalHapticFeedback.current
     val n = item.options.size
     // ドラッグ中に値が変わっても、いつも最新の項目（選択位置・反映先）を使う
     val latest by rememberUpdatedState(item)
-    BoxWithConstraints(modifier.width(140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
+    BoxWithConstraints(modifier.width(if (filters != null) 170.dp else 140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
         // 中身の高さだけの欄（選択肢が少なければ短く、多ければ高さいっぱい）
-        val header = if (filters != null) 76.dp else 36.dp
+        val header = 36.dp
         val sliderH = minOf(maxHeight - header - 12.dp, (n * (if (item.optionIcons != null) 34 else 28) + 24).dp)
         Column(
             Modifier.align(Alignment.CenterStart).fillMaxWidth()
@@ -435,13 +436,13 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                     )
                 }
             }
-            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）を横に並べる
-            filters?.let { f -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) { f() } }
+            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）をスライダーの右に縦に並べる
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             // 目盛りの名前：多いときは間引く（選んでいる値と両端は必ず出す）
             val step = if (n <= 9) 1 else (n + 7) / 8
             fun labeled(i: Int) = i == item.selected || i == 0 || i == n - 1 || i % step == 0
             Box(
-                Modifier.height(sliderH).fillMaxWidth()
+                Modifier.height(sliderH).weight(1f)
                     .pointerInput(item.name, n) {
                         val pad = 12.dp.toPx()
                         fun indexAt(y: Float): Int {
@@ -517,6 +518,10 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                             )
                         }
                     }
+                }
+            }
+                if (filters != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { filters() }
                 }
             }
         }
