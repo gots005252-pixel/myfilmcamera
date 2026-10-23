@@ -149,6 +149,9 @@ class CameraController(private val context: Context) {
     @Volatile private var autoExposureNs: Long = 1_000_000_000L / 60
     @Volatile private var autoIso: Int = 200
 
+    /** ISPのAEのずれを打ち消すための露出補正 [EV]（P・ISOオートのとき、測光から少しずつ決める） */
+    @Volatile private var aeBiasEv = 0f
+
     @Volatile private var aeLocked = false
     /** AEロックボタン（✱）による固定。撮影しても解除しない */
     @Volatile private var aeLockUser = false
@@ -315,7 +318,20 @@ class CameraController(private val context: Context) {
     fun onMeter(meanRawEv: Float) {
         handler.post {
             val s = settings
-            if (!s.manualSensor || !supportsManual || aeLocked || aeLockUser) return@post
+            if (aeLocked || aeLockUser) return@post
+            if (!s.manualSensor) {
+                // P・ISOオート（ISPのAE）：AEが暗め・明るめに決めた分を露出補正で戻し、
+                // アプリ側のゲインがヘッドルーム分（1EV）だけになるようにする。
+                // 8bitのデータを後から大きく持ち上げると、なだらかな明暗に段（バンディング）が出るため
+                val err = (s.userEv - HEADROOM_EV) - meanRawEv
+                if (abs(err) < AE_DEADBAND_EV) return@post
+                val next = (aeBiasEv + err * AE_FEEDBACK).coerceIn(-3f, 3f)
+                val before = isp.splitExposure(s.userEv + aeBiasEv, HEADROOM_EV).first
+                aeBiasEv = next
+                if (isp.splitExposure(s.userEv + next, HEADROOM_EV).first != before) updateRepeating()
+                return@post
+            }
+            if (!supportsManual) return@post
             val shutterFixed = s.mode != ExposureMode.P
             val isoFixed = s.iso != null
             if (shutterFixed && isoFixed) return@post
@@ -349,7 +365,7 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.SENSOR_SENSITIVITY, manual.second)
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(manual.first, 33_333_333L))
         } else {
-            val (steps, _) = isp.splitExposure(s.userEv, HEADROOM_EV)
+            val (steps, _) = isp.splitExposure(s.userEv + aeBiasEv, HEADROOM_EV)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
             b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked || aeLockUser)
@@ -528,7 +544,7 @@ class CameraController(private val context: Context) {
         val set = settings
         val gain = 2f.pow(appGainEv)
         val manual = manualExposure(set)
-        val (steps, _) = isp.splitExposure(set.userEv, HEADROOM_EV)
+        val (steps, _) = isp.splitExposure(set.userEv + aeBiasEv, HEADROOM_EV)
 
         try {
             // 1. AF（半押し済みならそのまま）
@@ -653,6 +669,9 @@ class CameraController(private val context: Context) {
     companion object {
         /** ISPで暗めに撮ってアプリで戻す量 [EV]。8bitでも白点Hまでの情報を残すため */
         const val HEADROOM_EV = 1f
+        /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */
+        private const val AE_DEADBAND_EV = 0.25f
+        private const val AE_FEEDBACK = 0.35f
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
 

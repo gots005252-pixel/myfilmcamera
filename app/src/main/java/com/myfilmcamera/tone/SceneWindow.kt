@@ -9,8 +9,10 @@ package com.myfilmcamera.tone
  * 18%グレーの出力（0.46）は変えないので、露出の明るさは保ったまま両端だけが動く。
  */
 object SceneWindow {
-    const val MIN_HIGHLIGHT_EV = 1.5f
-    const val MIN_SHADOW_EV = 3.0f
+    // 狭めすぎると8bitの段が引き伸ばされ、なだらかな明暗に段（バンディング）が出る。
+    // 窓いっぱい（約9.5EV）からの引き伸ばしを約1.3倍までに抑える
+    const val MIN_HIGHLIGHT_EV = 2.5f
+    const val MIN_SHADOW_EV = 5.0f
 
     /** evs（並べ替え済みでなくてよい）から、下側・上側 clip の位置の EV を返す */
     fun percentiles(evs: FloatArray, clip: Float): Pair<Float, Float> {

@@ -93,13 +93,34 @@ class YuvToneProcessor(
             async(Dispatchers.Default) {
                 val y0 = b * bandH
                 val y1 = min(h, y0 + bandH)
+                val cw = (w + 1) / 2
+                val ch = (h + 1) / 2
                 for (y in y0 until y1) {
-                    val uvY = (y shr 1) * uvRow
+                    // 色差は縦横1/2の解像度。2×2の塊にせず、隣の色差と線形に補間する（色のなだらかさを保つ）
+                    val cyf = (y - 0.5f) * 0.5f
+                    val cy0 = cyf.toInt().coerceIn(0, ch - 1).let { if (cyf < 0) 0 else it }
+                    val cy1 = (cy0 + 1).coerceAtMost(ch - 1)
+                    val fy = (cyf - cy0).coerceIn(0f, 1f)
+                    val r0 = cy0 * uvRow
+                    val r1 = cy1 * uvRow
                     for (x in 0 until w) {
-                        val uvIdx = uvY + (x shr 1) * uvPix
+                        val cxf = (x - 0.5f) * 0.5f
+                        val cx0 = if (cxf < 0) 0 else cxf.toInt().coerceAtMost(cw - 1)
+                        val cx1 = (cx0 + 1).coerceAtMost(cw - 1)
+                        val fx = (cxf - cx0).coerceIn(0f, 1f)
+                        val a = r0 + cx0 * uvPix
+                        val b2 = r0 + cx1 * uvPix
+                        val c = r1 + cx0 * uvPix
+                        val d = r1 + cx1 * uvPix
+                        val wa = (1 - fx) * (1 - fy)
+                        val wb = fx * (1 - fy)
+                        val wc = (1 - fx) * fy
+                        val wd = fx * fy
                         val luma = (yBytes[y * yRow + x * yPix].toInt() and 0xFF).toFloat()
-                        val cb = (uBytes[uvIdx].toInt() and 0xFF) - 128f
-                        val cr = (vBytes[uvIdx].toInt() and 0xFF) - 128f
+                        val cb = (uBytes[a].toInt() and 0xFF) * wa + (uBytes[b2].toInt() and 0xFF) * wb +
+                            (uBytes[c].toInt() and 0xFF) * wc + (uBytes[d].toInt() and 0xFF) * wd - 128f
+                        val cr = (vBytes[a].toInt() and 0xFF) * wa + (vBytes[b2].toInt() and 0xFF) * wb +
+                            (vBytes[c].toInt() and 0xFF) * wc + (vBytes[d].toInt() and 0xFF) * wd - 128f
                         out[y * w + x] = mapPixel(
                             (luma + 1.402f * cr) / 255f,
                             (luma - 0.344136f * cb - 0.714136f * cr) / 255f,

@@ -62,7 +62,7 @@ class SceneWindowTest {
             for ((lo, hi) in listOf(-12f to 8f, -1f to 0.2f, -4f to 2f, -20f to -5f)) {
                 val (h, s) = SceneWindow.window(p, lo, hi)
                 assertTrue(h <= p.highlightEv + 1e-6f && s <= p.shadowEv + 1e-6f)
-                assertTrue(h >= SceneWindow.MIN_HIGHLIGHT_EV - 1e-6f && s >= SceneWindow.MIN_SHADOW_EV - 1e-6f)
+                assertTrue(h >= minOf(SceneWindow.MIN_HIGHLIGHT_EV, p.highlightEv) - 1e-6f && s >= minOf(SceneWindow.MIN_SHADOW_EV, p.shadowEv) - 1e-6f)
                 val c = ToneCurve(SceneWindow.apply(p, h, s))
                 assertEquals(ToneCurve.MID_GREY_OUT, c.outputEncoded(0.18f), 1e-4f)
                 var prev = -1f
