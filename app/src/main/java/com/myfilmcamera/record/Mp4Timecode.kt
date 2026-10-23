@@ -94,6 +94,21 @@ object Mp4Timecode {
         return durFrames
     }
 
+    /**
+     * MOV（QuickTime）として扱われるよう、ftyp の印を 'qt  ' に書き換える（大きさは変えない）。
+     * 箱の並びは MP4 と QuickTime で共通なので、中身はそのまま読める。
+     */
+    fun markQuickTime(io: Io): Boolean {
+        val ftyp = topLevel(io).firstOrNull { it.type == "ftyp" } ?: return false
+        val body = ftyp.start + ftyp.header
+        val n = ((ftyp.size - ftyp.header - 8) / 4).toInt()
+        val b = ByteBuffer.allocate(8 + 4 * n)
+        b.put("qt  ".toByteArray()); b.putInt(0x20050300)
+        repeat(n) { b.put("qt  ".toByteArray()) }
+        io.write(body, b.array())
+        return true
+    }
+
     /** 書いてあるタイムコードを読む：(開始フレーム, fps)。なければ null */
     fun read(io: Io): Pair<Long, Int>? {
         val moov = topLevel(io).firstOrNull { it.type == "moov" } ?: return null

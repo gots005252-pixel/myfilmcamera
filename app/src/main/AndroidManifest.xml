@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <!-- タイムコードをネットワーク時刻（SNTP）に合わせる -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- ジャイロを 200Hz より速く記録する（Gyroflow 用） -->
+    <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <!-- タイムコードをBluetooth（BLE）で親機・子機の間で合わせる。位置情報には使わない -->
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />

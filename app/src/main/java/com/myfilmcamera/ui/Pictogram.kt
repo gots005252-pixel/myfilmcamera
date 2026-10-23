@@ -51,6 +51,8 @@ enum class Picto {
     RESET,      // 0に戻す
     PHOTO,      // 写真（カメラ）
     CLOSE,      // 閉じる
+    GYRO,       // ジャイロ（回転の矢印）
+    FILE,       // 動画の形式（拡張子）
 }
 
 @Composable
@@ -228,6 +230,21 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             drawRoundRect(c, Offset(w * 0.08f, w * 0.28f), Size(w * 0.84f, w * 0.56f), CornerRadius(w * 0.08f), style = Stroke(sw))
             drawRect(c, Offset(w * 0.34f, w * 0.16f), Size(w * 0.32f, w * 0.12f))
             drawCircle(c, w * 0.16f, Offset(w / 2, w * 0.56f), style = Stroke(sw))
+        }
+        Picto.GYRO -> {
+            drawOval(c, Offset(w * 0.08f, w * 0.3f), Size(w * 0.84f, w * 0.4f), style = Stroke(sw))
+            drawLine(c, Offset(w / 2, w * 0.08f), Offset(w / 2, w * 0.92f), sw, StrokeCap.Round)
+            val p = Path().apply { moveTo(w * 0.78f, w * 0.62f); lineTo(w * 0.94f, w * 0.56f); lineTo(w * 0.88f, w * 0.72f); close() }
+            drawPath(p, c)
+        }
+        Picto.FILE -> {
+            val p = Path().apply {
+                moveTo(w * 0.2f, w * 0.08f); lineTo(w * 0.62f, w * 0.08f); lineTo(w * 0.8f, w * 0.26f)
+                lineTo(w * 0.8f, w * 0.92f); lineTo(w * 0.2f, w * 0.92f); close()
+            }
+            drawPath(p, c, style = Stroke(sw))
+            val t = Path().apply { moveTo(w * 0.4f, w * 0.42f); lineTo(w * 0.64f, w * 0.58f); lineTo(w * 0.4f, w * 0.74f); close() }
+            drawPath(t, c)
         }
         Picto.CLOSE -> {
             drawLine(c, Offset(w * 0.2f, w * 0.2f), Offset(w * 0.8f, w * 0.8f), sw * 1.3f, StrokeCap.Round)

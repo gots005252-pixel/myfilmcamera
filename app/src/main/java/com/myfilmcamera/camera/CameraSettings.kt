@@ -5,6 +5,7 @@ import android.hardware.camera2.CameraMetadata
 import com.myfilmcamera.record.BleRole
 import com.myfilmcamera.record.MicInput
 import com.myfilmcamera.record.TcMode
+import com.myfilmcamera.record.VideoContainer
 import com.myfilmcamera.record.VideoCodec
 import com.myfilmcamera.tone.ToneParams
 import java.util.Locale
@@ -76,6 +77,10 @@ data class CameraSettings(
     val eis: Boolean = true,
     /** 写真を高画素出力で撮る（端末が対応していれば） */
     val highRes: Boolean = false,
+    /** 動画の入れ物（MP4 / MOV） */
+    val container: VideoContainer = VideoContainer.MP4,
+    /** 録画中のジャイロを記録する（Gyroflow 用の .gcsv） */
+    val gyro: Boolean = true,
 ) {
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
@@ -114,6 +119,8 @@ data class CameraSettings(
             .putString("bleRole", bleRole.name)
             .putBoolean("eis", eis)
             .putBoolean("highRes", highRes)
+            .putString("container", container.name)
+            .putBoolean("gyro", gyro)
             .putInt("ver", VERSION)
             .apply()
     }
@@ -159,6 +166,8 @@ data class CameraSettings(
                 bleRole = pick(BleRole.entries.toTypedArray(), "bleRole", d.bleRole),
                 eis = p.getBoolean("eis", d.eis),
                 highRes = p.getBoolean("highRes", d.highRes),
+                container = pick(VideoContainer.entries.toTypedArray(), "container", d.container),
+                gyro = p.getBoolean("gyro", d.gyro),
             )
         }
 

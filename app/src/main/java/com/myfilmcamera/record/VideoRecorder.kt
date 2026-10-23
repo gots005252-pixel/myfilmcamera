@@ -21,6 +21,12 @@ enum class VideoCodec(val label: String, val encoder: Int) {
     HEVC("H.265", MediaRecorder.VideoEncoder.HEVC),
 }
 
+/** 動画の入れ物（拡張子）。中身（映像・音声・タイムコード）は同じで、MOV は QuickTime の印に書き換える */
+enum class VideoContainer(val label: String, val ext: String, val mime: String) {
+    MP4("MP4", "mp4", "video/mp4"),
+    MOV("MOV", "mov", "video/quicktime"),
+}
+
 /** 録音に使うマイク */
 enum class MicInput(val label: String) {
     AUTO("自動"),        // 外部マイクがつながっていれば外部（端末の標準の振り分け）
@@ -40,10 +46,11 @@ data class VideoConfig(
     /** 録音の処理（自動音量・雑音除去）を切る */
     val rawAudio: Boolean,
     val orientationHint: Int,
+    val container: VideoContainer = VideoContainer.MP4,
 )
 
 /** 録画の結果 */
-data class VideoResult(val uri: Uri, val durationFrames: Long?, val timecode: String?)
+data class VideoResult(val uri: Uri, val name: String, val durationFrames: Long?, val timecode: String?)
 
 /**
  * 動画の書き出し。映像は GL で仕上げた絵をサーフェス経由で受け取り（PreviewRenderer が描く）、
@@ -55,15 +62,19 @@ class VideoRecorder(private val context: Context) {
     private var pfd: ParcelFileDescriptor? = null
     private var uri: Uri? = null
     private var config: VideoConfig? = null
+    /** 保存するファイル名（拡張子つき） */
+    var fileName: String = ""
+        private set
 
     /** 録画を始め、映像の入力サーフェスを返す */
     fun start(c: VideoConfig): Surface {
         config = c
         val resolver = context.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        fileName = "MFC_$stamp.${c.container.ext}"
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "MFC_$stamp.mp4")
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+            put(MediaStore.Video.Media.MIME_TYPE, c.container.mime)
             put(MediaStore.Video.Media.RELATIVE_PATH, FOLDER)
             put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
             put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -123,8 +134,11 @@ class VideoRecorder(private val context: Context) {
         if (ok && tcStartFrames != null) {
             pfd?.let { fd -> frames = runCatching { Mp4Timecode.write(FdIo(fd.fileDescriptor), tcStartFrames, fps) }.getOrNull() }
         }
+        if (ok && config?.container == VideoContainer.MOV) {
+            pfd?.let { fd -> runCatching { Mp4Timecode.markQuickTime(FdIo(fd.fileDescriptor)) } }
+        }
         val u = cleanup(keep = ok) ?: return null
-        return VideoResult(u, frames, tcStartFrames?.let { Timecode.format(it, fps) })
+        return VideoResult(u, fileName, frames, tcStartFrames?.let { Timecode.format(it, fps) })
     }
 
     private fun cleanup(keep: Boolean): Uri? {

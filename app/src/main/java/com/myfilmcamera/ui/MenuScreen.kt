@@ -33,14 +33,14 @@ import androidx.compose.ui.unit.sp
 sealed class MenuEntry {
     /** まとまりの区切り（細い線） */
     object Divider : MenuEntry()
-    /** 選択肢。caption は行の下に小さく出す状態（接続中のマイク、同期のずれなど） */
-    class Choice(val icon: Picto, val item: FuncItem, val enabled: Boolean = true, val caption: String? = null) : MenuEntry()
+    /** 選択肢。行の名前はピクトグラムと、その下の短い文字（label） */
+    class Choice(val icon: Picto, val label: String, val item: FuncItem, val enabled: Boolean = true) : MenuEntry()
     /** ボタンの行 */
-    class Buttons(val icon: Picto, val buttons: List<Pair<String, () -> Unit>>, val enabled: Boolean = true, val caption: String? = null) : MenuEntry()
+    class Buttons(val icon: Picto, val label: String, val buttons: List<Pair<String, () -> Unit>>, val enabled: Boolean = true) : MenuEntry()
 }
 
-/** MENUの中身：左右2列と、右端の列に出すカメラの情報 */
-class MenuLayout(val left: List<MenuEntry>, val right: List<MenuEntry>, val info: List<Pair<String, String>>)
+/** MENUの中身：左右2列と、右端の列に出す状態（マイク・同期など）とカメラの情報 */
+class MenuLayout(val left: List<MenuEntry>, val right: List<MenuEntry>, val status: List<Pair<String, String>>, val info: List<Pair<String, String>>)
 
 /**
  * MENU：動画（映像・音声）・タイムコード・写真の画素数と、カメラの情報。
@@ -70,7 +70,7 @@ fun MenuScreen(layout: MenuLayout, version: String, onClose: () -> Unit) {
                     contentAlignment = Alignment.Center,
                 ) { Pictogram(Picto.CLOSE, Ink, 24.dp) }
             }
-            layout.info.forEach { (k, v) ->
+            (layout.status + layout.info).forEach { (k, v) ->
                 Column {
                     Text(k, color = Quiet, fontSize = 12.sp, lineHeight = 14.sp)
                     Text(v, color = Ink, fontSize = 13.sp, lineHeight = 16.sp)
@@ -84,54 +84,53 @@ fun MenuScreen(layout: MenuLayout, version: String, onClose: () -> Unit) {
 @Composable
 private fun MenuColumn(entries: List<MenuEntry>, modifier: Modifier) {
     Column(
-        modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier.fillMaxHeight().verticalScroll(rememberScrollState()).padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         entries.forEach { e ->
             when (e) {
-                MenuEntry.Divider -> Box(Modifier.fillMaxWidth().padding(vertical = 2.dp).height(1.dp).background(Color(0xFF333333)))
-                is MenuEntry.Choice -> {
-                    RowFrame(e.icon, e.enabled) {
-                        e.item.options.forEachIndexed { i, label ->
-                            Chip(label, selected = i == e.item.selected, enabled = e.enabled) { e.item.onSelect(i) }
-                        }
+                MenuEntry.Divider -> Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(1.dp).background(Color(0xFF333333)))
+                is MenuEntry.Choice -> RowFrame(e.icon, e.label, e.enabled) {
+                    e.item.options.forEachIndexed { i, label ->
+                        Chip(label, selected = i == e.item.selected, enabled = e.enabled) { e.item.onSelect(i) }
                     }
-                    e.caption?.let { Caption(it) }
                 }
-                is MenuEntry.Buttons -> {
-                    RowFrame(e.icon, e.enabled) {
-                        e.buttons.forEach { (label, action) -> Chip(label, selected = false, enabled = e.enabled, onClick = action) }
-                    }
-                    e.caption?.let { Caption(it) }
+                is MenuEntry.Buttons -> RowFrame(e.icon, e.label, e.enabled) {
+                    e.buttons.forEach { (label, action) -> Chip(label, selected = false, enabled = e.enabled, onClick = action) }
                 }
             }
         }
     }
 }
 
+/** 1行：左にピクトグラムと短い名前（縦に積む）、右に同じ幅の選択肢。行の高さと選択肢の幅をそろえて格子にする */
 @Composable
-private fun RowFrame(icon: Picto, enabled: Boolean, chips: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(40.dp)) { Pictogram(icon, if (enabled) Ink else Color(0xFF666666), 26.dp) }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { chips() }
+private fun RowFrame(icon: Picto, label: String, enabled: Boolean, chips: @Composable () -> Unit) {
+    val col = if (enabled) Ink else Color(0xFF666666)
+    Row(Modifier.fillMaxWidth().height(RowH), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.width(56.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Pictogram(icon, col, 22.dp)
+            Text(label, color = if (enabled) Quiet else Color(0xFF555555), fontSize = 10.sp, lineHeight = 11.sp, maxLines = 1)
+        }
+        Row(Modifier.padding(start = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) { chips() }
     }
 }
 
-@Composable
-private fun Caption(text: String) =
-    Text(text, color = Quiet, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 2, modifier = Modifier.padding(start = 40.dp))
+private val RowH = 44.dp
+private val ChipW = 68.dp
 
 @Composable
 private fun Chip(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Box(
-        Modifier.height(40.dp)
+        Modifier.size(ChipW, 40.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(if (selected) Accent.copy(alpha = 0.35f) else Color(0xFF262626))
             .border(if (selected) 2.dp else 1.dp, if (selected) Accent else Color(0xFF3A3A3A), RoundedCornerShape(6.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = if (enabled) Ink else Color(0xFF666666), fontSize = 15.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
+        // 長い名前（5字以上）は少し小さくして同じ幅に収める
+        Text(label, color = if (enabled) Ink else Color(0xFF666666), fontSize = if (label.length >= 5) 12.sp else 15.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
     }
 }

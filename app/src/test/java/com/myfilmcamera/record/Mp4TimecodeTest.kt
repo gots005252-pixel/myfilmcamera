@@ -35,6 +35,15 @@ class Mp4TimecodeTest {
                 // 2回目は書かない
                 assertNull(Mp4Timecode.write(io, start, 30))
             }
+            // MOV：ftyp を QuickTime の印に書き換えても、タイムコードは読める
+            val mov = File(outDir, "$name.mov")
+            out.copyTo(mov, overwrite = true)
+            RandomAccessFile(mov, "rw").use { f ->
+                val io = FileIo(f)
+                assertEquals(true, Mp4Timecode.markQuickTime(io))
+                assertEquals(name, start to 30, Mp4Timecode.read(io))
+                assertEquals("qt  ", String(io.read(8, 4), Charsets.ISO_8859_1))
+            }
         }
     }
 

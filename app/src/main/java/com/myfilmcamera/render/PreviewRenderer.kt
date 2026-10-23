@@ -111,6 +111,9 @@ class PreviewRenderer(
     /** 録画の最初のコマを描いた時刻（端末の時計 [ms]）。0 = まだ描いていない。タイムコードの起点 */
     @Volatile var encoderFirstFrameMs: Long = 0L
         private set
+    /** 録画の最初のコマのカメラのタイムスタンプ [ns]（ジャイロの記録と合わせる） */
+    @Volatile var encoderFirstFrameTs: Long = 0L
+        private set
 
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -193,7 +196,10 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
         draw(program)
         encoder?.let {
-            if (encoderFirstFrameMs == 0L) encoderFirstFrameMs = System.currentTimeMillis()
+            if (encoderFirstFrameMs == 0L) {
+                encoderFirstFrameMs = System.currentTimeMillis()
+                encoderFirstFrameTs = st.timestamp
+            }
             drawToEncoder(it, st.timestamp)
         }
         frame++
@@ -234,6 +240,7 @@ class PreviewRenderer(
                 val es = EGL14.eglCreateWindowSurface(dpy, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
                 if (es == null || es == EGL14.EGL_NO_SURFACE) error("録画用サーフェスを作れません（${EGL14.eglGetError()}）")
                 encoderFirstFrameMs = 0L
+                encoderFirstFrameTs = 0L
                 encoder = Encoder(es, width, height)
             }.onFailure { Log.e(TAG, "attachEncoder", it) }.isSuccess
             onResult(ok)

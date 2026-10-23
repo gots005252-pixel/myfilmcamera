@@ -381,9 +381,14 @@ class CameraController(private val context: Context) {
         isp.applyTo(b)
     }
 
+    /** 1コマを読み出す時間（ローリングシャッター）[ns]。ジャイロの記録に書く */
+    @Volatile var rollingShutterNs: Long? = null
+        private set
+
     private val repeatingCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
             lastResult = result
+            result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { rollingShutterNs = it }
             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
             _live.value = LiveInfo(
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),

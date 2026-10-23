@@ -44,7 +44,9 @@ import com.myfilmcamera.camera.WhiteBalance
 import com.myfilmcamera.record.BleRole
 import com.myfilmcamera.record.BleStatus
 import com.myfilmcamera.record.BleTimecodeSync
+import com.myfilmcamera.record.GyroLogger
 import com.myfilmcamera.record.MicInput
+import com.myfilmcamera.record.VideoContainer
 import com.myfilmcamera.record.TcMode
 import com.myfilmcamera.record.Timecode
 import com.myfilmcamera.record.VideoCodec
@@ -108,6 +110,7 @@ class MainActivity : ComponentActivity() {
     /** 録画の準備中（カメラの開き直しを待っている） */
     private var recStarting by mutableStateOf(false)
     private var audioAsked = false
+    @Volatile private var gyro: GyroLogger? = null
     private var recStartWallMs = 0L
     /** レックランのとき、この録画の開始タイムコード [フレーム] */
     private var recRunStart = 0L
@@ -597,61 +600,70 @@ class MainActivity : ComponentActivity() {
 
         val left = buildList {
             // 動画
-            add(MenuEntry.Choice(Picto.FPS, item(fpsList.map { "${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
+            add(MenuEntry.Choice(Picto.FPS, "コマ数", item(fpsList.map { "${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoFps = fpsList[i]) }
             }))
-            add(MenuEntry.Choice(Picto.QUALITY, item(mbps.map { "${it}M" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
+            add(MenuEntry.Choice(Picto.QUALITY, "画質", item(mbps.map { "${it}M" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoMbps = mbps[i]) }
             }))
-            add(MenuEntry.Choice(Picto.CODEC, item(VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
+            add(MenuEntry.Choice(Picto.CODEC, "圧縮", item(VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
                 set { it.copy(videoCodec = VideoCodec.entries[i]) }
             }))
-            add(MenuEntry.Choice(Picto.STAB, item(onOff, if (s.eis && controller.supportsEis) 0 else 1) { i ->
+            add(MenuEntry.Choice(Picto.FILE, "形式", item(VideoContainer.entries.map { it.label }, s.container.ordinal) { i ->
+                set { it.copy(container = VideoContainer.entries[i]) }
+            }))
+            add(MenuEntry.Choice(Picto.STAB, "手ぶれ", item(onOff, if (s.eis && controller.supportsEis) 0 else 1) { i ->
                 set { it.copy(eis = i == 0) }
             }, enabled = controller.supportsEis))
+            add(MenuEntry.Choice(Picto.GYRO, "ジャイロ", item(onOff, if (s.gyro) 0 else 1) { i ->
+                set { it.copy(gyro = i == 0) }
+            }))
             add(MenuEntry.Divider)
-            // 音声
-            // 録音：なし／自動／内蔵／外部（録音のオン・オフとマイクの選択を1行に）
-            add(MenuEntry.Choice(Picto.MIC, item(listOf("なし") + MicInput.entries.map { it.label }, if (!s.audio) 0 else s.mic.ordinal + 1) { i ->
+            // 音声：なし／自動／内蔵／外部（録音のオン・オフとマイクの選択を1行に）
+            add(MenuEntry.Choice(Picto.MIC, "録音", item(listOf("なし") + MicInput.entries.map { it.label }, if (!s.audio) 0 else s.mic.ordinal + 1) { i ->
                 if (i == 0) set { it.copy(audio = false) }
                 else {
                     set { it.copy(audio = true, mic = MicInput.entries[i - 1]) }
                     if (!hasPermission(Manifest.permission.RECORD_AUDIO)) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
-            }, caption = if (mics.isEmpty()) "外部：未接続"
-                else "外部：" + mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }))
-            add(MenuEntry.Choice(Picto.WAVE, item(listOf("標準", "なし"), if (s.rawAudio && raw) 1 else 0) { i ->
+            }))
+            add(MenuEntry.Choice(Picto.WAVE, "音処理", item(listOf("標準", "なし"), if (s.rawAudio && raw) 1 else 0) { i ->
                 set { it.copy(rawAudio = i == 1) }
             }, enabled = s.audio && raw))
         }
 
         val right = buildList {
             // タイムコード
-            add(MenuEntry.Choice(Picto.CLOCK, item(TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
+            add(MenuEntry.Choice(Picto.CLOCK, "TC", item(TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
                 set { it.copy(tcMode = TcMode.entries[i]) }
             }))
-            add(MenuEntry.Choice(Picto.BT, item(BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
+            add(MenuEntry.Choice(Picto.BT, "BT同期", item(BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
                 setBleRole(BleRole.entries[i])
-            }, enabled = ble.available && !recording, caption = if (!ble.available) "非対応" else bleStatus.text.ifEmpty { null }))
-            add(MenuEntry.Buttons(Picto.NET, listOf((if (tcSyncing) "同期中…" else "同期") to { syncTimecode() }),
-                enabled = !tcSyncing, caption = if (synced == 0L) "未同期" else
-                    "${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)}秒・" +
-                        "${Timecode.syncSource(this@MainActivity)}・" +
-                        java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced))))
-            add(MenuEntry.Buttons(Picto.RESET, listOf("レックラン 0" to {
+            }, enabled = ble.available && !recording))
+            add(MenuEntry.Buttons(Picto.NET, "時刻同期", listOf((if (tcSyncing) "同期中" else "同期") to { syncTimecode() }), enabled = !tcSyncing))
+            add(MenuEntry.Buttons(Picto.RESET, "レックラン", listOf("0に戻す" to {
                 Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを 00:00:00:00 に戻しました")
             }), enabled = !recording))
             add(MenuEntry.Divider)
             // 写真
             val hr = controller.highResCaptureSize
             add(MenuEntry.Choice(
-                Picto.PHOTO,
+                Picto.PHOTO, "画素数",
                 item(listOf("標準") + listOfNotNull(hr?.let { String.format(java.util.Locale.US, "%.0fMP", it.width * it.height / 1e6) }),
                     if (s.highRes && hr != null) 1 else 0) { i -> set { it.copy(highRes = i == 1) } },
                 enabled = hr != null,
             ))
         }
-        return MenuLayout(left, right, controller.sensorInfo)
+
+        // 状態（右端の列に出す）
+        val status = listOf(
+            "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
+            "BT同期" to (if (!ble.available) "非対応" else bleStatus.text.ifEmpty { "オフ" }),
+            "時刻のずれ" to (if (synced == 0L) "未同期" else
+                "${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)}秒（${Timecode.syncSource(this@MainActivity)}・" +
+                    java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + "）"),
+        )
+        return MenuLayout(left, right, status, controller.sensorInfo)
     }
 
     private fun syncTimecode() {
@@ -839,12 +851,14 @@ class MainActivity : ComponentActivity() {
                 bitrate = s.videoMbps * 1_000_000, codec = s.videoCodec,
                 audio = audio, mic = s.mic, rawAudio = s.rawAudio,
                 orientationHint = videoOrientationHint(),
+                container = s.container,
             ))
         } catch (e: Exception) {
             showMessage("録画を始められません：${e.message}")
             return
         }
         recorder = rec
+        gyro = if (s.gyro) GyroLogger(this).takeIf { it.available }?.also { it.start() } else null
         recording = true
         recSeconds = 0
         controller.playRecordSound(true)
@@ -891,6 +905,12 @@ class MainActivity : ComponentActivity() {
         val first = renderer.encoderFirstFrameMs.takeIf { it > 0 } ?: recStartWallMs
         val start = Timecode.startFrames(this, s.tcMode, s.videoFps, first)
         val result = rec.stop(start)
+        // ジャイロ：動画と同じ名前の .gcsv（Gyroflow 用）を Documents/MyFilmCamera に
+        gyro?.let { g ->
+            gyro = null
+            val readoutMs = controller.rollingShutterNs?.let { it / 1e6f }
+            if (result != null) g.stopAndSave(renderer.encoderFirstFrameTs, readoutMs, result.name) else g.stopAndSave(0, null, "discard")
+        }
         if (s.tcMode == TcMode.REC_RUN) {
             val frames = result?.durationFrames ?: ((System.currentTimeMillis() - recStartWallMs) * s.videoFps / 1000)
             Timecode.advanceRecRun(this, frames, s.videoFps)
