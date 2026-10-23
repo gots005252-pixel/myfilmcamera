@@ -275,6 +275,8 @@ class MainActivity : ComponentActivity() {
                         },
                         onMode = { m -> setMode(m) },
                         onVideo = { setVideo() },
+                        onPlayback = { openGallery() },
+                        onEvSet = { ev -> if (!recording || settings.video) applySettings(settings.copy(userEv = ev)) },
                         onDialTarget = { t -> selectDialTarget(t) },
                         onWheelStep = { d -> wheel(d) },
                         onWheelDir = { dir -> wheelDir(dir) },
@@ -372,8 +374,7 @@ class MainActivity : ComponentActivity() {
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
         renderer.metering = e.metering
-        // M は「設定した露出がそのまま写る」ので、測光でゲインを動かさない
-        renderer.fixedGainEv = if (e.mode == ExposureMode.M) CameraController.HEADROOM_EV else null
+        renderer.fixedGainEv = null
         glView.requestRender()
     }
 
@@ -409,8 +410,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun defaultDialTarget(m: ExposureMode) = when (m) {
         ExposureMode.P -> DialTarget.EV
-        ExposureMode.TV -> DialTarget.EV
-        ExposureMode.M -> DialTarget.ISO
+        ExposureMode.TV -> DialTarget.SHUTTER   // Tv はダイヤルも音量キーもシャッター速度（露出補正はゲージのタッチで）
     }
 
     /** ダイヤル（コントロールホイール）の割り当て：P＝露出補正、Tv・M＝シャッター速度、動画＝露出補正 */
@@ -450,9 +450,7 @@ class MainActivity : ComponentActivity() {
             settings.mode == ExposureMode.P && t != DialTarget.EV ->
                 showMessage("P はダイヤル・音量キーとも露出補正です（ISOは FUNC で）")
             t == DialTarget.SHUTTER && settings.mode == ExposureMode.P ->
-                showMessage("シャッター速度は Tv か M で設定します")
-            t == DialTarget.EV && settings.mode == ExposureMode.M ->
-                showMessage("M では露出レベルの表示です（補正はできません）")
+                showMessage("シャッター速度は Tv で設定します")
             else -> { dialTarget = t; showMessage("音量キー：${targetLabel(t)}") }
         }
     }
@@ -481,8 +479,7 @@ class MainActivity : ComponentActivity() {
             funcOpen = true
         }
         when (dir) {
-            WheelDir.UP -> if (settings.effective().mode != ExposureMode.M) { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
-                else { dialTarget = DialTarget.ISO; showMessage("音量キー：ISO") }
+            WheelDir.UP -> { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
             WheelDir.RIGHT -> openAt("ホワイトバランス")
             WheelDir.DOWN -> if (!settings.video) openAt("ドライブ")
             WheelDir.LEFT -> openAt("測光")
@@ -505,7 +502,7 @@ class MainActivity : ComponentActivity() {
     /** 露出の設定を d 目盛り動かす。＋で明るく */
     private fun adjust(target: DialTarget, d: Int) {
         when (target) {
-            DialTarget.EV -> if (settings.effective().mode != ExposureMode.M) applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
+            DialTarget.EV -> applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
             DialTarget.SHUTTER -> if (settings.mode != ExposureMode.P) {
                 val list = controller.shutterChoices   // 長い順
                 val i = list.indexOf(nearest(list, settings.shutterNs))

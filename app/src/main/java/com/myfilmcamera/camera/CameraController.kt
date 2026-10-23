@@ -245,7 +245,7 @@ class CameraController(private val context: Context) {
     private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
         if (!s.manualSensor || !supportsManual) return null
         val t = when (s.mode) {
-            ExposureMode.TV, ExposureMode.M -> s.shutterNs
+            ExposureMode.TV -> s.shutterNs
             ExposureMode.P -> autoExposureNs
         }
         val iso = s.iso ?: autoIso

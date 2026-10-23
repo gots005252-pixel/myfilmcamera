@@ -132,6 +132,8 @@ fun CameraScreen(
     onDisp: () -> Unit,
     onMode: (ExposureMode) -> Unit,
     onVideo: () -> Unit,
+    onPlayback: () -> Unit,
+    onEvSet: (Float) -> Unit,
     onDialTarget: (DialTarget) -> Unit,
     onWheelStep: (Int) -> Unit,
     onWheelDir: (WheelDir) -> Unit,
@@ -163,7 +165,7 @@ fun CameraScreen(
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
             zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
             funcOpen = funcOpen,
-            onMode = onMode, onVideo = onVideo, onDialTarget = onDialTarget,
+            onMode = onMode, onVideo = onVideo, onPlayback = onPlayback, onEvSet = onEvSet, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
             onWheelStep = onWheelStep, onWheelDir = onWheelDir,
             onHalfPress = onHalfPress, onFullPress = onFullPress, onCancelPress = onCancelPress,
@@ -447,6 +449,8 @@ private fun Panel(
     funcOpen: Boolean,
     onMode: (ExposureMode) -> Unit,
     onVideo: () -> Unit,
+    onPlayback: () -> Unit,
+    onEvSet: (Float) -> Unit,
     onDialTarget: (DialTarget) -> Unit,
     onFuncSet: () -> Unit,
     onDisp: () -> Unit,
@@ -464,14 +468,14 @@ private fun Panel(
         horizontalAlignment = Alignment.End,
     ) {
         // 右上：露出表示（タップした項目を音量キーで動かす）
-        ExposureReadout(live, meter, settings, aperture, dialTarget, wheelTarget, onDialTarget)
+        ExposureReadout(live, meter, settings, aperture, dialTarget, wheelTarget, onDialTarget, onEvSet)
 
         // 設定の状態／録画中の表示
         StatusLine(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel)
 
         // モード・シャッター・ホイール
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ModeDial(settings, recording, onMode, onVideo)
+            ModeDial(settings, recording, onMode, onVideo, onPlayback)
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ShutterButton(settings.video, recording, busy, onHalfPress, onFullPress, onCancelPress)
                 ZoomLever(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease)
@@ -498,6 +502,7 @@ private fun ExposureReadout(
     target: DialTarget,
     wheel: DialTarget,
     onTarget: (DialTarget) -> Unit,
+    onEvSet: (Float) -> Unit,
 ) {
     // 青い枠＝音量キーで動かす項目、◎（橙）＝ダイヤルで動かす項目
     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -513,15 +518,13 @@ private fun ExposureReadout(
             "ISO ${s.iso?.toString() ?: "AUTO"}" + if (s.iso == null && live.iso != null) " ${live.iso}" else "",
             size = 14, active = target == DialTarget.ISO, enabled = !s.video, dial = wheel == DialTarget.ISO,
         ) { onTarget(DialTarget.ISO) }
+        // 露出補正のゲージ：タッチした位置・ドラッグした位置の値にする（1/3段刻み、±3段）
         Box(
             Modifier.clip(RoundedCornerShape(4.dp))
                 .border(if (target == DialTarget.EV) 2.dp else 0.dp, if (target == DialTarget.EV) Accent else Color.Transparent, RoundedCornerShape(4.dp))
-                .clickable { onTarget(DialTarget.EV) }
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         ) {
-            // Pの露出補正、Tvの露出補正、Mの露出メーターを、同じ目盛りで示す
-            val m = s.mode == ExposureMode.M
-            LevelScale(if (m) meter.offsetEv else s.userEv, m, dial = wheel == DialTarget.EV)
+            LevelScale(s.userEv, dial = wheel == DialTarget.EV, onEvSet = onEvSet)
         }
     }
 }
@@ -541,26 +544,55 @@ private fun ReadItem(label: String, size: Int, active: Boolean, enabled: Boolean
     }
 }
 
-/** キヤノンの露出レベル表示：−2〜+2、1/3段の目盛り */
+/** キヤノンの露出レベル表示：−3〜+3、1/3段の目盛り。タッチ・ドラッグで露出補正を決める */
 @Composable
-private fun LevelScale(ev: Float, meterMode: Boolean, dial: Boolean = false) {
+private fun LevelScale(ev: Float, dial: Boolean, onEvSet: (Float) -> Unit) {
+    val haptic = LocalHapticFeedback.current
+    val latest by rememberUpdatedState(onEvSet)
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
-            (if (dial) "◎ " else "") + if (meterMode) "露出 ${CameraSettings.evLabel(ev)}" else "補正 ${CameraSettings.evLabel(ev)}",
+            (if (dial) "◎ " else "") + "補正 ${CameraSettings.evLabel(ev)}",
             color = if (dial) DialMark else Ink, fontSize = 12.sp,
         )
-        Canvas(Modifier.size(176.dp, 16.dp)) {
+        Canvas(
+            Modifier.size(176.dp, 24.dp).pointerInput(Unit) {
+                val edge = 8.dp.toPx()
+                fun evAt(x: Float): Float {
+                    val unit = (size.width - 2 * edge) / 6f
+                    val v = (x - size.width / 2f) / unit
+                    return (Math.round(v * 3f).coerceIn(-9, 9)) / 3f
+                }
+                var last = Float.NaN
+                fun set(x: Float) {
+                    val v = evAt(x)
+                    if (v != last) { last = v; latest(v); haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                }
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    last = Float.NaN
+                    set(down.position.x)
+                    down.consume()
+                    while (true) {
+                        val e = awaitPointerEvent()
+                        val c = e.changes.firstOrNull() ?: break
+                        if (!c.pressed) break
+                        set(c.position.x)
+                        c.consume()
+                    }
+                }
+            },
+        ) {
+            val edge = 8.dp.toPx()
             val mid = size.width / 2
-            val unit = (size.width - 16f) / 4f
-            for (k in -6..6) {
+            val unit = (size.width - 2 * edge) / 6f
+            val base = size.height * 0.55f
+            for (k in -9..9) {
                 val x = mid + k * unit / 3f
                 val major = k % 3 == 0
-                drawLine(Ink, Offset(x, size.height * (if (major) 0.1f else 0.35f)), Offset(x, size.height * 0.6f), if (major) 2f else 1.2f)
+                drawLine(Ink, Offset(x, if (major) size.height * 0.08f else size.height * 0.28f), Offset(x, base), if (major) 2f else 1.2f)
             }
-            val v = ev.coerceIn(-2.2f, 2.2f)
-            val x = mid + v * unit
-            val c = if (meterMode && abs(ev) < 0.34f) Focus else Accent
-            drawRect(c, Offset(x - 4f, size.height * 0.66f), Size(8f, size.height * 0.34f))
+            val x = mid + ev.coerceIn(-3f, 3f) * unit
+            drawRect(Accent, Offset(x - 5f, base + 2f), Size(10f, size.height - base - 2f))
         }
     }
 }
@@ -628,7 +660,7 @@ private fun LevelMeter(level: Float) {
 
 /** モード切替：P / Tv / M / 動画（録画中は切り替えない） */
 @Composable
-private fun ModeDial(s: CameraSettings, recording: Boolean, onMode: (ExposureMode) -> Unit, onVideo: () -> Unit) {
+private fun ModeDial(s: CameraSettings, recording: Boolean, onMode: (ExposureMode) -> Unit, onVideo: () -> Unit, onPlayback: () -> Unit) {
     Column(
         Modifier.border(1.dp, BodyEdge, RoundedCornerShape(8.dp)).padding(3.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -637,6 +669,8 @@ private fun ModeDial(s: CameraSettings, recording: Boolean, onMode: (ExposureMod
             ModeKey(m.label, selected = !s.video && m == s.mode, enabled = !recording) { onMode(m) }
         }
         ModeKey("動画", selected = s.video, enabled = !recording, red = true) { onVideo() }
+        // 再生：撮った写真・動画を見る（キヤノンの再生ボタン）
+        ModeKey("▶再生", selected = false, enabled = !recording) { onPlayback() }
     }
 }
 

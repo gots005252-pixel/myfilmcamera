@@ -9,9 +9,9 @@ import com.myfilmcamera.record.VideoCodec
 import com.myfilmcamera.tone.ToneParams
 import java.util.Locale
 
-/** 撮影モード。Pixel は絞り固定なので Av は持たない */
+/** 撮影モード。Pixel は絞り固定なので Av は持たない。M はやめた（保存されていた M は P として読む） */
 enum class ExposureMode(val label: String) {
-    P("P"), TV("Tv"), M("M");
+    P("P"), TV("Tv");
 }
 
 enum class WhiteBalance(val label: String, val awbMode: Int) {
