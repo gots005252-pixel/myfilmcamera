@@ -576,7 +576,7 @@ class MainActivity : ComponentActivity() {
             if (s.video) null else FuncItem("セルフタイマー", "", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal, icon = Picto.TIMER) { i ->
                 applySettings(s.copy(drive = Drive.entries[i]))
             },
-            if (s.video) null else FuncItem("縦横比", "比率", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
+            if (s.video) null else FuncItem("縦横比", "", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal, icon = Picto.ASPECT) { i ->
                 applySettings(s.copy(aspect = Aspect.entries[i]))
             },
         )

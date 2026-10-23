@@ -14,7 +14,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -318,10 +320,10 @@ private fun LcdArea(
         if (funcOpen) {
             FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, bottom = 40.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
-                val filters: (@Composable () -> Unit)? = if (item.icon == Picto.STYLE) {
+                val filters: (@Composable RowScope.() -> Unit)? = if (item.icon == Picto.STYLE) {
                     {
-                        FilterToggle(Picto.NEGA, "ネガ", settings.nega, Modifier.fillMaxWidth(), onNega)
-                        FilterToggle(Picto.MONO, "モノクロ", settings.mono, Modifier.fillMaxWidth(), onMono)
+                        FilterToggle(Picto.NEGA, null, settings.nega, Modifier.weight(1f), onNega)
+                        FilterToggle(Picto.MONO, null, settings.mono, Modifier.weight(1f), onMono)
                     }
                 } else null
                 FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp), filters)
@@ -354,10 +356,10 @@ private fun FuncColumn(
 ) {
     Column(
         modifier
-            .width(172.dp)
+            .width(IntrinsicSize.Max)
             .background(Color(0xD9000000), RoundedCornerShape(6.dp))
-            .padding(4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+            .padding(3.dp),
+        verticalArrangement = Arrangement.spacedBy(1.dp),
     ) {
         items.forEachIndexed { i, item ->
             val sel = i == index
@@ -367,10 +369,10 @@ private fun FuncColumn(
                     .background(if (sel) Accent.copy(alpha = 0.30f) else Color.Transparent)
                     .border(if (sel) 1.5.dp else 0.dp, if (sel) Accent else Color.Transparent, RoundedCornerShape(4.dp))
                     .clickable { onItem(i) }
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(Modifier.width(36.dp)) {
+                Box(Modifier.width(30.dp)) {
                     if (item.icon != null) Pictogram(item.icon, Quiet, 18.dp)
                     else Text(item.short, color = Quiet, fontSize = 12.sp)
                 }
@@ -381,7 +383,7 @@ private fun FuncColumn(
 }
 
 @Composable
-private fun FilterToggle(kind: Picto, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun FilterToggle(kind: Picto, label: String?, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
     Row(
         modifier.height(36.dp).clip(RoundedCornerShape(6.dp))
             .background(if (on) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
@@ -390,8 +392,8 @@ private fun FilterToggle(kind: Picto, label: String, on: Boolean, modifier: Modi
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Pictogram(kind, if (on) Ink else Quiet, 20.dp)
-        Text(" $label", color = if (on) Ink else Quiet, fontSize = 12.sp, maxLines = 1)
+        Pictogram(kind, if (on) Ink else Quiet, 22.dp)
+        if (label != null) Text(" $label", color = if (on) Ink else Quiet, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -400,28 +402,36 @@ private fun FilterToggle(kind: Picto, label: String, on: Boolean, modifier: Modi
  * つまみを上下にドラッグ、または目盛りをタップして選ぶ。目盛りが多いときは名前を間引いて出す。
  */
 @Composable
-private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composable () -> Unit)? = null) {
+private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composable RowScope.() -> Unit)? = null) {
     val haptic = LocalHapticFeedback.current
     val n = item.options.size
     // ドラッグ中に値が変わっても、いつも最新の項目（選択位置・反映先）を使う
     val latest by rememberUpdatedState(item)
-    BoxWithConstraints(modifier.width(150.dp).fillMaxHeight().padding(vertical = 8.dp)) {
+    BoxWithConstraints(modifier.width(140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
+        // 中身の高さだけの欄（選択肢が少なければ短く、多ければ高さいっぱい）
+        val header = if (filters != null) 76.dp else 36.dp
+        val sliderH = minOf(maxHeight - header - 12.dp, (n * 28 + 24).dp)
         Column(
-            Modifier.fillMaxSize().background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(vertical = 8.dp),
+            Modifier.align(Alignment.CenterStart).fillMaxWidth()
+                .background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(item.name, color = Quiet, fontSize = 12.sp, maxLines = 1)
-            Text(
-                item.options.getOrNull(item.selected) ?: "", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                modifier = Modifier.padding(bottom = 4.dp),
-            )
-            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）をここに出す
-            filters?.let { Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { it() } }
+            // 見出し：項目のピクトグラム（なければ短い名前）と、いまの値
+            Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (item.icon != null) Pictogram(item.icon, Quiet, 20.dp) else Text(item.short, color = Quiet, fontSize = 12.sp)
+                Text(
+                    item.options.getOrNull(item.selected) ?: "", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                    textAlign = TextAlign.End, modifier = Modifier.weight(1f),
+                )
+            }
+            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）を横に並べる
+            filters?.let { f -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) { f() } }
             // 目盛りの名前：多いときは間引く（選んでいる値と両端は必ず出す）
             val step = if (n <= 9) 1 else (n + 7) / 8
             fun labeled(i: Int) = i == item.selected || i == 0 || i == n - 1 || i % step == 0
             Box(
-                Modifier.weight(1f).fillMaxWidth()
+                Modifier.height(sliderH).fillMaxWidth()
                     .pointerInput(item.name, n) {
                         val pad = 12.dp.toPx()
                         fun indexAt(y: Float): Int {
@@ -456,7 +466,7 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                         }
                     },
             ) {
-                val trackX = 22.dp
+                val trackX = 16.dp
                 Canvas(Modifier.fillMaxSize()) {
                     val pad = 12.dp.toPx()
                     val x = trackX.toPx()
@@ -485,7 +495,7 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                             item.options[i], maxLines = 1,
                             color = if (sel) Ink else Quiet, fontSize = if (sel) 13.sp else 12.sp,
                             fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier.offset(x = trackX + 18.dp, y = y - 9.dp),
+                            modifier = Modifier.offset(x = trackX + 16.dp, y = y - 9.dp),
                         )
                     }
                 }

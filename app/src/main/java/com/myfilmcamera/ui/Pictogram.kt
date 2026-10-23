@@ -30,6 +30,7 @@ enum class Picto {
     EV,         // 露出補正（＋／−）
     TIMER,      // セルフタイマー
     METER,      // 測光
+    ASPECT,     // 縦横比（枠と四隅）
 }
 
 @Composable
@@ -105,6 +106,15 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             drawLine(c, Offset(w * 0.42f, w * 0.1f), Offset(w * 0.58f, w * 0.1f), sw, StrokeCap.Round)
             drawLine(c, Offset(w / 2, w * 0.1f), Offset(w / 2, w * 0.24f), sw)
             drawLine(c, cc, Offset(cc.x + w * 0.14f, cc.y - w * 0.14f), sw, StrokeCap.Round)
+        }
+        Picto.ASPECT -> {
+            // 横長の枠と、内側に切り出す範囲の四隅
+            drawRect(c, Offset(w * 0.08f, w * 0.22f), Size(w * 0.84f, w * 0.56f), style = Stroke(sw))
+            val l = w * 0.26f; val r = w * 0.74f; val t = w * 0.36f; val b = w * 0.64f; val k = w * 0.1f
+            drawLine(c, Offset(l, t), Offset(l + k, t), sw); drawLine(c, Offset(l, t), Offset(l, t + k), sw)
+            drawLine(c, Offset(r, t), Offset(r - k, t), sw); drawLine(c, Offset(r, t), Offset(r, t + k), sw)
+            drawLine(c, Offset(l, b), Offset(l + k, b), sw); drawLine(c, Offset(l, b), Offset(l, b - k), sw)
+            drawLine(c, Offset(r, b), Offset(r - k, b), sw); drawLine(c, Offset(r, b), Offset(r, b - k), sw)
         }
         Picto.METER -> {
             // 枠の中に円と点（評価測光の印）
