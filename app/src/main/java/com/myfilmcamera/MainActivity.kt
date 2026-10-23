@@ -251,6 +251,7 @@ class MainActivity : ComponentActivity() {
                         funcOpen = funcOpen,
                         funcIndex = funcIndex,
                         dialTarget = dialTarget,
+                        wheelTarget = wheelTarget(settings),
                         aeLockOn = aeLockOn,
                         busy = busy,
                         recording = recording,
@@ -275,7 +276,7 @@ class MainActivity : ComponentActivity() {
                         onMode = { m -> setMode(m) },
                         onVideo = { setVideo() },
                         onDialTarget = { t -> selectDialTarget(t) },
-                        onWheelStep = { d -> dial(d, haptic = false) },
+                        onWheelStep = { d -> wheel(d) },
                         onWheelDir = { dir -> wheelDir(dir) },
                         onAeLock = { toggleAeLock() },
                         onHalfPress = { halfPress() },
@@ -387,6 +388,7 @@ class MainActivity : ComponentActivity() {
         if (m != ExposureMode.P) s = s.copy(shutterNs = nearest(controller.shutterChoices, s.shutterNs))
         applySettings(s)
         dialTarget = defaultDialTarget(m)
+        showAssignment()
     }
 
     /** 動画モードへ。露出は P・ISOオート、画角は 16:9 になる */
@@ -401,9 +403,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 音量キーの初期の割り当て（右上の露出表示をタップすると変えられる）。
+     * ダイヤルはモードの主な設定（wheelTarget）を受け持つので、音量キーはもう一方を受け持つ。
+     */
     private fun defaultDialTarget(m: ExposureMode) = when (m) {
         ExposureMode.P -> DialTarget.EV
-        ExposureMode.TV, ExposureMode.M -> DialTarget.SHUTTER
+        ExposureMode.TV -> DialTarget.EV
+        ExposureMode.M -> DialTarget.ISO
+    }
+
+    /** ダイヤル（コントロールホイール）の割り当て：P＝露出補正、Tv・M＝シャッター速度、動画＝露出補正 */
+    private fun wheelTarget(s: CameraSettings): DialTarget = when {
+        s.video -> DialTarget.EV
+        s.mode == ExposureMode.P -> DialTarget.EV
+        else -> DialTarget.SHUTTER
+    }
+
+    private fun targetLabel(t: DialTarget) = when (t) {
+        DialTarget.EV -> "露出補正"
+        DialTarget.SHUTTER -> "シャッター速度"
+        DialTarget.ISO -> "ISO"
+    }
+
+    /** いまの割り当てを知らせる */
+    private fun showAssignment() {
+        val vol = if (settings.video) DialTarget.EV else dialTarget
+        showMessage("ダイヤル：${targetLabel(wheelTarget(settings))}　音量キー：${targetLabel(vol)}")
+    }
+
+    /** ダイヤルを回した：FUNC中は値、それ以外はモードの主な設定 */
+    private fun wheel(d: Int) {
+        if (menuOpen) return
+        if (funcOpen) { dial(d, haptic = false); return }
+        adjust(wheelTarget(settings), d)
     }
 
     private fun selectDialTarget(t: DialTarget) {
@@ -414,7 +447,7 @@ class MainActivity : ComponentActivity() {
                 showMessage("シャッター速度は Tv か M で設定します")
             t == DialTarget.EV && settings.mode == ExposureMode.M ->
                 showMessage("M では露出レベルの表示です（補正はできません）")
-            else -> dialTarget = t
+            else -> { dialTarget = t; showMessage("音量キー：${targetLabel(t)}") }
         }
     }
 
@@ -460,7 +493,11 @@ class MainActivity : ComponentActivity() {
             if (next != item.selected) item.onSelect(next)
             return
         }
-        val target = if (settings.video) DialTarget.EV else dialTarget
+        adjust(if (settings.video) DialTarget.EV else dialTarget, d)
+    }
+
+    /** 露出の設定を d 目盛り動かす。＋で明るく */
+    private fun adjust(target: DialTarget, d: Int) {
         when (target) {
             DialTarget.EV -> if (settings.effective().mode != ExposureMode.M) applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
             DialTarget.SHUTTER -> if (settings.mode != ExposureMode.P) {

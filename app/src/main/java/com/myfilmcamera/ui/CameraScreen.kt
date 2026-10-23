@@ -73,6 +73,8 @@ private val BodyEdge = Color(0xFF2E2E2E)
 private val Focus = Color(0xFF3CC85A)
 private val Rec = Color(0xFFE5483B)
 private val Shade = Color(0x99000000)
+/** ダイヤルで動かす項目の印 */
+private val DialMark = Color(0xFFFFB04C)
 
 /** FUNC・MENUの1項目 */
 class FuncItem(
@@ -109,6 +111,7 @@ fun CameraScreen(
     funcOpen: Boolean,
     funcIndex: Int,
     dialTarget: DialTarget,
+    wheelTarget: DialTarget,
     aeLockOn: Boolean,
     busy: Boolean,
     recording: Boolean,
@@ -156,7 +159,7 @@ fun CameraScreen(
         Panel(
             modifier = Modifier.width(PanelWidth).fillMaxHeight(),
             live = live, meter = meter, settings = settings, aperture = aperture,
-            dialTarget = dialTarget, aeLockOn = aeLockOn, busy = busy,
+            dialTarget = dialTarget, wheelTarget = wheelTarget, aeLockOn = aeLockOn, busy = busy,
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
             zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
             funcOpen = funcOpen,
@@ -428,6 +431,7 @@ private fun Panel(
     settings: CameraSettings,
     aperture: Float?,
     dialTarget: DialTarget,
+    wheelTarget: DialTarget,
     aeLockOn: Boolean,
     busy: Boolean,
     recording: Boolean,
@@ -460,7 +464,7 @@ private fun Panel(
         horizontalAlignment = Alignment.End,
     ) {
         // 右上：露出表示（タップした項目を音量キーで動かす）
-        ExposureReadout(live, meter, settings, aperture, dialTarget, onDialTarget)
+        ExposureReadout(live, meter, settings, aperture, dialTarget, wheelTarget, onDialTarget)
 
         // 設定の状態／録画中の表示
         StatusLine(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel)
@@ -492,20 +496,22 @@ private fun ExposureReadout(
     s: CameraSettings,
     aperture: Float?,
     target: DialTarget,
+    wheel: DialTarget,
     onTarget: (DialTarget) -> Unit,
 ) {
+    // 青い枠＝音量キーで動かす項目、◎（橙）＝ダイヤルで動かす項目
     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val shutterSet = s.mode != ExposureMode.P
             ReadItem(
                 CameraSettings.shutterLabel(if (shutterSet) s.shutterNs else live.exposureTimeNs),
-                size = 19, active = target == DialTarget.SHUTTER, enabled = shutterSet,
+                size = 19, active = target == DialTarget.SHUTTER, enabled = shutterSet, dial = wheel == DialTarget.SHUTTER,
             ) { onTarget(DialTarget.SHUTTER) }
             ReadItem("F${aperture?.let { String.format(Locale.US, "%.1f", it) } ?: "-"}", size = 19, active = false, enabled = false) {}
         }
         ReadItem(
             "ISO ${s.iso?.toString() ?: "AUTO"}" + if (s.iso == null && live.iso != null) " ${live.iso}" else "",
-            size = 14, active = target == DialTarget.ISO, enabled = !s.video,
+            size = 14, active = target == DialTarget.ISO, enabled = !s.video, dial = wheel == DialTarget.ISO,
         ) { onTarget(DialTarget.ISO) }
         Box(
             Modifier.clip(RoundedCornerShape(4.dp))
@@ -515,30 +521,33 @@ private fun ExposureReadout(
         ) {
             // Pの露出補正、Tvの露出補正、Mの露出メーターを、同じ目盛りで示す
             val m = s.mode == ExposureMode.M
-            LevelScale(if (m) meter.offsetEv else s.userEv, m)
+            LevelScale(if (m) meter.offsetEv else s.userEv, m, dial = wheel == DialTarget.EV)
         }
     }
 }
 
 @Composable
-private fun ReadItem(label: String, size: Int, active: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun ReadItem(label: String, size: Int, active: Boolean, enabled: Boolean, dial: Boolean = false, onClick: () -> Unit) {
     Box(
         Modifier.clip(RoundedCornerShape(4.dp))
             .border(if (active) 2.dp else 0.dp, if (active) Accent else Color.Transparent, RoundedCornerShape(4.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 1.dp),
     ) {
-        Text(label, color = Ink, fontSize = size.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, maxLines = 1)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (dial) Text("◎", color = DialMark, fontSize = (size - 4).sp, modifier = Modifier.padding(end = 3.dp))
+            Text(label, color = if (dial) DialMark else Ink, fontSize = size.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, maxLines = 1)
+        }
     }
 }
 
 /** キヤノンの露出レベル表示：−2〜+2、1/3段の目盛り */
 @Composable
-private fun LevelScale(ev: Float, meterMode: Boolean) {
+private fun LevelScale(ev: Float, meterMode: Boolean, dial: Boolean = false) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
-            if (meterMode) "露出 ${CameraSettings.evLabel(ev)}" else "補正 ${CameraSettings.evLabel(ev)}",
-            color = Ink, fontSize = 12.sp,
+            (if (dial) "◎ " else "") + if (meterMode) "露出 ${CameraSettings.evLabel(ev)}" else "補正 ${CameraSettings.evLabel(ev)}",
+            color = if (dial) DialMark else Ink, fontSize = 12.sp,
         )
         Canvas(Modifier.size(176.dp, 16.dp)) {
             val mid = size.width / 2
