@@ -7,7 +7,7 @@
 
 仕様書：[フィルム調カメラアプリ 仕様書](https://claude.ai/artifact/SocjfLzTqozpCrNg2pBkH8)
 
-## 現在の段階：0.10.5
+## 現在の段階：0.10.6
 
 | 項目 | 内容 |
 | --- | --- |

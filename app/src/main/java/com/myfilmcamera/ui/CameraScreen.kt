@@ -412,9 +412,9 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
     val n = item.options.size
     // ドラッグ中に値が変わっても、いつも最新の項目（選択位置・反映先）を使う
     val latest by rememberUpdatedState(item)
-    BoxWithConstraints(modifier.width(if (filters != null) 170.dp else 140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
+    BoxWithConstraints(modifier.width(140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
         // 中身の高さだけの欄（選択肢が少なければ短く、多ければ高さいっぱい）
-        val header = 36.dp
+        val header = if (filters != null) 116.dp else 36.dp
         val sliderH = minOf(maxHeight - header - 12.dp, (n * (if (item.optionIcons != null) 34 else 28) + 24).dp)
         Column(
             Modifier.align(Alignment.CenterStart).fillMaxWidth()
@@ -436,7 +436,10 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                     )
                 }
             }
-            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）をスライダーの右に縦に並べる
+            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）をスタイルの選択の上に縦に並べる（つまみの列にそろえる）
+            if (filters != null) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) { filters() }
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             // 目盛りの名前：多いときは間引く（選んでいる値と両端は必ず出す）
             val step = if (n <= 9) 1 else (n + 7) / 8
@@ -520,9 +523,6 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                     }
                 }
             }
-                if (filters != null) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { filters() }
-                }
             }
         }
     }
