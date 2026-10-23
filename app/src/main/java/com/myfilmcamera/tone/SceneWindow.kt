@@ -26,7 +26,12 @@ object SceneWindow {
     fun window(base: ToneParams, loEv: Float, hiEv: Float): Pair<Float, Float> {
         if (base.clip <= 0f) return base.highlightEv to base.shadowEv
         val h = hiEv.coerceIn(minOf(MIN_HIGHLIGHT_EV, base.highlightEv), base.highlightEv)
-        val s = (-loEv).coerceIn(minOf(MIN_SHADOW_EV, base.shadowEv), base.shadowEv)
+        // 黒点：カラーの素直なスタイルでは場面に合わせて動かさない。
+        // 動かすと、画面で一番暗いもの（黒い服など、実際は反射率3〜4%の濃いグレー）が真っ黒にされ、
+        // 目で見るより黒がつぶれる。黒になるのは反射率1%程度より暗いもの（すき間・深い影）だけにする。
+        // ネガ・モノクロなど、はみ出しを多く許す絵作りだけ狭める
+        val s = if (base.clip <= ToneParams.CLIP_CLEAR) base.shadowEv
+            else (-loEv).coerceIn(minOf(MIN_SHADOW_EV, base.shadowEv), base.shadowEv)
         return h to s
     }
 

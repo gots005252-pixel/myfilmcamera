@@ -75,15 +75,17 @@ data class ToneParams(
         /** 硬調：各2%まで */
         const val CLIP_HARD = 0.02f
 
-        // ピクチャースタイル：素直な絵作り。場面ごとに白と黒が必ず出る（はみ出すのは画面の0.5%まで）
+        // ピクチャースタイル：素直な絵作り。白は場面ごとに必ず出す（はみ出すのは画面の0.5%まで）。
+        // 黒点は 18%グレーの6.5EV下（反射率約1.5%）に固定し、暗部は sRGB（人の目の明るさの感じ方）に近づける。
+        // 黒い布（約−3EV）は sRGB の 41 に対し 34〜45 で、質感が残る濃いグレーになる
         /** 推奨・初期値。sRGBに近い明るさで、中間をわずかに締める */
         val STANDARD = ToneParams("standard", "スタンダード", 3.0f, 6.5f, 0.00f, 1.00f, 1.40f, 1.10f, CLIP_CLEAR)
         /** 肌向き：コントラストと彩度を抑える */
         val PORTRAIT = ToneParams("portrait", "ポートレート", 3.5f, 6.5f, 0.00f, 1.00f, 1.15f, 0.95f, CLIP_CLEAR)
         /** 風景向き：くっきり、鮮やか */
-        val LANDSCAPE = ToneParams("landscape", "風景", 2.8f, 6.0f, 0.00f, 1.00f, 1.55f, 1.25f, CLIP_CLEAR)
+        val LANDSCAPE = ToneParams("landscape", "風景", 2.8f, 6.5f, 0.00f, 1.00f, 1.55f, 1.25f, CLIP_CLEAR)
         /** 鮮やか：中間を締め、彩度を大きく上げる */
-        val VIVID = ToneParams("vivid", "ビビッド", 2.8f, 6.0f, 0.00f, 1.00f, 1.50f, 1.45f, CLIP_CLEAR)
+        val VIVID = ToneParams("vivid", "ビビッド", 2.8f, 6.5f, 0.00f, 1.00f, 1.50f, 1.45f, CLIP_CLEAR)
 
 
         // 黒と白は出し切る
