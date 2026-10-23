@@ -261,7 +261,7 @@ class MainActivity : ComponentActivity() {
                         zoomMax = controller.zoomRange.upper,
                         onZoomHold = { d -> startZoom(d) },
                         onZoomRelease = { stopZoom() },
-                        onPinch = { f -> setZoom(zoom * f) },
+                        onPinch = { f -> applyZoom(zoom * f) },
                         recLevel = recLevel,
                         micLabel = micLabel(),
                         countdown = countdown,
@@ -631,7 +631,7 @@ class MainActivity : ComponentActivity() {
 
     // ------------------------------------------------------------ ズーム
 
-    private fun setZoom(z: Float) {
+    private fun applyZoom(z: Float) {
         controller.zoomRatio = z
         zoom = controller.zoomRatio
     }
@@ -641,7 +641,7 @@ class MainActivity : ComponentActivity() {
         zoomJob?.cancel()
         zoomJob = lifecycleScope.launch {
             while (true) {
-                setZoom(zoom * Math.pow(2.0, dir * 0.016).toFloat())
+                applyZoom(zoom * Math.pow(2.0, dir * 0.016).toFloat())
                 delay(16)
             }
         }
