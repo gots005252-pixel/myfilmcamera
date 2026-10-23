@@ -5,6 +5,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -31,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -306,34 +309,100 @@ private fun FuncColumn(items: List<FuncItem>, index: Int, onItem: (Int) -> Unit,
     }
 }
 
-/** FUNCの値：映像の左端に縦に並べる（音量キー・ホイールで上下に移動） */
+/**
+ * FUNCの値：映像の左端に縦のスライダーで出す。上ほど大きい値（音量キーの上と同じ向き）。
+ * つまみを上下にドラッグ、または目盛りをタップして選ぶ。目盛りが多いときは名前を間引いて出す。
+ */
 @Composable
 private fun FuncOptions(item: FuncItem, modifier: Modifier) {
-    Column(
-        modifier.width(132.dp).background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp),
-    ) {
-        Text(item.name, color = Quiet, fontSize = 12.sp, maxLines = 1)
-        // 選択中の前後が見えるよう、中央付近を切り出して並べる
-        val n = item.options.size
-        val window = 7
-        val start = (item.selected - window / 2).coerceIn(0, (n - window).coerceAtLeast(0))
-        Text("▲", color = if (start > 0) Quiet else Color.Transparent, fontSize = 11.sp)
-        for (i in start until minOf(n, start + window)) {
-            val sel = i == item.selected
+    val haptic = LocalHapticFeedback.current
+    val n = item.options.size
+    // ドラッグ中に値が変わっても、いつも最新の項目（選択位置・反映先）を使う
+    val latest by rememberUpdatedState(item)
+    BoxWithConstraints(modifier.width(150.dp).fillMaxHeight().padding(vertical = 8.dp)) {
+        Column(
+            Modifier.fillMaxSize().background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(item.name, color = Quiet, fontSize = 12.sp, maxLines = 1)
+            Text(
+                item.options.getOrNull(item.selected) ?: "", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+            // 目盛りの名前：多いときは間引く（選んでいる値と両端は必ず出す）
+            val step = if (n <= 9) 1 else (n + 7) / 8
+            fun labeled(i: Int) = i == item.selected || i == 0 || i == n - 1 || i % step == 0
             Box(
-                Modifier.fillMaxWidth().height(36.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(if (sel) Accent.copy(alpha = 0.35f) else Color(0x33FFFFFF))
-                    .border(if (sel) 2.dp else 0.dp, if (sel) Accent else Color.Transparent, RoundedCornerShape(4.dp))
-                    .clickable { item.onSelect(i) },
-                contentAlignment = Alignment.Center,
+                Modifier.weight(1f).fillMaxWidth()
+                    .pointerInput(item.name, n) {
+                        val pad = 12.dp.toPx()
+                        fun indexAt(y: Float): Int {
+                            if (n <= 1) return 0
+                            val span = size.height - 2 * pad
+                            val f = ((size.height - pad - y) / span).coerceIn(0f, 1f)   // 下が 0、上が n-1
+                            return Math.round(f * (n - 1))
+                        }
+                        var last = -1
+                        fun pick(y: Float) {
+                            val i = indexAt(y)
+                            if (i != last) {
+                                last = i
+                                if (i != latest.selected) {
+                                    latest.onSelect(i)
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            }
+                        }
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            last = -1
+                            pick(down.position.y)
+                            down.consume()
+                            while (true) {
+                                val e = awaitPointerEvent()
+                                val c = e.changes.firstOrNull() ?: break
+                                if (!c.pressed) break
+                                pick(c.position.y)
+                                c.consume()
+                            }
+                        }
+                    },
             ) {
-                Text(item.options[i], color = Ink, fontSize = 14.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
+                val trackX = 22.dp
+                Canvas(Modifier.fillMaxSize()) {
+                    val pad = 12.dp.toPx()
+                    val x = trackX.toPx()
+                    val span = size.height - 2 * pad
+                    fun yOf(i: Int) = if (n <= 1) size.height / 2 else size.height - pad - span * i / (n - 1)
+                    drawLine(Color(0x66FFFFFF), Offset(x, pad), Offset(x, size.height - pad), 3f)
+                    for (i in 0 until n) {
+                        val major = labeled(i)
+                        drawLine(Color(0x99FFFFFF), Offset(x - (if (major) 9f else 5f), yOf(i)), Offset(x + (if (major) 9f else 5f), yOf(i)), 2f)
+                    }
+                    if (item.selected in 0 until n) {
+                        val y = yOf(item.selected)
+                        drawLine(Accent, Offset(x, size.height - pad), Offset(x, y), 5f)
+                        drawCircle(Accent, 11.dp.toPx(), Offset(x, y))
+                        drawCircle(Color.White, 4.dp.toPx(), Offset(x, y))
+                    }
+                }
+                // 目盛りの名前（つまみの右）
+                for (i in 0 until n) {
+                    if (!labeled(i)) continue
+                    val sel = i == item.selected
+                    val frac = if (n <= 1) 0.5f else i.toFloat() / (n - 1)
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        val y = maxHeight - 12.dp - (maxHeight - 24.dp) * frac
+                        Text(
+                            item.options[i], maxLines = 1,
+                            color = if (sel) Ink else Quiet, fontSize = if (sel) 14.sp else 12.sp,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.offset(x = trackX + 18.dp, y = y - 9.dp),
+                        )
+                    }
+                }
             }
         }
-        Text("▼", color = if (start + window < n) Quiet else Color.Transparent, fontSize = 11.sp)
     }
 }
 
