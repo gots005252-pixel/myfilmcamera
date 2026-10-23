@@ -89,6 +89,8 @@ class FuncItem(
     val selected: Int,
     /** 一覧で項目名の代わりに出すピクトグラム */
     val icon: Picto? = null,
+    /** 選択肢を文字の代わりにピクトグラムで出す（スタイル） */
+    val optionIcons: List<Picto>? = null,
     val onSelect: (Int) -> Unit,
 )
 
@@ -376,7 +378,9 @@ private fun FuncColumn(
                     if (item.icon != null) Pictogram(item.icon, Quiet, 18.dp)
                     else Text(item.short, color = Quiet, fontSize = 12.sp)
                 }
-                Text(item.value, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                val oi = item.optionIcons?.getOrNull(item.selected)
+                if (oi != null) Pictogram(oi, Ink, 20.dp)
+                else Text(item.value, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }
@@ -410,7 +414,7 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
     BoxWithConstraints(modifier.width(140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
         // 中身の高さだけの欄（選択肢が少なければ短く、多ければ高さいっぱい）
         val header = if (filters != null) 76.dp else 36.dp
-        val sliderH = minOf(maxHeight - header - 12.dp, (n * 28 + 24).dp)
+        val sliderH = minOf(maxHeight - header - 12.dp, (n * (if (item.optionIcons != null) 34 else 28) + 24).dp)
         Column(
             Modifier.align(Alignment.CenterStart).fillMaxWidth()
                 .background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(6.dp),
@@ -420,10 +424,16 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
             // 見出し：項目のピクトグラム（なければ短い名前）と、いまの値
             Row(Modifier.fillMaxWidth().height(28.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (item.icon != null) Pictogram(item.icon, Quiet, 20.dp) else Text(item.short, color = Quiet, fontSize = 12.sp)
-                Text(
-                    item.options.getOrNull(item.selected) ?: "", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-                    textAlign = TextAlign.End, modifier = Modifier.weight(1f),
-                )
+                val selIcon = item.optionIcons?.getOrNull(item.selected)
+                if (selIcon != null) {
+                    Spacer(Modifier.weight(1f))
+                    Pictogram(selIcon, Ink, 24.dp)
+                } else {
+                    Text(
+                        item.options.getOrNull(item.selected) ?: "", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+                        textAlign = TextAlign.End, modifier = Modifier.weight(1f),
+                    )
+                }
             }
             // スタイルのときは、重ねるフィルター（ネガ・モノクロ）を横に並べる
             filters?.let { f -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) { f() } }
@@ -491,12 +501,21 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                     val frac = if (n <= 1) 0.5f else i.toFloat() / (n - 1)
                     BoxWithConstraints(Modifier.fillMaxSize()) {
                         val y = maxHeight - 12.dp - (maxHeight - 24.dp) * frac
-                        Text(
-                            item.options[i], maxLines = 1,
-                            color = if (sel) Ink else Quiet, fontSize = if (sel) 13.sp else 12.sp,
-                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier.offset(x = trackX + 16.dp, y = y - 9.dp),
-                        )
+                        val oi = item.optionIcons?.getOrNull(i)
+                        if (oi != null) {
+                            // ピクトグラム（選んでいるものは名前も）
+                            Row(Modifier.offset(x = trackX + 14.dp, y = y - 11.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Pictogram(oi, if (sel) Ink else Quiet, 22.dp)
+                                if (sel) Text(" " + item.options[i], color = Ink, fontSize = 12.sp, maxLines = 1)
+                            }
+                        } else {
+                            Text(
+                                item.options[i], maxLines = 1,
+                                color = if (sel) Ink else Quiet, fontSize = if (sel) 13.sp else 12.sp,
+                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.offset(x = trackX + 16.dp, y = y - 9.dp),
+                            )
+                        }
                     }
                 }
             }

@@ -561,7 +561,9 @@ class MainActivity : ComponentActivity() {
         val isoOptions = listOf<Int?>(null) + controller.isoChoices
         return listOfNotNull(
             FuncItem("スタイル", "", s.tone.name, ToneParams.PRESETS.map { it.name },
-                ToneParams.PRESETS.indexOf(s.tone), icon = Picto.STYLE) { i -> applySettings(s.copy(tone = ToneParams.PRESETS[i])) },
+                ToneParams.PRESETS.indexOf(s.tone), icon = Picto.STYLE, optionIcons = ToneParams.PRESETS.map { styleIcon(it) }) { i ->
+                applySettings(s.copy(tone = ToneParams.PRESETS[i]))
+            },
             if (s.video) null else FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
                 isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
                 if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
@@ -677,6 +679,15 @@ class MainActivity : ComponentActivity() {
         val s = settings
         if (!s.audio || s.mic == MicInput.BUILTIN) return null
         return if (VideoRecorder.externalMics(this).isNotEmpty()) "外部マイク" else if (s.mic == MicInput.EXTERNAL) "外部マイクなし" else null
+    }
+
+    /** スタイルのピクトグラム */
+    private fun styleIcon(t: ToneParams): Picto = when (t.id) {
+        ToneParams.PORTRAIT.id -> Picto.PORTRAIT
+        ToneParams.LANDSCAPE.id -> Picto.LANDSCAPE
+        ToneParams.VIVID.id -> Picto.VIVID
+        ToneParams.PRINT.id -> Picto.PRINT
+        else -> Picto.STANDARD
     }
 
     // ------------------------------------------------------------ Bluetooth同期

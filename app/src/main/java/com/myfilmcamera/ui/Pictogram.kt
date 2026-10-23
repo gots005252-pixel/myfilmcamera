@@ -31,6 +31,12 @@ enum class Picto {
     TIMER,      // セルフタイマー
     METER,      // 測光
     ASPECT,     // 縦横比（枠と四隅）
+    // スタイルの選択肢
+    PORTRAIT,   // ポートレート（頭と肩）
+    STANDARD,   // スタンダード（枠の中に太陽と地平線）
+    LANDSCAPE,  // 風景（山）
+    VIVID,      // ビビッド（光を放つ太陽）
+    PRINT,      // プリント（白い縁のある写真）
 }
 
 @Composable
@@ -115,6 +121,35 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             drawLine(c, Offset(r, t), Offset(r - k, t), sw); drawLine(c, Offset(r, t), Offset(r, t + k), sw)
             drawLine(c, Offset(l, b), Offset(l + k, b), sw); drawLine(c, Offset(l, b), Offset(l, b - k), sw)
             drawLine(c, Offset(r, b), Offset(r - k, b), sw); drawLine(c, Offset(r, b), Offset(r, b - k), sw)
+        }
+        Picto.PORTRAIT -> {
+            drawCircle(c, w * 0.17f, Offset(w / 2, w * 0.34f))
+            drawArc(c, 180f, 180f, true, Offset(w * 0.18f, w * 0.56f), Size(w * 0.64f, w * 0.6f))
+        }
+        Picto.STANDARD -> {
+            drawRoundRect(c, Offset(w * 0.1f, w * 0.18f), Size(w * 0.8f, w * 0.64f), CornerRadius(w * 0.06f), style = Stroke(sw))
+            drawCircle(c, w * 0.09f, Offset(w * 0.64f, w * 0.38f))
+            drawLine(c, Offset(w * 0.1f, w * 0.62f), Offset(w * 0.9f, w * 0.62f), sw)
+        }
+        Picto.LANDSCAPE -> {
+            val p = Path().apply {
+                moveTo(w * 0.04f, w * 0.82f); lineTo(w * 0.36f, w * 0.3f); lineTo(w * 0.54f, w * 0.58f)
+                lineTo(w * 0.68f, w * 0.42f); lineTo(w * 0.96f, w * 0.82f); close()
+            }
+            drawPath(p, c)
+        }
+        Picto.VIVID -> {
+            drawCircle(c, w * 0.17f, mid)
+            for (k in 0 until 8) {
+                val a = (k * PI / 4).toFloat()
+                drawLine(c, Offset(mid.x + cos(a) * w * 0.28f, mid.y + sin(a) * w * 0.28f),
+                    Offset(mid.x + cos(a) * w * 0.44f, mid.y + sin(a) * w * 0.44f), sw, StrokeCap.Round)
+            }
+        }
+        Picto.PRINT -> {
+            // 白い縁（下が広い）のある写真
+            drawRect(c, Offset(w * 0.16f, w * 0.08f), Size(w * 0.68f, w * 0.84f), style = Stroke(sw))
+            drawRect(c, Offset(w * 0.26f, w * 0.18f), Size(w * 0.48f, w * 0.46f))
         }
         Picto.METER -> {
             // 枠の中に円と点（評価測光の印）
