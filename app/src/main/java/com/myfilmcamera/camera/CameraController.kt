@@ -204,17 +204,17 @@ class CameraController(private val context: Context) {
             ?: Range(1f, characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
         videoFpsChoices = listOf(24, 30).filter { f -> fpsRanges.any { it.upper == f } }.ifEmpty { listOf(30) }
 
-        fun mp(sz: Size) = String.format(java.util.Locale.US, "%d×%d（%.1f MP）", sz.width, sz.height, sz.width * sz.height / 1e6)
+        fun mp(sz: Size) = String.format(java.util.Locale.US, "%d×%d・%.1fMP", sz.width, sz.height, sz.width * sz.height / 1e6)
         val pixelArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
         val maxRes = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION)
         val ultra = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in caps
         sensorInfo = listOf(
-            "センサー（通常）" to (pixelArray?.let { mp(it) } ?: "-"),
-            "センサー（最大）" to (if (ultra && maxRes != null) "${mp(maxRes)}・アプリからは別モードが必要" else "公開されていません"),
-            "写真の記録" to mp(standardCaptureSize) + "（センサー全面）",
+            "センサー" to (pixelArray?.let { mp(it) } ?: "-"),
+            "センサー（最大）" to (if (ultra && maxRes != null) mp(maxRes) + "（別モード）" else "公開なし"),
+            "写真の記録（全面）" to mp(standardCaptureSize),
             "高画素出力" to (highResCaptureSize?.let { mp(it) } ?: "なし"),
-            "光学手ぶれ補正" to (if (hasOis) "あり（常にオン）" else "なし"),
-            "電子手ぶれ補正（動画）" to (if (supportsEis) "あり" else "なし"),
+            "光学手ぶれ補正" to (if (hasOis) "あり・常にオン" else "なし"),
+            "電子手ぶれ補正" to (if (supportsEis) "動画のみ・画角が少し狭まる" else "なし"),
         )
     }
 

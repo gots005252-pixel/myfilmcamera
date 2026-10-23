@@ -32,9 +32,9 @@ import java.util.UUID
 enum class BleRole(val label: String) {
     OFF("オフ"),
     /** 親機：自分の時刻（タイムコードの元）を配る。何台でもつながる */
-    MASTER("親機（発信）"),
+    MASTER("親機"),
     /** 子機：親機の時刻に合わせ、つながっている間は30秒ごとに合わせ直す */
-    CLIENT("子機（受信）"),
+    CLIENT("子機"),
 }
 
 /** 画面に出す状態 */

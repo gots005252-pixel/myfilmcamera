@@ -28,7 +28,7 @@ enum class Metering(val label: String) {
 }
 
 enum class Drive(val label: String, val delaySec: Int) {
-    SINGLE("1枚", 0), TIMER2("2秒", 2), TIMER10("10秒", 10);
+    SINGLE("オフ", 0), TIMER2("2秒", 2), TIMER10("10秒", 10);
 }
 
 /** 写真の縦横比（長辺 : 短辺） */

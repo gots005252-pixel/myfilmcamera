@@ -56,6 +56,7 @@ import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.ui.CameraScreen
 import com.myfilmcamera.ui.GalleryScreen
 import com.myfilmcamera.ui.MenuEntry
+import com.myfilmcamera.ui.MenuLayout
 import com.myfilmcamera.ui.MenuScreen
 import com.myfilmcamera.ui.DialTarget
 import com.myfilmcamera.ui.WheelDir
@@ -201,6 +202,11 @@ class MainActivity : ComponentActivity() {
 
         controller = CameraController(this)
         ble = BleTimecodeSync(this)
+        // 外部マイクの抜き差しで MENU の表示を更新する
+        getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>?) { menuTick++ }
+            override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) { menuTick++ }
+        }, null)
         lifecycleScope.launch { ble.status.collect { bleStatus = it } }
 
         glView = GLSurfaceView(this)
@@ -318,7 +324,7 @@ class MainActivity : ComponentActivity() {
                     )
                     if (menuOpen) {
                         key(menuTick) {
-                            MenuScreen(menuEntries(settings), version, onGallery = { openGallery() }) { menuOpen = false }
+                            MenuScreen(menuLayout(settings), version, onGallery = { openGallery() }) { menuOpen = false }
                         }
                     }
                     if (galleryOpen) {
@@ -513,7 +519,7 @@ class MainActivity : ComponentActivity() {
         when (dir) {
             WheelDir.UP -> { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
             WheelDir.RIGHT -> openAt("ホワイトバランス")
-            WheelDir.DOWN -> if (!settings.video) openAt("ドライブ")
+            WheelDir.DOWN -> if (!settings.video) openAt("セルフタイマー")
             WheelDir.LEFT -> openAt("測光")
         }
     }
@@ -571,7 +577,7 @@ class MainActivity : ComponentActivity() {
             FuncItem("測光", "測光", s.metering.label, Metering.entries.map { it.label }, s.metering.ordinal) { i ->
                 applySettings(s.copy(metering = Metering.entries[i]))
             },
-            if (s.video) null else FuncItem("ドライブ", "ドライブ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
+            if (s.video) null else FuncItem("セルフタイマー", "セルフ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
                 applySettings(s.copy(drive = Drive.entries[i]))
             },
             if (s.video) null else FuncItem("縦横比", "比率", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
@@ -580,33 +586,29 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    /** MENU：動画の設定（映像・音声・タイムコード）。撮影の設定は FUNC にある */
-    private fun menuEntries(s: CameraSettings): List<MenuEntry> {
+    /** MENU：動画の設定（映像・音声・タイムコード）と写真の画素数。撮影の設定は FUNC にある */
+    private fun menuLayout(s: CameraSettings): MenuLayout {
         val fpsList = controller.videoFpsChoices
         val mbps = listOf(20, 40)
         val mics = VideoRecorder.externalMics(this)
         val raw = VideoRecorder.supportsRawAudio(this)
         fun set(f: (CameraSettings) -> CameraSettings) { if (!recording) applySettings(f(settings)) }
         val synced = Timecode.syncedAt(this)
-        return buildList {
+
+        val left = buildList {
             add(MenuEntry.Header("動画"))
-            add(MenuEntry.Choice(FuncItem("コマ数", "", "", fpsList.map { "FHD ${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
+            add(MenuEntry.Choice(FuncItem("コマ数", "", "", fpsList.map { "${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoFps = fpsList[i]) }
             }))
             add(MenuEntry.Choice(FuncItem("画質", "", "", mbps.map { "$it Mbps" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoMbps = mbps[i]) }
             }))
-            add(MenuEntry.Choice(FuncItem("圧縮方式", "", "", VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
+            add(MenuEntry.Choice(FuncItem("圧縮", "", "", VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
                 set { it.copy(videoCodec = VideoCodec.entries[i]) }
             }))
-
-            add(MenuEntry.Choice(FuncItem("電子手ぶれ補正", "", "", listOf("オン", "オフ"), if (s.eis && controller.supportsEis) 0 else 1) { i ->
+            add(MenuEntry.Choice(FuncItem("手ぶれ補正", "", "", listOf("オン", "オフ"), if (s.eis && controller.supportsEis) 0 else 1) { i ->
                 set { it.copy(eis = i == 0) }
             }, enabled = controller.supportsEis))
-            add(MenuEntry.Note(
-                if (controller.supportsEis) "オンにすると画角が少し狭くなり、映像は 16:9 で受けます（光学手ぶれ補正は常にオン）"
-                else "この端末は電子手ぶれ補正に対応していません"
-            ))
 
             add(MenuEntry.Header("音声"))
             add(MenuEntry.Choice(FuncItem("録音", "", "", listOf("あり", "なし"), if (s.audio) 0 else 1) { i ->
@@ -615,54 +617,43 @@ class MainActivity : ComponentActivity() {
             }))
             add(MenuEntry.Choice(FuncItem("マイク", "", "", MicInput.entries.map { it.label }, s.mic.ordinal) { i ->
                 set { it.copy(mic = MicInput.entries[i]) }
-            }, enabled = s.audio))
-            add(MenuEntry.Note(
-                if (mics.isEmpty()) "外部マイク：つながっていません（USB-C・有線。Bluetoothは使いません）"
-                else "外部マイク：" + mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線マイク" }
-            ))
-            add(MenuEntry.Action("つなぎ直したら更新", { menuTick++ }))
-            add(MenuEntry.Choice(FuncItem("音声の処理", "", "", listOf("標準", "処理なし"), if (s.rawAudio && raw) 1 else 0) { i ->
+            }, enabled = s.audio, caption = if (mics.isEmpty()) "外部：未接続（USB・有線）"
+                else "外部：" + mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }))
+            add(MenuEntry.Choice(FuncItem("音声処理", "", "", listOf("標準", "なし"), if (s.rawAudio && raw) 1 else 0) { i ->
                 set { it.copy(rawAudio = i == 1) }
             }, enabled = s.audio && raw))
-            add(MenuEntry.Note(if (raw) "処理なし：自動音量・雑音除去を切る（外部マイク向け）" else "この端末は「処理なし」の録音に対応していません"))
+        }
 
+        val right = buildList {
             add(MenuEntry.Header("タイムコード"))
-            add(MenuEntry.Choice(FuncItem("タイムコード", "", "", TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
+            add(MenuEntry.Choice(FuncItem("方式", "", "", TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
                 set { it.copy(tcMode = TcMode.entries[i]) }
             }))
-            add(MenuEntry.Note("時刻：撮り始めの時刻を記録（複数台で合わせる） / レックラン：録画中だけ進み、続きから始まる"))
-            add(MenuEntry.Action(if (tcSyncing) "同期しています…" else "ネットワーク時刻に同期", { syncTimecode() }, enabled = !tcSyncing))
-            add(MenuEntry.Note(
-                if (synced == 0L) "未同期（端末の時計をそのまま使います）"
-                else "端末の時計とのずれ ${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)} 秒を補正中（" +
-                    java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + " に同期）"
-            ))
-            add(MenuEntry.Choice(FuncItem("Bluetooth同期", "", "", BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
+            add(MenuEntry.Choice(FuncItem("BT同期", "", "", BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
                 setBleRole(BleRole.entries[i])
-            }, enabled = ble.available && !recording))
-            add(MenuEntry.Note(
-                when {
-                    !ble.available -> "この端末はBluetoothに対応していません"
-                    bleStatus.text.isNotEmpty() -> bleStatus.text
-                    else -> "1台を親機に、ほかを子機にすると、子機の時計が親機に合います（このアプリどうし・時刻モードで使います）"
-                }
-            ))
-            add(MenuEntry.Action("レックランを 00:00:00:00 に戻す", { Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを戻しました") },
-                enabled = !recording))
+            }, enabled = ble.available && !recording, caption = when {
+                !ble.available -> "Bluetooth非対応"
+                bleStatus.text.isNotEmpty() -> bleStatus.text
+                else -> "親機の時計に子機を合わせる（このアプリどうし）"
+            }))
+            add(MenuEntry.Buttons("時刻合わせ", listOf((if (tcSyncing) "同期中…" else "ネット時刻に同期") to { syncTimecode() }),
+                enabled = !tcSyncing, caption = if (synced == 0L) "未同期" else
+                    "ずれ ${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)}秒・" +
+                        "${Timecode.syncSource(this@MainActivity)}（" +
+                        java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + "）"))
+            add(MenuEntry.Buttons("レックラン", listOf("0に戻す" to {
+                Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを 00:00:00:00 に戻しました")
+            }), enabled = !recording))
 
             add(MenuEntry.Header("写真"))
             val hr = controller.highResCaptureSize
-            if (hr != null) {
-                add(MenuEntry.Choice(FuncItem("記録画素数", "", "", listOf("標準", String.format(java.util.Locale.US, "高画素 %.0f MP", hr.width * hr.height / 1e6)),
-                    if (s.highRes) 1 else 0) { i -> set { it.copy(highRes = i == 1) } }))
-                add(MenuEntry.Note("高画素は保存に時間がかかり、メモリを多く使います"))
-            } else {
-                add(MenuEntry.Note("記録画素数：この端末はアプリに標準のサイズだけを出しています"))
-            }
-
-            add(MenuEntry.Header("カメラの情報"))
-            controller.sensorInfo.forEach { (k, v) -> add(MenuEntry.Note("$k：$v")) }
+            add(MenuEntry.Choice(
+                FuncItem("画素数", "", "", listOf("標準") + listOfNotNull(hr?.let { String.format(java.util.Locale.US, "高画素 %.0fMP", it.width * it.height / 1e6) }),
+                    if (s.highRes && hr != null) 1 else 0) { i -> set { it.copy(highRes = i == 1) } },
+                caption = if (hr == null) "この端末は標準のサイズだけ" else "高画素は保存に時間がかかります",
+            ))
         }
+        return MenuLayout(left, right, controller.sensorInfo)
     }
 
     private fun syncTimecode() {
