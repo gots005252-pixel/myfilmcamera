@@ -318,7 +318,13 @@ private fun LcdArea(
         if (funcOpen) {
             FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, bottom = 40.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
-                FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp))
+                val filters: (@Composable () -> Unit)? = if (item.icon == Picto.STYLE) {
+                    {
+                        FilterToggle(Picto.NEGA, "ネガ", settings.nega, Modifier.fillMaxWidth(), onNega)
+                        FilterToggle(Picto.MONO, "モノクロ", settings.mono, Modifier.fillMaxWidth(), onMono)
+                    }
+                } else null
+                FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp), filters)
             }
         }
 
@@ -353,11 +359,6 @@ private fun FuncColumn(
             .padding(4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        // スタイルに重ねるフィルター：ネガとモノクロ（押すたびにオン・オフ）
-        Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            FilterToggle(Picto.NEGA, "ネガ", nega, Modifier.weight(1f), onNega)
-            FilterToggle(Picto.MONO, "モノクロ", mono, Modifier.weight(1f), onMono)
-        }
         items.forEachIndexed { i, item ->
             val sel = i == index
             Row(
@@ -399,7 +400,7 @@ private fun FilterToggle(kind: Picto, label: String, on: Boolean, modifier: Modi
  * つまみを上下にドラッグ、または目盛りをタップして選ぶ。目盛りが多いときは名前を間引いて出す。
  */
 @Composable
-private fun FuncOptions(item: FuncItem, modifier: Modifier) {
+private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composable () -> Unit)? = null) {
     val haptic = LocalHapticFeedback.current
     val n = item.options.size
     // ドラッグ中に値が変わっても、いつも最新の項目（選択位置・反映先）を使う
@@ -414,6 +415,8 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier) {
                 item.options.getOrNull(item.selected) ?: "", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1,
                 modifier = Modifier.padding(bottom = 4.dp),
             )
+            // スタイルのときは、重ねるフィルター（ネガ・モノクロ）をここに出す
+            filters?.let { Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { it() } }
             // 目盛りの名前：多いときは間引く（選んでいる値と両端は必ず出す）
             val step = if (n <= 9) 1 else (n + 7) / 8
             fun labeled(i: Int) = i == item.selected || i == 0 || i == n - 1 || i % step == 0
@@ -511,6 +514,8 @@ private val TKey = 13.sp
 private val TCap = 12.sp
 /** 露出補正・ズームのゲージの高さ（指で扱いやすい太さ） */
 private val GaugeHeight = 52.dp
+/** ズームのゲージはさらに太く（空いた高さをすべて使う） */
+private val ZoomHeight = 64.dp
 
 @Composable
 private fun Panel(
@@ -553,13 +558,13 @@ private fun Panel(
     // 上下に余白を分け、操作は中央付近（親指が自然に届く高さ）に集める
     Column(
         modifier.background(Body).padding(horizontal = 6.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
     ) {
         // モードと再生
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Key("P", Modifier.size(52.dp, 40.dp), selected = settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
-            Key("Tv", Modifier.size(52.dp, 40.dp), selected = settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
-            IconKey(Picto.PLAY, Modifier.size(52.dp, 40.dp), selected = false, enabled = !recording, onClick = onPlayback)
+            Key("P", Modifier.size(52.dp, 36.dp), selected = settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
+            Key("Tv", Modifier.size(52.dp, 36.dp), selected = settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
+            IconKey(Picto.PLAY, Modifier.size(52.dp, 36.dp), selected = false, enabled = !recording, onClick = onPlayback)
         }
         // 露出補正（タッチ・ドラッグ）
         EvGauge(settings.userEv, active = dialTarget == DialTarget.EV, dial = wheelTarget == DialTarget.EV, onEvSet = onEvSet)
@@ -571,7 +576,7 @@ private fun Panel(
             ShutterButton(recording, busy, onHalfPress, onFullPress, onCancelPress)
         }
         // ズーム（全幅のゲージ）
-        ZoomGauge(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease, onZoomSet)
+        ZoomGauge(zoom, zoomMin, zoomMax, onZoomSet)
         // ホイール（空いた幅いっぱいに大きく、右寄せ）
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
             ControlWheel(148.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
@@ -806,58 +811,67 @@ private fun ShutterButton(recording: Boolean, busy: Boolean, onHalf: () -> Unit,
 
 
 /**
- * ズームのゲージ（全幅）。両端の W・T は押している間ズーム、間の目盛りはタッチ・ドラッグした位置の倍率にする。
- * 目盛りは対数（2倍ごとに同じ間隔）。
+ * ズームのゲージ（全幅・最大の太さ）。帯全体がタッチ・ドラッグの範囲で、触れた位置の倍率にする。
+ * 左端が W（広角）、右端が T（望遠）。目盛りは対数（2倍ごとに同じ間隔）。
  */
 @Composable
-private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int) -> Unit, onRelease: () -> Unit, onSet: (Float) -> Unit) {
+private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onSet: (Float) -> Unit) {
     val latest by rememberUpdatedState(onSet)
+    val haptic = LocalHapticFeedback.current
     val lo = kotlin.math.ln(zoomMin.coerceAtLeast(0.1f))
     val hi = kotlin.math.ln(zoomMax.coerceAtLeast(zoomMin + 0.01f))
-    Row(
-        Modifier.fillMaxWidth().height(GaugeHeight).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
-            .border(1.dp, Color(0xFF3E3E3E), RoundedCornerShape(8.dp)),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LeverHalf("W", enabled = zoom > zoomMin + 0.001f, onPress = { onHold(-1) }, onRelease = onRelease)
-        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-            Canvas(
-                Modifier.fillMaxSize().pointerInput(lo, hi) {
-                    fun set(x: Float) {
-                        val f = (x / size.width).coerceIn(0f, 1f)
-                        latest(kotlin.math.exp(lo + (hi - lo) * f))
-                    }
-                    awaitEachGesture {
-                        val down = awaitFirstDown()
-                        set(down.position.x)
-                        down.consume()
-                        while (true) {
-                            val e = awaitPointerEvent()
-                            val c = e.changes.firstOrNull() ?: break
-                            if (!c.pressed) break
-                            set(c.position.x)
-                            c.consume()
-                        }
-                    }
-                },
-            ) {
-                val base = size.height * 0.72f
-                drawLine(Color(0x88FFFFFF), Offset(0f, base), Offset(size.width, base), 2f)
-                // 1倍・2倍・4倍…の目盛り
-                var z = 1f
-                while (z <= zoomMax + 0.01f) {
-                    if (z >= zoomMin - 0.01f) {
-                        val x = size.width * (kotlin.math.ln(z) - lo) / (hi - lo)
-                        drawLine(Ink, Offset(x, base - 7f), Offset(x, base + 7f), 2f)
-                    }
-                    z *= 2f
+    Box(
+        Modifier.fillMaxWidth().height(ZoomHeight).clip(RoundedCornerShape(8.dp)).background(Color(0xFF1C1C1C))
+            .border(1.dp, Color(0xFF3E3E3E), RoundedCornerShape(8.dp))
+            .pointerInput(lo, hi) {
+                val edge = 14.dp.toPx()
+                fun zoomAt(x: Float): Float {
+                    val f = ((x - edge) / (size.width - 2 * edge)).coerceIn(0f, 1f)
+                    return kotlin.math.exp(lo + (hi - lo) * f)
                 }
-                val x = size.width * ((kotlin.math.ln(zoom) - lo) / (hi - lo)).coerceIn(0f, 1f)
-                drawRect(Accent, Offset(x - 4f, base - 10f), Size(8f, 20f))
-            }
-            Text(String.format(Locale.US, "×%.1f", zoom), color = Quiet, fontSize = TCap, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(top = 1.dp))
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    latest(zoomAt(down.position.x))
+                    down.consume()
+                    var lastStep = -1
+                    while (true) {
+                        val e = awaitPointerEvent()
+                        val c = e.changes.firstOrNull() ?: break
+                        if (!c.pressed) break
+                        val z = zoomAt(c.position.x)
+                        latest(z)
+                        // 1倍・2倍・4倍…を越えるたびに触感
+                        val step = kotlin.math.floor(kotlin.math.ln(z) / kotlin.math.ln(2f)).toInt()
+                        if (lastStep != -1 && step != lastStep) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        lastStep = step
+                        c.consume()
+                    }
+                }
+            },
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("W", color = Quiet, fontSize = TKey, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            Text(String.format(Locale.US, "×%.1f", zoom), color = Ink, fontSize = TValue, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+            Spacer(Modifier.weight(1f))
+            Text("T", color = Quiet, fontSize = TKey, fontWeight = FontWeight.Bold)
         }
-        LeverHalf("T", enabled = zoom < zoomMax - 0.001f, onPress = { onHold(+1) }, onRelease = onRelease)
+        Canvas(Modifier.fillMaxSize()) {
+            val edge = 14.dp.toPx()
+            val span = size.width - 2 * edge
+            val base = size.height * 0.76f
+            drawLine(Color(0x88FFFFFF), Offset(edge, base), Offset(size.width - edge, base), 2f)
+            var z = 1f
+            while (z <= zoomMax + 0.01f) {
+                if (z >= zoomMin - 0.01f) {
+                    val x = edge + span * (kotlin.math.ln(z) - lo) / (hi - lo)
+                    drawLine(Ink, Offset(x, base - 8f), Offset(x, base + 8f), 2f)
+                }
+                z *= 2f
+            }
+            val x = edge + span * ((kotlin.math.ln(zoom) - lo) / (hi - lo)).coerceIn(0f, 1f)
+            drawRect(Accent, Offset(x - 5f, base - 12f), Size(10f, 24f))
+        }
     }
 }
 
