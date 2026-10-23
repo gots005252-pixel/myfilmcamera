@@ -23,11 +23,28 @@ data class ToneParams(
     val saturation: Float,
     val clip: Float = 0f,
 ) {
+    /**
+     * ネガ（どの絵作りにも重ねられる）：画面の5%までの白飛び・黒つぶれを許してダイナミックレンジを絞り、
+     * 黒を浮かせ、白を抑え、中間と色を少し柔らかくする。
+     */
+    fun nega(): ToneParams = copy(
+        id = "$id+nega",
+        name = "$name・ネガ",
+        outBlack = NEGA_BLACK,
+        outWhite = NEGA_WHITE,
+        midSlope = midSlope * NEGA_SOFTEN,
+        saturation = saturation * NEGA_SOFTEN,
+        clip = CLIP_NEGA,
+    )
+
     companion object {
         /** 白と黒をはっきり出す絵作り：はみ出してよいのは各0.5% */
         const val CLIP_CLEAR = 0.005f
         /** ネガ系：各5%まで白飛び・黒つぶれを許す */
         const val CLIP_NEGA = 0.05f
+        const val NEGA_BLACK = 0.06f
+        const val NEGA_WHITE = 0.94f
+        const val NEGA_SOFTEN = 0.85f
         /** 硬調：各2%まで */
         const val CLIP_HARD = 0.02f
 
@@ -45,14 +62,10 @@ data class ToneParams(
         /** 硬調のモノクロ：窓を狭くして中間を強く立て、白飛び・黒つぶれを2%まで許す */
         val HARD_MONO = ToneParams("mono_hard", "ハードモノクロ", 2.2f, 4.0f, 0.00f, 1.00f, 1.90f, 0.00f, CLIP_HARD)
 
-        // ネガ調：画面の5%までの白飛び・黒つぶれを許してダイナミックレンジを絞り、
-        // そのうえで黒を浮かせ、白を抑える（この2つだけ）
-        val SOFT_NEGA = ToneParams("soft_nega", "ソフトネガ", 3.5f, 5.5f, 0.07f, 0.93f, 0.90f, 0.85f, CLIP_NEGA)
-        val STANDARD_NEGA = ToneParams("standard_nega", "スタンダードネガ", 3.0f, 5.0f, 0.05f, 0.95f, 1.00f, 0.90f, CLIP_NEGA)
 
         // 黒と白は出し切る
         val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.00f, 1.00f, 1.15f, 1.00f, CLIP_CLEAR)
 
-        val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, VIVID, MONO, HARD_MONO, SOFT_NEGA, STANDARD_NEGA, PRINT)
+        val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, VIVID, MONO, HARD_MONO, PRINT)
     }
 }

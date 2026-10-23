@@ -9,7 +9,7 @@ class ToneCurveTest {
 
     @Test
     fun midGreyMapsTo046_forAllPresets() {
-        for (p in ToneParams.PRESETS) {
+        for (p in ToneParams.PRESETS + ToneParams.PRESETS.map { it.nega() }) {
             val c = ToneCurve(p)
             assertEquals(p.name, ToneCurve.MID_GREY_OUT, c.outputEncoded(0.18f), 1e-4f)
         }
@@ -17,7 +17,7 @@ class ToneCurveTest {
 
     @Test
     fun curveIsMonotonic_forAllPresets() {
-        for (p in ToneParams.PRESETS) {
+        for (p in ToneParams.PRESETS + ToneParams.PRESETS.map { it.nega() }) {
             val c = ToneCurve(p)
             var prev = -1f
             var ev = -9f
@@ -33,7 +33,7 @@ class ToneCurveTest {
 
     @Test
     fun outsideWindowIsClippedToOutputBlackAndWhite() {
-        val p = ToneParams.STANDARD_NEGA
+        val p = ToneParams.STANDARD.nega()
         val c = ToneCurve(p)
         assertEquals(p.outBlack, c.outputEncoded(0.18f * 2f.pow(-p.shadowEv - 1f)), 1e-5f)
         assertEquals(p.outWhite, c.outputEncoded(0.18f * 2f.pow(p.highlightEv + 1f)), 1e-5f)

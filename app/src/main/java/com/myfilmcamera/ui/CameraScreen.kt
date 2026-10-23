@@ -135,6 +135,7 @@ fun CameraScreen(
     onMode: (ExposureMode) -> Unit,
     onVideo: () -> Unit,
     onPlayback: () -> Unit,
+    onNega: () -> Unit,
     onEvSet: (Float) -> Unit,
     onDialTarget: (DialTarget) -> Unit,
     onWheelStep: (Int) -> Unit,
@@ -167,7 +168,7 @@ fun CameraScreen(
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
             zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
             funcOpen = funcOpen,
-            onMode = onMode, onVideo = onVideo, onPlayback = onPlayback, onEvSet = onEvSet, onDialTarget = onDialTarget,
+            onMode = onMode, onVideo = onVideo, onPlayback = onPlayback, onNega = onNega, onEvSet = onEvSet, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
             onWheelStep = onWheelStep, onWheelDir = onWheelDir,
             onHalfPress = onHalfPress, onFullPress = onFullPress, onCancelPress = onCancelPress,
@@ -476,6 +477,7 @@ private fun Panel(
     onMode: (ExposureMode) -> Unit,
     onVideo: () -> Unit,
     onPlayback: () -> Unit,
+    onNega: () -> Unit,
     onEvSet: (Float) -> Unit,
     onDialTarget: (DialTarget) -> Unit,
     onFuncSet: () -> Unit,
@@ -499,32 +501,36 @@ private fun Panel(
 
         Spacer(Modifier.weight(1f))
 
+        // ここから下は右手の親指の届く範囲。よく使うもの（シャッター・ダイヤル）ほど右端に寄せる
         // モード（2×2）とシャッター
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Key("P", Modifier.size(56.dp, 30.dp), selected = !settings.video && settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
-                    Key("Tv", Modifier.size(56.dp, 30.dp), selected = !settings.video && settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
+                    Key("P", Modifier.size(54.dp, 34.dp), selected = !settings.video && settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
+                    Key("Tv", Modifier.size(54.dp, 34.dp), selected = !settings.video && settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Key("動画", Modifier.size(56.dp, 30.dp), selected = settings.video, enabled = !recording, red = true, onClick = onVideo)
-                    Key("再生", Modifier.size(56.dp, 30.dp), selected = false, enabled = !recording, onClick = onPlayback)
+                    Key("再生", Modifier.size(54.dp, 34.dp), selected = false, enabled = !recording, onClick = onPlayback)
+                    Key("動画", Modifier.size(54.dp, 34.dp), selected = settings.video, enabled = !recording, red = true, onClick = onVideo)
                 }
             }
             ShutterButton(settings.video, recording, busy, onHalfPress, onFullPress, onCancelPress)
         }
 
-        // ズームレバー
-        ZoomLever(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease)
+        // ネガとズームレバー
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Key("ネガ", Modifier.size(54.dp, 34.dp), selected = settings.nega, onClick = onNega)
+            Box(Modifier.weight(1f)) { ZoomLever(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease) }
+        }
 
-        // ホイールと DISP・AEL・MENU
+        // DISP・AEL・MENU と、右下にダイヤル（親指の付け根で回せる位置）
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            ControlWheel(104.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Key("DISP", Modifier.size(78.dp, 30.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
-                Key("AEL", Modifier.size(78.dp, 30.dp), selected = aeLockOn, onClick = onAeLock)
-                Key("MENU", Modifier.size(78.dp, 30.dp), selected = false, onClick = onMenu)
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Key("DISP", Modifier.size(76.dp, 34.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
+                Key("AEL", Modifier.size(76.dp, 34.dp), selected = aeLockOn, onClick = onAeLock)
+                Key("MENU", Modifier.size(76.dp, 34.dp), selected = false, onClick = onMenu)
             }
+            ControlWheel(112.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
         }
     }
 }
@@ -679,7 +685,7 @@ private fun StatusLine(
             val parts = buildList {
                 if (aeLocked) add("AEL")
                 add(if (s.video) "FHD ${s.videoFps}p" else s.mode.label)
-                add(s.tone.name)
+                add(s.toneApplied.name)
                 add(s.wb.label)
                 add(s.metering.label)
                 if (!s.video) {
@@ -712,7 +718,7 @@ private fun LevelMeter(level: Float) {
 @Composable
 private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onHalf: () -> Unit, onFull: () -> Unit, onCancel: () -> Unit) {
     Box(
-        Modifier.size(60.dp).clip(CircleShape)
+        Modifier.size(68.dp).clip(CircleShape)
             .background(Color(0xFF242424))
             .border(2.dp, Color(0xFF5A5A5A), CircleShape)
             .pointerInput(busy, video) {
@@ -730,8 +736,8 @@ private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onH
     ) {
         when {
             video && recording -> Box(Modifier.size(24.dp).clip(RoundedCornerShape(4.dp)).background(Rec))
-            video -> Box(Modifier.size(44.dp).clip(CircleShape).background(Rec))
-            else -> Box(Modifier.size(48.dp).clip(CircleShape).background(if (busy) Color(0xFF555555) else Color(0xFFC9C3B8)))
+            video -> Box(Modifier.size(50.dp).clip(CircleShape).background(Rec))
+            else -> Box(Modifier.size(54.dp).clip(CircleShape).background(if (busy) Color(0xFF555555) else Color(0xFFC9C3B8)))
         }
     }
 }
@@ -741,7 +747,7 @@ private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onH
 @Composable
 private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int) -> Unit, onRelease: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(30.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
+        Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
             .border(1.dp, Color(0xFF3E3E3E), RoundedCornerShape(8.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -757,7 +763,7 @@ private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int)
 @Composable
 private fun LeverHalf(label: String, enabled: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
     Box(
-        Modifier.size(56.dp, 30.dp).pointerInput(Unit) {
+        Modifier.size(48.dp, 34.dp).pointerInput(Unit) {
             detectTapGestures(onPress = {
                 onPress()
                 tryAwaitRelease()

@@ -307,6 +307,10 @@ class MainActivity : ComponentActivity() {
                         onMode = { m -> setMode(m) },
                         onVideo = { setVideo() },
                         onPlayback = { openGallery() },
+                        onNega = {
+                            applySettings(settings.copy(nega = !settings.nega))
+                            showMessage(if (settings.nega) "ネガ：オン（${settings.tone.name}に重ねる）" else "ネガ：オフ")
+                        },
                         onEvSet = { ev -> if (!recording || settings.video) applySettings(settings.copy(userEv = ev)) },
                         onDialTarget = { t -> selectDialTarget(t) },
                         onWheelStep = { d -> wheel(d) },
@@ -406,7 +410,7 @@ class MainActivity : ComponentActivity() {
         settings = s
         val e = s.effective()
         controller.settings = e
-        renderer.tone = e.tone
+        renderer.tone = e.toneApplied
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
         renderer.metering = e.metering
@@ -557,15 +561,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun funcItems(s: CameraSettings): List<FuncItem> {
-        val evSteps = (-9..9).map { it / 3f }
         val isoOptions = listOf<Int?>(null) + controller.isoChoices
         return listOfNotNull(
             FuncItem("絵作り", "絵作り", s.tone.name, ToneParams.PRESETS.map { it.name },
                 ToneParams.PRESETS.indexOf(s.tone)) { i -> applySettings(s.copy(tone = ToneParams.PRESETS[i])) },
-            FuncItem("露出補正", "補正", CameraSettings.evLabel(s.userEv), evSteps.map { CameraSettings.evLabel(it) },
-                evSteps.indexOfFirst { kotlin.math.abs(it - s.userEv) < 0.05f }.coerceAtLeast(0)) { i ->
-                applySettings(s.copy(userEv = evSteps[i]))
-            },
             if (s.video) null else FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
                 isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
                 if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
