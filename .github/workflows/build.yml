@@ -28,7 +28,7 @@ jobs:
       - name: Unit tests and build
         run: |
           set -o pipefail
-          ./gradlew --no-daemon testDebugUnitTest assembleDebug 2>&1 | tee build.log
+          ./gradlew --no-daemon testDebugUnitTest assembleRelease 2>&1 | tee build.log
 
       # コンパイルエラーを注釈にして、ログを開かなくても読めるようにする
       - name: Report compile errors
@@ -41,8 +41,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: myfilmcamera-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: myfilmcamera
+          path: app/build/outputs/apk/release/app-release.apk
 
       # スマホからダウンロードしやすいよう、毎回「最新デバッグ版」リリースにAPKを置き直す
       - name: Publish to "debug-latest" release
@@ -50,7 +50,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           SHORT=${GITHUB_SHA::7}
-          cp app/build/outputs/apk/debug/app-debug.apk myfilmcamera-debug.apk
+          cp app/build/outputs/apk/release/app-release.apk myfilmcamera-debug.apk
           gh release delete debug-latest --yes --cleanup-tag || true
           gh release create debug-latest myfilmcamera-debug.apk \
             --prerelease \

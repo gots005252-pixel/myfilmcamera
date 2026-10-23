@@ -12,9 +12,11 @@ android {
         applicationId = "com.myfilmcamera"
         minSdk = 33          // Pixel 9a 前提。10bit出力やDynamicRangeProfilesを素直に使える
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.3.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // ライブラリの他言語の文字列を入れない
+        resourceConfigurations += listOf("ja", "en")
     }
 
     // デバッグ署名の鍵を固定する（CIで毎回新しい鍵になると、上書きインストールできないため）。
@@ -28,9 +30,13 @@ android {
         }
     }
 
+    // 配布するのはリリース版：R8で縮めてAPKを小さくする（デバッグ版の約1/5）。
+    // 署名はデバッグ版と同じ鍵なので、これまでの版に上書きインストールできる
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -45,6 +51,17 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    // APKに依存関係の一覧（署名ブロック）を入れない
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    // リリースビルドの lint で止めない（CIは単体テストで確認する）
+    lint {
+        checkReleaseBuilds = false
     }
 }
 

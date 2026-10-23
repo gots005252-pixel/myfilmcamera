@@ -29,11 +29,13 @@ data class ToneParams(
         /** 風景向き：くっきり、鮮やか */
         val LANDSCAPE = ToneParams("landscape", "風景", 2.8f, 6.0f, 0.00f, 1.00f, 1.55f, 1.25f)
 
-        // フィルム調：黒を浮かせ、白を抑えて、ダイナミックレンジを詰める
+        // ネガ調：黒を浮かせ、白を抑えて、ダイナミックレンジを詰める（この2つだけ）
         val SOFT_NEGA = ToneParams("soft_nega", "ソフトネガ", 3.5f, 5.5f, 0.07f, 0.93f, 0.90f, 0.85f)
         val STANDARD_NEGA = ToneParams("standard_nega", "スタンダードネガ", 3.0f, 5.0f, 0.05f, 0.95f, 1.00f, 0.90f)
-        val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.03f, 0.97f, 1.15f, 1.00f)
-        val MONO_SOFT = ToneParams("mono_soft", "モノクロ", 3.5f, 6.0f, 0.06f, 0.94f, 1.00f, 0.00f)
+
+        // 黒と白は出し切る
+        val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.00f, 1.00f, 1.15f, 1.00f)
+        val MONO_SOFT = ToneParams("mono_soft", "モノクロ", 3.5f, 6.0f, 0.00f, 1.00f, 1.00f, 0.00f)
 
         val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, SOFT_NEGA, STANDARD_NEGA, PRINT, MONO_SOFT)
     }

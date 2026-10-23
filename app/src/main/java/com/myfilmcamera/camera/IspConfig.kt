@@ -89,7 +89,9 @@ class IspConfig private constructor(
             }
 
             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+            // ノイズリダクションは使わない（切れなければ最小）
             val nr = when {
+                CameraMetadata.NOISE_REDUCTION_MODE_OFF in nrModes -> CameraMetadata.NOISE_REDUCTION_MODE_OFF
                 CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL in nrModes -> CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
                 else -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
             }
