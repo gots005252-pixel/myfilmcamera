@@ -101,6 +101,17 @@ class CameraController(private val context: Context) {
     private val awbModes: IntArray
     private val maxAfRegions: Int
     private val fpsRanges: Array<Range<Int>>
+    /** ズーム倍率の範囲（広角側が 1 未満のこともある） */
+    val zoomRange: Range<Float>
+
+    /** ズーム倍率。変えるとプレビューの要求に反映する */
+    @Volatile var zoomRatio: Float = 1f
+        set(value) {
+            val v = value.coerceIn(zoomRange.lower, zoomRange.upper)
+            if (v == field) return
+            field = v
+            handler.post { updateRepeating() }
+        }
     /** 動画で選べるフレームレート（AEの目標範囲として固定できるもの） */
     val videoFpsChoices: List<Int>
 
@@ -159,6 +170,8 @@ class CameraController(private val context: Context) {
         awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
         maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
         fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+        zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            ?: Range(1f, characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
         videoFpsChoices = listOf(24, 30).filter { f -> fpsRanges.any { it.upper == f } }.ifEmpty { listOf(30) }
     }
 
@@ -301,6 +314,7 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.CONTROL_AF_MODE,
                 if (continuous in afModes) continuous else CameraMetadata.CONTROL_AF_MODE_AUTO)
         }
+        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
         isp.applyTo(b)
     }
 
@@ -394,12 +408,15 @@ class CameraController(private val context: Context) {
         if (maxAfRegions <= 0) return
         // センサー画像を (センサー向き − 画面回転) だけ時計回りに回すと画面の向きになる。その逆変換
         val rel = (sensorOrientation - displayDeg + 360) % 360
-        val (sx, sy) = when (rel) {
+        val (sx0, sy0) = when (rel) {
             90 -> vy to 1f - vx
             180 -> 1f - vx to 1f - vy
             270 -> 1f - vy to vx
             else -> vx to vy
         }
+        // CONTROL_ZOOM_RATIO を使うとき、3Aの領域はズーム後の画角に対する座標なので、そのまま使う
+        val sx = sx0
+        val sy = sy0
         val half = (activeArray.width() * 0.06f).toInt()
         val cx = activeArray.left + (sx * activeArray.width()).toInt()
         val cy = activeArray.top + (sy * activeArray.height()).toInt()

@@ -2,6 +2,7 @@ package com.myfilmcamera.camera
 
 import android.content.Context
 import android.hardware.camera2.CameraMetadata
+import com.myfilmcamera.record.BleRole
 import com.myfilmcamera.record.MicInput
 import com.myfilmcamera.record.TcMode
 import com.myfilmcamera.record.VideoCodec
@@ -65,6 +66,8 @@ data class CameraSettings(
     /** 録音の処理（自動音量・雑音除去）を切る */
     val rawAudio: Boolean = false,
     val tcMode: TcMode = TcMode.TOD,
+    /** Bluetoothでのタイムコード同期の役割 */
+    val bleRole: BleRole = BleRole.OFF,
 ) {
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
@@ -95,6 +98,7 @@ data class CameraSettings(
             .putString("mic", mic.name)
             .putBoolean("rawAudio", rawAudio)
             .putString("tcMode", tcMode.name)
+            .putString("bleRole", bleRole.name)
             .putInt("ver", VERSION)
             .apply()
     }
@@ -130,6 +134,7 @@ data class CameraSettings(
                 mic = pick(MicInput.entries.toTypedArray(), "mic", d.mic),
                 rawAudio = p.getBoolean("rawAudio", d.rawAudio),
                 tcMode = pick(TcMode.entries.toTypedArray(), "tcMode", d.tcMode),
+                bleRole = pick(BleRole.entries.toTypedArray(), "bleRole", d.bleRole),
             )
         }
 

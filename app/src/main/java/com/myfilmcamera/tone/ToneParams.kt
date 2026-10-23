@@ -28,6 +28,8 @@ data class ToneParams(
         const val CLIP_CLEAR = 0.005f
         /** ネガ系：各5%まで白飛び・黒つぶれを許す */
         const val CLIP_NEGA = 0.05f
+        /** 硬調：各2%まで */
+        const val CLIP_HARD = 0.02f
 
         // ピクチャースタイル：素直な絵作り。場面ごとに白と黒が必ず出る（はみ出すのは画面の0.5%まで）
         /** 推奨・初期値。sRGBに近い明るさで、中間をわずかに締める */
@@ -36,6 +38,12 @@ data class ToneParams(
         val PORTRAIT = ToneParams("portrait", "ポートレート", 3.5f, 6.5f, 0.00f, 1.00f, 1.15f, 0.95f, CLIP_CLEAR)
         /** 風景向き：くっきり、鮮やか */
         val LANDSCAPE = ToneParams("landscape", "風景", 2.8f, 6.0f, 0.00f, 1.00f, 1.55f, 1.25f, CLIP_CLEAR)
+        /** 鮮やか：中間を締め、彩度を大きく上げる */
+        val VIVID = ToneParams("vivid", "ビビッド", 2.8f, 6.0f, 0.00f, 1.00f, 1.50f, 1.45f, CLIP_CLEAR)
+        /** スタンダードと同じ階調のモノクロ */
+        val MONO = ToneParams("mono", "ノーマルモノクロ", 3.0f, 6.5f, 0.00f, 1.00f, 1.40f, 0.00f, CLIP_CLEAR)
+        /** 硬調のモノクロ：窓を狭くして中間を強く立て、白飛び・黒つぶれを2%まで許す */
+        val HARD_MONO = ToneParams("mono_hard", "ハードモノクロ", 2.2f, 4.0f, 0.00f, 1.00f, 1.90f, 0.00f, CLIP_HARD)
 
         // ネガ調：画面の5%までの白飛び・黒つぶれを許してダイナミックレンジを絞り、
         // そのうえで黒を浮かせ、白を抑える（この2つだけ）
@@ -44,8 +52,7 @@ data class ToneParams(
 
         // 黒と白は出し切る
         val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.00f, 1.00f, 1.15f, 1.00f, CLIP_CLEAR)
-        val MONO_SOFT = ToneParams("mono_soft", "モノクロ", 3.5f, 6.0f, 0.00f, 1.00f, 1.00f, 0.00f, CLIP_CLEAR)
 
-        val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, SOFT_NEGA, STANDARD_NEGA, PRINT, MONO_SOFT)
+        val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, VIVID, MONO, HARD_MONO, SOFT_NEGA, STANDARD_NEGA, PRINT)
     }
 }

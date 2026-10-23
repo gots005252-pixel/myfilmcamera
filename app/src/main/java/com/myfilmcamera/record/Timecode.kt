@@ -72,15 +72,23 @@ object Timecode {
     fun syncedAt(context: Context): Long = prefs(context).getLong("syncedAt", 0)
 
     /**
-     * ネットワーク時刻（SNTP）と端末の時計のずれを測って保存する。
+     * ネットワーク時刻（SNTP）と端末の時計のずれを測って保存する。（Bluetoothの同期は BleTimecodeSync）
      * @return ずれ [ms]（ネットワーク時刻 − 端末の時計）
      */
     suspend fun syncWithNetwork(context: Context, host: String = "time.google.com"): Long = withContext(Dispatchers.IO) {
         val best = (1..3).mapNotNull { runCatching { sntp(host) }.getOrNull() }.minByOrNull { it.second }
             ?: error("ネットワーク時刻を取得できません")
-        prefs(context).edit().putLong("offsetMs", best.first).putLong("syncedAt", System.currentTimeMillis()).apply()
+        setOffset(context, best.first, "ネットワーク時刻")
         best.first
     }
+
+    /** ずれを保存する（ネットワーク時刻・Bluetoothの親機のどちらで測ったか） */
+    fun setOffset(context: Context, ms: Long, source: String) {
+        prefs(context).edit().putLong("offsetMs", ms).putLong("syncedAt", System.currentTimeMillis()).putString("source", source).apply()
+    }
+
+    /** 最後に合わせた相手 */
+    fun syncSource(context: Context): String = prefs(context).getString("source", null) ?: "ネットワーク時刻"
 
     /** SNTP で (ずれ, 往復時間) [ms] を測る */
     private fun sntp(host: String): Pair<Long, Long> {

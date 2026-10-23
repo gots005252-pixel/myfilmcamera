@@ -41,6 +41,9 @@ import com.myfilmcamera.camera.Drive
 import com.myfilmcamera.camera.ExposureMode
 import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.camera.WhiteBalance
+import com.myfilmcamera.record.BleRole
+import com.myfilmcamera.record.BleStatus
+import com.myfilmcamera.record.BleTimecodeSync
 import com.myfilmcamera.record.MicInput
 import com.myfilmcamera.record.TcMode
 import com.myfilmcamera.record.Timecode
@@ -110,6 +113,15 @@ class MainActivity : ComponentActivity() {
     /** MENUの表示を作り直すためのきっかけ（同期やマイクの抜き差しのあと） */
     private var menuTick by mutableStateOf(0)
 
+    // Bluetoothでのタイムコード同期
+    private lateinit var ble: BleTimecodeSync
+    private var bleStatus by mutableStateOf(BleStatus())
+    private var pendingBleRole: BleRole? = null
+
+    // ズーム
+    private var zoom by mutableStateOf(1f)
+    private var zoomJob: Job? = null
+
     // 閲覧
     private var galleryOpen by mutableStateOf(false)
     private var deleteCallback: ((Boolean) -> Unit)? = null
@@ -132,6 +144,26 @@ class MainActivity : ComponentActivity() {
     private val mediaPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { galleryOpen = true }
 
+    private val blePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+            val role = pendingBleRole ?: return@registerForActivityResult
+            if (r.values.all { it }) startBle(role) else {
+                pendingBleRole = null
+                showMessage("Bluetoothの権限が必要です")
+                applySettings(settings.copy(bleRole = BleRole.OFF))
+            }
+        }
+
+    private val bleEnableLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val role = pendingBleRole ?: return@registerForActivityResult
+            if (ble.enabled) startBle(role) else {
+                pendingBleRole = null
+                showMessage("Bluetoothがオフのため同期できません")
+                applySettings(settings.copy(bleRole = BleRole.OFF))
+            }
+        }
+
     private val audioPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) showMessage("マイクの権限がないため、音なしで録画します")
@@ -147,6 +179,8 @@ class MainActivity : ComponentActivity() {
         }
 
         controller = CameraController(this)
+        ble = BleTimecodeSync(this)
+        lifecycleScope.launch { ble.status.collect { bleStatus = it } }
 
         glView = GLSurfaceView(this)
         renderer = PreviewRenderer(glView) { st ->
@@ -177,6 +211,8 @@ class MainActivity : ComponentActivity() {
         if (!controller.supportsManual) loaded = loaded.copy(mode = ExposureMode.P, iso = null)
         applySettings(loaded)
         dialTarget = defaultDialTarget(loaded.mode)
+        // 前回の Bluetooth 同期を続ける（権限があり、Bluetooth がオンのとき）
+        if (loaded.bleRole != BleRole.OFF && blePermissions().all { hasPermission(it) } && ble.enabled) ble.start(loaded.bleRole)
 
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) { deviceOrientation = orientation }
@@ -220,6 +256,12 @@ class MainActivity : ComponentActivity() {
                         recording = recording,
                         recSeconds = recSeconds,
                         timecode = tcText,
+                        zoom = zoom,
+                        zoomMin = controller.zoomRange.lower,
+                        zoomMax = controller.zoomRange.upper,
+                        onZoomHold = { d -> startZoom(d) },
+                        onZoomRelease = { stopZoom() },
+                        onPinch = { f -> setZoom(zoom * f) },
                         recLevel = recLevel,
                         micLabel = micLabel(),
                         countdown = countdown,
@@ -289,6 +331,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        ble.stop()
         controller.release()
         super.onDestroy()
     }
@@ -514,6 +557,16 @@ class MainActivity : ComponentActivity() {
                 else "端末の時計とのずれ ${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)} 秒を補正中（" +
                     java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + " に同期）"
             ))
+            add(MenuEntry.Choice(FuncItem("Bluetooth同期", "", "", BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
+                setBleRole(BleRole.entries[i])
+            }, enabled = ble.available && !recording))
+            add(MenuEntry.Note(
+                when {
+                    !ble.available -> "この端末はBluetoothに対応していません"
+                    bleStatus.text.isNotEmpty() -> bleStatus.text
+                    else -> "1台を親機に、ほかを子機にすると、子機の時計が親機に合います（このアプリどうし・時刻モードで使います）"
+                }
+            ))
             add(MenuEntry.Action("レックランを 00:00:00:00 に戻す", { Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを戻しました") },
                 enabled = !recording))
         }
@@ -544,6 +597,59 @@ class MainActivity : ComponentActivity() {
         val s = settings
         if (!s.video || !s.audio || s.mic == MicInput.BUILTIN) return null
         return if (VideoRecorder.externalMics(this).isNotEmpty()) "外部マイク" else if (s.mic == MicInput.EXTERNAL) "外部マイクなし" else null
+    }
+
+    // ------------------------------------------------------------ Bluetooth同期
+
+    private fun blePermissions() = listOf(
+        Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE,
+    )
+
+    private fun setBleRole(r: BleRole) {
+        if (r == BleRole.OFF) {
+            pendingBleRole = null
+            ble.stop()
+            applySettings(settings.copy(bleRole = BleRole.OFF))
+            return
+        }
+        applySettings(settings.copy(bleRole = r))
+        pendingBleRole = r
+        val need = blePermissions().filter { !hasPermission(it) }
+        if (need.isNotEmpty()) blePermissionLauncher.launch(need.toTypedArray()) else startBle(r)
+    }
+
+    private fun startBle(r: BleRole) {
+        if (!ble.enabled) {
+            pendingBleRole = r
+            bleEnableLauncher.launch(android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            return
+        }
+        pendingBleRole = null
+        ble.start(r)
+        if (r == BleRole.CLIENT && settings.tcMode != TcMode.TOD) applySettings(settings.copy(tcMode = TcMode.TOD))
+    }
+
+    // ------------------------------------------------------------ ズーム
+
+    private fun setZoom(z: Float) {
+        controller.zoomRatio = z
+        zoom = controller.zoomRatio
+    }
+
+    /** ズームレバーを押している間、なめらかに倍率を変える（1秒で約2倍） */
+    private fun startZoom(dir: Int) {
+        zoomJob?.cancel()
+        zoomJob = lifecycleScope.launch {
+            while (true) {
+                setZoom(zoom * Math.pow(2.0, dir * 0.016).toFloat())
+                delay(16)
+            }
+        }
+    }
+
+    private fun stopZoom() {
+        zoomJob?.cancel()
+        zoomJob = null
     }
 
     // ------------------------------------------------------------ 閲覧

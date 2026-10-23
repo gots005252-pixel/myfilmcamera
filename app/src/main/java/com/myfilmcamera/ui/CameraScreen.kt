@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -112,6 +113,12 @@ fun CameraScreen(
     timecode: String?,
     recLevel: Float,
     micLabel: String?,
+    zoom: Float,
+    zoomMin: Float,
+    zoomMax: Float,
+    onZoomHold: (Int) -> Unit,
+    onZoomRelease: () -> Unit,
+    onPinch: (Float) -> Unit,
     countdown: Int?,
     message: String?,
     onFuncItem: (Int) -> Unit,
@@ -140,6 +147,7 @@ fun CameraScreen(
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
+                zoom = zoom, onPinch = onPinch,
             )
         }
         Panel(
@@ -147,6 +155,7 @@ fun CameraScreen(
             live = live, meter = meter, settings = settings, aperture = aperture,
             dialTarget = dialTarget, aeLockOn = aeLockOn, busy = busy,
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
+            zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
             funcOpen = funcOpen,
             onMode = onMode, onVideo = onVideo, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
@@ -174,6 +183,8 @@ private fun LcdArea(
     onFuncItem: (Int) -> Unit,
     onTapPreview: (Float, Float) -> Unit,
     onLongPressPreview: () -> Unit,
+    zoom: Float,
+    onPinch: (Float) -> Unit,
 ) {
     BoxWithConstraints(modifier.clipToBounds()) {
         // センサーは 4:3。写る範囲（縦横比）だけを見せるよう、はみ出す分は切り落とす
@@ -201,6 +212,10 @@ private fun LcdArea(
                     onLongPress = { onLongPressPreview() },
                 )
             }
+            // 2本指で広げる・つまむ＝ズーム
+            .pointerInput(Unit) {
+                detectTransformGestures { _, _, zoomChange, _ -> if (zoomChange != 1f) onPinch(zoomChange) }
+            }
         )
 
         if (settings.disp == Disp.FULL) {
@@ -226,6 +241,15 @@ private fun LcdArea(
                     )
                     .size(frameW, frameH)
                     .border(if (live.afLocked) 2.dp else 1.5.dp, if (live.afLocked) Focus else Color(0xDDFFFFFF), RoundedCornerShape(2.dp))
+            )
+        }
+
+        // 右上：ズーム倍率（1倍以外のとき）
+        if (abs(zoom - 1f) > 0.01f && !funcOpen) {
+            Text(
+                String.format(Locale.US, "×%.1f", zoom), color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopEnd).padding(top = if (settings.disp == Disp.FULL) 64.dp else 8.dp, end = 8.dp)
+                    .background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
 
@@ -259,7 +283,7 @@ private fun LcdArea(
 private fun FuncColumn(items: List<FuncItem>, index: Int, onItem: (Int) -> Unit, modifier: Modifier) {
     Column(
         modifier
-            .width(150.dp)
+            .width(172.dp)
             .background(Color(0xD9000000), RoundedCornerShape(6.dp))
             .padding(4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -342,6 +366,11 @@ private fun Panel(
     timecode: String?,
     recLevel: Float,
     micLabel: String?,
+    zoom: Float,
+    zoomMin: Float,
+    zoomMax: Float,
+    onZoomHold: (Int) -> Unit,
+    onZoomRelease: () -> Unit,
     funcOpen: Boolean,
     onMode: (ExposureMode) -> Unit,
     onVideo: () -> Unit,
@@ -370,9 +399,10 @@ private fun Panel(
         // モード・シャッター・ホイール
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ModeDial(settings, recording, onMode, onVideo)
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 ShutterButton(settings.video, recording, busy, onHalfPress, onFullPress, onCancelPress)
-                ControlWheel(116.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
+                ZoomLever(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease)
+                ControlWheel(106.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
             }
         }
 
@@ -535,7 +565,7 @@ private fun ModeDial(s: CameraSettings, recording: Boolean, onMode: (ExposureMod
 @Composable
 private fun ModeKey(label: String, selected: Boolean, enabled: Boolean, red: Boolean = false, onClick: () -> Unit) {
     Box(
-        Modifier.size(54.dp, 34.dp)
+        Modifier.size(54.dp, 31.dp)
             .clip(RoundedCornerShape(5.dp))
             .background(if (selected) (if (red) Rec else Ink) else Color.Transparent)
             .clickable(enabled = enabled, onClick = onClick),
@@ -556,7 +586,7 @@ private fun ModeKey(label: String, selected: Boolean, enabled: Boolean, red: Boo
 @Composable
 private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onHalf: () -> Unit, onFull: () -> Unit, onCancel: () -> Unit) {
     Box(
-        Modifier.size(66.dp).clip(CircleShape)
+        Modifier.size(60.dp).clip(CircleShape)
             .background(Color(0xFF242424))
             .border(2.dp, Color(0xFF5A5A5A), CircleShape)
             .pointerInput(busy, video) {
@@ -577,6 +607,39 @@ private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onH
             video -> Box(Modifier.size(44.dp).clip(CircleShape).background(Rec))
             else -> Box(Modifier.size(48.dp).clip(CircleShape).background(if (busy) Color(0xFF555555) else Color(0xFFC9C3B8)))
         }
+    }
+}
+
+/** ズームレバー：W（広角）・T（望遠）を押している間ズームする。真ん中に倍率 */
+@Composable
+private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int) -> Unit, onRelease: () -> Unit) {
+    Row(
+        Modifier.size(116.dp, 30.dp).clip(RoundedCornerShape(15.dp)).background(Color(0xFF242424))
+            .border(1.dp, Color(0xFF444444), RoundedCornerShape(15.dp)),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LeverHalf("W", enabled = zoom > zoomMin + 0.001f, onPress = { onHold(-1) }, onRelease = onRelease)
+        Text(
+            String.format(Locale.US, "×%.1f", zoom), color = Quiet, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+            textAlign = TextAlign.Center, modifier = Modifier.width(40.dp),
+        )
+        LeverHalf("T", enabled = zoom < zoomMax - 0.001f, onPress = { onHold(+1) }, onRelease = onRelease)
+    }
+}
+
+@Composable
+private fun LeverHalf(label: String, enabled: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
+    Box(
+        Modifier.size(38.dp, 30.dp).pointerInput(Unit) {
+            detectTapGestures(onPress = {
+                onPress()
+                tryAwaitRelease()
+                onRelease()
+            })
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = if (enabled) Ink else Color(0xFF555555), fontSize = 14.sp, fontWeight = FontWeight.Bold)
     }
 }
 
