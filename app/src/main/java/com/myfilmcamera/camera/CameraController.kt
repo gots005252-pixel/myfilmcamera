@@ -325,7 +325,7 @@ class CameraController(private val context: Context) {
                 // 8bitのデータを後から大きく持ち上げると、なだらかな明暗に段（バンディング）が出るため
                 val err = (s.userEv - HEADROOM_EV) - meanRawEv
                 if (abs(err) < AE_DEADBAND_EV) return@post
-                val next = (aeBiasEv + err * AE_FEEDBACK).coerceIn(-3f, 3f)
+                val next = (aeBiasEv + err * AE_FEEDBACK).coerceIn(-2f, 2f)
                 val before = isp.splitExposure(s.userEv + aeBiasEv, HEADROOM_EV).first
                 aeBiasEv = next
                 if (isp.splitExposure(s.userEv + next, HEADROOM_EV).first != before) updateRepeating()
@@ -670,8 +670,8 @@ class CameraController(private val context: Context) {
         /** ISPで暗めに撮ってアプリで戻す量 [EV]。8bitでも白点Hまでの情報を残すため */
         const val HEADROOM_EV = 1f
         /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */
-        private const val AE_DEADBAND_EV = 0.25f
-        private const val AE_FEEDBACK = 0.35f
+        private const val AE_DEADBAND_EV = 0.3f
+        private const val AE_FEEDBACK = 0.15f   // ゆっくり（約1.5秒）。速い変化はISPのAEに任せる
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
 

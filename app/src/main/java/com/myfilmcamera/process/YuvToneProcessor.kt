@@ -157,6 +157,12 @@ class YuvToneProcessor(
             r = yOut; g = yOut; b = yOut
         }
         var sat = baseSat
+        // ISPで飽和しかけている所は色相がずれるので、彩度を下げて同じ色のまま白へ（シェーダと同じ）
+        val mx = max(rEnc, max(gEnc, bEnc))
+        if (mx > ToneCurve.CLIP_START) {
+            val u = ((mx - ToneCurve.CLIP_START) / (1f - ToneCurve.CLIP_START)).coerceIn(0f, 1f)
+            sat *= 1f - ToneCurve.CLIP_DESAT * (u * u * (3f - 2f * u))
+        }
         if (t > ToneCurve.HIGHLIGHT_DESAT_START) {
             val a = (t - ToneCurve.HIGHLIGHT_DESAT_START) / (1f - ToneCurve.HIGHLIGHT_DESAT_START)
             sat *= 1f + (ToneCurve.HIGHLIGHT_DESAT_MIN - 1f) * a

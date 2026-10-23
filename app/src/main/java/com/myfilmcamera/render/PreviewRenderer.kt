@@ -22,6 +22,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
 import kotlin.math.pow
 
 /** ヒストグラム（仕上がりの輝度）と、標準露出からのずれ [EV] */
@@ -219,7 +220,12 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(program, loc, "uScale"), 1f, sy)
         draw(program)
         GLES30.glUniform2f(u(program, loc, "uScale"), 1f, 1f)
-        EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, timestampNs)
+        // カメラの時刻は「起動からの時間（スリープ込み）」、MediaRecorder の音声は「スリープを含まない時計」。
+        // そのまま渡すと映像だけが何日も後ろにずれるので、映像の時刻を音声と同じ時計に直す
+        val now = System.nanoTime()
+        val boot = android.os.SystemClock.elapsedRealtimeNanos()
+        val pts = if (abs(timestampNs - boot) < abs(timestampNs - now)) timestampNs - (boot - now) else timestampNs
+        EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, pts)
         EGL14.eglSwapBuffers(dpy, enc.surface)
         EGL14.eglMakeCurrent(dpy, draw, read, ctx)
         GLES30.glViewport(0, 0, viewW, viewH)

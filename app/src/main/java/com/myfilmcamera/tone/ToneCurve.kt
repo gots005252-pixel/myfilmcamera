@@ -96,6 +96,8 @@ class ToneCurve(val params: ToneParams) {
         const val SHOULDER_SLOPE = 0.15f // 白へ寝かせて着地させる傾き
         const val HIGHLIGHT_DESAT_START = 0.8f // この t から彩度を下げ始める
         const val HIGHLIGHT_DESAT_MIN = 0.4f   // t=1 での彩度の倍率
+        const val CLIP_START = 0.90f           // ISPの出力（エンコード後）がこれを超えたら飽和に近いとみなす
+        const val CLIP_DESAT = 0.75f           // 飽和したときに彩度を下げる割合
         private val LN2 = ln(2f)
     }
 }

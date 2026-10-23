@@ -75,6 +75,8 @@ uniform float uSeed;
 
 const float DESAT_START = 0.8;
 const float DESAT_MIN = 0.4;
+const float CLIP_START = 0.90;
+const float CLIP_DESAT = 0.75;
 
 float decodeIn(float v) {
     v = clamp(v, 0.0, 1.0);
@@ -125,6 +127,10 @@ void main() {
     vec3 rgb = yIn > 1e-7 ? lin * (yOut / yIn) : vec3(yOut);
 
     float sat = uSat;
+    // ISPでどれかの色が飽和しかけている所は、色の比が崩れて色相がずれる（橙→黄→白）。
+    // 飽和に近づくほど彩度を下げ、同じ色のまま白へ近づける
+    float mx = max(enc.r, max(enc.g, enc.b));
+    sat *= 1.0 - CLIP_DESAT * smoothstep(CLIP_START, 1.0, mx);
     if (t > DESAT_START) {
         float a = (t - DESAT_START) / (1.0 - DESAT_START);
         sat *= mix(1.0, DESAT_MIN, a);
