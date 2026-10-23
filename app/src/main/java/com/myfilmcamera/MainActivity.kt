@@ -220,7 +220,7 @@ class MainActivity : ComponentActivity() {
             surfaceTexture = st
             maybeOpenCamera()
         }
-        renderer.onMeter = { controller.onMeter(it) }
+        renderer.onMeter = { mean, hi -> controller.onMeter(mean, hi) }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
         glView.setEGLConfigChooser { egl, display ->

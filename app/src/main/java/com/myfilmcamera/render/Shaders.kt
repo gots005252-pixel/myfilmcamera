@@ -44,9 +44,12 @@ float decodeIn(float v) {
 
 void main() {
     vec3 e = texture(uTex, vUv).rgb;
-    float y = dot(vec3(decodeIn(e.r), decodeIn(e.g), decodeIn(e.b)), vec3(0.2126, 0.7152, 0.0722));
+    vec3 l = vec3(decodeIn(e.r), decodeIn(e.g), decodeIn(e.b));
+    float y = dot(l, vec3(0.2126, 0.7152, 0.0722));
     float ev = log2(max(y, 1e-6) / 0.18);
-    fragColor = vec4(clamp((ev + 10.0) / 14.0, 0.0, 1.0), 0.0, 0.0, 1.0);
+    // G：いちばん明るい色の成分。オレンジなどは輝度より先に R が飽和するので、白飛びの判定に使う
+    float evMax = log2(max(max(l.r, max(l.g, l.b)), 1e-6) / 0.18);
+    fragColor = vec4(clamp((ev + 10.0) / 14.0, 0.0, 1.0), clamp((evMax + 10.0) / 14.0, 0.0, 1.0), 0.0, 1.0);
 }
 """
 

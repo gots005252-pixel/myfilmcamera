@@ -315,17 +315,19 @@ class CameraController(private val context: Context) {
      * レンダラーの測光結果（素の輝度の対数平均 [EV]）。GLスレッドから呼ばれる。
      * マニュアル系のモードで、固定されていない方（ISO か シャッター速度）を動かす。
      */
-    fun onMeter(meanRawEv: Float) {
+    fun onMeter(meanRawEv: Float, hiRawEv: Float = Float.NaN) {
         handler.post {
             val s = settings
             if (aeLocked || aeLockUser) return@post
+            val err = exposureError(s.userEv - HEADROOM_EV, meanRawEv, hiRawEv)
             if (!s.manualSensor) {
                 // P・ISOオート（ISPのAE）：AEが暗め・明るめに決めた分を露出補正で戻し、
                 // アプリ側のゲインがヘッドルーム分（1EV）だけになるようにする。
                 // 8bitのデータを後から大きく持ち上げると、なだらかな明暗に段（バンディング）が出るため
-                val err = (s.userEv - HEADROOM_EV) - meanRawEv
                 if (abs(err) < AE_DEADBAND_EV) return@post
-                val next = (aeBiasEv + err * AE_FEEDBACK).coerceIn(-2f, 2f)
+                // 暗くする向き（白飛びを防ぐ）は速く、明るくする向きはゆっくり
+                val k = if (err < 0f) AE_FEEDBACK_DOWN else AE_FEEDBACK
+                val next = (aeBiasEv + err * k).coerceIn(-3f, 2f)
                 val before = isp.splitExposure(s.userEv + aeBiasEv, HEADROOM_EV).first
                 aeBiasEv = next
                 if (isp.splitExposure(s.userEv + next, HEADROOM_EV).first != before) updateRepeating()
@@ -336,8 +338,7 @@ class CameraController(private val context: Context) {
             val isoFixed = s.iso != null
             if (shutterFixed && isoFixed) return@post
 
-            val target = s.userEv - HEADROOM_EV
-            val delta = (target - meanRawEv).coerceIn(-2f, 2f)
+            val delta = err.coerceIn(-2f, 2f)
             if (abs(delta) < 0.1f) return@post
             val factor = 2.0.pow(delta * 0.5)
 
@@ -352,6 +353,20 @@ class CameraController(private val context: Context) {
             }
             updateRepeating()
         }
+    }
+
+    /**
+     * 露出をどれだけ動かすか [EV]（＋で明るく）。
+     * 平均を target に合わせるのが基本だが、評価測光では明るい部分（上位2%の色成分）が
+     * ISPで飽和しない位置（HI_LIMIT_EV）を超えないよう明るさを抑える。
+     * 黒い服などが画面を占めて平均が下がっても、明るい部分が白飛びしないようにするため。
+     * 抑えるのは平均が target から MAX_PROTECT_EV 暗くなるまで（窓の光などで全体が暗くなりすぎないように）。
+     */
+    private fun exposureError(target: Float, mean: Float, hi: Float): Float {
+        val byMean = target - mean
+        if (hi.isNaN()) return byMean
+        val byHighlight = HI_LIMIT_EV - hi
+        return maxOf(minOf(byMean, byHighlight), byMean - MAX_PROTECT_EV)
     }
 
     private fun applyCommon(b: CaptureRequest.Builder) {
@@ -672,6 +687,11 @@ class CameraController(private val context: Context) {
         /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */
         private const val AE_DEADBAND_EV = 0.3f
         private const val AE_FEEDBACK = 0.15f   // ゆっくり（約1.5秒）。速い変化はISPのAEに任せる
+        private const val AE_FEEDBACK_DOWN = 0.4f
+        /** 明るい色成分をここ（18%グレー基準、ISPの飽和 ≈ +2.47EV の少し下）までに収める */
+        private const val HI_LIMIT_EV = 2.0f
+        /** 白飛びを防ぐために暗くする上限 [EV] */
+        private const val MAX_PROTECT_EV = 1.5f
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
 

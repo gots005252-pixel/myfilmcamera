@@ -76,7 +76,8 @@ class PreviewRenderer(
     /** AEロック中はゲインを止める */
     @Volatile var gainLocked: Boolean = false
     /** 測光のたびに素の輝度の対数平均 [EV] を渡す（GLスレッドから呼ぶ） */
-    @Volatile var onMeter: ((Float) -> Unit)? = null
+    /** 測光結果：(素の輝度の平均 [EV], 明るい側の色成分 [EV]（評価測光以外は NaN）) */
+    @Volatile var onMeter: ((Float, Float) -> Unit)? = null
 
     private val _meterInfo = MutableStateFlow(MeterInfo())
     /** ヒストグラムと露出メーター（UI表示用） */
@@ -98,6 +99,7 @@ class PreviewRenderer(
     private var meterFbo = 0
     private var meterTex = 0
     private val rawEvs = FloatArray(METER_W * METER_H)
+    private val maxEvs = FloatArray(METER_W * METER_H)
     private val meterPixels: ByteBuffer = ByteBuffer.allocateDirect(METER_W * METER_H * 4).order(ByteOrder.nativeOrder())
     private var viewW = 1
     private var viewH = 1
@@ -276,18 +278,27 @@ class PreviewRenderer(
         GLES30.glReadPixels(0, 0, METER_W, METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, meterPixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        val weights = weightsFor(metering, meterPoint)
+        val point = meterPoint
+        val evaluative = metering == Metering.EVALUATIVE && point == null
+        val weights = weightsFor(metering, point)
         var sum = 0f
         var wsum = 0f
         for (i in 0 until METER_W * METER_H) {
             val v = (meterPixels.get(i * 4).toInt() and 0xFF) / 255f
-            sum += v * weights[i]
+            val ev = v * 14f - 10f
+            rawEvs[i] = ev
+            maxEvs[i] = (meterPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f * 14f - 10f
+            // 評価測光：真っ黒な部分（黒い服など）は「影」として数え、平均を引き下げすぎないようにする。
+            // そうしないと黒が画面を占めるほど露出が上がり、明るい部分が白飛びする
+            val e = if (evaluative) maxOf(ev, DARK_FLOOR_EV) else ev
+            sum += e * weights[i]
             wsum += weights[i]
-            rawEvs[i] = v * 14f - 10f
         }
-        val meanEv = sum / wsum * 14f - 10f
+        val meanEv = sum / wsum
         lastMeterEv = meanEv
-        onMeter?.invoke(meanEv)
+        // 明るい側の色成分（上位 2%）。評価測光のときだけ、白飛びを防ぐのに使う
+        val hiEv = if (evaluative) SceneWindow.percentiles(maxEvs, HI_FRACTION).second else Float.NaN
+        onMeter?.invoke(meanEv, hiEv)
 
         val fixed = fixedGainEv
         if (fixed != null) {
@@ -420,5 +431,9 @@ class PreviewRenderer(
         private const val MIN_GAIN_EV = -1f
         private const val MAX_GAIN_EV = 4f       // 暗い場面でノイズを持ち上げすぎない上限
         const val HIST_BINS = 48
+        /** 評価測光で平均に入れる暗さの下限 [EV]（18%グレー基準）。これより暗い部分は同じ暗さとして数える */
+        private const val DARK_FLOOR_EV = -2.5f
+        /** 白飛びの判定に使う明るい側の割合 */
+        private const val HI_FRACTION = 0.02f
     }
 }
