@@ -163,7 +163,7 @@ fun CameraScreen(
                 glView = glView, live = live, meter = meter, settings = settings,
                 aperture = aperture, dialTarget = dialTarget, wheelTarget = wheelTarget, onDialTarget = onDialTarget,
                 recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
-                onNega = onNega, onMono = onMono,
+                onNega = onNega, onMono = onMono, aeLockOn = aeLockOn, onDisp = onDisp, onAeLock = onAeLock,
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
@@ -206,6 +206,9 @@ private fun LcdArea(
     micLabel: String?,
     onNega: () -> Unit,
     onMono: () -> Unit,
+    aeLockOn: Boolean,
+    onDisp: () -> Unit,
+    onAeLock: () -> Unit,
     funcItems: List<FuncItem>,
     funcOpen: Boolean,
     funcIndex: Int,
@@ -305,9 +308,15 @@ private fun LcdArea(
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
+        // 右下：表示の切り替えとAEロック（いつでも出す）
+        Row(Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            IconKey(Picto.AEL, Modifier.size(48.dp, 40.dp), selected = aeLockOn, onClick = onAeLock)
+            IconKey(Picto.DISP, Modifier.size(48.dp, 40.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
+        }
+
         // FUNC：右端に項目（右手側）、左端に値を縦に並べる
         if (funcOpen) {
-            FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp))
+            FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, bottom = 40.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
                 FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp))
             }
@@ -500,6 +509,8 @@ private fun Histogram(bins: IntArray, modifier: Modifier) {
 private val TValue = 16.sp
 private val TKey = 13.sp
 private val TCap = 12.sp
+/** 露出補正・ズームのゲージの高さ（指で扱いやすい太さ） */
+private val GaugeHeight = 52.dp
 
 @Composable
 private fun Panel(
@@ -553,20 +564,17 @@ private fun Panel(
         // 露出補正（タッチ・ドラッグ）
         EvGauge(settings.userEv, active = dialTarget == DialTarget.EV, dial = wheelTarget == DialTarget.EV, onEvSet = onEvSet)
         // 動画（REC）とシャッター。シャッターを右端に
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             RecButton(recording, enabled = !busy, onClick = onRec)
+            IconKey(Picto.MENU, Modifier.size(44.dp, 44.dp), selected = false, onClick = onMenu)
+            Spacer(Modifier.weight(1f))
             ShutterButton(recording, busy, onHalfPress, onFullPress, onCancelPress)
         }
         // ズーム（全幅のゲージ）
         ZoomGauge(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease, onZoomSet)
-        // 表示・AEロック・メニューと、ホイール（右端）
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                IconKey(Picto.DISP, Modifier.size(52.dp, 40.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
-                IconKey(Picto.AEL, Modifier.size(52.dp, 40.dp), selected = aeLockOn, onClick = onAeLock)
-                IconKey(Picto.MENU, Modifier.size(52.dp, 40.dp), selected = false, onClick = onMenu)
-            }
-            ControlWheel(112.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
+        // ホイール（空いた幅いっぱいに大きく、右寄せ）
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+            ControlWheel(148.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
         }
     }
 }
@@ -604,7 +612,7 @@ private fun IconKey(kind: Picto, modifier: Modifier, selected: Boolean, enabled:
 @Composable
 private fun RecButton(recording: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Box(
-        Modifier.size(56.dp).clip(CircleShape)
+        Modifier.size(50.dp).clip(CircleShape)
             .background(Color(0xFF242424))
             .border(2.dp, if (recording) Rec else Color(0xFF5A5A5A), CircleShape)
             .clickable(enabled = enabled, onClick = onClick),
@@ -615,21 +623,20 @@ private fun RecButton(recording: Boolean, enabled: Boolean, onClick: () -> Unit)
     }
 }
 
-/** 露出補正のゲージ：−3〜+3、1/3段。タッチ・ドラッグした位置の値にする */
+/**
+ * 露出補正のゲージ：−3〜+3、1/3段。帯全体（印や数値の上も含む）がタッチ・ドラッグの範囲で、
+ * 触れた位置の値にする。目盛りは帯の幅いっぱい。
+ */
 @Composable
 private fun EvGauge(ev: Float, active: Boolean, dial: Boolean, onEvSet: (Float) -> Unit) {
     val haptic = LocalHapticFeedback.current
     val latest by rememberUpdatedState(onEvSet)
-    Row(
-        Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(6.dp))
-            .border(if (active) 2.dp else 1.dp, if (active) Accent else Color(0xFF2E2E2E), RoundedCornerShape(6.dp))
-            .padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Pictogram(Picto.EV, if (dial) DialMark else Quiet, 18.dp)
-        Canvas(
-            Modifier.weight(1f).fillMaxHeight().padding(horizontal = 4.dp).pointerInput(Unit) {
-                val edge = 4.dp.toPx()
+    Box(
+        Modifier.fillMaxWidth().height(GaugeHeight).clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF1C1C1C))
+            .border(if (active) 2.dp else 1.dp, if (active) Accent else Color(0xFF3E3E3E), RoundedCornerShape(8.dp))
+            .pointerInput(Unit) {
+                val edge = 14.dp.toPx()
                 fun evAt(x: Float): Float {
                     val unit = (size.width - 2 * edge) / 6f
                     return (Math.round((x - size.width / 2f) / unit * 3f).coerceIn(-9, 9)) / 3f
@@ -653,23 +660,29 @@ private fun EvGauge(ev: Float, active: Boolean, dial: Boolean, onEvSet: (Float) 
                     }
                 }
             },
-        ) {
-            val edge = 4.dp.toPx()
+    ) {
+        // 上段：印と値、下段：目盛り（帯の幅いっぱい）
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Pictogram(Picto.EV, if (dial) DialMark else Quiet, 16.dp)
+            Spacer(Modifier.weight(1f))
+            Text(
+                CameraSettings.evLabel(ev), color = if (dial) DialMark else Ink, fontSize = TValue, fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+            )
+        }
+        Canvas(Modifier.fillMaxSize()) {
+            val edge = 14.dp.toPx()
             val mid = size.width / 2
             val unit = (size.width - 2 * edge) / 6f
-            val base = size.height * 0.62f
+            val base = size.height * 0.78f
             for (k in -9..9) {
                 val x = mid + k * unit / 3f
                 val major = k % 3 == 0
-                drawLine(Ink, Offset(x, if (major) size.height * 0.2f else size.height * 0.38f), Offset(x, base), if (major) 2f else 1.2f)
+                drawLine(Ink, Offset(x, if (major) size.height * 0.52f else size.height * 0.62f), Offset(x, base), if (major) 2f else 1.2f)
             }
             val x = mid + ev.coerceIn(-3f, 3f) * unit
-            drawRect(Accent, Offset(x - 4f, base + 2f), Size(8f, size.height * 0.3f))
+            drawRect(Accent, Offset(x - 5f, base + 2f), Size(10f, size.height - base - 4f))
         }
-        Text(
-            CameraSettings.evLabel(ev), color = if (dial) DialMark else Ink, fontSize = TValue, fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace, textAlign = TextAlign.End, modifier = Modifier.width(40.dp),
-        )
     }
 }
 
@@ -775,7 +788,7 @@ private fun ShutterButton(recording: Boolean, busy: Boolean, onHalf: () -> Unit,
     // 写真のシャッター：押したまま＝半押し（AF・AEロック）、離す＝撮影、指をずらす＝取り消し。録画中は使わない
     val enabled = !busy && !recording
     Box(
-        Modifier.size(72.dp).clip(CircleShape)
+        Modifier.size(68.dp).clip(CircleShape)
             .background(Color(0xFF242424))
             .border(2.dp, Color(0xFF5A5A5A), CircleShape)
             .pointerInput(enabled) {
@@ -787,7 +800,7 @@ private fun ShutterButton(recording: Boolean, busy: Boolean, onHalf: () -> Unit,
             },
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(56.dp).clip(CircleShape).background(if (enabled) Color(0xFFC9C3B8) else Color(0xFF555555)))
+        Box(Modifier.size(52.dp).clip(CircleShape).background(if (enabled) Color(0xFFC9C3B8) else Color(0xFF555555)))
     }
 }
 
@@ -802,7 +815,7 @@ private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int)
     val lo = kotlin.math.ln(zoomMin.coerceAtLeast(0.1f))
     val hi = kotlin.math.ln(zoomMax.coerceAtLeast(zoomMin + 0.01f))
     Row(
-        Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
+        Modifier.fillMaxWidth().height(GaugeHeight).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
             .border(1.dp, Color(0xFF3E3E3E), RoundedCornerShape(8.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -851,7 +864,7 @@ private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int)
 @Composable
 private fun LeverHalf(label: String, enabled: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
     Box(
-        Modifier.size(32.dp, 40.dp).pointerInput(Unit) {
+        Modifier.size(34.dp, GaugeHeight).pointerInput(Unit) {
             detectTapGestures(onPress = {
                 onPress()
                 tryAwaitRelease()
