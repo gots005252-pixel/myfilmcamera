@@ -146,7 +146,6 @@ class MainActivity : ComponentActivity() {
 
     // ズーム
     private var zoom by mutableStateOf(1f)
-    private var zoomJob: Job? = null
 
     // 閲覧
     private var galleryOpen by mutableStateOf(false)
@@ -295,8 +294,6 @@ class MainActivity : ComponentActivity() {
                         zoom = zoom,
                         zoomMin = controller.zoomRange.lower,
                         zoomMax = controller.zoomRange.upper,
-                        onZoomHold = { d -> startZoom(d) },
-                        onZoomRelease = { stopZoom() },
                         onPinch = { f -> applyZoom(zoom * f) },
                         recLevel = recLevel,
                         micLabel = micLabel(),
@@ -337,7 +334,7 @@ class MainActivity : ComponentActivity() {
                     )
                     if (menuOpen) {
                         key(menuTick) {
-                            MenuScreen(menuLayout(settings), version, onGallery = { openGallery() }) { menuOpen = false }
+                            MenuScreen(menuLayout(settings), version) { menuOpen = false }
                         }
                     }
                     if (galleryOpen) {
@@ -584,71 +581,74 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    /** MENU：動画の設定（映像・音声・タイムコード）と写真の画素数。撮影の設定は FUNC にある */
+    /**
+     * MENU：動画（映像・音声）・タイムコード・写真の画素数。撮影の設定は FUNC、閲覧は再生ボタンにある。
+     * 行の名前はピクトグラム、選択肢は短い文字にする。
+     */
     private fun menuLayout(s: CameraSettings): MenuLayout {
         val fpsList = controller.videoFpsChoices
         val mbps = listOf(20, 40)
         val mics = VideoRecorder.externalMics(this)
         val raw = VideoRecorder.supportsRawAudio(this)
         fun set(f: (CameraSettings) -> CameraSettings) { if (!recording) applySettings(f(settings)) }
+        fun item(options: List<String>, selected: Int, onSelect: (Int) -> Unit) = FuncItem("", "", "", options, selected, onSelect = onSelect)
         val synced = Timecode.syncedAt(this)
+        val onOff = listOf("オン", "オフ")
 
         val left = buildList {
-            add(MenuEntry.Header("動画"))
-            add(MenuEntry.Choice(FuncItem("コマ数", "", "", fpsList.map { "${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
+            // 動画
+            add(MenuEntry.Choice(Picto.FPS, item(fpsList.map { "${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoFps = fpsList[i]) }
             }))
-            add(MenuEntry.Choice(FuncItem("画質", "", "", mbps.map { "$it Mbps" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
+            add(MenuEntry.Choice(Picto.QUALITY, item(mbps.map { "${it}M" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoMbps = mbps[i]) }
             }))
-            add(MenuEntry.Choice(FuncItem("圧縮", "", "", VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
+            add(MenuEntry.Choice(Picto.CODEC, item(VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
                 set { it.copy(videoCodec = VideoCodec.entries[i]) }
             }))
-            add(MenuEntry.Choice(FuncItem("手ぶれ補正", "", "", listOf("オン", "オフ"), if (s.eis && controller.supportsEis) 0 else 1) { i ->
+            add(MenuEntry.Choice(Picto.STAB, item(onOff, if (s.eis && controller.supportsEis) 0 else 1) { i ->
                 set { it.copy(eis = i == 0) }
             }, enabled = controller.supportsEis))
-
-            add(MenuEntry.Header("音声"))
-            add(MenuEntry.Choice(FuncItem("録音", "", "", listOf("あり", "なし"), if (s.audio) 0 else 1) { i ->
-                set { it.copy(audio = i == 0) }
-                if (i == 0 && !hasPermission(Manifest.permission.RECORD_AUDIO)) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }))
-            add(MenuEntry.Choice(FuncItem("マイク", "", "", MicInput.entries.map { it.label }, s.mic.ordinal) { i ->
-                set { it.copy(mic = MicInput.entries[i]) }
-            }, enabled = s.audio, caption = if (mics.isEmpty()) "外部：未接続（USB・有線）"
+            add(MenuEntry.Divider)
+            // 音声
+            // 録音：なし／自動／内蔵／外部（録音のオン・オフとマイクの選択を1行に）
+            add(MenuEntry.Choice(Picto.MIC, item(listOf("なし") + MicInput.entries.map { it.label }, if (!s.audio) 0 else s.mic.ordinal + 1) { i ->
+                if (i == 0) set { it.copy(audio = false) }
+                else {
+                    set { it.copy(audio = true, mic = MicInput.entries[i - 1]) }
+                    if (!hasPermission(Manifest.permission.RECORD_AUDIO)) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }, caption = if (mics.isEmpty()) "外部：未接続"
                 else "外部：" + mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }))
-            add(MenuEntry.Choice(FuncItem("音声処理", "", "", listOf("標準", "なし"), if (s.rawAudio && raw) 1 else 0) { i ->
+            add(MenuEntry.Choice(Picto.WAVE, item(listOf("標準", "なし"), if (s.rawAudio && raw) 1 else 0) { i ->
                 set { it.copy(rawAudio = i == 1) }
             }, enabled = s.audio && raw))
         }
 
         val right = buildList {
-            add(MenuEntry.Header("タイムコード"))
-            add(MenuEntry.Choice(FuncItem("方式", "", "", TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
+            // タイムコード
+            add(MenuEntry.Choice(Picto.CLOCK, item(TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
                 set { it.copy(tcMode = TcMode.entries[i]) }
             }))
-            add(MenuEntry.Choice(FuncItem("BT同期", "", "", BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
+            add(MenuEntry.Choice(Picto.BT, item(BleRole.entries.map { it.label }, s.bleRole.ordinal) { i ->
                 setBleRole(BleRole.entries[i])
-            }, enabled = ble.available && !recording, caption = when {
-                !ble.available -> "Bluetooth非対応"
-                bleStatus.text.isNotEmpty() -> bleStatus.text
-                else -> "親機の時計に子機を合わせる（このアプリどうし）"
-            }))
-            add(MenuEntry.Buttons("時刻合わせ", listOf((if (tcSyncing) "同期中…" else "ネット時刻に同期") to { syncTimecode() }),
+            }, enabled = ble.available && !recording, caption = if (!ble.available) "非対応" else bleStatus.text.ifEmpty { null }))
+            add(MenuEntry.Buttons(Picto.NET, listOf((if (tcSyncing) "同期中…" else "同期") to { syncTimecode() }),
                 enabled = !tcSyncing, caption = if (synced == 0L) "未同期" else
-                    "ずれ ${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)}秒・" +
-                        "${Timecode.syncSource(this@MainActivity)}（" +
-                        java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + "）"))
-            add(MenuEntry.Buttons("レックラン", listOf("0に戻す" to {
+                    "${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)}秒・" +
+                        "${Timecode.syncSource(this@MainActivity)}・" +
+                        java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced))))
+            add(MenuEntry.Buttons(Picto.RESET, listOf("レックラン 0" to {
                 Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを 00:00:00:00 に戻しました")
             }), enabled = !recording))
-
-            add(MenuEntry.Header("写真"))
+            add(MenuEntry.Divider)
+            // 写真
             val hr = controller.highResCaptureSize
             add(MenuEntry.Choice(
-                FuncItem("画素数", "", "", listOf("標準") + listOfNotNull(hr?.let { String.format(java.util.Locale.US, "高画素 %.0fMP", it.width * it.height / 1e6) }),
+                Picto.PHOTO,
+                item(listOf("標準") + listOfNotNull(hr?.let { String.format(java.util.Locale.US, "%.0fMP", it.width * it.height / 1e6) }),
                     if (s.highRes && hr != null) 1 else 0) { i -> set { it.copy(highRes = i == 1) } },
-                caption = if (hr == null) "この端末は標準のサイズだけ" else "高画素は保存に時間がかかります",
+                enabled = hr != null,
             ))
         }
         return MenuLayout(left, right, controller.sensorInfo)
@@ -721,21 +721,6 @@ class MainActivity : ComponentActivity() {
         zoom = controller.zoomRatio
     }
 
-    /** ズームレバーを押している間、なめらかに倍率を変える（1秒で約2倍） */
-    private fun startZoom(dir: Int) {
-        zoomJob?.cancel()
-        zoomJob = lifecycleScope.launch {
-            while (true) {
-                applyZoom(zoom * Math.pow(2.0, dir * 0.016).toFloat())
-                delay(16)
-            }
-        }
-    }
-
-    private fun stopZoom() {
-        zoomJob?.cancel()
-        zoomJob = null
-    }
 
     // ------------------------------------------------------------ 閲覧
 

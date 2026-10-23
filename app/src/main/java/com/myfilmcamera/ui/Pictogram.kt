@@ -37,6 +37,20 @@ enum class Picto {
     LANDSCAPE,  // 風景（山）
     VIVID,      // ビビッド（光を放つ太陽）
     PRINT,      // プリント（白い縁のある写真）
+    // MENU
+    VIDEO,      // 動画（ビデオカメラ）
+    FPS,        // コマ数（並んだコマ）
+    QUALITY,    // 画質（高さの違う棒）
+    CODEC,      // 圧縮方式（チップ）
+    STAB,       // 手ぶれ補正（揺れる枠）
+    MIC,        // 録音・マイク
+    WAVE,       // 音声の処理（波形）
+    CLOCK,      // タイムコード
+    BT,         // Bluetooth
+    NET,        // ネットワーク時刻
+    RESET,      // 0に戻す
+    PHOTO,      // 写真（カメラ）
+    CLOSE,      // 閉じる
 }
 
 @Composable
@@ -150,6 +164,74 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             // 白い縁（下が広い）のある写真
             drawRect(c, Offset(w * 0.16f, w * 0.08f), Size(w * 0.68f, w * 0.84f), style = Stroke(sw))
             drawRect(c, Offset(w * 0.26f, w * 0.18f), Size(w * 0.48f, w * 0.46f))
+        }
+        Picto.VIDEO -> {
+            drawRoundRect(c, Offset(w * 0.06f, w * 0.28f), Size(w * 0.6f, w * 0.44f), CornerRadius(w * 0.06f), style = Stroke(sw))
+            val p = Path().apply { moveTo(w * 0.7f, w * 0.5f); lineTo(w * 0.94f, w * 0.32f); lineTo(w * 0.94f, w * 0.68f); close() }
+            drawPath(p, c)
+        }
+        Picto.FPS -> for (k in 0..2) {
+            drawRect(c, Offset(w * (0.06f + 0.31f * k), w * 0.32f), Size(w * 0.26f, w * 0.36f), style = Stroke(sw * 0.9f))
+        }
+        Picto.QUALITY -> for (k in 0..3) {
+            val h = w * (0.2f + 0.2f * k)
+            drawRect(c, Offset(w * (0.1f + 0.21f * k), w * 0.88f - h), Size(w * 0.14f, h))
+        }
+        Picto.CODEC -> {
+            drawRect(c, Offset(w * 0.26f, w * 0.26f), Size(w * 0.48f, w * 0.48f), style = Stroke(sw))
+            for (k in 0..2) {
+                val q = w * (0.36f + 0.14f * k)
+                drawLine(c, Offset(q, w * 0.1f), Offset(q, w * 0.26f), sw * 0.8f); drawLine(c, Offset(q, w * 0.74f), Offset(q, w * 0.9f), sw * 0.8f)
+                drawLine(c, Offset(w * 0.1f, q), Offset(w * 0.26f, q), sw * 0.8f); drawLine(c, Offset(w * 0.74f, q), Offset(w * 0.9f, q), sw * 0.8f)
+            }
+        }
+        Picto.STAB -> {
+            drawRect(c, Offset(w * 0.3f, w * 0.26f), Size(w * 0.4f, w * 0.48f), style = Stroke(sw))
+            drawArc(c, 120f, 120f, false, Offset(w * 0.04f, w * 0.2f), Size(w * 0.36f, w * 0.6f), style = Stroke(sw * 0.8f))
+            drawArc(c, -60f, 120f, false, Offset(w * 0.6f, w * 0.2f), Size(w * 0.36f, w * 0.6f), style = Stroke(sw * 0.8f))
+        }
+        Picto.MIC -> {
+            drawRoundRect(c, Offset(w * 0.36f, w * 0.08f), Size(w * 0.28f, w * 0.48f), CornerRadius(w * 0.14f))
+            drawArc(c, 0f, 180f, false, Offset(w * 0.24f, w * 0.3f), Size(w * 0.52f, w * 0.42f), style = Stroke(sw))
+            drawLine(c, Offset(w / 2, w * 0.72f), Offset(w / 2, w * 0.9f), sw)
+            drawLine(c, Offset(w * 0.34f, w * 0.9f), Offset(w * 0.66f, w * 0.9f), sw, StrokeCap.Round)
+        }
+        Picto.WAVE -> {
+            val ys = floatArrayOf(0.5f, 0.3f, 0.7f, 0.15f, 0.85f, 0.35f, 0.6f, 0.5f)
+            for (k in 0 until ys.size - 1) {
+                drawLine(c, Offset(w * (0.08f + 0.12f * k), w * ys[k]), Offset(w * (0.08f + 0.12f * (k + 1)), w * ys[k + 1]), sw, StrokeCap.Round)
+            }
+        }
+        Picto.CLOCK -> {
+            drawCircle(c, w * 0.38f, mid, style = stroke)
+            drawLine(c, mid, Offset(w / 2, w * 0.24f), sw, StrokeCap.Round)
+            drawLine(c, mid, Offset(w * 0.68f, w * 0.6f), sw, StrokeCap.Round)
+        }
+        Picto.BT -> {
+            val p = Path().apply {
+                moveTo(w * 0.28f, w * 0.3f); lineTo(w * 0.7f, w * 0.68f); lineTo(w * 0.5f, w * 0.88f); lineTo(w * 0.5f, w * 0.12f)
+                lineTo(w * 0.7f, w * 0.32f); lineTo(w * 0.28f, w * 0.7f)
+            }
+            drawPath(p, c, style = Stroke(sw, cap = StrokeCap.Round))
+        }
+        Picto.NET -> {
+            drawCircle(c, w * 0.38f, mid, style = stroke)
+            drawOval(c, Offset(w * 0.32f, w * 0.12f), Size(w * 0.36f, w * 0.76f), style = Stroke(sw * 0.8f))
+            drawLine(c, Offset(w * 0.12f, w / 2), Offset(w * 0.88f, w / 2), sw * 0.8f)
+        }
+        Picto.RESET -> {
+            drawArc(c, -60f, 300f, false, Offset(w * 0.16f, w * 0.16f), Size(w * 0.68f, w * 0.68f), style = stroke)
+            val p = Path().apply { moveTo(w * 0.62f, w * 0.06f); lineTo(w * 0.86f, w * 0.2f); lineTo(w * 0.62f, w * 0.34f); close() }
+            drawPath(p, c)
+        }
+        Picto.PHOTO -> {
+            drawRoundRect(c, Offset(w * 0.08f, w * 0.28f), Size(w * 0.84f, w * 0.56f), CornerRadius(w * 0.08f), style = Stroke(sw))
+            drawRect(c, Offset(w * 0.34f, w * 0.16f), Size(w * 0.32f, w * 0.12f))
+            drawCircle(c, w * 0.16f, Offset(w / 2, w * 0.56f), style = Stroke(sw))
+        }
+        Picto.CLOSE -> {
+            drawLine(c, Offset(w * 0.2f, w * 0.2f), Offset(w * 0.8f, w * 0.8f), sw * 1.3f, StrokeCap.Round)
+            drawLine(c, Offset(w * 0.8f, w * 0.2f), Offset(w * 0.2f, w * 0.8f), sw * 1.3f, StrokeCap.Round)
         }
         Picto.METER -> {
             // 枠の中に円と点（評価測光の印）

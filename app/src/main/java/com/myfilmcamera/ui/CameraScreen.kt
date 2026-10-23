@@ -133,8 +133,6 @@ fun CameraScreen(
     zoom: Float,
     zoomMin: Float,
     zoomMax: Float,
-    onZoomHold: (Int) -> Unit,
-    onZoomRelease: () -> Unit,
     onPinch: (Float) -> Unit,
     countdown: Int?,
     message: String?,
@@ -180,7 +178,7 @@ fun CameraScreen(
             live = live, meter = meter, settings = settings, aperture = aperture,
             dialTarget = dialTarget, wheelTarget = wheelTarget, aeLockOn = aeLockOn, busy = busy,
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
-            zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
+            zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax,
             funcOpen = funcOpen,
             onMode = onMode, onRec = onRec, onPlayback = onPlayback, onZoomSet = onZoomSet, onEvSet = onEvSet, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
@@ -321,7 +319,7 @@ private fun LcdArea(
 
         // FUNC：右端に項目（右手側）、左端に値を縦に並べる
         if (funcOpen) {
-            FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, bottom = 40.dp))
+            FuncColumn(funcItems, funcIndex, onFuncItem, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp, bottom = 40.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
                 val filters: (@Composable ColumnScope.() -> Unit)? = if (item.icon == Picto.STYLE) {
                     {
@@ -351,10 +349,6 @@ private fun FuncColumn(
     items: List<FuncItem>,
     index: Int,
     onItem: (Int) -> Unit,
-    nega: Boolean,
-    mono: Boolean,
-    onNega: () -> Unit,
-    onMono: () -> Unit,
     modifier: Modifier,
 ) {
     Column(
@@ -412,13 +406,18 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
     val n = item.options.size
     // ドラッグ中に値が変わっても、いつも最新の項目（選択位置・反映先）を使う
     val latest by rememberUpdatedState(item)
-    BoxWithConstraints(modifier.width(140.dp).fillMaxHeight().padding(vertical = 8.dp)) {
+    // 幅は中身に合わせて最小にする（文字の幅は全角13dp・半角8dpで見積もる）
+    fun textW(t: String, sp: Float) = t.sumOf { (if (it.code >= 0x2E80) 13 else 8).toInt() } * sp / 13f
+    val sliderW = 16f + 16f + (if (item.optionIcons != null) 22f else item.options.maxOf { textW(it, 13f) })
+    val headerW = 20f + 4f + (if (item.optionIcons != null) 24f else textW(item.options.getOrNull(item.selected) ?: "", 16f))
+    val panelW = (maxOf(sliderW, headerW, if (filters != null) 40f else 0f) + 12f + 4f).dp
+    BoxWithConstraints(modifier.width(panelW).fillMaxHeight().padding(vertical = 8.dp)) {
         // 中身の高さだけの欄（選択肢が少なければ短く、多ければ高さいっぱい）
-        val header = if (filters != null) 116.dp else 36.dp
-        val sliderH = minOf(maxHeight - header - 12.dp, (n * (if (item.optionIcons != null) 34 else 28) + 24).dp)
+        val header = if (filters != null) 112.dp else 32.dp
+        val sliderH = minOf(maxHeight - header - 10.dp, (n * (if (item.optionIcons != null) 32 else 26) + 20).dp)
         Column(
             Modifier.align(Alignment.CenterStart).fillMaxWidth()
-                .background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(6.dp),
+                .background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 5.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -567,8 +566,6 @@ private fun Panel(
     zoom: Float,
     zoomMin: Float,
     zoomMax: Float,
-    onZoomHold: (Int) -> Unit,
-    onZoomRelease: () -> Unit,
     funcOpen: Boolean,
     onMode: (ExposureMode) -> Unit,
     onRec: () -> Unit,
@@ -742,9 +739,10 @@ private fun TopInfo(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (aeLocked) Pictogram(Picto.AEL, Accent, 16.dp)
-        // スタイルはピクトグラムで（ネガ・モノクロが入っていればその印も）
+        // スタイル：ピクトグラムと名前（ネガ・モノクロが入っていればその印も）
         Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
             Pictogram(styleIconOf(s.tone.id), Ink, 18.dp)
+            InfoText(s.tone.name)   // 選んでいるスタイルの名前（ピクトグラムの横に）
             if (s.nega) Pictogram(Picto.NEGA, Ink, 18.dp)
             if (s.mono) Pictogram(Picto.MONO, Ink, 18.dp)
         }
@@ -911,21 +909,6 @@ private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onSet: (Float
     }
 }
 
-@Composable
-private fun LeverHalf(label: String, enabled: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
-    Box(
-        Modifier.size(34.dp, GaugeHeight).pointerInput(Unit) {
-            detectTapGestures(onPress = {
-                onPress()
-                tryAwaitRelease()
-                onRelease()
-            })
-        },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, color = if (enabled) Ink else Color(0xFF555555), fontSize = TKey, fontWeight = FontWeight.Bold)
-    }
-}
 
 
 @Composable
