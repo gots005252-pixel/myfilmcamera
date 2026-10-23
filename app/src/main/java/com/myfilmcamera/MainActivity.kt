@@ -118,6 +118,27 @@ class MainActivity : ComponentActivity() {
     private var bleStatus by mutableStateOf(BleStatus())
     private var pendingBleRole: BleRole? = null
 
+    // プレビューの縦横比（電子手ぶれ補正の動画では 16:9）と電子水準器
+    private var texAspect by mutableStateOf(4f / 3f)
+    private var levelDeg by mutableStateOf<Float?>(null)
+    private val levelListener = object : android.hardware.SensorEventListener {
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
+        override fun onSensorChanged(e: android.hardware.SensorEvent) {
+            // 重力の向き（上向き）を画面の座標に直し、水平線の傾き [deg] を求める
+            val ax = e.values[0]
+            val ay = e.values[1]
+            val (r, u) = when (displayDeg) {
+                90 -> -ay to ax
+                270 -> ay to -ax
+                180 -> -ax to -ay
+                else -> ax to ay
+            }
+            if (kotlin.math.hypot(r, u) < 3f) { levelDeg = null; return }   // ほぼ水平に置いている
+            val deg = Math.toDegrees(kotlin.math.atan2(r, u).toDouble()).toFloat()
+            levelDeg = levelDeg?.let { it * 0.8f + deg * 0.2f } ?: deg
+        }
+    }
+
     // ズーム
     private var zoom by mutableStateOf(1f)
     private var zoomJob: Job? = null
@@ -223,6 +244,8 @@ class MainActivity : ComponentActivity() {
                 val s = settings
                 tcText = if (s.video && s.tcMode != TcMode.OFF && !galleryOpen) Timecode.format(tcNow(s), s.videoFps) else null
                 recLevel = recorder?.level()?.let { maxOf(it, recLevel * 0.85f) } ?: 0f
+                // タッチAFの位置で測光する（AF枠と連動）
+                renderer.meterPoint = controller.live.value.afPoint
                 delay(40)
             }
         }
@@ -257,6 +280,8 @@ class MainActivity : ComponentActivity() {
                         recording = recording,
                         recSeconds = recSeconds,
                         timecode = tcText,
+                        texAspect = texAspect,
+                        levelDeg = if (settings.disp == Disp.FULL) levelDeg else null,
                         zoom = zoom,
                         zoomMin = controller.zoomRange.lower,
                         zoomMax = controller.zoomRange.upper,
@@ -310,6 +335,10 @@ class MainActivity : ComponentActivity() {
         glView.onResume()
         orientationListener.enable()
         updatePreviewRotation()
+        getSystemService(android.hardware.SensorManager::class.java)?.let { sm ->
+            (sm.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY) ?: sm.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER))
+                ?.let { sm.registerListener(levelListener, it, android.hardware.SensorManager.SENSOR_DELAY_UI) }
+        }
         when {
             hasCameraPermission() -> maybeOpenCamera()
             !permissionAsked -> {
@@ -327,6 +356,7 @@ class MainActivity : ComponentActivity() {
         renderer.gainLocked = false
         controller.close()
         orientationListener.disable()
+        getSystemService(android.hardware.SensorManager::class.java)?.unregisterListener(levelListener)
         glView.onPause()       // EGLコンテキストとSurfaceTextureはここで失われる
         surfaceTexture = null
         settings.save(this)
@@ -375,6 +405,8 @@ class MainActivity : ComponentActivity() {
         renderer.userEv = e.userEv
         renderer.metering = e.metering
         renderer.fixedGainEv = null
+        // 電子手ぶれ補正・高画素は流れのサイズが変わるので、カメラを開き直す
+        if (!recording && controller.needsReopen(e)) maybeOpenCamera()
         glView.requestRender()
     }
 
@@ -568,6 +600,14 @@ class MainActivity : ComponentActivity() {
                 set { it.copy(videoCodec = VideoCodec.entries[i]) }
             }))
 
+            add(MenuEntry.Choice(FuncItem("電子手ぶれ補正", "", "", listOf("オン", "オフ"), if (s.eis && controller.supportsEis) 0 else 1) { i ->
+                set { it.copy(eis = i == 0) }
+            }, enabled = controller.supportsEis))
+            add(MenuEntry.Note(
+                if (controller.supportsEis) "オンにすると画角が少し狭くなり、映像は 16:9 で受けます（光学手ぶれ補正は常にオン）"
+                else "この端末は電子手ぶれ補正に対応していません"
+            ))
+
             add(MenuEntry.Header("音声"))
             add(MenuEntry.Choice(FuncItem("録音", "", "", listOf("あり", "なし"), if (s.audio) 0 else 1) { i ->
                 set { it.copy(audio = i == 0) }
@@ -609,6 +649,19 @@ class MainActivity : ComponentActivity() {
             ))
             add(MenuEntry.Action("レックランを 00:00:00:00 に戻す", { Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを戻しました") },
                 enabled = !recording))
+
+            add(MenuEntry.Header("写真"))
+            val hr = controller.highResCaptureSize
+            if (hr != null) {
+                add(MenuEntry.Choice(FuncItem("記録画素数", "", "", listOf("標準", String.format(java.util.Locale.US, "高画素 %.0f MP", hr.width * hr.height / 1e6)),
+                    if (s.highRes) 1 else 0) { i -> set { it.copy(highRes = i == 1) } }))
+                add(MenuEntry.Note("高画素は保存に時間がかかり、メモリを多く使います"))
+            } else {
+                add(MenuEntry.Note("記録画素数：この端末はアプリに標準のサイズだけを出しています"))
+            }
+
+            add(MenuEntry.Header("カメラの情報"))
+            controller.sensorInfo.forEach { (k, v) -> add(MenuEntry.Note("$k：$v")) }
         }
     }
 
@@ -755,7 +808,9 @@ class MainActivity : ComponentActivity() {
                         val ms = System.currentTimeMillis() - t0
                         showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms）")
                     }
-                    .onFailure { showMessage("撮影エラー：${it.message}") }
+                    .onFailure {
+                        showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "撮影エラー：${it.message}")
+                    }
             } finally {
                 countdown = null
                 halfJob = null
@@ -861,6 +916,11 @@ class MainActivity : ComponentActivity() {
         openJob?.cancel()
         openJob = lifecycleScope.launch {
             runCatching { controller.open(st) }
+                .onSuccess {
+                    val ps = controller.previewSize
+                    texAspect = ps.width.toFloat() / ps.height
+                    renderer.textureAspect = texAspect
+                }
                 .onFailure { showMessage(it.message ?: "カメラを開けません") }
         }
     }

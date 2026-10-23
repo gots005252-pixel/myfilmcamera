@@ -119,6 +119,8 @@ fun CameraScreen(
     timecode: String?,
     recLevel: Float,
     micLabel: String?,
+    texAspect: Float,
+    levelDeg: Float?,
     zoom: Float,
     zoomMin: Float,
     zoomMax: Float,
@@ -155,7 +157,7 @@ fun CameraScreen(
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
-                zoom = zoom, onPinch = onPinch,
+                zoom = zoom, onPinch = onPinch, texAspect = texAspect, levelDeg = levelDeg,
             )
         }
         Panel(
@@ -193,14 +195,16 @@ private fun LcdArea(
     onLongPressPreview: () -> Unit,
     zoom: Float,
     onPinch: (Float) -> Unit,
+    texAspect: Float,
+    levelDeg: Float?,
 ) {
     BoxWithConstraints(modifier.clipToBounds()) {
-        // センサーは 4:3。写る範囲（縦横比）だけを見せるよう、はみ出す分は切り落とす
+        // プレビューは 4:3（動画の電子手ぶれ補正では 16:9）。写る範囲（縦横比）だけを見せるよう、はみ出す分は切り落とす
         val aspect = settings.frameAspect
         val ratio = aspect.long.toFloat() / aspect.short
         val glW: Dp
         val glH: Dp
-        if (ratio >= 4f / 3f) { glW = maxWidth; glH = maxWidth * 3f / 4f } else { glH = maxHeight; glW = maxHeight * 4f / 3f }
+        if (ratio >= texAspect) { glW = maxWidth; glH = maxWidth / texAspect } else { glH = maxHeight; glW = maxHeight * texAspect }
         AndroidView(
             factory = { glView },
             modifier = Modifier.align(Alignment.Center).requiredSize(glW, glH),
@@ -233,6 +237,23 @@ private fun LcdArea(
                     drawLine(gc, Offset(size.width * k / 3, 0f), Offset(size.width * k / 3, size.height), 1f)
                     drawLine(gc, Offset(0f, size.height * k / 3), Offset(size.width, size.height * k / 3), 1f)
                 }
+            }
+        }
+
+        // 電子水準器（詳細表示のとき）：水平線を傾きに合わせて描く。±1°以内で緑
+        if (settings.disp == Disp.FULL && levelDeg != null) {
+            val ok = abs(levelDeg) < 1f
+            Canvas(Modifier.fillMaxSize()) {
+                val c = Offset(size.width / 2, size.height / 2)
+                val len = size.width * 0.18f
+                val rad = Math.toRadians(levelDeg.toDouble())
+                val dx = (kotlin.math.cos(rad) * len).toFloat()
+                val dy = (kotlin.math.sin(rad) * len).toFloat()
+                val col = if (ok) Focus else Color(0xCCFFFFFF)
+                // 基準（水平）の短い目盛りと、傾きを示す線
+                drawLine(Color(0x88FFFFFF), Offset(c.x - len - 14f, c.y), Offset(c.x - len - 2f, c.y), 3f)
+                drawLine(Color(0x88FFFFFF), Offset(c.x + len + 2f, c.y), Offset(c.x + len + 14f, c.y), 3f)
+                drawLine(col, Offset(c.x - dx, c.y - dy), Offset(c.x + dx, c.y + dy), if (ok) 4f else 2.5f)
             }
         }
 

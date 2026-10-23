@@ -66,6 +66,10 @@ class PreviewRenderer(
 
     /** 測光モード */
     @Volatile var metering: Metering = Metering.EVALUATIVE
+    /** プレビュー映像の縦横比（横÷縦、画面の向き）。4:3、電子手ぶれ補正の動画では 16:9 */
+    @Volatile var textureAspect: Float = 4f / 3f
+    /** タッチした位置（映像全体に対する 0〜1、左上原点）。そこを重く測る。null = 測光モードどおり */
+    @Volatile var meterPoint: Pair<Float, Float>? = null
     /** M モードなど、ゲインを測光で動かさず固定するときの値 [EV]。null = 測光で決める */
     @Volatile var fixedGainEv: Float? = null
     /** AEロック中はゲインを止める */
@@ -204,7 +208,7 @@ class PreviewRenderer(
         GLES30.glViewport(0, 0, enc.width, enc.height)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-        val sy = (enc.width.toFloat() / enc.height) / (4f / 3f)
+        val sy = (enc.width.toFloat() / enc.height) / textureAspect
         GLES30.glUniform2f(u(program, loc, "uScale"), 1f, sy)
         draw(program)
         GLES30.glUniform2f(u(program, loc, "uScale"), 1f, 1f)
@@ -258,7 +262,7 @@ class PreviewRenderer(
         GLES30.glReadPixels(0, 0, METER_W, METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, meterPixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        val weights = weightsFor(metering)
+        val weights = weightsFor(metering, meterPoint)
         var sum = 0f
         var wsum = 0f
         for (i in 0 until METER_W * METER_H) {
@@ -304,11 +308,28 @@ class PreviewRenderer(
         )
     }
 
-    private var weightCache: Pair<Metering, FloatArray>? = null
+    private var weightCache: Pair<Pair<Metering, Pair<Float, Float>?>, FloatArray>? = null
 
-    /** 測光モードごとの重み（FBOの画素ごと）。画面の中心＝FBOの中心 */
-    private fun weightsFor(m: Metering): FloatArray {
-        weightCache?.let { if (it.first == m) return it.second }
+    /**
+     * 測光モードごとの重み（FBOの画素ごと）。画面の中心＝FBOの中心。
+     * タッチした位置があれば、そこを中心に重く測る（AF枠と測光を連動させる）。FBOの行は下から上。
+     */
+    private fun weightsFor(m: Metering, point: Pair<Float, Float>?): FloatArray {
+        val key = m to point
+        weightCache?.let { if (it.first == key) return it.second }
+        if (point != null) {
+            val px = point.first - 0.5f
+            val py = (1f - point.second) - 0.5f
+            val w = FloatArray(METER_W * METER_H) { i ->
+                val x = (i % METER_W + 0.5f) / METER_W - 0.5f
+                val y = ((i / METER_W) + 0.5f) / METER_H - 0.5f
+                val dx = (x - px) * METER_W / METER_H
+                val dy = y - py
+                kotlin.math.exp(-(dx * dx + dy * dy) / (2 * 0.12f * 0.12f)) + 0.03f
+            }
+            weightCache = key to w
+            return w
+        }
         val w = FloatArray(METER_W * METER_H) { i ->
             val x = (i % METER_W + 0.5f) / METER_W - 0.5f
             val y = ((i / METER_W) + 0.5f) / METER_H - 0.5f
@@ -320,7 +341,7 @@ class PreviewRenderer(
                 Metering.SPOT -> if (d2 < 0.06f * 0.06f) 1f else 0f
             }
         }
-        weightCache = m to w
+        weightCache = key to w
         return w
     }
 

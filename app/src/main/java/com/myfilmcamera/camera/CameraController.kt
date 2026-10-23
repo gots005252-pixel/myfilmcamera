@@ -90,8 +90,23 @@ class CameraController(private val context: Context) {
     val characteristics: CameraCharacteristics
     val isp: IspConfig
     val sensorOrientation: Int
-    val previewSize: Size
-    val captureSize: Size
+    /** いま使っているプレビュー・撮影のサイズ（設定によって open のたびに選び直す） */
+    var previewSize: Size
+        private set
+    var captureSize: Size
+        private set
+    private val photoPreviewSize: Size
+    /** 電子手ぶれ補正（動画）で使う 16:9 のプレビュー。補正は 1080p 以下で効く */
+    private val eisPreviewSize: Size?
+    private val standardCaptureSize: Size
+    /** 標準より大きい静止画のサイズ（高画素出力。端末が出していれば） */
+    val highResCaptureSize: Size?
+    /** 光学手ぶれ補正（レンズ）があるか */
+    val hasOis: Boolean
+    /** 電子手ぶれ補正（プレビューの流れに効く PREVIEW_STABILIZATION）が使えるか */
+    val supportsEis: Boolean
+    /** センサーと記録サイズの情報（MENUに出す） */
+    val sensorInfo: List<Pair<String, String>>
     val supportsManual: Boolean
     val isoRange: Range<Int>
     val exposureRange: Range<Long>
@@ -150,13 +165,28 @@ class CameraController(private val context: Context) {
         isp = IspConfig.from(characteristics)
         sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        previewSize = map.getOutputSizes(SurfaceTexture::class.java)
+        val previewSizes = map.getOutputSizes(SurfaceTexture::class.java)
+        photoPreviewSize = previewSizes
             .filter { is4by3(it) && it.width <= 1920 && it.height <= 1440 }
             .maxByOrNull { it.width * it.height } ?: Size(1440, 1080)
-        captureSize = map.getOutputSizes(ImageFormat.YUV_420_888)
+        eisPreviewSize = previewSizes
+            .filter { is16by9(it) && it.width <= 1920 && it.height <= 1080 }
+            .maxByOrNull { it.width * it.height }
+        standardCaptureSize = map.getOutputSizes(ImageFormat.YUV_420_888)
             .filter { is4by3(it) }
             .maxByOrNull { it.width * it.height }
             ?: map.getOutputSizes(ImageFormat.YUV_420_888).maxBy { it.width * it.height }
+        // 高画素出力：連写の速さは保証されないが、普通のセッションで使える大きいサイズ
+        highResCaptureSize = (map.getHighResolutionOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray())
+            .filter { is4by3(it) && it.width * it.height > standardCaptureSize.width * standardCaptureSize.height }
+            .maxByOrNull { it.width * it.height }
+        previewSize = photoPreviewSize
+        captureSize = standardCaptureSize
+
+        val ois = characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0)
+        hasOis = CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON in ois
+        val vs = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+        supportsEis = CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in vs && eisPreviewSize != null
 
         val caps = characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
         supportsManual = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
@@ -173,7 +203,30 @@ class CameraController(private val context: Context) {
         zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             ?: Range(1f, characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
         videoFpsChoices = listOf(24, 30).filter { f -> fpsRanges.any { it.upper == f } }.ifEmpty { listOf(30) }
+
+        fun mp(sz: Size) = String.format(java.util.Locale.US, "%d×%d（%.1f MP）", sz.width, sz.height, sz.width * sz.height / 1e6)
+        val pixelArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+        val maxRes = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION)
+        val ultra = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in caps
+        sensorInfo = listOf(
+            "センサー（通常）" to (pixelArray?.let { mp(it) } ?: "-"),
+            "センサー（最大）" to (if (ultra && maxRes != null) "${mp(maxRes)}・アプリからは別モードが必要" else "公開されていません"),
+            "写真の記録" to mp(standardCaptureSize) + "（センサー全面）",
+            "高画素出力" to (highResCaptureSize?.let { mp(it) } ?: "なし"),
+            "光学手ぶれ補正" to (if (hasOis) "あり（常にオン）" else "なし"),
+            "電子手ぶれ補正（動画）" to (if (supportsEis) "あり" else "なし"),
+        )
     }
+
+    /** 設定に合うプレビュー・撮影のサイズ */
+    private fun sizesFor(s: CameraSettings): Pair<Size, Size> {
+        val preview = if (s.video && s.eis && supportsEis) eisPreviewSize!! else photoPreviewSize
+        val capture = if (!s.video && s.highRes && highResCaptureSize != null) highResCaptureSize else standardCaptureSize
+        return preview to capture
+    }
+
+    /** 設定を変えたらカメラを開き直す必要があるか（サイズが変わるとき） */
+    fun needsReopen(s: CameraSettings): Boolean = session != null && sizesFor(s) != (previewSize to captureSize)
 
     /** 動画のフレームレート f に合うAEの目標範囲（下限が高いほどコマ落ちしにくい） */
     private fun videoFpsRange(f: Int): Range<Int>? = fpsRanges.filter { it.upper == f }.maxByOrNull { it.lower }
@@ -187,6 +240,9 @@ class CameraController(private val context: Context) {
     @SuppressLint("MissingPermission")
     suspend fun open(st: SurfaceTexture) {
         close()
+        val (ps, cs) = sizesFor(settings)
+        previewSize = ps
+        captureSize = cs
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
         val surface = Surface(st)
         previewSurface = surface
@@ -315,6 +371,13 @@ class CameraController(private val context: Context) {
                 if (continuous in afModes) continuous else CameraMetadata.CONTROL_AF_MODE_AUTO)
         }
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
+        // 手ぶれ補正：レンズ（光学）は常にオン。動画では電子補正も重ねる
+        if (hasOis) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        b.set(
+            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            if (s.video && s.eis && supportsEis) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+        )
         isp.applyTo(b)
     }
 
@@ -408,11 +471,15 @@ class CameraController(private val context: Context) {
         if (maxAfRegions <= 0) return
         // センサー画像を (センサー向き − 画面回転) だけ時計回りに回すと画面の向きになる。その逆変換
         val rel = (sensorOrientation - displayDeg + 360) % 360
+        // プレビューが 16:9（電子手ぶれ補正）のときは、センサー（4:3）の上下が切れている
+        val sensorAspect = activeArray.width().toFloat() / activeArray.height()
+        val texAspect = previewSize.width.toFloat() / previewSize.height
+        val vyS = 0.5f + (vy - 0.5f) * (sensorAspect / texAspect)
         val (sx0, sy0) = when (rel) {
-            90 -> vy to 1f - vx
-            180 -> 1f - vx to 1f - vy
-            270 -> 1f - vy to vx
-            else -> vx to vy
+            90 -> vyS to 1f - vx
+            180 -> 1f - vx to 1f - vyS
+            270 -> 1f - vyS to vx
+            else -> vx to vyS
         }
         // CONTROL_ZOOM_RATIO を使うとき、3Aの領域はズーム後の画角に対する座標なので、そのまま使う
         val sx = sx0
@@ -585,5 +652,6 @@ class CameraController(private val context: Context) {
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
 
         private fun is4by3(s: Size) = abs(s.width * 3 - s.height * 4) <= s.width / 100
+        private fun is16by9(s: Size) = abs(s.width * 9 - s.height * 16) <= s.width / 100
     }
 }

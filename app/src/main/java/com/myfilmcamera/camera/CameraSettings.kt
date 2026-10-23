@@ -68,6 +68,10 @@ data class CameraSettings(
     val tcMode: TcMode = TcMode.TOD,
     /** Bluetoothでのタイムコード同期の役割 */
     val bleRole: BleRole = BleRole.OFF,
+    /** 動画の電子手ぶれ補正 */
+    val eis: Boolean = true,
+    /** 写真を高画素出力で撮る（端末が対応していれば） */
+    val highRes: Boolean = false,
 ) {
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
@@ -99,6 +103,8 @@ data class CameraSettings(
             .putBoolean("rawAudio", rawAudio)
             .putString("tcMode", tcMode.name)
             .putString("bleRole", bleRole.name)
+            .putBoolean("eis", eis)
+            .putBoolean("highRes", highRes)
             .putInt("ver", VERSION)
             .apply()
     }
@@ -135,6 +141,8 @@ data class CameraSettings(
                 rawAudio = p.getBoolean("rawAudio", d.rawAudio),
                 tcMode = pick(TcMode.entries.toTypedArray(), "tcMode", d.tcMode),
                 bleRole = pick(BleRole.entries.toTypedArray(), "bleRole", d.bleRole),
+                eis = p.getBoolean("eis", d.eis),
+                highRes = p.getBoolean("highRes", d.highRes),
             )
         }
 
