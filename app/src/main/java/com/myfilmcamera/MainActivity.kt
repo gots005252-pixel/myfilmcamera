@@ -682,13 +682,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** スタイルのピクトグラム */
-    private fun styleIcon(t: ToneParams): Picto = when (t.id) {
-        ToneParams.PORTRAIT.id -> Picto.PORTRAIT
-        ToneParams.LANDSCAPE.id -> Picto.LANDSCAPE
-        ToneParams.VIVID.id -> Picto.VIVID
-        ToneParams.PRINT.id -> Picto.PRINT
-        else -> Picto.STANDARD
-    }
+    private fun styleIcon(t: ToneParams): Picto = com.myfilmcamera.ui.styleIconOf(t.id)
 
     // ------------------------------------------------------------ Bluetooth同期
 

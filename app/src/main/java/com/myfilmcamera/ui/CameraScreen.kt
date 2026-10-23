@@ -507,11 +507,8 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                         val y = maxHeight - 12.dp - (maxHeight - 24.dp) * frac
                         val oi = item.optionIcons?.getOrNull(i)
                         if (oi != null) {
-                            // ピクトグラム（選んでいるものは名前も）
-                            Row(Modifier.offset(x = trackX + 14.dp, y = y - 11.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Pictogram(oi, if (sel) Ink else Quiet, 22.dp)
-                                if (sel) Text(" " + item.options[i], color = Ink, fontSize = 12.sp, maxLines = 1)
-                            }
+                            // ピクトグラムだけ（選んでいるものは明るく）
+                            Pictogram(oi, if (sel) Ink else Quiet, 22.dp, Modifier.offset(x = trackX + 14.dp, y = y - 11.dp))
                         } else {
                             Text(
                                 item.options[i], maxLines = 1,
@@ -745,7 +742,12 @@ private fun TopInfo(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (aeLocked) Pictogram(Picto.AEL, Accent, 16.dp)
-        InfoText(s.toneApplied.name)
+        // スタイルはピクトグラムで（ネガ・モノクロが入っていればその印も）
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+            Pictogram(styleIconOf(s.tone.id), Ink, 18.dp)
+            if (s.nega) Pictogram(Picto.NEGA, Ink, 18.dp)
+            if (s.mono) Pictogram(Picto.MONO, Ink, 18.dp)
+        }
         InfoText(s.wb.label)
         Pictogram(Picto.METER, Ink, 18.dp)
         InfoText(s.metering.label)
@@ -1025,3 +1027,12 @@ private fun ControlWheel(
     }
 }
 
+
+/** スタイルのピクトグラム */
+fun styleIconOf(id: String): Picto = when (id) {
+    "portrait" -> Picto.PORTRAIT
+    "landscape" -> Picto.LANDSCAPE
+    "vivid" -> Picto.VIVID
+    "print" -> Picto.PRINT
+    else -> Picto.STANDARD
+}
