@@ -250,7 +250,7 @@ class MainActivity : ComponentActivity() {
                         funcItems = items,
                         funcOpen = funcOpen,
                         funcIndex = funcIndex,
-                        dialTarget = dialTarget,
+                        dialTarget = volumeTarget(),
                         wheelTarget = wheelTarget(settings),
                         aeLockOn = aeLockOn,
                         busy = busy,
@@ -426,9 +426,13 @@ class MainActivity : ComponentActivity() {
         DialTarget.ISO -> "ISO"
     }
 
+    /** 音量キーで動かす項目：P と動画は露出補正に固定、Tv・M は露出表示で選んだ項目 */
+    private fun volumeTarget(): DialTarget =
+        if (settings.video || settings.mode == ExposureMode.P) DialTarget.EV else dialTarget
+
     /** いまの割り当てを知らせる */
     private fun showAssignment() {
-        val vol = if (settings.video) DialTarget.EV else dialTarget
+        val vol = volumeTarget()
         showMessage("ダイヤル：${targetLabel(wheelTarget(settings))}　音量キー：${targetLabel(vol)}")
     }
 
@@ -443,6 +447,8 @@ class MainActivity : ComponentActivity() {
         when {
             settings.video && t != DialTarget.EV ->
                 showMessage("動画は露出補正だけを動かせます")
+            settings.mode == ExposureMode.P && t != DialTarget.EV ->
+                showMessage("P はダイヤル・音量キーとも露出補正です（ISOは FUNC で）")
             t == DialTarget.SHUTTER && settings.mode == ExposureMode.P ->
                 showMessage("シャッター速度は Tv か M で設定します")
             t == DialTarget.EV && settings.mode == ExposureMode.M ->
@@ -493,7 +499,7 @@ class MainActivity : ComponentActivity() {
             if (next != item.selected) item.onSelect(next)
             return
         }
-        adjust(if (settings.video) DialTarget.EV else dialTarget, d)
+        adjust(volumeTarget(), d)
     }
 
     /** 露出の設定を d 目盛り動かす。＋で明るく */
