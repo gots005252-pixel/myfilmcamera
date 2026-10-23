@@ -12,8 +12,8 @@ android {
         applicationId = "com.myfilmcamera"
         minSdk = 33          // Pixel 9a 前提。10bit出力やDynamicRangeProfilesを素直に使える
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.8.0"
+        versionCode = 14
+        versionName = "0.9.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // ライブラリの他言語の文字列を入れない
         resourceConfigurations += listOf("ja", "en")

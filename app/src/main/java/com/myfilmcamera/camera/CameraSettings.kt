@@ -56,7 +56,7 @@ data class CameraSettings(
     val tone: ToneParams = ToneParams.STANDARD,
     /** ネガを重ねる（絵作りとは別のボタン） */
     val nega: Boolean = false,
-    /** 動画モード（露出は P・ISOオート、画角は 16:9） */
+    /** 録画中（露出は P・ISOオート、画角は 16:9）。撮影モードではない */
     val video: Boolean = false,
     val videoFps: Int = 30,
     /** 動画に音を入れるか */
@@ -141,7 +141,7 @@ data class CameraSettings(
                     else ToneParams.PRESETS.firstOrNull { it.id == p.getString("tone", null) } ?: OLD_NEGA[p.getString("tone", null)] ?: d.tone,
                 // 以前の「ソフトネガ」「スタンダードネガ」は、ポートレート・スタンダードにネガを重ねたものとして読む
                 nega = p.getBoolean("nega", p.getString("tone", null) in OLD_NEGA),
-                video = p.getBoolean("video", d.video),
+                video = false,   // 動画は録画中だけの状態（撮影モードではない）
                 videoFps = p.getInt("videoFps", d.videoFps),
                 audio = p.getBoolean("audio", d.audio),
                 videoMbps = p.getInt("videoMbps", d.videoMbps),

@@ -39,9 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -93,12 +95,12 @@ enum class DialTarget { SHUTTER, EV, ISO }
 enum class WheelDir { UP, RIGHT, DOWN, LEFT }
 
 /** 操作部の幅。ボタンはすべてこの中（右手の親指が届く範囲）に置く */
-private val PanelWidth = 212.dp
+private val PanelWidth = 184.dp
 
 /**
  * 撮影画面（横持ち）。
- *  左：映像だけ（左手は端末を支えるだけなので、操作も情報も置かない）
- *  右：露出表示（右上）→ 設定の状態 → モード・シャッター・ホイール → DISP・AEロック・MENU
+ *  左：映像。撮影情報は映像の上下に重ねる（上：設定・タイムコード・動画、下：Tv・Av・ISO・露出補正）
+ *  右：操作部。ボタンはピクトグラムにして小さくまとめ、右手の親指が自然に届く高さ（中央付近）に集める
  */
 @Composable
 fun CameraScreen(
@@ -133,7 +135,7 @@ fun CameraScreen(
     onFuncSet: () -> Unit,
     onDisp: () -> Unit,
     onMode: (ExposureMode) -> Unit,
-    onVideo: () -> Unit,
+    onRec: () -> Unit,
     onPlayback: () -> Unit,
     onNega: () -> Unit,
     onEvSet: (Float) -> Unit,
@@ -155,6 +157,8 @@ fun CameraScreen(
             LcdArea(
                 modifier = Modifier.aspectRatio(aspect.long.toFloat() / aspect.short, matchHeightConstraintsFirst = true),
                 glView = glView, live = live, meter = meter, settings = settings,
+                aperture = aperture, dialTarget = dialTarget, wheelTarget = wheelTarget, onDialTarget = onDialTarget,
+                recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
@@ -168,7 +172,7 @@ fun CameraScreen(
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
             zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
             funcOpen = funcOpen,
-            onMode = onMode, onVideo = onVideo, onPlayback = onPlayback, onNega = onNega, onEvSet = onEvSet, onDialTarget = onDialTarget,
+            onMode = onMode, onRec = onRec, onPlayback = onPlayback, onNega = onNega, onEvSet = onEvSet, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
             onWheelStep = onWheelStep, onWheelDir = onWheelDir,
             onHalfPress = onHalfPress, onFullPress = onFullPress, onCancelPress = onCancelPress,
@@ -186,6 +190,15 @@ private fun LcdArea(
     live: LiveInfo,
     meter: MeterInfo,
     settings: CameraSettings,
+    aperture: Float?,
+    dialTarget: DialTarget,
+    wheelTarget: DialTarget,
+    onDialTarget: (DialTarget) -> Unit,
+    recording: Boolean,
+    recSeconds: Int,
+    timecode: String?,
+    recLevel: Float,
+    micLabel: String?,
     funcItems: List<FuncItem>,
     funcOpen: Boolean,
     funcIndex: Int,
@@ -274,25 +287,22 @@ private fun LcdArea(
             )
         }
 
-        // 右上：ズーム倍率（1倍以外のとき）
-        if (abs(zoom - 1f) > 0.01f && !funcOpen) {
-            Text(
-                String.format(Locale.US, "×%.1f", zoom), color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
-                modifier = Modifier.align(Alignment.TopEnd).padding(top = if (settings.disp == Disp.FULL) 64.dp else 8.dp, end = 8.dp)
-                    .background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 8.dp, vertical = 2.dp),
-            )
-        }
-
         // 右上：ヒストグラム（詳細表示のとき）
         if (settings.disp == Disp.FULL && meter.histogram.isNotEmpty() && !funcOpen) {
-            Histogram(meter.histogram, Modifier.align(Alignment.TopEnd).padding(8.dp).size(120.dp, 50.dp))
+            Histogram(meter.histogram, Modifier.align(Alignment.TopEnd).padding(top = 34.dp, end = 8.dp).size(120.dp, 50.dp))
+        }
+
+        // 撮影情報：上に設定・タイムコード・動画、下に露出
+        if (settings.disp != Disp.NONE || recording) {
+            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth())
+            BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
         // FUNC：右端に項目（右手側）、左端に値を縦に並べる
         if (funcOpen) {
             FuncColumn(funcItems, funcIndex, onFuncItem, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
-                FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp))
+                FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp))
             }
         }
 
@@ -302,7 +312,7 @@ private fun LcdArea(
         if (message != null) {
             Text(
                 message, color = Ink, fontSize = 13.sp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 40.dp)
                     .background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
@@ -475,7 +485,7 @@ private fun Panel(
     onZoomRelease: () -> Unit,
     funcOpen: Boolean,
     onMode: (ExposureMode) -> Unit,
-    onVideo: () -> Unit,
+    onRec: () -> Unit,
     onPlayback: () -> Unit,
     onNega: () -> Unit,
     onEvSet: (Float) -> Unit,
@@ -490,45 +500,35 @@ private fun Panel(
     onCancelPress: () -> Unit,
     onMenu: () -> Unit,
 ) {
+    // 上下に余白を分け、操作は中央付近（親指が自然に届く高さ）に集める
     Column(
         modifier.background(Body).padding(horizontal = 8.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
     ) {
-        // 右上：露出表示（Tv・Av・ISO と露出補正のゲージ）
-        ExposureReadout(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, onEvSet)
-        // 設定の状態／タイムコード／録画中の表示
-        StatusLine(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel)
-
-        Spacer(Modifier.weight(1f))
-
-        // ここから下は右手の親指の届く範囲。よく使うもの（シャッター・ダイヤル）ほど右端に寄せる
-        // モード（2×2）とシャッター
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Key("P", Modifier.size(54.dp, 34.dp), selected = !settings.video && settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
-                    Key("Tv", Modifier.size(54.dp, 34.dp), selected = !settings.video && settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Key("再生", Modifier.size(54.dp, 34.dp), selected = false, enabled = !recording, onClick = onPlayback)
-                    Key("動画", Modifier.size(54.dp, 34.dp), selected = settings.video, enabled = !recording, red = true, onClick = onVideo)
-                }
-            }
-            ShutterButton(settings.video, recording, busy, onHalfPress, onFullPress, onCancelPress)
+        // モードと再生
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Key("P", Modifier.size(52.dp, 40.dp), selected = settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
+            Key("Tv", Modifier.size(52.dp, 40.dp), selected = settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
+            IconKey(Picto.PLAY, Modifier.size(52.dp, 40.dp), selected = false, enabled = !recording, onClick = onPlayback)
         }
-
-        // ネガとズームレバー
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Key("ネガ", Modifier.size(54.dp, 34.dp), selected = settings.nega, onClick = onNega)
+        // 露出補正（タッチ・ドラッグ）
+        EvGauge(settings.userEv, active = dialTarget == DialTarget.EV, dial = wheelTarget == DialTarget.EV, onEvSet = onEvSet)
+        // 動画（REC）とシャッター。シャッターを右端に
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            RecButton(recording, enabled = !busy, onClick = onRec)
+            ShutterButton(recording, busy, onHalfPress, onFullPress, onCancelPress)
+        }
+        // ネガとズーム
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            IconKey(Picto.NEGA, Modifier.size(52.dp, 40.dp), selected = settings.nega, onClick = onNega)
             Box(Modifier.weight(1f)) { ZoomLever(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease) }
         }
-
-        // DISP・AEL・MENU と、右下にダイヤル（親指の付け根で回せる位置）
+        // 表示・AEロック・メニューと、ホイール（右端）
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Key("DISP", Modifier.size(76.dp, 34.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
-                Key("AEL", Modifier.size(76.dp, 34.dp), selected = aeLockOn, onClick = onAeLock)
-                Key("MENU", Modifier.size(76.dp, 34.dp), selected = false, onClick = onMenu)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                IconKey(Picto.DISP, Modifier.size(52.dp, 40.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
+                IconKey(Picto.AEL, Modifier.size(52.dp, 40.dp), selected = aeLockOn, onClick = onAeLock)
+                IconKey(Picto.MENU, Modifier.size(52.dp, 40.dp), selected = false, onClick = onMenu)
             }
             ControlWheel(112.dp, funcOpen, onWheelStep, onWheelDir, onFuncSet)
         }
@@ -550,48 +550,32 @@ private fun Key(label: String, modifier: Modifier, selected: Boolean, enabled: B
     }
 }
 
-/**
- * 右上の露出表示。Tv（シャッター速度）・Av（F値）・ISO を同じ形で横に並べ、その下に露出補正のゲージ。
- * 青い枠＝音量キーで動かす項目、◎（橙）＝ダイヤルで動かす項目。ゲージはタッチ・ドラッグで露出補正。
- */
+/** ピクトグラムのボタン（Key と同じ形） */
 @Composable
-private fun ExposureReadout(
-    live: LiveInfo,
-    s: CameraSettings,
-    aperture: Float?,
-    target: DialTarget,
-    wheel: DialTarget,
-    onTarget: (DialTarget) -> Unit,
-    onEvSet: (Float) -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            val shutterSet = s.mode != ExposureMode.P && !s.video
-            ReadCell(
-                "Tv", CameraSettings.shutterLabel(if (shutterSet) s.shutterNs else live.exposureTimeNs),
-                Modifier.weight(1.15f), active = target == DialTarget.SHUTTER, dial = wheel == DialTarget.SHUTTER, enabled = shutterSet,
-            ) { onTarget(DialTarget.SHUTTER) }
-            ReadCell("Av", "F" + (aperture?.let { String.format(Locale.US, "%.1f", it) } ?: "-"), Modifier.weight(0.9f), active = false, dial = false, enabled = false) {}
-            ReadCell(
-                if (s.iso == null) "ISO A" else "ISO", (s.iso ?: live.iso)?.toString() ?: "-",
-                Modifier.weight(1f), active = target == DialTarget.ISO, dial = wheel == DialTarget.ISO, enabled = !s.video,
-            ) { onTarget(DialTarget.ISO) }
-        }
-        EvGauge(s.userEv, active = target == DialTarget.EV, dial = wheel == DialTarget.EV, onEvSet = onEvSet)
+private fun IconKey(kind: Picto, modifier: Modifier, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        modifier.clip(RoundedCornerShape(8.dp))
+            .background(if (selected) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
+            .border(1.dp, if (selected) Accent else Color(0xFF3E3E3E), RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Pictogram(kind, if (enabled) Ink else Color(0xFF666666), 22.dp)
     }
 }
 
+/** 動画の録画ボタン：押すたびに開始・停止（停止中は赤丸、録画中は赤い四角） */
 @Composable
-private fun ReadCell(caption: String, value: String, modifier: Modifier, active: Boolean, dial: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    Column(
-        modifier.clip(RoundedCornerShape(6.dp))
-            .border(if (active) 2.dp else 1.dp, if (active) Accent else Color(0xFF2E2E2E), RoundedCornerShape(6.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 2.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+private fun RecButton(recording: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(56.dp).clip(CircleShape)
+            .background(Color(0xFF242424))
+            .border(2.dp, if (recording) Rec else Color(0xFF5A5A5A), CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Text((if (dial) "◎" else "") + caption, color = if (dial) DialMark else Quiet, fontSize = TCap, maxLines = 1)
-        Text(value, color = if (dial) DialMark else Ink, fontSize = TValue, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, maxLines = 1)
+        if (recording) Box(Modifier.size(20.dp).clip(RoundedCornerShape(3.dp)).background(Rec))
+        else Box(Modifier.size(24.dp).clip(CircleShape).background(Rec))
     }
 }
 
@@ -601,12 +585,12 @@ private fun EvGauge(ev: Float, active: Boolean, dial: Boolean, onEvSet: (Float) 
     val haptic = LocalHapticFeedback.current
     val latest by rememberUpdatedState(onEvSet)
     Row(
-        Modifier.fillMaxWidth().height(32.dp).clip(RoundedCornerShape(6.dp))
+        Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(6.dp))
             .border(if (active) 2.dp else 1.dp, if (active) Accent else Color(0xFF2E2E2E), RoundedCornerShape(6.dp))
             .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text((if (dial) "◎" else "") + "補正", color = if (dial) DialMark else Quiet, fontSize = TCap)
+        Pictogram(Picto.EV, if (dial) DialMark else Quiet, 18.dp)
         Canvas(
             Modifier.weight(1f).fillMaxHeight().padding(horizontal = 4.dp).pointerInput(Unit) {
                 val edge = 4.dp.toPx()
@@ -653,9 +637,9 @@ private fun EvGauge(ev: Float, active: Boolean, dial: Boolean, onEvSet: (Float) 
     }
 }
 
-/** 設定の状態（モード・絵作り・WB・測光・セルフ・縦横比）。動画ではタイムコード、録画中は経過時間と音の大きさ */
+/** 映像の上の帯：設定（絵作り・WB・測光・セルフ・縦横比）、ズーム、動画（画素数・コマ数）、タイムコード、録画 */
 @Composable
-private fun StatusLine(
+private fun TopInfo(
     s: CameraSettings,
     aeLocked: Boolean,
     recording: Boolean,
@@ -663,43 +647,78 @@ private fun StatusLine(
     timecode: String?,
     level: Float,
     micLabel: String?,
+    zoom: Float,
+    modifier: Modifier,
 ) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        if (recording || timecode != null) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                if (recording) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(Rec))
-                    Text(
-                        String.format(Locale.US, " %02d:%02d", recSeconds / 60, recSeconds % 60),
-                        color = Rec, fontSize = TValue, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                if (timecode != null) {
-                    Text(timecode, color = if (recording) Ink else Quiet, fontSize = TValue, fontFamily = FontFamily.Monospace, maxLines = 1)
-                }
-            }
+    Row(
+        modifier.background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent)))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (aeLocked) Pictogram(Picto.AEL, Accent, 16.dp)
+        InfoText(s.toneApplied.name)
+        InfoText(s.wb.label)
+        Pictogram(Picto.METER, Ink, 18.dp)
+        InfoText(s.metering.label)
+        if (s.drive.delaySec > 0 && !recording) { Pictogram(Picto.TIMER, Ink, 16.dp); InfoText(s.drive.label) }
+        if (!recording) InfoText(s.aspect.label)
+        if (abs(zoom - 1f) > 0.01f) InfoText(String.format(Locale.US, "×%.1f", zoom), mono = true)
+        Spacer(Modifier.weight(1f))
+        if (recording) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(Rec))
+            Text(String.format(Locale.US, "%02d:%02d", recSeconds / 60, recSeconds % 60), color = Rec, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            if (s.audio) Box(Modifier.width(48.dp)) { LevelMeter(level) }
         }
-        if (recording && s.audio) LevelMeter(level)
-        if (!recording) {
-            val parts = buildList {
-                if (aeLocked) add("AEL")
-                add(if (s.video) "FHD ${s.videoFps}p" else s.mode.label)
-                add(s.toneApplied.name)
-                add(s.wb.label)
-                add(s.metering.label)
-                if (!s.video) {
-                    if (s.drive.delaySec > 0) add("セルフ${s.drive.label}")
-                    add(s.aspect.label)
-                } else {
-                    if (!s.audio) add("音なし")
-                    micLabel?.let { add(it) }
-                }
-            }
-            Text(parts.joinToString(" · "), color = Quiet, fontSize = TCap, lineHeight = 15.sp, maxLines = 2)
-        }
+        InfoText("FHD ${s.videoFps}p" + if (!s.audio) " 音なし" else micLabel?.let { " $it" } ?: "")
+        if (timecode != null) InfoText("TC $timecode", mono = true)
     }
 }
+
+/** 映像の下の帯：Tv・Av・ISO・露出補正。タップした項目を音量キーで動かす（青い下線）、◎＝ダイヤル */
+@Composable
+private fun BottomInfo(
+    live: LiveInfo,
+    s: CameraSettings,
+    aperture: Float?,
+    target: DialTarget,
+    wheel: DialTarget,
+    onTarget: (DialTarget) -> Unit,
+    modifier: Modifier,
+) {
+    Row(
+        modifier.background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xB3000000))))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        val shutterSet = s.mode == ExposureMode.TV && !s.video
+        ExpoItem("Tv", CameraSettings.shutterLabel(if (shutterSet) s.shutterNs else live.exposureTimeNs),
+            active = target == DialTarget.SHUTTER, dial = wheel == DialTarget.SHUTTER, enabled = shutterSet) { onTarget(DialTarget.SHUTTER) }
+        ExpoItem("Av", "F" + (aperture?.let { String.format(Locale.US, "%.1f", it) } ?: "-"), active = false, dial = false, enabled = false) {}
+        ExpoItem(if (s.iso == null) "ISO A" else "ISO", (s.iso ?: live.iso)?.toString() ?: "-",
+            active = target == DialTarget.ISO, dial = wheel == DialTarget.ISO, enabled = !s.video) { onTarget(DialTarget.ISO) }
+        ExpoItem("±", CameraSettings.evLabel(s.userEv), active = target == DialTarget.EV, dial = wheel == DialTarget.EV, enabled = true) { onTarget(DialTarget.EV) }
+    }
+}
+
+@Composable
+private fun ExpoItem(caption: String, value: String, active: Boolean, dial: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val col = if (dial) DialMark else Ink
+    Row(
+        Modifier.clickable(enabled = enabled, onClick = onClick)
+            .drawBehind { if (active) drawRect(Accent, Offset(0f, size.height - 3.dp.toPx()), Size(size.width, 2.dp.toPx())) }
+            .padding(bottom = 3.dp),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        Text((if (dial) "◎" else "") + caption, color = if (dial) DialMark else Quiet, fontSize = TCap, modifier = Modifier.padding(end = 4.dp, bottom = 1.dp))
+        Text(value, color = col, fontSize = TValue, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, maxLines = 1)
+    }
+}
+
+@Composable
+private fun InfoText(text: String, mono: Boolean = false) =
+    Text(text, color = Ink, fontSize = TCap, fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default, maxLines = 1)
 
 @Composable
 private fun LevelMeter(level: Float) {
@@ -716,29 +735,23 @@ private fun LevelMeter(level: Float) {
 
 
 @Composable
-private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onHalf: () -> Unit, onFull: () -> Unit, onCancel: () -> Unit) {
+private fun ShutterButton(recording: Boolean, busy: Boolean, onHalf: () -> Unit, onFull: () -> Unit, onCancel: () -> Unit) {
+    // 写真のシャッター：押したまま＝半押し（AF・AEロック）、離す＝撮影、指をずらす＝取り消し。録画中は使わない
+    val enabled = !busy && !recording
     Box(
-        Modifier.size(68.dp).clip(CircleShape)
+        Modifier.size(72.dp).clip(CircleShape)
             .background(Color(0xFF242424))
             .border(2.dp, Color(0xFF5A5A5A), CircleShape)
-            .pointerInput(busy, video) {
-                if (busy) return@pointerInput
-                if (video) {
-                    detectTapGestures(onTap = { onFull() })
-                } else {
-                    detectTapGestures(onPress = {
-                        onHalf()
-                        if (tryAwaitRelease()) onFull() else onCancel()
-                    })
-                }
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                detectTapGestures(onPress = {
+                    onHalf()
+                    if (tryAwaitRelease()) onFull() else onCancel()
+                })
             },
         contentAlignment = Alignment.Center,
     ) {
-        when {
-            video && recording -> Box(Modifier.size(24.dp).clip(RoundedCornerShape(4.dp)).background(Rec))
-            video -> Box(Modifier.size(50.dp).clip(CircleShape).background(Rec))
-            else -> Box(Modifier.size(54.dp).clip(CircleShape).background(if (busy) Color(0xFF555555) else Color(0xFFC9C3B8)))
-        }
+        Box(Modifier.size(56.dp).clip(CircleShape).background(if (enabled) Color(0xFFC9C3B8) else Color(0xFF555555)))
     }
 }
 
@@ -747,7 +760,7 @@ private fun ShutterButton(video: Boolean, recording: Boolean, busy: Boolean, onH
 @Composable
 private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int) -> Unit, onRelease: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().height(34.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
+        Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
             .border(1.dp, Color(0xFF3E3E3E), RoundedCornerShape(8.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -763,7 +776,7 @@ private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int)
 @Composable
 private fun LeverHalf(label: String, enabled: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
     Box(
-        Modifier.size(48.dp, 34.dp).pointerInput(Unit) {
+        Modifier.size(40.dp, 40.dp).pointerInput(Unit) {
             detectTapGestures(onPress = {
                 onPress()
                 tryAwaitRelease()
@@ -852,7 +865,13 @@ private fun ControlWheel(
             drawCircle(Color(0xFF171717), r * 0.74f)
         }
         // 上下左右の表示
-        val labels = if (funcOpen) listOf("▲", "▶", "▼", "◀") else listOf("補正", "WB", "セルフ", "測光")
+        val labels = if (funcOpen) listOf("▲", "▶", "▼", "◀") else listOf("", "WB", "", "")
+        if (!funcOpen) {
+            val pp = diameter * 0.08f
+            Pictogram(Picto.EV, Ink, 15.dp, Modifier.align(Alignment.TopCenter).padding(top = pp))
+            Pictogram(Picto.TIMER, Ink, 15.dp, Modifier.align(Alignment.BottomCenter).padding(bottom = pp))
+            Pictogram(Picto.METER, Ink, 16.dp, Modifier.align(Alignment.CenterStart).padding(start = pp))
+        }
         val pad = diameter * 0.07f
         Text(labels[0], color = Ink, fontSize = TCap, modifier = Modifier.align(Alignment.TopCenter).padding(top = pad))
         Text(labels[1], color = Ink, fontSize = TCap, modifier = Modifier.align(Alignment.CenterEnd).padding(end = pad))
@@ -865,7 +884,7 @@ private fun ControlWheel(
                 .border(1.5.dp, if (funcOpen) Accent else Color(0xFF555555), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Text("FUNC\nSET", color = Ink, fontSize = TCap, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, lineHeight = 13.sp)
+            Text("SET", color = Ink, fontSize = TCap, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
         }
     }
 }

@@ -104,6 +104,9 @@ class MainActivity : ComponentActivity() {
     private var recording by mutableStateOf(false)
     private var recSeconds by mutableStateOf(0)
     private var recTimer: Job? = null
+    /** 録画の準備中（カメラの開き直しを待っている） */
+    private var recStarting by mutableStateOf(false)
+    private var audioAsked = false
     private var recStartWallMs = 0L
     /** レックランのとき、この録画の開始タイムコード [フレーム] */
     private var recRunStart = 0L
@@ -188,7 +191,7 @@ class MainActivity : ComponentActivity() {
 
     private val audioPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (!granted) showMessage("マイクの権限がないため、音なしで録画します")
+            showMessage(if (granted) "録画ボタンをもう一度押すと録画します" else "マイクの権限がないため音なしで録ります。もう一度押してください")
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -248,7 +251,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             while (true) {
                 val s = settings
-                tcText = if (s.video && s.tcMode != TcMode.OFF && !galleryOpen) Timecode.format(tcNow(s), s.videoFps) else null
+                tcText = if (s.tcMode != TcMode.OFF && !galleryOpen) Timecode.format(tcNow(s), s.videoFps) else null
                 recLevel = recorder?.level()?.let { maxOf(it, recLevel * 0.85f) } ?: 0f
                 // タッチAFの位置で測光する（AF枠と連動）
                 renderer.meterPoint = controller.live.value.afPoint
@@ -305,7 +308,7 @@ class MainActivity : ComponentActivity() {
                             applySettings(settings.copy(disp = all[(all.indexOf(settings.disp) + 1) % all.size]))
                         },
                         onMode = { m -> setMode(m) },
-                        onVideo = { setVideo() },
+                        onRec = { toggleRec() },
                         onPlayback = { openGallery() },
                         onNega = {
                             applySettings(settings.copy(nega = !settings.nega))
@@ -432,18 +435,6 @@ class MainActivity : ComponentActivity() {
         applySettings(s)
         dialTarget = defaultDialTarget(m)
         showAssignment()
-    }
-
-    /** 動画モードへ。露出は P・ISOオート、画角は 16:9 になる */
-    private fun setVideo() {
-        if (recording || settings.video) return
-        funcOpen = false
-        val fps = if (settings.videoFps in controller.videoFpsChoices) settings.videoFps else controller.videoFpsChoices.last()
-        applySettings(settings.copy(video = true, videoFps = fps))
-        dialTarget = DialTarget.EV
-        if (settings.audio && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
-            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
     }
 
     /**
@@ -678,7 +669,7 @@ class MainActivity : ComponentActivity() {
     /** 状態表示に出すマイク（動画で、外部マイクを使うときだけ） */
     private fun micLabel(): String? {
         val s = settings
-        if (!s.video || !s.audio || s.mic == MicInput.BUILTIN) return null
+        if (!s.audio || s.mic == MicInput.BUILTIN) return null
         return if (VideoRecorder.externalMics(this).isNotEmpty()) "外部マイク" else if (s.mic == MicInput.EXTERNAL) "外部マイクなし" else null
     }
 
@@ -763,7 +754,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------ シャッター
 
     private fun halfPress() {
-        if (settings.video || menuOpen || galleryOpen) return
+        if (recording || recStarting || menuOpen || galleryOpen) return
         if (busy || halfJob?.isActive == true) return
         funcOpen = false
         renderer.gainLocked = true
@@ -779,7 +770,7 @@ class MainActivity : ComponentActivity() {
 
     private fun fullPress() {
         if (menuOpen || galleryOpen) return
-        if (settings.video) { if (recording) stopRecording() else startRecording(); return }
+        if (recording || recStarting) return      // 録画中はシャッターを使わない
         if (busy) return
         busy = true
         val pending = halfJob
@@ -811,6 +802,35 @@ class MainActivity : ComponentActivity() {
     }
 
     // ------------------------------------------------------------ 動画
+
+    /**
+     * 録画ボタン：押すたびに開始・停止。動画は撮影モードではなく、いつでも撮れる。
+     * 録画の間だけ動画の設定（P・ISOオート、16:9、電子手ぶれ補正、コマ数）に切り替え、終わったら戻す。
+     */
+    private fun toggleRec() {
+        if (menuOpen || galleryOpen) return
+        if (recording) { stopRecording(); return }
+        if (recStarting || busy) return
+        // 初めての録画ではマイクの権限を尋ねる（断られたら音なしで録る）
+        if (settings.audio && !hasPermission(Manifest.permission.RECORD_AUDIO) && !audioAsked) {
+            audioAsked = true
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        recStarting = true
+        funcOpen = false
+        val fps = if (settings.videoFps in controller.videoFpsChoices) settings.videoFps else controller.videoFpsChoices.last()
+        applySettings(settings.copy(video = true, videoFps = fps))   // 電子手ぶれ補正ならカメラを開き直す
+        lifecycleScope.launch {
+            try {
+                openJob?.join()
+                startRecording()
+            } finally {
+                recStarting = false
+                if (!recording) applySettings(settings.copy(video = false))
+            }
+        }
+    }
 
     private fun startRecording() {
         if (recording || busy) return
@@ -867,6 +887,7 @@ class MainActivity : ComponentActivity() {
                 else "動画を保存しました" + (result.timecode?.let { "（TC $it）" } ?: "")
             )
         }
+        applySettings(settings.copy(video = false))   // 写真の設定に戻す
     }
 
     /** 録画を止めて保存し、タイムコードを書く。レックランなら続きを進める */
@@ -889,6 +910,8 @@ class MainActivity : ComponentActivity() {
         recTimer?.cancel()
         renderer.detachEncoder().await(1, TimeUnit.SECONDS)
         finishRecording(rec, settings)
+        settings = settings.copy(video = false)
+        controller.settings = settings.effective()
     }
 
     /** 再生時に回す角度。画面の向きに描いた絵を、撮影時の端末の向きに合わせる */

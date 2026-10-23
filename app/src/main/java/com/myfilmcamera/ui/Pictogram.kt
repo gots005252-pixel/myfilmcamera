@@ -1,0 +1,91 @@
+package com.myfilmcamera.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/** 操作部のピクトグラム。文字の代わりに使い、ボタンを小さくまとめる */
+enum class Picto {
+    PLAY,       // 再生
+    MENU,       // メニュー
+    DISP,       // 表示の切り替え
+    AEL,        // AEロック（キヤノンの ✱）
+    NEGA,       // ネガ
+    EV,         // 露出補正（＋／−）
+    TIMER,      // セルフタイマー
+    METER,      // 測光
+}
+
+@Composable
+fun Pictogram(kind: Picto, color: Color, size: Dp = 22.dp, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(size)) { draw(kind, color) }
+}
+
+private fun DrawScope.draw(kind: Picto, c: Color) {
+    val w = size.width
+    val sw = w * 0.09f
+    val stroke = Stroke(sw, cap = StrokeCap.Round)
+    val mid = Offset(w / 2, w / 2)
+    when (kind) {
+        Picto.PLAY -> {
+            val p = Path().apply {
+                moveTo(w * 0.28f, w * 0.18f); lineTo(w * 0.82f, w * 0.5f); lineTo(w * 0.28f, w * 0.82f); close()
+            }
+            drawPath(p, c)
+        }
+        Picto.MENU -> for (k in 0..2) {
+            val y = w * (0.25f + 0.25f * k)
+            drawLine(c, Offset(w * 0.15f, y), Offset(w * 0.85f, y), sw, StrokeCap.Round)
+        }
+        Picto.DISP -> {
+            drawRoundRect(c, Offset(w * 0.1f, w * 0.18f), Size(w * 0.8f, w * 0.64f), CornerRadius(w * 0.08f), style = stroke)
+            drawLine(c, Offset(w * 0.25f, w * 0.4f), Offset(w * 0.6f, w * 0.4f), sw, StrokeCap.Round)
+            drawLine(c, Offset(w * 0.25f, w * 0.6f), Offset(w * 0.75f, w * 0.6f), sw, StrokeCap.Round)
+        }
+        Picto.AEL -> for (k in 0..3) {
+            val a = (k * PI / 4).toFloat()
+            val dx = cos(a) * w * 0.38f
+            val dy = sin(a) * w * 0.38f
+            drawLine(c, Offset(mid.x - dx, mid.y - dy), Offset(mid.x + dx, mid.y + dy), sw * 1.2f, StrokeCap.Round)
+        }
+        Picto.NEGA -> {
+            drawCircle(c, w * 0.38f, mid, style = stroke)
+            drawArc(c, 90f, 180f, true, Offset(w * 0.12f, w * 0.12f), Size(w * 0.76f, w * 0.76f))
+        }
+        Picto.EV -> {
+            // 斜めに割った四角に ＋ と − （キヤノンの露出補正の印）
+            drawRect(c, Offset(w * 0.12f, w * 0.12f), Size(w * 0.76f, w * 0.76f), style = Stroke(sw))
+            drawLine(c, Offset(w * 0.12f, w * 0.88f), Offset(w * 0.88f, w * 0.12f), sw)
+            drawLine(c, Offset(w * 0.22f, w * 0.33f), Offset(w * 0.44f, w * 0.33f), sw)
+            drawLine(c, Offset(w * 0.33f, w * 0.22f), Offset(w * 0.33f, w * 0.44f), sw)
+            drawLine(c, Offset(w * 0.56f, w * 0.67f), Offset(w * 0.78f, w * 0.67f), sw)
+        }
+        Picto.TIMER -> {
+            val cc = Offset(w / 2, w * 0.56f)
+            drawCircle(c, w * 0.32f, cc, style = stroke)
+            drawLine(c, Offset(w * 0.42f, w * 0.1f), Offset(w * 0.58f, w * 0.1f), sw, StrokeCap.Round)
+            drawLine(c, Offset(w / 2, w * 0.1f), Offset(w / 2, w * 0.24f), sw)
+            drawLine(c, cc, Offset(cc.x + w * 0.14f, cc.y - w * 0.14f), sw, StrokeCap.Round)
+        }
+        Picto.METER -> {
+            // 枠の中に円と点（評価測光の印）
+            drawRoundRect(c, Offset(w * 0.08f, w * 0.2f), Size(w * 0.84f, w * 0.6f), CornerRadius(w * 0.06f), style = Stroke(sw * 0.9f))
+            drawCircle(c, w * 0.18f, mid, style = Stroke(sw * 0.9f))
+            drawCircle(c, w * 0.05f, mid)
+        }
+    }
+}
