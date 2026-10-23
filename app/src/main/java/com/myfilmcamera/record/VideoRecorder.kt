@@ -2,30 +2,63 @@ package com.myfilmcamera.record
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.system.Os
 import android.view.Surface
+import java.io.FileDescriptor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** 動画の圧縮方式 */
+enum class VideoCodec(val label: String, val encoder: Int) {
+    H264("H.264", MediaRecorder.VideoEncoder.H264),
+    HEVC("H.265", MediaRecorder.VideoEncoder.HEVC),
+}
+
+/** 録音に使うマイク */
+enum class MicInput(val label: String) {
+    AUTO("自動"),        // 外部マイクがつながっていれば外部（端末の標準の振り分け）
+    BUILTIN("内蔵"),
+    EXTERNAL("外部"),    // USB・有線のマイクを優先
+}
+
+/** 録画の設定 */
+data class VideoConfig(
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val bitrate: Int,
+    val codec: VideoCodec,
+    val audio: Boolean,
+    val mic: MicInput,
+    /** 録音の処理（自動音量・雑音除去）を切る */
+    val rawAudio: Boolean,
+    val orientationHint: Int,
+)
+
+/** 録画の結果 */
+data class VideoResult(val uri: Uri, val durationFrames: Long?, val timecode: String?)
+
 /**
  * 動画の書き出し。映像は GL で仕上げた絵をサーフェス経由で受け取り（PreviewRenderer が描く）、
- * H.264 + AAC の MP4 として Movies/MyFilmCamera に保存する。
+ * MP4 として Movies/MyFilmCamera に保存する。止めたあとでタイムコードトラックを書き足す。
  */
 class VideoRecorder(private val context: Context) {
 
     private var recorder: MediaRecorder? = null
     private var pfd: ParcelFileDescriptor? = null
     private var uri: Uri? = null
+    private var config: VideoConfig? = null
 
-    /**
-     * 録画を始め、映像の入力サーフェスを返す。
-     * @param orientationHint 再生時に回す角度（縦位置で撮ったとき 90 / 270）
-     */
-    fun start(width: Int, height: Int, fps: Int, audio: Boolean, orientationHint: Int): Surface {
+    /** 録画を始め、映像の入力サーフェスを返す */
+    fun start(c: VideoConfig): Surface {
+        config = c
         val resolver = context.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {
@@ -43,21 +76,27 @@ class VideoRecorder(private val context: Context) {
             pfd = fd
             val r = MediaRecorder(context)
             recorder = r
-            if (audio) r.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            if (c.audio) {
+                r.setAudioSource(
+                    if (c.rawAudio && supportsRawAudio(context)) MediaRecorder.AudioSource.UNPROCESSED
+                    else MediaRecorder.AudioSource.CAMCORDER
+                )
+            }
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setOutputFile(fd.fileDescriptor)
-            r.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-            r.setVideoEncodingBitRate(BITRATE)
-            r.setVideoFrameRate(fps)
-            r.setVideoSize(width, height)
-            if (audio) {
+            r.setVideoEncoder(c.codec.encoder)
+            r.setVideoEncodingBitRate(c.bitrate)
+            r.setVideoFrameRate(c.fps)
+            r.setVideoSize(c.width, c.height)
+            if (c.audio) {
                 r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 r.setAudioSamplingRate(48_000)
-                r.setAudioEncodingBitRate(192_000)
+                r.setAudioEncodingBitRate(256_000)
                 r.setAudioChannels(2)
+                micDevice(context, c.mic)?.let { r.setPreferredDevice(it) }
             }
-            r.setOrientationHint(orientationHint)
+            r.setOrientationHint(c.orientationHint)
             r.prepare()
             val surface = r.surface
             r.start()
@@ -68,10 +107,24 @@ class VideoRecorder(private val context: Context) {
         }
     }
 
-    /** 録画を止めて保存する。1コマも書けていなければ消して null を返す */
-    fun stop(): Uri? {
+    /** 録音の大きさ（0〜1、前回呼んでからの最大）。音なしなら 0 */
+    fun level(): Float = runCatching { (recorder?.maxAmplitude ?: 0) / 32767f }.getOrDefault(0f)
+
+    /**
+     * 録画を止めて保存する。1コマも書けていなければ消して null を返す。
+     * @param tcStartFrames 開始タイムコード [フレーム]。null = タイムコードを書かない
+     */
+    fun stop(tcStartFrames: Long?): VideoResult? {
         val ok = runCatching { recorder?.stop() }.isSuccess
-        return cleanup(keep = ok)
+        runCatching { recorder?.release() }
+        recorder = null
+        var frames: Long? = null
+        val fps = config?.fps ?: 30
+        if (ok && tcStartFrames != null) {
+            pfd?.let { fd -> frames = runCatching { Mp4Timecode.write(FdIo(fd.fileDescriptor), tcStartFrames, fps) }.getOrNull() }
+        }
+        val u = cleanup(keep = ok) ?: return null
+        return VideoResult(u, frames, tcStartFrames?.let { Timecode.format(it, fps) })
     }
 
     private fun cleanup(keep: Boolean): Uri? {
@@ -91,10 +144,57 @@ class VideoRecorder(private val context: Context) {
         }
     }
 
+    /** FileDescriptor を位置指定で読み書きする */
+    class FdIo(private val fd: FileDescriptor) : Mp4Timecode.Io {
+        override fun size(): Long = Os.fstat(fd).st_size
+        override fun read(pos: Long, n: Int): ByteArray {
+            val b = ByteArray(n)
+            var done = 0
+            while (done < n) {
+                val r = Os.pread(fd, b, done, n - done, pos + done)
+                if (r <= 0) error("読み込みに失敗")
+                done += r
+            }
+            return b
+        }
+        override fun write(pos: Long, data: ByteArray) {
+            var done = 0
+            while (done < data.size) {
+                val w = Os.pwrite(fd, data, done, data.size - done, pos + done)
+                if (w <= 0) error("書き込みに失敗")
+                done += w
+            }
+        }
+        override fun truncate(length: Long) = Os.ftruncate(fd, length)
+    }
+
     companion object {
         private const val FOLDER = "Movies/MyFilmCamera"
-        private const val BITRATE = 20_000_000
         const val WIDTH = 1920
         const val HEIGHT = 1080
+
+        /** 外部マイクとして扱う入力（Bluetooth は通話用の音質になるため除く） */
+        private val EXTERNAL_TYPES = setOf(
+            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL,
+        )
+
+        /** つながっている外部マイク */
+        fun externalMics(context: Context): List<AudioDeviceInfo> =
+            context.getSystemService(AudioManager::class.java)
+                .getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .filter { it.type in EXTERNAL_TYPES }
+
+        private fun micDevice(context: Context, mic: MicInput): AudioDeviceInfo? = when (mic) {
+            MicInput.AUTO -> null
+            MicInput.EXTERNAL -> externalMics(context).firstOrNull()
+            MicInput.BUILTIN -> context.getSystemService(AudioManager::class.java)
+                .getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        }
+
+        fun supportsRawAudio(context: Context): Boolean =
+            context.getSystemService(AudioManager::class.java)
+                .getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
     }
 }

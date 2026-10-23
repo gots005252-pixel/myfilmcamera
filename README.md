@@ -7,7 +7,7 @@
 
 仕様書：[フィルム調カメラアプリ 仕様書](https://claude.ai/artifact/SocjfLzTqozpCrNg2pBkH8)
 
-## 現在の段階：0.3.2
+## 現在の段階：0.4.0
 
 | 項目 | 内容 |
 | --- | --- |
@@ -23,7 +23,9 @@
 | 保存 | 写真は `DCIM/MyFilmCamera` にJPEG（XMPに設定を記録）、動画は `Movies/MyFilmCamera` にMP4 |
 | 画面 | 左は映像だけ。右に操作部：右上に露出表示、その下に設定の状態、モード・シャッター・ホイール、DISP・✱・MENU |
 | キー | 音量キー＝ダイヤル（右上の露出表示でタップした項目を動かす。FUNC中は値） |
-| MENU | 写真の縦横比、動画のコマ数、動画の音声、画面の表示、バージョン |
+| MENU | 動画（コマ数・画質20/40Mbps・H.264/H.265）、音声（録音・マイク 自動/内蔵/外部・処理なし）、タイムコード（時刻/レックラン・ネットワーク時刻に同期）、写真・動画の閲覧と編集 |
+| タイムコード | MP4にtmcdトラックを書き足す（ffmpeg の -timecode と同じ形）。DaVinci Resolve・Premiere などで読める |
+| 閲覧・編集 | 一覧・拡大・再生・共有・削除。写真：明るさ・コントラスト・彩度・白黒・回転・切り抜き。動画：再圧縮なしの切り出し（タイムコードも引き継ぐ）。どちらも新しいファイルとして保存 |
 
 未実装：顔・瞳検出、RAW経路、10bit HEIF、粒状、ハイライト／シャドウ／コントラストの個別調整。
 
@@ -78,10 +80,14 @@ app/src/main/java/com/myfilmcamera/
   tone/ToneCurve.kt          トーンカーブ（単調3次エルミート）
   tone/Transfer.kt           sRGB・ガンマ2.2の変換
   render/PreviewRenderer.kt  GLSurfaceView のレンダラー（動画の録画先にも描く）
-  record/VideoRecorder.kt    動画の書き出し（MediaRecorder）
+  record/VideoRecorder.kt    動画の書き出し（MediaRecorder）、外部マイク
+  record/Mp4Timecode.kt      MP4へのタイムコードトラックの書き足し・読み出し
+  record/Timecode.kt         タイムコードの計算、SNTPでの時刻合わせ
+  gallery/                   写真・動画の一覧、写真の編集、動画の切り出し
   render/Shaders.kt          プレビュー用シェーダ
   process/YuvToneProcessor.kt 撮影画像のトーン処理（CPU）
   save/PhotoSaver.kt         MediaStore保存、EXIF・XMP
   ui/CameraScreen.kt         撮影画面
   ui/MenuScreen.kt           MENU画面
+  ui/GalleryScreen.kt        閲覧・編集画面
 ```

@@ -4,6 +4,11 @@
     <!-- カメラと、動画の音声。保存は MediaStore 経由なのでストレージ権限は不要 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 撮影した写真・動画の閲覧（アプリを入れ直したあとも見えるように） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- タイムコードをネットワーク時刻（SNTP）に合わせる -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <uses-feature android:name="android.hardware.camera" android:required="true" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />

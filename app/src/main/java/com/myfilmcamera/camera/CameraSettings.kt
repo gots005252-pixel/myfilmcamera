@@ -2,6 +2,9 @@ package com.myfilmcamera.camera
 
 import android.content.Context
 import android.hardware.camera2.CameraMetadata
+import com.myfilmcamera.record.MicInput
+import com.myfilmcamera.record.TcMode
+import com.myfilmcamera.record.VideoCodec
 import com.myfilmcamera.tone.ToneParams
 import java.util.Locale
 
@@ -55,6 +58,13 @@ data class CameraSettings(
     val videoFps: Int = 30,
     /** 動画に音を入れるか */
     val audio: Boolean = true,
+    /** 動画のビットレート [Mbps] */
+    val videoMbps: Int = 20,
+    val videoCodec: VideoCodec = VideoCodec.H264,
+    val mic: MicInput = MicInput.AUTO,
+    /** 録音の処理（自動音量・雑音除去）を切る */
+    val rawAudio: Boolean = false,
+    val tcMode: TcMode = TcMode.TOD,
 ) {
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
@@ -80,6 +90,11 @@ data class CameraSettings(
             .putBoolean("video", video)
             .putInt("videoFps", videoFps)
             .putBoolean("audio", audio)
+            .putInt("videoMbps", videoMbps)
+            .putString("videoCodec", videoCodec.name)
+            .putString("mic", mic.name)
+            .putBoolean("rawAudio", rawAudio)
+            .putString("tcMode", tcMode.name)
             .putInt("ver", VERSION)
             .apply()
     }
@@ -110,6 +125,11 @@ data class CameraSettings(
                 video = p.getBoolean("video", d.video),
                 videoFps = p.getInt("videoFps", d.videoFps),
                 audio = p.getBoolean("audio", d.audio),
+                videoMbps = p.getInt("videoMbps", d.videoMbps),
+                videoCodec = pick(VideoCodec.entries.toTypedArray(), "videoCodec", d.videoCodec),
+                mic = pick(MicInput.entries.toTypedArray(), "mic", d.mic),
+                rawAudio = p.getBoolean("rawAudio", d.rawAudio),
+                tcMode = pick(TcMode.entries.toTypedArray(), "tcMode", d.tcMode),
             )
         }
 

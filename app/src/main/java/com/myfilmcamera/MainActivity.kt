@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.display.DisplayManager
+import android.net.Uri
+import android.provider.MediaStore
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
@@ -14,6 +16,7 @@ import android.view.Surface
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -37,11 +41,18 @@ import com.myfilmcamera.camera.Drive
 import com.myfilmcamera.camera.ExposureMode
 import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.camera.WhiteBalance
+import com.myfilmcamera.record.MicInput
+import com.myfilmcamera.record.TcMode
+import com.myfilmcamera.record.Timecode
+import com.myfilmcamera.record.VideoCodec
+import com.myfilmcamera.record.VideoConfig
 import com.myfilmcamera.record.VideoRecorder
 import com.myfilmcamera.render.PreviewRenderer
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.ui.CameraScreen
+import com.myfilmcamera.ui.GalleryScreen
+import com.myfilmcamera.ui.MenuEntry
 import com.myfilmcamera.ui.MenuScreen
 import com.myfilmcamera.ui.DialTarget
 import com.myfilmcamera.ui.WheelDir
@@ -89,6 +100,19 @@ class MainActivity : ComponentActivity() {
     private var recording by mutableStateOf(false)
     private var recSeconds by mutableStateOf(0)
     private var recTimer: Job? = null
+    private var recStartWallMs = 0L
+    /** レックランのとき、この録画の開始タイムコード [フレーム] */
+    private var recRunStart = 0L
+    private var recLevel by mutableStateOf(0f)
+    /** 画面に出すタイムコード（動画モードのとき） */
+    private var tcText by mutableStateOf<String?>(null)
+    private var tcSyncing by mutableStateOf(false)
+    /** MENUの表示を作り直すためのきっかけ（同期やマイクの抜き差しのあと） */
+    private var menuTick by mutableStateOf(0)
+
+    // 閲覧
+    private var galleryOpen by mutableStateOf(false)
+    private var deleteCallback: ((Boolean) -> Unit)? = null
 
     private val version: String by lazy {
         runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
@@ -98,6 +122,15 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) maybeOpenCamera() else showMessage("カメラの権限が必要です")
         }
+
+    private val deleteLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+            deleteCallback?.invoke(r.resultCode == RESULT_OK)
+            deleteCallback = null
+        }
+
+    private val mediaPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { galleryOpen = true }
 
     private val audioPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -148,6 +181,16 @@ class MainActivity : ComponentActivity() {
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) { deviceOrientation = orientation }
         }
+        // 動画モードのタイムコード表示と、録画中の音の大きさ
+        lifecycleScope.launch {
+            while (true) {
+                val s = settings
+                tcText = if (s.video && s.tcMode != TcMode.OFF && !galleryOpen) Timecode.format(tcNow(s), s.videoFps) else null
+                recLevel = recorder?.level()?.let { maxOf(it, recLevel * 0.85f) } ?: 0f
+                delay(40)
+            }
+        }
+
         getSystemService(DisplayManager::class.java).registerDisplayListener(object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
@@ -176,6 +219,9 @@ class MainActivity : ComponentActivity() {
                         busy = busy,
                         recording = recording,
                         recSeconds = recSeconds,
+                        timecode = tcText,
+                        recLevel = recLevel,
+                        micLabel = micLabel(),
                         countdown = countdown,
                         message = message,
                         onFuncItem = { i -> funcIndex = i; funcOpen = true },
@@ -201,7 +247,12 @@ class MainActivity : ComponentActivity() {
                         onMenu = { funcOpen = false; menuOpen = true },
                     )
                     if (menuOpen) {
-                        MenuScreen(menuItems(settings), version) { menuOpen = false }
+                        key(menuTick) {
+                            MenuScreen(menuEntries(settings), version, onGallery = { openGallery() }) { menuOpen = false }
+                        }
+                    }
+                    if (galleryOpen) {
+                        GalleryScreen(version, requestDelete = { uri, cb -> requestDelete(uri, cb) }) { closeGallery() }
                     }
                 }
             }
@@ -249,6 +300,7 @@ class MainActivity : ComponentActivity() {
      */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK && menuOpen) { menuOpen = false; return true }
+        if (galleryOpen) return super.onKeyDown(keyCode, event)   // 閲覧中は音量キーを音量に使う
         when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP -> { dial(+1, haptic = true); return true }
             KeyEvent.KEYCODE_VOLUME_DOWN -> { dial(-1, haptic = true); return true }
@@ -258,6 +310,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (galleryOpen) return super.onKeyUp(keyCode, event)
         when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> return true
             KeyEvent.KEYCODE_CAMERA -> { fullPress(); return true }
@@ -412,33 +465,116 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    /** MENU：撮影中にあまり変えない設定 */
-    private fun menuItems(s: CameraSettings): List<FuncItem> {
+    /** MENU：動画の設定（映像・音声・タイムコード）。撮影の設定は FUNC にある */
+    private fun menuEntries(s: CameraSettings): List<MenuEntry> {
         val fpsList = controller.videoFpsChoices
-        return listOf(
-            FuncItem("写真の縦横比", "", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->
-                applySettings(settings.copy(aspect = Aspect.entries[i]))
-            },
-            FuncItem("動画のコマ数", "", "${s.videoFps}p", fpsList.map { "FHD ${it}p" },
-                fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
-                if (!recording) applySettings(settings.copy(videoFps = fpsList[i]))
-            },
-            FuncItem("動画の音声", "", if (s.audio) "あり" else "なし", listOf("あり", "なし"), if (s.audio) 0 else 1) { i ->
-                applySettings(settings.copy(audio = i == 0))
-                if (i == 0 && !hasPermission(Manifest.permission.RECORD_AUDIO)) {
-                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            },
-            FuncItem("画面の表示", "", s.disp.label, Disp.entries.map { it.label }, s.disp.ordinal) { i ->
-                applySettings(settings.copy(disp = Disp.entries[i]))
-            },
-        )
+        val mbps = listOf(20, 40)
+        val mics = VideoRecorder.externalMics(this)
+        val raw = VideoRecorder.supportsRawAudio(this)
+        fun set(f: (CameraSettings) -> CameraSettings) { if (!recording) applySettings(f(settings)) }
+        val synced = Timecode.syncedAt(this)
+        return buildList {
+            add(MenuEntry.Header("動画"))
+            add(MenuEntry.Choice(FuncItem("コマ数", "", "", fpsList.map { "FHD ${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
+                set { it.copy(videoFps = fpsList[i]) }
+            }))
+            add(MenuEntry.Choice(FuncItem("画質", "", "", mbps.map { "$it Mbps" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
+                set { it.copy(videoMbps = mbps[i]) }
+            }))
+            add(MenuEntry.Choice(FuncItem("圧縮方式", "", "", VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
+                set { it.copy(videoCodec = VideoCodec.entries[i]) }
+            }))
+
+            add(MenuEntry.Header("音声"))
+            add(MenuEntry.Choice(FuncItem("録音", "", "", listOf("あり", "なし"), if (s.audio) 0 else 1) { i ->
+                set { it.copy(audio = i == 0) }
+                if (i == 0 && !hasPermission(Manifest.permission.RECORD_AUDIO)) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }))
+            add(MenuEntry.Choice(FuncItem("マイク", "", "", MicInput.entries.map { it.label }, s.mic.ordinal) { i ->
+                set { it.copy(mic = MicInput.entries[i]) }
+            }, enabled = s.audio))
+            add(MenuEntry.Note(
+                if (mics.isEmpty()) "外部マイク：つながっていません（USB-C・有線。Bluetoothは使いません）"
+                else "外部マイク：" + mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線マイク" }
+            ))
+            add(MenuEntry.Action("つなぎ直したら更新", { menuTick++ }))
+            add(MenuEntry.Choice(FuncItem("音声の処理", "", "", listOf("標準", "処理なし"), if (s.rawAudio && raw) 1 else 0) { i ->
+                set { it.copy(rawAudio = i == 1) }
+            }, enabled = s.audio && raw))
+            add(MenuEntry.Note(if (raw) "処理なし：自動音量・雑音除去を切る（外部マイク向け）" else "この端末は「処理なし」の録音に対応していません"))
+
+            add(MenuEntry.Header("タイムコード"))
+            add(MenuEntry.Choice(FuncItem("タイムコード", "", "", TcMode.entries.map { it.label }, s.tcMode.ordinal) { i ->
+                set { it.copy(tcMode = TcMode.entries[i]) }
+            }))
+            add(MenuEntry.Note("時刻：撮り始めの時刻を記録（複数台で合わせる） / レックラン：録画中だけ進み、続きから始まる"))
+            add(MenuEntry.Action(if (tcSyncing) "同期しています…" else "ネットワーク時刻に同期", { syncTimecode() }, enabled = !tcSyncing))
+            add(MenuEntry.Note(
+                if (synced == 0L) "未同期（端末の時計をそのまま使います）"
+                else "端末の時計とのずれ ${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)} 秒を補正中（" +
+                    java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + " に同期）"
+            ))
+            add(MenuEntry.Action("レックランを 00:00:00:00 に戻す", { Timecode.resetRecRun(this@MainActivity); menuTick++; showMessage("レックランを戻しました") },
+                enabled = !recording))
+        }
+    }
+
+    private fun syncTimecode() {
+        if (tcSyncing) return
+        tcSyncing = true
+        lifecycleScope.launch {
+            runCatching { Timecode.syncWithNetwork(this@MainActivity) }
+                .onSuccess { showMessage(String.format(java.util.Locale.US, "同期しました（ずれ %+.3f 秒）", it / 1000.0)) }
+                .onFailure { showMessage("同期できません：ネットワークを確認してください") }
+            tcSyncing = false
+            menuTick++
+        }
+    }
+
+    /** いまのタイムコード [フレーム] */
+    private fun tcNow(s: CameraSettings): Long = when (s.tcMode) {
+        TcMode.OFF -> 0L
+        TcMode.TOD -> Timecode.todFrames(Timecode.nowMs(this), s.videoFps)
+        TcMode.REC_RUN -> if (recording) recRunStart + (System.currentTimeMillis() - recStartWallMs) * s.videoFps / 1000
+            else Timecode.recRunMs(this) * s.videoFps / 1000
+    }
+
+    /** 状態表示に出すマイク（動画で、外部マイクを使うときだけ） */
+    private fun micLabel(): String? {
+        val s = settings
+        if (!s.video || !s.audio || s.mic == MicInput.BUILTIN) return null
+        return if (VideoRecorder.externalMics(this).isNotEmpty()) "外部マイク" else if (s.mic == MicInput.EXTERNAL) "外部マイクなし" else null
+    }
+
+    // ------------------------------------------------------------ 閲覧
+
+    private fun openGallery() {
+        if (recording) { showMessage("録画中は開けません"); return }
+        menuOpen = false
+        funcOpen = false
+        openJob?.cancel()
+        controller.close()          // 見ている間はカメラを止める
+        val need = listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO).filter { !hasPermission(it) }
+        if (need.isEmpty()) galleryOpen = true else mediaPermissionLauncher.launch(need.toTypedArray())
+    }
+
+    private fun closeGallery() {
+        galleryOpen = false
+        maybeOpenCamera()
+    }
+
+    private fun requestDelete(uri: Uri, cb: (Boolean) -> Unit) {
+        runCatching {
+            val pi = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+            deleteCallback = cb
+            deleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+        }.onFailure { cb(false) }
     }
 
     // ------------------------------------------------------------ シャッター
 
     private fun halfPress() {
-        if (settings.video || menuOpen) return
+        if (settings.video || menuOpen || galleryOpen) return
         if (busy || halfJob?.isActive == true) return
         funcOpen = false
         renderer.gainLocked = true
@@ -453,7 +589,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun fullPress() {
-        if (menuOpen) return
+        if (menuOpen || galleryOpen) return
         if (settings.video) { if (recording) stopRecording() else startRecording(); return }
         if (busy) return
         busy = true
@@ -487,10 +623,16 @@ class MainActivity : ComponentActivity() {
 
     private fun startRecording() {
         if (recording || busy) return
-        val audio = settings.audio && hasPermission(Manifest.permission.RECORD_AUDIO)
+        val s = settings
+        val audio = s.audio && hasPermission(Manifest.permission.RECORD_AUDIO)
         val rec = VideoRecorder(this)
         val surface = try {
-            rec.start(VideoRecorder.WIDTH, VideoRecorder.HEIGHT, settings.videoFps, audio, videoOrientationHint())
+            rec.start(VideoConfig(
+                width = VideoRecorder.WIDTH, height = VideoRecorder.HEIGHT, fps = s.videoFps,
+                bitrate = s.videoMbps * 1_000_000, codec = s.videoCodec,
+                audio = audio, mic = s.mic, rawAudio = s.rawAudio,
+                orientationHint = videoOrientationHint(),
+            ))
         } catch (e: Exception) {
             showMessage("録画を始められません：${e.message}")
             return
@@ -506,6 +648,8 @@ class MainActivity : ComponentActivity() {
             }
         }
         val t0 = System.currentTimeMillis()
+        recStartWallMs = t0
+        recRunStart = Timecode.recRunMs(this) * s.videoFps / 1000
         recTimer = lifecycleScope.launch {
             while (true) {
                 recSeconds = ((System.currentTimeMillis() - t0) / 1000).toInt()
@@ -521,13 +665,29 @@ class MainActivity : ComponentActivity() {
         recTimer?.cancel()
         controller.playRecordSound(false)
         val latch = renderer.detachEncoder()
+        val s = settings
         lifecycleScope.launch {
-            val uri = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 latch.await(1, TimeUnit.SECONDS)
-                rec.stop()
+                finishRecording(rec, s)
             }
-            showMessage(if (uri != null) "動画を保存しました" else "録画に失敗しました")
+            showMessage(
+                if (result == null) "録画に失敗しました"
+                else "動画を保存しました" + (result.timecode?.let { "（TC $it）" } ?: "")
+            )
         }
+    }
+
+    /** 録画を止めて保存し、タイムコードを書く。レックランなら続きを進める */
+    private fun finishRecording(rec: VideoRecorder, s: CameraSettings): com.myfilmcamera.record.VideoResult? {
+        val first = renderer.encoderFirstFrameMs.takeIf { it > 0 } ?: recStartWallMs
+        val start = Timecode.startFrames(this, s.tcMode, s.videoFps, first)
+        val result = rec.stop(start)
+        if (s.tcMode == TcMode.REC_RUN) {
+            val frames = result?.durationFrames ?: ((System.currentTimeMillis() - recStartWallMs) * s.videoFps / 1000)
+            Timecode.advanceRecRun(this, frames, s.videoFps)
+        }
+        return result
     }
 
     /** 一時停止のとき：その場で止めて保存する（GLのコンテキストが消える前に描画をやめる） */
@@ -537,7 +697,7 @@ class MainActivity : ComponentActivity() {
         recording = false
         recTimer?.cancel()
         renderer.detachEncoder().await(1, TimeUnit.SECONDS)
-        rec.stop()
+        finishRecording(rec, settings)
     }
 
     /** 再生時に回す角度。画面の向きに描いた絵を、撮影時の端末の向きに合わせる */
@@ -551,7 +711,7 @@ class MainActivity : ComponentActivity() {
 
     private fun maybeOpenCamera() {
         val st = surfaceTexture ?: return
-        if (!resumed || !hasCameraPermission()) return
+        if (!resumed || !hasCameraPermission() || galleryOpen) return
         openJob?.cancel()
         openJob = lifecycleScope.launch {
             runCatching { controller.open(st) }

@@ -38,6 +38,15 @@ jobs:
             echo "::error::$line"
           done
 
+      # タイムコードを書き足したテスト用MP4（ffprobe で確かめる用）
+      - name: Upload timecode test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc-test
+          path: app/build/tc-test/
+          if-no-files-found: ignore
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

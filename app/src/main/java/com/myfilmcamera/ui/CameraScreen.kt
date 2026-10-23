@@ -109,6 +109,9 @@ fun CameraScreen(
     busy: Boolean,
     recording: Boolean,
     recSeconds: Int,
+    timecode: String?,
+    recLevel: Float,
+    micLabel: String?,
     countdown: Int?,
     message: String?,
     onFuncItem: (Int) -> Unit,
@@ -143,7 +146,8 @@ fun CameraScreen(
             modifier = Modifier.width(PanelWidth).fillMaxHeight(),
             live = live, meter = meter, settings = settings, aperture = aperture,
             dialTarget = dialTarget, aeLockOn = aeLockOn, busy = busy,
-            recording = recording, recSeconds = recSeconds, funcOpen = funcOpen,
+            recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
+            funcOpen = funcOpen,
             onMode = onMode, onVideo = onVideo, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
             onWheelStep = onWheelStep, onWheelDir = onWheelDir,
@@ -335,6 +339,9 @@ private fun Panel(
     busy: Boolean,
     recording: Boolean,
     recSeconds: Int,
+    timecode: String?,
+    recLevel: Float,
+    micLabel: String?,
     funcOpen: Boolean,
     onMode: (ExposureMode) -> Unit,
     onVideo: () -> Unit,
@@ -358,7 +365,7 @@ private fun Panel(
         ExposureReadout(live, meter, settings, aperture, dialTarget, onDialTarget)
 
         // 設定の状態／録画中の表示
-        StatusLine(settings, live.aeLocked, recording, recSeconds)
+        StatusLine(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel)
 
         // モード・シャッター・ホイール
         Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -450,33 +457,65 @@ private fun LevelScale(ev: Float, meterMode: Boolean) {
     }
 }
 
-/** 設定の状態（モード・絵作り・WB・測光・ドライブ・縦横比）。録画中は経過時間 */
+/** 設定の状態（モード・絵作り・WB・測光・ドライブ・縦横比）。動画ではタイムコード、録画中は経過時間と音の大きさ */
 @Composable
-private fun StatusLine(s: CameraSettings, aeLocked: Boolean, recording: Boolean, recSeconds: Int) {
-    if (recording) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(10.dp).clip(CircleShape).background(Rec))
+private fun StatusLine(
+    s: CameraSettings,
+    aeLocked: Boolean,
+    recording: Boolean,
+    recSeconds: Int,
+    timecode: String?,
+    level: Float,
+    micLabel: String?,
+) {
+    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        if (recording) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(10.dp).clip(CircleShape).background(Rec))
+                Text(
+                    String.format(Locale.US, "  REC %02d:%02d", recSeconds / 60, recSeconds % 60),
+                    color = Rec, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+        if (timecode != null) {
+            Text("TC $timecode", color = if (recording) Ink else Quiet, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        }
+        if (recording && s.audio) LevelMeter(level)
+        if (!recording) {
+            val parts = buildList {
+                add(if (s.video) "動画 FHD ${s.videoFps}p" else s.mode.label)
+                add(s.tone.name)
+                add(s.wb.label)
+                add(s.metering.label)
+                if (!s.video) {
+                    if (s.drive.delaySec > 0) add("⏱${s.drive.label}")
+                    add(s.aspect.label)
+                } else {
+                    if (!s.audio) add("音なし")
+                    micLabel?.let { add(it) }
+                }
+            }
             Text(
-                String.format(Locale.US, "  REC %02d:%02d", recSeconds / 60, recSeconds % 60),
-                color = Rec, fontSize = 16.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace,
+                (if (aeLocked) "✱ " else "") + parts.joinToString(" · "),
+                color = Quiet, fontSize = 12.sp, textAlign = TextAlign.End, lineHeight = 15.sp, maxLines = 2,
             )
         }
-        return
     }
-    val parts = buildList {
-        add(if (s.video) "動画 FHD ${s.videoFps}p" else s.mode.label)
-        add(s.tone.name)
-        add(s.wb.label)
-        add(s.metering.label)
-        if (!s.video) {
-            if (s.drive.delaySec > 0) add("⏱${s.drive.label}")
-            add(s.aspect.label)
-        } else if (!s.audio) add("音なし")
+}
+
+/** 録音の大きさ（-60〜0 dBFS）。-6 dB より上は赤 */
+@Composable
+private fun LevelMeter(level: Float) {
+    val db = if (level <= 1e-4f) -60f else (20f * kotlin.math.log10(level)).coerceIn(-60f, 0f)
+    Canvas(Modifier.size(176.dp, 6.dp)) {
+        drawRect(Color(0xFF2A2A2A), size = size)
+        val f = (db + 60f) / 60f
+        val warn = (54f / 60f) * size.width
+        val w = f * size.width
+        drawRect(Focus, size = Size(minOf(w, warn), size.height))
+        if (w > warn) drawRect(Rec, topLeft = Offset(warn, 0f), size = Size(w - warn, size.height))
     }
-    Text(
-        (if (aeLocked) "✱ " else "") + parts.joinToString(" · "),
-        color = Quiet, fontSize = 12.sp, textAlign = TextAlign.End, lineHeight = 15.sp, maxLines = 2,
-    )
 }
 
 /** モード切替：P / Tv / M / 動画（録画中は切り替えない） */
