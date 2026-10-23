@@ -189,6 +189,7 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uKMid"), c[7])
         GLES30.glUniform1f(u(program, loc, "uKShoulder"), c[8])
         GLES30.glUniform1f(u(program, loc, "uSat"), c[9])
+        GLES30.glUniform3f(u(program, loc, "uLuma"), c[10], c[11], c[12])
         GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
         draw(program)
         encoder?.let {

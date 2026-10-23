@@ -58,6 +58,7 @@ import com.myfilmcamera.ui.GalleryScreen
 import com.myfilmcamera.ui.MenuEntry
 import com.myfilmcamera.ui.MenuLayout
 import com.myfilmcamera.ui.MenuScreen
+import com.myfilmcamera.ui.Picto
 import com.myfilmcamera.ui.DialTarget
 import com.myfilmcamera.ui.WheelDir
 import com.myfilmcamera.ui.FuncItem
@@ -312,8 +313,13 @@ class MainActivity : ComponentActivity() {
                         onPlayback = { openGallery() },
                         onNega = {
                             applySettings(settings.copy(nega = !settings.nega))
-                            showMessage(if (settings.nega) "ネガ：オン（${settings.tone.name}に重ねる）" else "ネガ：オフ")
+                            showMessage(if (settings.nega) "ネガ：オン" else "ネガ：オフ")
                         },
+                        onMono = {
+                            applySettings(settings.copy(mono = !settings.mono))
+                            showMessage(if (settings.mono) "モノクロ：オン" else "モノクロ：オフ")
+                        },
+                        onZoomSet = { z -> applyZoom(z) },
                         onEvSet = { ev -> if (!recording || settings.video) applySettings(settings.copy(userEv = ev)) },
                         onDialTarget = { t -> selectDialTarget(t) },
                         onWheelStep = { d -> wheel(d) },
@@ -554,8 +560,8 @@ class MainActivity : ComponentActivity() {
     private fun funcItems(s: CameraSettings): List<FuncItem> {
         val isoOptions = listOf<Int?>(null) + controller.isoChoices
         return listOfNotNull(
-            FuncItem("絵作り", "絵作り", s.tone.name, ToneParams.PRESETS.map { it.name },
-                ToneParams.PRESETS.indexOf(s.tone)) { i -> applySettings(s.copy(tone = ToneParams.PRESETS[i])) },
+            FuncItem("スタイル", "", s.tone.name, ToneParams.PRESETS.map { it.name },
+                ToneParams.PRESETS.indexOf(s.tone), icon = Picto.STYLE) { i -> applySettings(s.copy(tone = ToneParams.PRESETS[i])) },
             if (s.video) null else FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
                 isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
                 if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
@@ -564,10 +570,10 @@ class MainActivity : ComponentActivity() {
             FuncItem("ホワイトバランス", "WB", s.wb.label, WhiteBalance.entries.map { it.label }, s.wb.ordinal) { i ->
                 applySettings(s.copy(wb = WhiteBalance.entries[i]))
             },
-            FuncItem("測光", "測光", s.metering.label, Metering.entries.map { it.label }, s.metering.ordinal) { i ->
+            FuncItem("測光", "", s.metering.label, Metering.entries.map { it.label }, s.metering.ordinal, icon = Picto.METER) { i ->
                 applySettings(s.copy(metering = Metering.entries[i]))
             },
-            if (s.video) null else FuncItem("セルフタイマー", "セルフ", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal) { i ->
+            if (s.video) null else FuncItem("セルフタイマー", "", s.drive.label, Drive.entries.map { it.label }, s.drive.ordinal, icon = Picto.TIMER) { i ->
                 applySettings(s.copy(drive = Drive.entries[i]))
             },
             if (s.video) null else FuncItem("縦横比", "比率", s.aspect.label, Aspect.entries.map { it.label }, s.aspect.ordinal) { i ->

@@ -70,6 +70,7 @@ uniform float uKToe;
 uniform float uKMid;
 uniform float uKShoulder;
 uniform float uSat;
+uniform vec3 uLuma;         // 輝度の混ぜ方（モノクロはパンクロ寄り）
 uniform float uSeed;
 
 const float DESAT_START = 0.8;
@@ -115,7 +116,7 @@ float rand(vec2 p) {
 void main() {
     vec3 enc = texture(uTex, vUv).rgb;
     vec3 lin = vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) * uGain;
-    float yIn = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    float yIn = dot(lin, uLuma);
 
     float ev = log2(max(yIn, 1e-7) / 0.18);
     float t = clamp((ev + uS) / (uS + uH), 0.0, 1.0);

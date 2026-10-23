@@ -24,7 +24,9 @@ enum class Picto {
     MENU,       // メニュー
     DISP,       // 表示の切り替え
     AEL,        // AEロック（キヤノンの ✱）
-    NEGA,       // ネガ
+    NEGA,       // ネガ（フィルムの帯）
+    MONO,       // モノクロ（黒・灰・白の3段）
+    STYLE,      // スタイル（重ねた写真）
     EV,         // 露出補正（＋／−）
     TIMER,      // セルフタイマー
     METER,      // 測光
@@ -63,8 +65,31 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             drawLine(c, Offset(mid.x - dx, mid.y - dy), Offset(mid.x + dx, mid.y + dy), sw * 1.2f, StrokeCap.Round)
         }
         Picto.NEGA -> {
-            drawCircle(c, w * 0.38f, mid, style = stroke)
-            drawArc(c, 90f, 180f, true, Offset(w * 0.12f, w * 0.12f), Size(w * 0.76f, w * 0.76f))
+            // フィルムの帯：枠と、上下の送り穴
+            drawRoundRect(c, Offset(w * 0.08f, w * 0.18f), Size(w * 0.84f, w * 0.64f), CornerRadius(w * 0.05f), style = Stroke(sw))
+            for (k in 0..3) {
+                val x = w * (0.17f + 0.2f * k)
+                drawRect(c, Offset(x, w * 0.25f), Size(w * 0.08f, w * 0.08f))
+                drawRect(c, Offset(x, w * 0.67f), Size(w * 0.08f, w * 0.08f))
+            }
+            drawRect(c, Offset(w * 0.28f, w * 0.4f), Size(w * 0.44f, w * 0.2f), style = Stroke(sw * 0.8f))
+        }
+        Picto.MONO -> {
+            // 白・灰・黒の3段
+            drawRect(c, Offset(w * 0.1f, w * 0.25f), Size(w * 0.8f, w * 0.5f), style = Stroke(sw))
+            drawRect(c.copy(alpha = c.alpha * 0.45f), Offset(w * 0.37f, w * 0.25f), Size(w * 0.27f, w * 0.5f))
+            drawRect(c, Offset(w * 0.63f, w * 0.25f), Size(w * 0.27f, w * 0.5f))
+        }
+        Picto.STYLE -> {
+            // 重ねた写真：手前の枠に山、奥は上と右の縁だけ見せる
+            drawLine(c, Offset(w * 0.24f, w * 0.18f), Offset(w * 0.9f, w * 0.18f), sw * 0.8f)
+            drawLine(c, Offset(w * 0.9f, w * 0.18f), Offset(w * 0.9f, w * 0.68f), sw * 0.8f)
+            drawRect(c, Offset(w * 0.1f, w * 0.32f), Size(w * 0.66f, w * 0.52f), style = Stroke(sw))
+            val p = Path().apply {
+                moveTo(w * 0.14f, w * 0.8f); lineTo(w * 0.34f, w * 0.52f); lineTo(w * 0.48f, w * 0.68f)
+                lineTo(w * 0.58f, w * 0.58f); lineTo(w * 0.72f, w * 0.8f); close()
+            }
+            drawPath(p, c)
         }
         Picto.EV -> {
             // 斜めに割った四角に ＋ と − （キヤノンの露出補正の印）

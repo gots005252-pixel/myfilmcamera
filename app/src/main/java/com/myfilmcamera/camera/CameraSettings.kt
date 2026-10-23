@@ -54,8 +54,10 @@ data class CameraSettings(
     val aspect: Aspect = Aspect.R3_2,
     val disp: Disp = Disp.BASIC,
     val tone: ToneParams = ToneParams.STANDARD,
-    /** ネガを重ねる（絵作りとは別のボタン） */
+    /** ネガを重ねる（FUNC のボタン） */
     val nega: Boolean = false,
+    /** モノクロにする（FUNC のボタン） */
+    val mono: Boolean = false,
     /** 録画中（露出は P・ISOオート、画角は 16:9）。撮影モードではない */
     val video: Boolean = false,
     val videoFps: Int = 30,
@@ -81,8 +83,8 @@ data class CameraSettings(
     /** 実際に使う設定：動画では露出を P・ISOオートにする */
     fun effective(): CameraSettings = if (video) copy(mode = ExposureMode.P, iso = null) else this
 
-    /** 実際に使うトーン（ネガを重ねたもの） */
-    val toneApplied: ToneParams get() = if (nega) tone.nega() else tone
+    /** 実際に使うトーン（スタイルにネガ・モノクロを重ねたもの） */
+    val toneApplied: ToneParams get() = tone.let { if (nega) it.nega() else it }.let { if (mono) it.mono() else it }
 
     /** 画面・記録の縦横比 */
     val frameAspect: Aspect get() = if (video) Aspect.R16_9 else aspect
@@ -100,6 +102,7 @@ data class CameraSettings(
             .putString("disp", disp.name)
             .putString("tone", tone.id)
             .putBoolean("nega", nega)
+            .putBoolean("mono", mono)
             .putBoolean("video", video)
             .putInt("videoFps", videoFps)
             .putBoolean("audio", audio)
@@ -120,6 +123,7 @@ data class CameraSettings(
         /** 設定の版。3：推奨の絵作り（スタンダード）を初期値にした */
         private const val VERSION = 3
         private val OLD_NEGA = mapOf("soft_nega" to ToneParams.PORTRAIT, "standard_nega" to ToneParams.STANDARD)
+        private val OLD_MONO = mapOf("mono" to ToneParams.STANDARD, "mono_hard" to ToneParams.PRINT, "mono_soft" to ToneParams.STANDARD)
 
         fun load(context: Context): CameraSettings {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -138,9 +142,12 @@ data class CameraSettings(
                 disp = pick(Disp.entries.toTypedArray(), "disp", d.disp),
                 // 版が古い設定のトーンは引き継がず、推奨の絵作りから始める
                 tone = if (p.getInt("ver", 0) < VERSION) d.tone
-                    else ToneParams.PRESETS.firstOrNull { it.id == p.getString("tone", null) } ?: OLD_NEGA[p.getString("tone", null)] ?: d.tone,
+                    else ToneParams.PRESETS.firstOrNull { it.id == p.getString("tone", null) }
+                        ?: OLD_NEGA[p.getString("tone", null)] ?: OLD_MONO[p.getString("tone", null)] ?: d.tone,
                 // 以前の「ソフトネガ」「スタンダードネガ」は、ポートレート・スタンダードにネガを重ねたものとして読む
                 nega = p.getBoolean("nega", p.getString("tone", null) in OLD_NEGA),
+                // 以前の「ノーマルモノクロ」「ハードモノクロ」は、スタンダード・プリントにモノクロを重ねたものとして読む
+                mono = p.getBoolean("mono", p.getString("tone", null) in OLD_MONO),
                 video = false,   // 動画は録画中だけの状態（撮影モードではない）
                 videoFps = p.getInt("videoFps", d.videoFps),
                 audio = p.getBoolean("audio", d.audio),

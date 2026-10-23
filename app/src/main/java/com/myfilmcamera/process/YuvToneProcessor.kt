@@ -49,6 +49,9 @@ class YuvToneProcessor(
     private val invRange = 1f / (curve.params.shadowEv + curve.params.highlightEv)
     private val shadowEv = curve.params.shadowEv
     private val baseSat = curve.params.saturation
+    private val lumaR = curve.params.lumaR
+    private val lumaG = curve.params.lumaG
+    private val lumaB = curve.params.lumaB
 
     /** 撮影画像の生データ。Image はリーダーが閉じると無効になるので、受け取ったらすぐ写し取る */
     class YuvFrame(
@@ -118,7 +121,7 @@ class YuvToneProcessor(
         var r = decode(rEnc) * digitalGain
         var g = decode(gEnc) * digitalGain
         var b = decode(bEnc) * digitalGain
-        val yIn = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        val yIn = lumaR * r + lumaG * g + lumaB * b
 
         // 4–5. EV → DR窓 → カーブ
         val ev = ln(max(yIn, 1e-7f) / 0.18f) * INV_LN2

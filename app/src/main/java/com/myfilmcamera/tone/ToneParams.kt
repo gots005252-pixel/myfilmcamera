@@ -22,19 +22,42 @@ data class ToneParams(
     val midSlope: Float,
     val saturation: Float,
     val clip: Float = 0f,
+    /** 輝度の混ぜ方（線形RGBの重み）。カラーは Rec.709、モノクロはパンクロフィルム寄り */
+    val lumaR: Float = 0.2126f,
+    val lumaG: Float = 0.7152f,
+    val lumaB: Float = 0.0722f,
 ) {
-    /**
-     * ネガ（どの絵作りにも重ねられる）：画面の5%までの白飛び・黒つぶれを許してダイナミックレンジを絞り、
-     * 黒を浮かせ、白を抑え、中間と色を少し柔らかくする。
+    /*
+     * ネガ・モノクロは、スタイルに「かぶせる」だけでなく、次の指標を満たすように決めている（README にも記載）。
+     *  1. 露出の基準：18%グレー → 0.46（どの組み合わせも同じ。明るさが変わらない）
+     *  2. 中間の傾き（出力/EV）：カラーの基準は sRGB 並み（約0.15）。
+     *     モノクロは +15%（色の差がなくなる分を明暗の差で補う）。
+     *     ネガは窓いっぱいで −20%。場面に合わせて窓を5%まで狭めると、実際の中間の傾きは元のスタイルとほぼ同じになる
+     *  3. 端の扱い：はみ出しを許す割合 カラー0.5%・モノクロ1%・ネガ5%。ネガは出力を 0.06〜0.94 に収める
+     *  4. 色：ネガは彩度 ×0.85（ハイライトはさらに下げる）、肩を 0.5EV 広げて白を粘らせる。
+     *     モノクロは彩度0、輝度は R0.30・G0.59・B0.11（パンクロフィルム寄り：肌は明るく、空は落ち着く）
      */
+
+    /** ネガ（どのスタイルにも重ねられる） */
     fun nega(): ToneParams = copy(
         id = "$id+nega",
         name = "$name・ネガ",
+        highlightEv = highlightEv + NEGA_SHOULDER_EV,
         outBlack = NEGA_BLACK,
         outWhite = NEGA_WHITE,
-        midSlope = midSlope * NEGA_SOFTEN,
-        saturation = saturation * NEGA_SOFTEN,
-        clip = CLIP_NEGA,
+        midSlope = midSlope * NEGA_MID,
+        saturation = saturation * NEGA_SAT,
+        clip = maxOf(clip, CLIP_NEGA),
+    )
+
+    /** モノクロ（どのスタイルにも、ネガにも重ねられる） */
+    fun mono(): ToneParams = copy(
+        id = "$id+mono",
+        name = "$name・モノクロ",
+        midSlope = midSlope * MONO_MID,
+        saturation = 0f,
+        clip = maxOf(clip, CLIP_MONO),
+        lumaR = 0.30f, lumaG = 0.59f, lumaB = 0.11f,
     )
 
     companion object {
@@ -42,9 +65,13 @@ data class ToneParams(
         const val CLIP_CLEAR = 0.005f
         /** ネガ系：各5%まで白飛び・黒つぶれを許す */
         const val CLIP_NEGA = 0.05f
+        const val CLIP_MONO = 0.01f
         const val NEGA_BLACK = 0.06f
         const val NEGA_WHITE = 0.94f
-        const val NEGA_SOFTEN = 0.85f
+        const val NEGA_MID = 0.95f       // 出力の幅が 0.88 に縮む分と合わせて、窓いっぱいで中間 −20%
+        const val NEGA_SAT = 0.85f
+        const val NEGA_SHOULDER_EV = 0.5f
+        const val MONO_MID = 1.15f
         /** 硬調：各2%まで */
         const val CLIP_HARD = 0.02f
 
@@ -57,15 +84,11 @@ data class ToneParams(
         val LANDSCAPE = ToneParams("landscape", "風景", 2.8f, 6.0f, 0.00f, 1.00f, 1.55f, 1.25f, CLIP_CLEAR)
         /** 鮮やか：中間を締め、彩度を大きく上げる */
         val VIVID = ToneParams("vivid", "ビビッド", 2.8f, 6.0f, 0.00f, 1.00f, 1.50f, 1.45f, CLIP_CLEAR)
-        /** スタンダードと同じ階調のモノクロ */
-        val MONO = ToneParams("mono", "ノーマルモノクロ", 3.0f, 6.5f, 0.00f, 1.00f, 1.40f, 0.00f, CLIP_CLEAR)
-        /** 硬調のモノクロ：窓を狭くして中間を強く立て、白飛び・黒つぶれを2%まで許す */
-        val HARD_MONO = ToneParams("mono_hard", "ハードモノクロ", 2.2f, 4.0f, 0.00f, 1.00f, 1.90f, 0.00f, CLIP_HARD)
 
 
         // 黒と白は出し切る
         val PRINT = ToneParams("print", "プリント", 2.5f, 4.5f, 0.00f, 1.00f, 1.15f, 1.00f, CLIP_CLEAR)
 
-        val PRESETS = listOf(STANDARD, PORTRAIT, LANDSCAPE, VIVID, MONO, HARD_MONO, PRINT)
+        val PRESETS = listOf(PORTRAIT, STANDARD, LANDSCAPE, VIVID, PRINT)   // 柔らかい → 強い の順
     }
 }

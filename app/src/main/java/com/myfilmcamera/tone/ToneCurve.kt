@@ -65,6 +65,7 @@ class ToneCurve(val params: ToneParams) {
     fun uniforms(): FloatArray = floatArrayOf(
         params.highlightEv, params.shadowEv, params.outBlack, params.outWhite,
         t0, m, slopeToe, slopeMid, slopeShoulder, params.saturation,
+        params.lumaR, params.lumaG, params.lumaB,
     )
 
     private fun hermite(t: Float, x0: Float, x1: Float, y0: Float, y1: Float, k0: Float, k1: Float): Float {

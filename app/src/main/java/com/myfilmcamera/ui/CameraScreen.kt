@@ -85,6 +85,8 @@ class FuncItem(
     val value: String,
     val options: List<String>,
     val selected: Int,
+    /** 一覧で項目名の代わりに出すピクトグラム */
+    val icon: Picto? = null,
     val onSelect: (Int) -> Unit,
 )
 
@@ -138,6 +140,8 @@ fun CameraScreen(
     onRec: () -> Unit,
     onPlayback: () -> Unit,
     onNega: () -> Unit,
+    onMono: () -> Unit,
+    onZoomSet: (Float) -> Unit,
     onEvSet: (Float) -> Unit,
     onDialTarget: (DialTarget) -> Unit,
     onWheelStep: (Int) -> Unit,
@@ -159,6 +163,7 @@ fun CameraScreen(
                 glView = glView, live = live, meter = meter, settings = settings,
                 aperture = aperture, dialTarget = dialTarget, wheelTarget = wheelTarget, onDialTarget = onDialTarget,
                 recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
+                onNega = onNega, onMono = onMono,
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
@@ -172,7 +177,7 @@ fun CameraScreen(
             recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
             zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax, onZoomHold = onZoomHold, onZoomRelease = onZoomRelease,
             funcOpen = funcOpen,
-            onMode = onMode, onRec = onRec, onPlayback = onPlayback, onNega = onNega, onEvSet = onEvSet, onDialTarget = onDialTarget,
+            onMode = onMode, onRec = onRec, onPlayback = onPlayback, onZoomSet = onZoomSet, onEvSet = onEvSet, onDialTarget = onDialTarget,
             onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
             onWheelStep = onWheelStep, onWheelDir = onWheelDir,
             onHalfPress = onHalfPress, onFullPress = onFullPress, onCancelPress = onCancelPress,
@@ -199,6 +204,8 @@ private fun LcdArea(
     timecode: String?,
     recLevel: Float,
     micLabel: String?,
+    onNega: () -> Unit,
+    onMono: () -> Unit,
     funcItems: List<FuncItem>,
     funcOpen: Boolean,
     funcIndex: Int,
@@ -300,7 +307,7 @@ private fun LcdArea(
 
         // FUNC：右端に項目（右手側）、左端に値を縦に並べる
         if (funcOpen) {
-            FuncColumn(funcItems, funcIndex, onFuncItem, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp))
+            FuncColumn(funcItems, funcIndex, onFuncItem, settings.nega, settings.mono, onNega, onMono, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
                 FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp))
             }
@@ -320,7 +327,16 @@ private fun LcdArea(
 }
 
 @Composable
-private fun FuncColumn(items: List<FuncItem>, index: Int, onItem: (Int) -> Unit, modifier: Modifier) {
+private fun FuncColumn(
+    items: List<FuncItem>,
+    index: Int,
+    onItem: (Int) -> Unit,
+    nega: Boolean,
+    mono: Boolean,
+    onNega: () -> Unit,
+    onMono: () -> Unit,
+    modifier: Modifier,
+) {
     Column(
         modifier
             .width(172.dp)
@@ -328,6 +344,11 @@ private fun FuncColumn(items: List<FuncItem>, index: Int, onItem: (Int) -> Unit,
             .padding(4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
+        // スタイルに重ねるフィルター：ネガとモノクロ（押すたびにオン・オフ）
+        Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterToggle(Picto.NEGA, "ネガ", nega, Modifier.weight(1f), onNega)
+            FilterToggle(Picto.MONO, "モノクロ", mono, Modifier.weight(1f), onMono)
+        }
         items.forEachIndexed { i, item ->
             val sel = i == index
             Row(
@@ -339,10 +360,28 @@ private fun FuncColumn(items: List<FuncItem>, index: Int, onItem: (Int) -> Unit,
                     .padding(horizontal = 8.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(item.short, color = Quiet, fontSize = 12.sp, modifier = Modifier.width(44.dp))
+                Box(Modifier.width(36.dp)) {
+                    if (item.icon != null) Pictogram(item.icon, Quiet, 18.dp)
+                    else Text(item.short, color = Quiet, fontSize = 12.sp)
+                }
                 Text(item.value, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
+    }
+}
+
+@Composable
+private fun FilterToggle(kind: Picto, label: String, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Row(
+        modifier.height(36.dp).clip(RoundedCornerShape(6.dp))
+            .background(if (on) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
+            .border(1.dp, if (on) Accent else Color(0xFF3E3E3E), RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        Pictogram(kind, if (on) Ink else Quiet, 20.dp)
+        Text(" $label", color = if (on) Ink else Quiet, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -487,7 +526,7 @@ private fun Panel(
     onMode: (ExposureMode) -> Unit,
     onRec: () -> Unit,
     onPlayback: () -> Unit,
-    onNega: () -> Unit,
+    onZoomSet: (Float) -> Unit,
     onEvSet: (Float) -> Unit,
     onDialTarget: (DialTarget) -> Unit,
     onFuncSet: () -> Unit,
@@ -502,7 +541,7 @@ private fun Panel(
 ) {
     // 上下に余白を分け、操作は中央付近（親指が自然に届く高さ）に集める
     Column(
-        modifier.background(Body).padding(horizontal = 8.dp, vertical = 8.dp),
+        modifier.background(Body).padding(horizontal = 6.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
     ) {
         // モードと再生
@@ -518,11 +557,8 @@ private fun Panel(
             RecButton(recording, enabled = !busy, onClick = onRec)
             ShutterButton(recording, busy, onHalfPress, onFullPress, onCancelPress)
         }
-        // ネガとズーム
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            IconKey(Picto.NEGA, Modifier.size(52.dp, 40.dp), selected = settings.nega, onClick = onNega)
-            Box(Modifier.weight(1f)) { ZoomLever(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease) }
-        }
+        // ズーム（全幅のゲージ）
+        ZoomGauge(zoom, zoomMin, zoomMax, onZoomHold, onZoomRelease, onZoomSet)
         // 表示・AEロック・メニューと、ホイール（右端）
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -756,19 +792,58 @@ private fun ShutterButton(recording: Boolean, busy: Boolean, onHalf: () -> Unit,
 }
 
 
-/** ズームレバー：W（広角）・T（望遠）を押している間ズームする。真ん中に倍率 */
+/**
+ * ズームのゲージ（全幅）。両端の W・T は押している間ズーム、間の目盛りはタッチ・ドラッグした位置の倍率にする。
+ * 目盛りは対数（2倍ごとに同じ間隔）。
+ */
 @Composable
-private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int) -> Unit, onRelease: () -> Unit) {
+private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int) -> Unit, onRelease: () -> Unit, onSet: (Float) -> Unit) {
+    val latest by rememberUpdatedState(onSet)
+    val lo = kotlin.math.ln(zoomMin.coerceAtLeast(0.1f))
+    val hi = kotlin.math.ln(zoomMax.coerceAtLeast(zoomMin + 0.01f))
     Row(
         Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFF242424))
             .border(1.dp, Color(0xFF3E3E3E), RoundedCornerShape(8.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LeverHalf("W", enabled = zoom > zoomMin + 0.001f, onPress = { onHold(-1) }, onRelease = onRelease)
-        Text(
-            String.format(Locale.US, "×%.1f", zoom), color = Quiet, fontSize = TCap, fontFamily = FontFamily.Monospace,
-            textAlign = TextAlign.Center, modifier = Modifier.weight(1f),
-        )
+        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+            Canvas(
+                Modifier.fillMaxSize().pointerInput(lo, hi) {
+                    fun set(x: Float) {
+                        val f = (x / size.width).coerceIn(0f, 1f)
+                        latest(kotlin.math.exp(lo + (hi - lo) * f))
+                    }
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        set(down.position.x)
+                        down.consume()
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            val c = e.changes.firstOrNull() ?: break
+                            if (!c.pressed) break
+                            set(c.position.x)
+                            c.consume()
+                        }
+                    }
+                },
+            ) {
+                val base = size.height * 0.72f
+                drawLine(Color(0x88FFFFFF), Offset(0f, base), Offset(size.width, base), 2f)
+                // 1倍・2倍・4倍…の目盛り
+                var z = 1f
+                while (z <= zoomMax + 0.01f) {
+                    if (z >= zoomMin - 0.01f) {
+                        val x = size.width * (kotlin.math.ln(z) - lo) / (hi - lo)
+                        drawLine(Ink, Offset(x, base - 7f), Offset(x, base + 7f), 2f)
+                    }
+                    z *= 2f
+                }
+                val x = size.width * ((kotlin.math.ln(zoom) - lo) / (hi - lo)).coerceIn(0f, 1f)
+                drawRect(Accent, Offset(x - 4f, base - 10f), Size(8f, 20f))
+            }
+            Text(String.format(Locale.US, "×%.1f", zoom), color = Quiet, fontSize = TCap, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(top = 1.dp))
+        }
         LeverHalf("T", enabled = zoom < zoomMax - 0.001f, onPress = { onHold(+1) }, onRelease = onRelease)
     }
 }
@@ -776,7 +851,7 @@ private fun ZoomLever(zoom: Float, zoomMin: Float, zoomMax: Float, onHold: (Int)
 @Composable
 private fun LeverHalf(label: String, enabled: Boolean, onPress: () -> Unit, onRelease: () -> Unit) {
     Box(
-        Modifier.size(40.dp, 40.dp).pointerInput(Unit) {
+        Modifier.size(32.dp, 40.dp).pointerInput(Unit) {
             detectTapGestures(onPress = {
                 onPress()
                 tryAwaitRelease()

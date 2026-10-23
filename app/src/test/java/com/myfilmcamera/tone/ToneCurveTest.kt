@@ -9,7 +9,7 @@ class ToneCurveTest {
 
     @Test
     fun midGreyMapsTo046_forAllPresets() {
-        for (p in ToneParams.PRESETS + ToneParams.PRESETS.map { it.nega() }) {
+        for (p in ToneParams.PRESETS.flatMap { listOf(it, it.nega(), it.mono(), it.nega().mono()) }) {
             val c = ToneCurve(p)
             assertEquals(p.name, ToneCurve.MID_GREY_OUT, c.outputEncoded(0.18f), 1e-4f)
         }
@@ -17,7 +17,7 @@ class ToneCurveTest {
 
     @Test
     fun curveIsMonotonic_forAllPresets() {
-        for (p in ToneParams.PRESETS + ToneParams.PRESETS.map { it.nega() }) {
+        for (p in ToneParams.PRESETS.flatMap { listOf(it, it.nega(), it.mono(), it.nega().mono()) }) {
             val c = ToneCurve(p)
             var prev = -1f
             var ev = -9f
@@ -28,6 +28,20 @@ class ToneCurveTest {
                 prev = out
                 ev += 0.01f
             }
+        }
+    }
+
+    /** 指標：モノクロは中間を締め、ネガは端を詰める（README の「ネガ・モノクロの指標」） */
+    @Test
+    fun negaAndMonoFollowTheTargets() {
+        for (p in ToneParams.PRESETS) {
+            val base = ToneCurve(p)
+            val mono = ToneCurve(p.mono())
+            val nega = ToneCurve(p.nega())
+            assertTrue(p.name, mono.slopeMid > base.slopeMid)
+            assertTrue(p.name, nega.params.outBlack > 0f && nega.params.outWhite < 1f)
+            assertTrue(p.name, nega.params.clip >= ToneParams.CLIP_NEGA)
+            assertEquals(0f, p.mono().saturation, 0f)
         }
     }
 
