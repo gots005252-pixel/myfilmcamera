@@ -230,11 +230,11 @@ private fun LcdArea(
             Histogram(meter.histogram, Modifier.align(Alignment.TopEnd).padding(8.dp).size(120.dp, 50.dp))
         }
 
-        // FUNC：右端に項目、下端に値（右手で触れる側に出す）
+        // FUNC：右端に項目（右手側）、左端に値を縦に並べる
         if (funcOpen) {
             FuncColumn(funcItems, funcIndex, onFuncItem, Modifier.align(Alignment.CenterEnd).padding(end = 8.dp))
             funcItems.getOrNull(funcIndex)?.let { item ->
-                FuncOptions(item, Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 8.dp, start = 8.dp))
+                FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp))
             }
         }
 
@@ -278,33 +278,34 @@ private fun FuncColumn(items: List<FuncItem>, index: Int, onItem: (Int) -> Unit,
     }
 }
 
+/** FUNCの値：映像の左端に縦に並べる（音量キー・ホイールで上下に移動） */
 @Composable
 private fun FuncOptions(item: FuncItem, modifier: Modifier) {
-    Column(modifier.background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(8.dp)) {
-        Text("${item.name}：${item.options.getOrNull(item.selected) ?: ""}", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(6.dp))
-        // 選択中の前後が見えるよう、中央付近を切り出して並べる（音量キー・ホイールで移動）
+    Column(
+        modifier.width(132.dp).background(Color(0xD9000000), RoundedCornerShape(6.dp)).padding(6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(item.name, color = Quiet, fontSize = 12.sp, maxLines = 1)
+        // 選択中の前後が見えるよう、中央付近を切り出して並べる
         val n = item.options.size
-        val window = 5
+        val window = 7
         val start = (item.selected - window / 2).coerceIn(0, (n - window).coerceAtLeast(0))
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (start > 0) Text("‹", color = Quiet, fontSize = 18.sp)
-            for (i in start until minOf(n, start + window)) {
-                val sel = i == item.selected
-                Box(
-                    Modifier.height(36.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(if (sel) Accent.copy(alpha = 0.35f) else Color(0x33FFFFFF))
-                        .border(if (sel) 2.dp else 0.dp, if (sel) Accent else Color.Transparent, RoundedCornerShape(4.dp))
-                        .clickable { item.onSelect(i) }
-                        .padding(horizontal = 10.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(item.options[i], color = Ink, fontSize = 14.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal)
-                }
+        Text("▲", color = if (start > 0) Quiet else Color.Transparent, fontSize = 11.sp)
+        for (i in start until minOf(n, start + window)) {
+            val sel = i == item.selected
+            Box(
+                Modifier.fillMaxWidth().height(36.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(if (sel) Accent.copy(alpha = 0.35f) else Color(0x33FFFFFF))
+                    .border(if (sel) 2.dp else 0.dp, if (sel) Accent else Color.Transparent, RoundedCornerShape(4.dp))
+                    .clickable { item.onSelect(i) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(item.options[i], color = Ink, fontSize = 14.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal, maxLines = 1)
             }
-            if (start + window < n) Text("›", color = Quiet, fontSize = 18.sp)
         }
+        Text("▼", color = if (start + window < n) Quiet else Color.Transparent, fontSize = 11.sp)
     }
 }
 

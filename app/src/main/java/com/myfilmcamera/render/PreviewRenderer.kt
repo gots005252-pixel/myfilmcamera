@@ -10,6 +10,7 @@ import android.opengl.GLSurfaceView
 import android.util.Log
 import android.view.Surface
 import com.myfilmcamera.camera.Metering
+import com.myfilmcamera.tone.SceneWindow
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
 import com.myfilmcamera.tone.Transfer
@@ -44,7 +45,20 @@ class PreviewRenderer(
     private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
 ) : GLSurfaceView.Renderer {
 
+    /** 選んでいる絵作り。白点・黒点は場面に合わせてこの値から狭める */
+    @Volatile var tone: ToneParams = ToneParams.STANDARD
+        set(value) {
+            if (value == field) return
+            field = value
+            windowH = value.highlightEv
+            windowS = value.shadowEv
+            curve = ToneCurve(value)
+        }
+    /** いま使っているトーンカーブ（場面に合わせた窓）。撮影もこのカーブで仕上げる */
     @Volatile var curve: ToneCurve = ToneCurve(ToneParams.STANDARD)
+        private set
+    private var windowH = ToneParams.STANDARD.highlightEv
+    private var windowS = ToneParams.STANDARD.shadowEv
     @Volatile var transfer: Transfer = Transfer.SRGB
     @Volatile var rotationDegrees: Int = 0
     /** ユーザーの露出補正 [EV]。測光の目標に足す */
@@ -78,6 +92,7 @@ class PreviewRenderer(
     private var meterProgram = 0
     private var meterFbo = 0
     private var meterTex = 0
+    private val rawEvs = FloatArray(METER_W * METER_H)
     private val meterPixels: ByteBuffer = ByteBuffer.allocateDirect(METER_W * METER_H * 4).order(ByteOrder.nativeOrder())
     private var viewW = 1
     private var viewH = 1
@@ -243,6 +258,7 @@ class PreviewRenderer(
             val v = (meterPixels.get(i * 4).toInt() and 0xFF) / 255f
             sum += v * weights[i]
             wsum += weights[i]
+            rawEvs[i] = v * 14f - 10f
         }
         val meanEv = sum / wsum * 14f - 10f
         lastMeterEv = meanEv
@@ -254,6 +270,16 @@ class PreviewRenderer(
         } else if (!gainLocked) {
             val target = (userEv - meanEv).coerceIn(MIN_GAIN_EV, MAX_GAIN_EV)
             meteredGainEv += (target - meteredGainEv) * SMOOTHING
+        }
+
+        // 白点・黒点：画面全体の輝度の分布から、許す割合だけがはみ出す位置を探す（AEロック中は止める）
+        val base = tone
+        if (base.clip > 0f && !gainLocked) {
+            val (lo, hi) = SceneWindow.percentiles(rawEvs, base.clip)
+            val (h, sh) = SceneWindow.window(base, lo + meteredGainEv, hi + meteredGainEv)
+            windowH += (h - windowH) * SMOOTHING
+            windowS += (sh - windowS) * SMOOTHING
+            curve = ToneCurve(SceneWindow.apply(base, windowH, windowS))
         }
 
         // ヒストグラム：仕上がり（トーンカーブ後）の輝度で数える

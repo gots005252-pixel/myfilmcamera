@@ -271,7 +271,7 @@ class MainActivity : ComponentActivity() {
         settings = s
         val e = s.effective()
         controller.settings = e
-        renderer.curve = ToneCurve(e.tone)
+        renderer.tone = e.tone
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
         renderer.metering = e.metering
@@ -468,7 +468,7 @@ class MainActivity : ComponentActivity() {
                 }
                 countdown = null
                 val t0 = System.currentTimeMillis()
-                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv) }
+                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve) }
                     .onSuccess { r ->
                         val ms = System.currentTimeMillis() - t0
                         showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms）")
