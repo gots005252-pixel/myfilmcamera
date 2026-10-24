@@ -345,7 +345,8 @@ class CameraController(private val context: Context) {
 
     /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
     private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
-        if (!s.manualSensor || !supportsManual) return null
+        // P・ISOオートも、手動露出に対応していればアプリ側のプログラム線図で決める（isProgram）
+        if (!supportsManual) return null
         val t = when (s.mode) {
             ExposureMode.TV -> s.shutterNs
             ExposureMode.P -> autoExposureNs
@@ -363,8 +364,9 @@ class CameraController(private val context: Context) {
             val s = settings
             if (aeLocked || aeLockUser) return@post
             val err = exposureError(s.userEv - HEADROOM_EV, meanRawEv, hiRawEv)
-            if (!s.manualSensor) {
-                // P・ISOオート（ISPのAE）：AEが暗め・明るめに決めた分を露出補正で戻し、
+            if (!supportsManual) {
+                // 手動露出に対応しない端末だけ：P・ISOオートは ISP の AE。
+                // （ISPのAE）：AEが暗め・明るめに決めた分を露出補正で戻し、
                 // アプリ側のゲインがヘッドルーム分（1EV）だけになるようにする。
                 // 8bitのデータを後から大きく持ち上げると、なだらかな明暗に段（バンディング）が出るため
                 if (abs(err) < AE_DEADBAND_EV) return@post
@@ -379,7 +381,20 @@ class CameraController(private val context: Context) {
                 if (isp.aeCompSteps(s.userEv + next, HEADROOM_EV) != before) updateRepeating()
                 return@post
             }
-            if (!supportsManual) return@post
+            if (isProgram(s)) {
+                // プログラム線図：まず ISO を最低にしてシャッターを遅く（上限は 1コマの時間＝30fps なら 1/30 秒）、
+                // それでも足りない分だけ ISO を上げる。ISP の AE は暗い所で「最高感度＋1/500〜1/3000 秒」を選び、
+                // ノイズが 4〜7 段分多かった（実機の記録より）
+                val delta = err.coerceIn(-3f, 3f)
+                if (abs(delta) < 0.1f) return@post
+                val factor = 2.0.pow(delta * (if (abs(delta) > 1f) 0.8 else 0.5))
+                val (t, iso) = program(autoExposureNs.toDouble() * autoIso * factor, s)
+                if (t == autoExposureNs && iso == autoIso) return@post
+                autoExposureNs = t
+                autoIso = iso
+                updateRepeating()
+                return@post
+            }
             val shutterFixed = s.mode != ExposureMode.P
             val isoFixed = s.iso != null
             if (shutterFixed && isoFixed) return@post
@@ -399,6 +414,32 @@ class CameraController(private val context: Context) {
             }
             updateRepeating()
         }
+    }
+
+    /** P・ISOオートを、アプリ側のプログラム線図で決めるか */
+    private fun isProgram(s: CameraSettings) = supportsManual && s.mode == ExposureMode.P && s.iso == null
+
+    /** 照明のちらつきの周期 [ns]（50Hz 地域は 10ms、60Hz 地域は 8.33ms）。分からなければ 0 */
+    @Volatile private var flickerPeriodNs = 0L
+
+    /** シャッターの上限：1コマの時間（動画はそのフレームレート、写真のプレビューは 30fps） */
+    private fun programMaxShutterNs(s: CameraSettings): Long {
+        val fps = if (s.video) s.videoFps else 30
+        return minOf(1_000_000_000L / fps, exposureRange.upper)
+    }
+
+    /**
+     * 総露出量（露出時間 [ns] × ISO）を、シャッター優先で分ける。
+     * ちらつく照明の下では、周期より長いシャッターを周期の整数倍に切り下げる（縞が出ないように）
+     */
+    private fun program(total: Double, s: CameraSettings): Pair<Long, Int> {
+        val isoMin = isoRange.lower
+        val isoMax = isoRange.upper
+        var t = (total / isoMin).toLong().coerceIn(exposureRange.lower, programMaxShutterNs(s))
+        val p = flickerPeriodNs
+        if (p > 0 && t >= p) t = t / p * p
+        val iso = (total / t).roundToInt().coerceIn(isoMin, isoMax)
+        return t to iso
     }
 
     /**
@@ -424,7 +465,10 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manual.first)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, manual.second)
-            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(manual.first, 33_333_333L))
+            val frameNs = if (s.video) 1_000_000_000L / s.videoFps else 33_333_333L
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(manual.first, frameNs))
+            // AE は止めても、ちらつきの検出（STATISTICS_SCENE_FLICKER）は返してもらう
+            b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)
         } else {
             val steps = isp.aeCompSteps(s.userEv + aeBiasEv, HEADROOM_EV)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
@@ -466,6 +510,10 @@ class CameraController(private val context: Context) {
         override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
             lastResult = result
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { rollingShutterNs = it }
+            when (result.get(CaptureResult.STATISTICS_SCENE_FLICKER)) {
+                CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ -> flickerPeriodNs = 10_000_000L
+                CameraMetadata.STATISTICS_SCENE_FLICKER_60HZ -> flickerPeriodNs = 8_333_333L
+            }
             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
             _live.value = LiveInfo(
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
