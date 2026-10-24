@@ -647,7 +647,8 @@ class CameraController(private val context: Context) {
             val isoEff = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0) * 2f.pow(appGainEv - HEADROOM_EV)
             var nrSigma = 0f
             val toned = withContext(Dispatchers.Default) {
-                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff))
+                val scale = NoiseReduction.noiseScale(zoomRatio, zoomRange.lower)
+                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
                 YuvToneProcessor(curve, isp.transfer, gain).process(src, (takenAt and 0x7FFFFFFF).toInt())
             }

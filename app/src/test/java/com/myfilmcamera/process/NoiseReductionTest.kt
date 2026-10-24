@@ -108,6 +108,40 @@ class NoiseReductionTest {
         assertTrue("edge=${step / n}", step / n > 105)
     }
 
+    /** デジタルズーム（中央を切り出して2倍に拡大）でノイズの粒が大きくなっても、倍率を渡せば同じように効く */
+    @Test
+    fun followsDigitalZoom() {
+        val s = scene()
+        val f = s.f
+        fun up(src: ByteArray, sw: Int, sh: Int): ByteArray {
+            val out = ByteArray(sw * sh)
+            for (y in 0 until sh) for (x in 0 until sw) {
+                // 中央 1/2 を双一次で 2 倍に
+                val fx = sw / 4 + x / 2.0 - 0.25
+                val fy = sh / 4 + y / 2.0 - 0.25
+                val x0 = fx.toInt().coerceIn(0, sw - 2); val y0 = fy.toInt().coerceIn(0, sh - 2)
+                val ax = fx - x0; val ay = fy - y0
+                fun p(xx: Int, yy: Int) = (src[yy * sw + xx].toInt() and 0xFF).toDouble()
+                val v = p(x0, y0) * (1 - ax) * (1 - ay) + p(x0 + 1, y0) * ax * (1 - ay) + p(x0, y0 + 1) * (1 - ax) * ay + p(x0 + 1, y0 + 1) * ax * ay
+                out[y * sw + x] = (v + 0.5).toInt().coerceIn(0, 255).toByte()
+            }
+            return out
+        }
+        val cw = w / 2; val ch = h / 2
+        val z = YuvToneProcessor.YuvFrame(w, h, up(f.y, w, h), up(f.u, cw, ch), up(f.v, cw, ch), w, 1, cw, 1)
+        val (fixed, _) = NoiseReduction.reduce(z, 1f, 1f)
+        val (scaled, prof) = NoiseReduction.reduce(z, 1f, 2f)
+        println("zoom profile: $prof")
+        // 色のノイズ：上 1/3 の平らな所（ズーム後は上 1/6 → 画面の上 1/3 弱）
+        val before = noiseStd(z.u, null, 8, cw - 8, 4, ch / 3 - 8, cw)
+        val a1 = noiseStd(fixed.u, null, 8, cw - 8, 4, ch / 3 - 8, cw)
+        val a2 = noiseStd(scaled.u, null, 8, cw - 8, 4, ch / 3 - 8, cw)
+        assertTrue("before=$before fixed=$a1 scaled=$a2", a2 < before * 0.5 && a2 < a1 * 0.8)
+        assertEquals(2f, NoiseReduction.noiseScale(2f, 1f), 0f)
+        assertEquals(1f, NoiseReduction.noiseScale(0.5f, 0.5f), 0f)
+        assertEquals(1.4f, NoiseReduction.noiseScale(0.7f, 0.5f), 1e-4f)
+    }
+
     @Test
     fun offBelowIsoStart_andStrengthRamps() {
         val s = scene()

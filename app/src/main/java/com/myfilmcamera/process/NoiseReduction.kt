@@ -48,6 +48,14 @@ object NoiseReduction {
             " C=" + chroma.joinToString { "%.2f".format(it * 255) } + " shape=" + shape.joinToString { "%.2f".format(it) }
     }
 
+    /**
+     * ズームでノイズの粒が何倍に引き伸ばされているか。デジタルズームは中央を切り出して拡大するので、
+     * ノイズのむらも同じ倍率で大きくなる。帯域の間隔と測り方をこの倍率に合わせ、センサーの画素で考える。
+     * 1倍未満（広角側）はそのカメラの最も広い画角からの拡大として数える
+     */
+    fun noiseScale(zoom: Float, zoomMin: Float): Float =
+        (if (zoom >= 1f) zoom else zoom / zoomMin.coerceAtMost(1f)).coerceAtLeast(1f)
+
     /** 実効 ISO → 強さ（0〜1） */
     fun strength(isoEff: Float): Float {
         val u = ((isoEff - ISO_START) / (ISO_FULL - ISO_START)).coerceIn(0f, 1f)
@@ -183,10 +191,10 @@ object NoiseReduction {
     fun denoisePlane(
         w: Int, h: Int, src: (Int, Int) -> Float, out: ByteArray,
         sig: FloatArray, k: FloatArray, grain: Float, shape: FloatArray,
-        guide: ((Int, Int) -> Float)?, valueScale: Float, threads: Int,
+        guide: ((Int, Int) -> Float)?, valueScale: Float, threads: Int, baseStep: Int = 1,
     ) {
         val levels = sig.size
-        val apron = 1 shl levels
+        val apron = baseStep shl levels
         val tile = 256
         val tilesX = (w + tile - 1) / tile
         val tilesY = (h + tile - 1) / tile
@@ -205,7 +213,7 @@ object NoiseReduction {
                         val sy = (ty - apron + yy).coerceIn(0, h - 1)
                         for (xx in 0 until pw) p0.v[yy * pw + xx] = src((tx - apron + xx).coerceIn(0, w - 1), sy)
                     }
-                    for (l in 0 until levels) atrous(pads[l], 1 shl l, tmp, pads[l + 1])
+                    for (l in 0 until levels) atrous(pads[l], baseStep shl l, tmp, pads[l + 1])
                     val cw = min(tile, w - tx)
                     val chh = min(tile, h - ty)
                     for (yy in 0 until chh) for (xx in 0 until cw) {
@@ -232,7 +240,8 @@ object NoiseReduction {
      * 静止画の YUV（4:2:0）にかけ、詰めた配列で返す。ノイズはこの写真から測る。
      * @return 処理後のフレームと、使ったプロファイル（強さ込み）。強さ 0 なら元のまま
      */
-    fun reduce(f: YuvToneProcessor.YuvFrame, strength: Float): Pair<YuvToneProcessor.YuvFrame, Profile?> {
+    /** @param scale ズームでノイズが引き伸ばされた倍率（noiseScale） */
+    fun reduce(f: YuvToneProcessor.YuvFrame, strength: Float, scale: Float = 1f): Pair<YuvToneProcessor.YuvFrame, Profile?> {
         if (strength <= 0f) return f to null
         val w = f.width
         val h = f.height
@@ -241,14 +250,16 @@ object NoiseReduction {
         val yAt: (Int, Int) -> Float = { x, yy -> (f.y[yy * f.yRowStride + x * f.yPixelStride].toInt() and 0xFF).toFloat() }
         val uAt: (Int, Int) -> Float = { x, yy -> (f.u[yy * f.uvRowStride + x * f.uvPixelStride].toInt() and 0xFF).toFloat() }
         val vAt: (Int, Int) -> Float = { x, yy -> (f.v[yy * f.uvRowStride + x * f.uvPixelStride].toInt() and 0xFF).toFloat() }
-        val ly = levelsFor(w)
-        val lc = levelsFor(cw)
+        // 帯域の間隔はズームの倍率（整数に丸める）から始める。測るときは同じ間隔で間引いて、センサーの画素に戻す
+        val b = scale.roundToInt().coerceAtLeast(1)
+        val ly = levelsFor(w / b)
+        val lc = levelsFor(cw / b)
         // 測るのは中央の切り出し（輝度 512 四方、色差 256 四方）
         fun crop(pw: Int, ph: Int, at: (Int, Int) -> Float, n: Int): Plane {
-            val s = min(n, min(pw, ph))
-            val x0 = (pw - s) / 2
-            val y0 = (ph - s) / 2
-            return Plane(s, s, FloatArray(s * s) { at(x0 + it % s, y0 + it / s) })
+            val s = min(n, min(pw, ph) / b)
+            return Plane(s, s, FloatArray(s * s) {
+                at((pw / 2 + (it % s - s / 2) * b).coerceIn(0, pw - 1), (ph / 2 + (it / s - s / 2) * b).coerceIn(0, ph - 1))
+            })
         }
         val measured = measure(crop(w, h, yAt, 512), crop(cw, ch, uAt, 256), crop(cw, ch, vAt, 256), ly, lc, 255f)
         val prof = Profile(
@@ -260,11 +271,11 @@ object NoiseReduction {
         val yOut = ByteArray(w * h)
         val uOut = ByteArray(cw * ch)
         val vOut = ByteArray(cw * ch)
-        denoisePlane(w, h, yAt, yOut, prof.luma, K_LUMA, GRAIN, prof.shape, null, 255f, threads)
+        denoisePlane(w, h, yAt, yOut, prof.luma, K_LUMA, GRAIN, prof.shape, null, 255f, threads, b)
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAt(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = floatArrayOf(K_CHROMA)
-        denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads)
-        denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads)
+        denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b)
+        denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b)
         return YuvToneProcessor.YuvFrame(w, h, yOut, uOut, vOut, w, 1, cw, 1) to prof
     }
 }

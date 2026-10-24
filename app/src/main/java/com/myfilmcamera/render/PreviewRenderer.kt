@@ -83,6 +83,12 @@ class PreviewRenderer(
     /** ノイズリダクションの強さ（0〜1、実効 ISO から） */
     @Volatile var noiseStrength: Float = 0f
         private set
+    /** ズームでノイズが引き伸ばされた倍率（NoiseReduction.noiseScale）。帯域の間隔と測り方を合わせる */
+    @Volatile var noiseScale: Float = 1f
+    /** プロファイルを測ったときの倍率。変わったらすぐ測り直す */
+    private var measuredScale = 1f
+    /** 多重解像度のいちばん細かい間隔 [画素]（測ったときの間引きと同じ） */
+    private var pyramidBase = 1f
     /** QR・バーコードの読み取り先。null = 読まない */
     @Volatile var scanner: com.myfilmcamera.scan.CodeScanner? = null
     /** AEロック中はゲイン（ハイライト優先の分）と白点・黒点を止める */
@@ -235,7 +241,8 @@ class PreviewRenderer(
         st.getTransformMatrix(texMatrix)
 
         if (frame % METER_EVERY == 0) meter()
-        if (frame % NOISE_EVERY == 0) measureNoise()
+        // ズームを動かしたら、待たずに毎コマ近くで測り直す（古い倍率のプロファイルのままだとノイズが残る）
+        if (frame % NOISE_EVERY == 0 || (noiseScale != measuredScale && frame % METER_EVERY == 0)) measureNoise()
         val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
@@ -465,12 +472,15 @@ class PreviewRenderer(
         noiseStrength = k
         if (k <= 0f) return
         val (tw, th) = textureSize
+        // ズーム中は z 画素おきに切り出す（引き伸ばされたノイズをセンサーの画素に戻して測る）
+        val scale = noiseScale
+        val z = scale.coerceAtMost(minOf(tw, th) / NOISE_N.toFloat())
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
         GLES30.glViewport(0, 0, NOISE_N, NOISE_N)
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), NOISE_N.toFloat() / tw, NOISE_N.toFloat() / th)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), NOISE_N * z / tw, NOISE_N * z / th)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         draw(noiseProgram)
@@ -483,7 +493,11 @@ class PreviewRenderer(
         fun plane(ch: Int) = NoiseReduction.Plane(NOISE_N, NOISE_N, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
         val m = NoiseReduction.measure(plane(0), plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
         val old = noiseProfile
-        noiseProfile = if (old == null) m else NoiseReduction.Profile(
+        val rescaled = scale != measuredScale
+        measuredScale = scale
+        pyramidBase = z
+        // 倍率が変わったときはなめらかにせず、すぐ新しい値にする
+        noiseProfile = if (old == null || rescaled) m else NoiseReduction.Profile(
             FloatArray(NR_LEVELS) { old.luma[it] + (m.luma[it] - old.luma[it]) * 0.3f },
             FloatArray(NR_LEVELS) { old.chroma[it] + (m.chroma[it] - old.chroma[it]) * 0.3f },
             FloatArray(NoiseReduction.BINS) { old.shape[it] + (m.shape[it] - old.shape[it]) * 0.3f },
@@ -593,7 +607,7 @@ class PreviewRenderer(
         for (k in 0 until NR_LEVELS) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[k + 1])
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[k])
-            GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uStep"), (1 shl k).toFloat())
+            GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uStep"), pyramidBase * (1 shl k))
             draw(atrousProgram)
         }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)

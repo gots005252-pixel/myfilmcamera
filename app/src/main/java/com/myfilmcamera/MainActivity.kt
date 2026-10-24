@@ -787,6 +787,7 @@ class MainActivity : ComponentActivity() {
     private fun applyZoom(z: Float) {
         controller.zoomRatio = z
         zoom = controller.zoomRatio
+        renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(zoom, controller.zoomRange.lower)
     }
 
 
