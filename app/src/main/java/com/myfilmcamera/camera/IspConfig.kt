@@ -39,15 +39,14 @@ class IspConfig private constructor(
      * 露出補正の割り振り。
      * ISP側は「ユーザー補正 − ヘッドルーム」で暗めに撮り、アプリ側のゲインで戻す。
      * 8bitのYUVでも白点H（18%グレー+3EV前後）までの情報を残すため。
-     * @return ISPに渡す補正ステップ数と、アプリで掛けるゲイン
+     * @return ISPに渡す補正ステップ数（端末の範囲内）
      */
-    fun splitExposure(userEv: Float, headroomEv: Float): Pair<Int, Float> {
-        val wantSteps = ((userEv - headroomEv) / stepEv).roundToInt()
-        val steps = wantSteps.coerceIn(aeCompRange.lower, aeCompRange.upper)
-        val ispEv = steps * stepEv
-        val gain = 2f.pow(userEv - ispEv)
-        return steps to gain
-    }
+    fun aeCompSteps(userEv: Float, headroomEv: Float): Int =
+        ((userEv - headroomEv) / stepEv).roundToInt().coerceIn(aeCompRange.lower, aeCompRange.upper)
+
+    /** ISPの露出補正で動かせる範囲 [EV] */
+    val aeCompRangeEv: ClosedFloatingPointRange<Float>
+        get() = aeCompRange.lower * stepEv..aeCompRange.upper * stepEv
 
     fun ispEvOf(steps: Int): Float = steps * stepEv
 

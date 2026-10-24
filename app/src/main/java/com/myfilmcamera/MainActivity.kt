@@ -423,9 +423,6 @@ class MainActivity : ComponentActivity() {
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
         renderer.metering = e.metering
-        // アプリのゲインはヘッドルーム分に固定する。明るさを決めるのはISPの露出（AE・Tvの自動ISO）だけにし、
-        // 2つの仕組みが別々に追いかけて明るさが行き過ぎる（暗い所から明るい所へ振ったときの白飛び）のを防ぐ
-        renderer.fixedGainEv = CameraController.HEADROOM_EV
         // 電子手ぶれ補正・高画素は流れのサイズが変わるので、カメラを開き直す
         if (!recording && controller.needsReopen(e)) maybeOpenCamera()
         glView.requestRender()

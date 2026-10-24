@@ -365,10 +365,13 @@ class CameraController(private val context: Context) {
                 if (abs(err) < AE_DEADBAND_EV) return@post
                 // 暗くする向き（白飛びを防ぐ）は速く、明るくする向きはゆっくり
                 val k = if (err < 0f) AE_FEEDBACK_DOWN else AE_FEEDBACK
-                val next = (aeBiasEv + err * k).coerceIn(-3f, 2f)
-                val before = isp.splitExposure(s.userEv + aeBiasEv, HEADROOM_EV).first
+                // ISPの補正範囲の外へは積み上げない（端で張り付いたまま、戻るのが遅れるのを防ぐ）
+                val r = isp.aeCompRangeEv
+                val base = s.userEv - HEADROOM_EV
+                val next = (aeBiasEv + err * k).coerceIn(-3f, 2f).coerceIn(r.start - base, r.endInclusive - base)
+                val before = isp.aeCompSteps(s.userEv + aeBiasEv, HEADROOM_EV)
                 aeBiasEv = next
-                if (isp.splitExposure(s.userEv + next, HEADROOM_EV).first != before) updateRepeating()
+                if (isp.aeCompSteps(s.userEv + next, HEADROOM_EV) != before) updateRepeating()
                 return@post
             }
             if (!supportsManual) return@post
@@ -418,7 +421,7 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.SENSOR_SENSITIVITY, manual.second)
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(manual.first, 33_333_333L))
         } else {
-            val (steps, _) = isp.splitExposure(s.userEv + aeBiasEv, HEADROOM_EV)
+            val steps = isp.aeCompSteps(s.userEv + aeBiasEv, HEADROOM_EV)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, steps)
             b.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked || aeLockUser)
@@ -597,7 +600,7 @@ class CameraController(private val context: Context) {
         val set = settings
         val gain = 2f.pow(appGainEv)
         val manual = manualExposure(set)
-        val (steps, _) = isp.splitExposure(set.userEv + aeBiasEv, HEADROOM_EV)
+        val steps = isp.aeCompSteps(set.userEv + aeBiasEv, HEADROOM_EV)
 
         try {
             // 1. AF（半押し済みならそのまま）

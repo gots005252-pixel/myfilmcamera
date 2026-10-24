@@ -1,7 +1,11 @@
 package com.myfilmcamera.tone
 
 /**
- * 場面に合わせてトーンの窓（白点 H・黒点 S）を決める。
+ * 場面に合わせてトーンの窓（白点 H・黒点 S）を決める。ネガ・モノクロ（はみ出しを許す絵作り）だけで使う。
+ * カラーの素直なスタイルは窓を動かさない：
+ *  - 白点：場面で一番明るいもの（明るいオレンジの布など）を白へ引き伸ばすと色が抜ける。
+ *    白飛びはセンサーの露出（ハイライト優先）で防いでおり、窓を狭めるとそれを打ち消してしまう
+ *  - 黒点：一番暗いもの（黒い服など）が真っ黒につぶれる
  *
  * 画面の輝度（18%グレー基準の EV、ゲイン適用後）を並べ、明るい側・暗い側から
  * それぞれ clip の割合にあたる値を白点・黒点にする。これより外は白飛び・黒つぶれになる。
@@ -26,12 +30,7 @@ object SceneWindow {
     fun window(base: ToneParams, loEv: Float, hiEv: Float): Pair<Float, Float> {
         if (base.clip <= 0f) return base.highlightEv to base.shadowEv
         val h = hiEv.coerceIn(minOf(MIN_HIGHLIGHT_EV, base.highlightEv), base.highlightEv)
-        // 黒点：カラーの素直なスタイルでは場面に合わせて動かさない。
-        // 動かすと、画面で一番暗いもの（黒い服など、実際は反射率3〜4%の濃いグレー）が真っ黒にされ、
-        // 目で見るより黒がつぶれる。黒になるのは反射率1%程度より暗いもの（すき間・深い影）だけにする。
-        // ネガ・モノクロなど、はみ出しを多く許す絵作りだけ狭める
-        val s = if (base.clip <= ToneParams.CLIP_CLEAR) base.shadowEv
-            else (-loEv).coerceIn(minOf(MIN_SHADOW_EV, base.shadowEv), base.shadowEv)
+        val s = (-loEv).coerceIn(minOf(MIN_SHADOW_EV, base.shadowEv), base.shadowEv)
         return h to s
     }
 

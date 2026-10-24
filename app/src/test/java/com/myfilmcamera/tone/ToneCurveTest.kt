@@ -57,6 +57,17 @@ class ToneCurveTest {
 class SceneWindowTest {
 
     @Test
+    fun colourStylesKeepPresetWindow_negaAndMonoAdapt() {
+        for (p in ToneParams.PRESETS) {
+            assertEquals(p.highlightEv to p.shadowEv, SceneWindow.window(p, -2f, 1f))
+            val n = p.nega()
+            assertTrue(SceneWindow.window(n, -2f, 1f).first < n.highlightEv)
+            val m = p.mono()
+            if (m.shadowEv > SceneWindow.MIN_SHADOW_EV) assertTrue(SceneWindow.window(m, -2f, 1f).second < m.shadowEv)
+        }
+    }
+
+    @Test
     fun windowNeverWiderThanPreset_andCurveStaysValid() {
         for (p in ToneParams.PRESETS) {
             for ((lo, hi) in listOf(-12f to 8f, -1f to 0.2f, -4f to 2f, -20f to -5f)) {

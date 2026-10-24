@@ -47,7 +47,7 @@ class PreviewRenderer(
     private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
 ) : GLSurfaceView.Renderer {
 
-    /** 選んでいる絵作り。白点・黒点は場面に合わせてこの値から狭める */
+    /** 選んでいる絵作り。白点・黒点はこの値（ネガ・モノクロは場面に合わせて狭める） */
     @Volatile var tone: ToneParams = ToneParams.STANDARD
         set(value) {
             if (value == field) return
@@ -72,11 +72,8 @@ class PreviewRenderer(
     @Volatile var textureAspect: Float = 4f / 3f
     /** タッチした位置（映像全体に対する 0〜1、左上原点）。そこを重く測る。null = 測光モードどおり */
     @Volatile var meterPoint: Pair<Float, Float>? = null
-    /** M モードなど、ゲインを測光で動かさず固定するときの値 [EV]。null = 測光で決める */
-    @Volatile var fixedGainEv: Float? = null
-    /** AEロック中はゲインを止める */
+    /** AEロック中はゲイン（ハイライト優先の分）と白点・黒点を止める */
     @Volatile var gainLocked: Boolean = false
-    /** 測光のたびに素の輝度の対数平均 [EV] を渡す（GLスレッドから呼ぶ） */
     /** 測光結果：(素の輝度の平均 [EV], 明るい側の色成分 [EV]（評価測光以外は NaN）) */
     @Volatile var onMeter: ((Float, Float) -> Unit)? = null
 
@@ -84,8 +81,12 @@ class PreviewRenderer(
     /** ヒストグラムと露出メーター（UI表示用） */
     val meterInfo: StateFlow<MeterInfo> = _meterInfo
 
-    /** 測光で決めたデジタルゲイン [EV]。撮影時もこの値を使う */
-    @Volatile var meteredGainEv: Float = INITIAL_GAIN_EV
+    /**
+     * アプリで掛けるデジタルゲイン [EV]。撮影時もこの値を使う。
+     * = ヘッドルーム（固定 1EV）＋ ハイライト優先で露出を下げた分。
+     * 明るさを決めるのはセンサーの露出（CameraController）だけで、ここは測光で追いかけない
+     */
+    @Volatile var meteredGainEv: Float = CameraController.HEADROOM_EV
         private set
     /** 直近の測光値（素の輝度の対数平均）[EV] */
     @Volatile var lastMeterEv: Float = Float.NaN
@@ -303,30 +304,30 @@ class PreviewRenderer(
         val hiEv = if (evaluative) SceneWindow.percentiles(maxEvs, HI_FRACTION).second else Float.NaN
         onMeter?.invoke(meanEv, hiEv)
 
-        val fixed = fixedGainEv
-        if (fixed != null) {
-            // 白飛びを防ぐためにセンサーの露出を下げている分（評価測光）は、ゲインで中間〜暗部の明るさを戻し、
-            // 明るい部分は白点を同じだけ広げて肩で受け止める（ハイライト優先）。暗い色が黒に沈まないようにするため
-            if (!gainLocked) {
-                val deficit = if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
-                    ((userEv - fixed) - meanEv).coerceIn(0f, CameraController.MAX_PROTECT_EV) else 0f
-                protectGainEv += (deficit - protectGainEv) * SMOOTHING
-            }
-            meteredGainEv = fixed + protectGainEv
-        } else if (!gainLocked) {
-            val target = (userEv - meanEv).coerceIn(MIN_GAIN_EV, MAX_GAIN_EV)
-            meteredGainEv += (target - meteredGainEv) * SMOOTHING
+        // 白飛びを防ぐためにセンサーの露出を下げている分（評価測光）は、ゲインで中間〜暗部の明るさを戻し、
+        // 明るい部分は白点を同じだけ広げて肩で受け止める（ハイライト優先）。暗い色が黒に沈まないようにするため
+        val headroom = CameraController.HEADROOM_EV
+        if (!gainLocked) {
+            val deficit = if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
+                ((userEv - headroom) - meanEv).coerceIn(0f, CameraController.MAX_PROTECT_EV) else 0f
+            protectGainEv += (deficit - protectGainEv) * SMOOTHING
         }
+        meteredGainEv = headroom + protectGainEv
 
-        // 白点・黒点：画面全体の輝度の分布から、許す割合だけがはみ出す位置を探す（AEロック中は止める）
+        // 白点・黒点（AEロック中は止める）。白点はハイライト優先の分だけ広げる。
+        // ネガ・モノクロは、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める
         val base = tone
-        if (base.clip > 0f && !gainLocked) {
-            val (lo, hi) = SceneWindow.percentiles(rawEvs, base.clip)
+        if (!gainLocked) {
             val widened = if (protectGainEv > 0.01f) base.copy(highlightEv = base.highlightEv + protectGainEv) else base
-            val (h, sh) = SceneWindow.window(widened, lo + meteredGainEv, hi + meteredGainEv)
-            windowH += (h - windowH) * SMOOTHING
-            windowS += (sh - windowS) * SMOOTHING
-            curve = ToneCurve(SceneWindow.apply(base, windowH, windowS))
+            val (h, sh) = if (base.clip > 0f) {
+                val (lo, hi) = SceneWindow.percentiles(rawEvs, base.clip)
+                SceneWindow.window(widened, lo + meteredGainEv, hi + meteredGainEv)
+            } else widened.highlightEv to widened.shadowEv
+            if (abs(h - windowH) > 0.005f || abs(sh - windowS) > 0.005f) {
+                windowH += (h - windowH) * SMOOTHING
+                windowS += (sh - windowS) * SMOOTHING
+                curve = ToneCurve(SceneWindow.apply(base, windowH, windowS))
+            }
         }
 
         // ヒストグラム：仕上がり（トーンカーブ後）の輝度で数える
@@ -438,9 +439,6 @@ class PreviewRenderer(
         private const val METER_H = 48
         private const val METER_EVERY = 6        // 30fps で毎秒5回
         private const val SMOOTHING = 0.25f      // 1秒ほどで追従
-        private const val INITIAL_GAIN_EV = 1.5f
-        private const val MIN_GAIN_EV = -1f
-        private const val MAX_GAIN_EV = 4f       // 暗い場面でノイズを持ち上げすぎない上限
         const val HIST_BINS = 48
         /** 評価測光で平均に入れる暗さの下限 [EV]（18%グレー基準）。これより暗い部分は同じ暗さとして数える */
         private const val DARK_FLOOR_EV = -2.5f
