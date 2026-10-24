@@ -80,7 +80,10 @@ class PreviewRenderer(
     /** いま使っているノイズのプロファイル（測った値、強さを掛ける前）。null = まだ測っていない */
     @Volatile var noiseProfile: NoiseReduction.Profile? = null
         private set
-    /** ノイズリダクションの強さ（0〜1、実効 ISO から） */
+    /** ノイズリダクションの状態（詳細表示で画面に出す。実機での確認用） */
+    @Volatile var nrDebug: String = ""
+        private set
+    /** ノイズリダクションの強さ（0〜1、実効 ISO と測ったノイズから） */
     @Volatile var noiseStrength: Float = 0f
         private set
     /**
@@ -506,11 +509,16 @@ class PreviewRenderer(
      */
     private fun measureNoise() {
         val isoEff = sensorIso * 2f.pow(protectGainEv)
-        val k = NoiseReduction.strength(isoEff)
-        noiseStrength = k
-        if (k <= 0f) return
+        val kIso = NoiseReduction.strength(isoEff)
+        // 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける
+        fun updateStrength() {
+            val p = noiseProfile
+            noiseStrength = maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
+            nrDebug = "NR " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
+                " cam${lastSource.ifEmpty { "-" }} " + (p?.toString() ?: "未測定")
+        }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
-        if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) return
+        if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) { updateStrength(); return }
         val (tw, th) = textureSize
         // ズーム中は z 画素おきに切り出す（引き伸ばされたノイズをセンサーの画素に戻して測る）
         val z = lastScale.coerceAtMost(minOf(tw, th) / NOISE_N.toFloat())
@@ -565,6 +573,7 @@ class PreviewRenderer(
             FloatArray(NoiseReduction.BINS) { old.shape[it] + (m.shape[it] - old.shape[it]) * 0.3f },
             old.radial + (m.radial - old.radial) * 0.3f,
         )
+        updateStrength()
     }
 
     /**

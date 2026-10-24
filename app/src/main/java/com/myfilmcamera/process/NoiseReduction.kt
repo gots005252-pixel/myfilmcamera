@@ -37,7 +37,12 @@ object NoiseReduction {
     const val BINS = 4
     const val MAX_LEVELS = 6
     /** 粗い帯域のノイズは、最も細かい帯域の輝度ノイズのこの倍までとみなす（模様をノイズと誤って測った時の歯止め） */
-    const val COARSE_CAP = 1.5f
+    const val COARSE_CAP = 2.0f
+    /** 色差は輝度より粗く大きいむらになりやすいので、上限を広くとる */
+    const val CHROMA_CAP = 3.0f
+    /** 測ったノイズ（いちばん細かい帯域の輝度、センサーの画素の単位、8bit の値）でも強さを決める。ISO が低く出るカメラ（超広角など）でも、見えるノイズがあればかける */
+    const val NOISE_LSB_START = 1.0f
+    const val NOISE_LSB_FULL = 2.0f
     /** 何画素の幅を「いちばん粗い帯域の間隔 1」とみなすか。プレビュー 1440 幅で間隔 8（4帯域） */
     private const val WIDTH_PER_COARSE_STEP = 180f
 
@@ -97,6 +102,12 @@ object NoiseReduction {
      */
     fun noiseScale(zoom: Float, zoomMin: Float): Float =
         (if (zoom >= 1f) zoom else zoom / zoomMin.coerceAtMost(1f)).coerceAtLeast(1f)
+
+    /** 測ったノイズ（いちばん細かい帯域の輝度、8bit の値）→ 強さ（0〜1） */
+    fun strengthFromNoise(lsb: Float): Float {
+        val u = ((lsb - NOISE_LSB_START) / (NOISE_LSB_FULL - NOISE_LSB_START)).coerceIn(0f, 1f)
+        return u * u * (3f - 2f * u)
+    }
 
     /** 実効 ISO → 強さ（0〜1） */
     fun strength(isoEff: Float): Float {
@@ -209,7 +220,7 @@ object NoiseReduction {
         // 粗い帯域は模様を含みやすいので、細かい帯域の輝度ノイズを基準に上限を置く
         val cap = COARSE_CAP * lumaSig[0]
         for (k in 1 until lumaLevels) lumaSig[k] = min(lumaSig[k], cap)
-        for (k in 0 until chromaLevels) chromaSig[k] = min(chromaSig[k], cap)
+        for (k in 0 until chromaLevels) chromaSig[k] = min(chromaSig[k], CHROMA_CAP * lumaSig[0])
         return Profile(lumaSig, chromaSig, shape)
     }
 
@@ -285,8 +296,10 @@ object NoiseReduction {
      * @return 処理後のフレームと、使ったプロファイル（強さ込み）。強さ 0 なら元のまま
      */
     /** @param scale ズームでノイズが引き伸ばされた倍率（noiseScale） */
-    fun reduce(f: YuvToneProcessor.YuvFrame, strength: Float, scale: Float = 1f): Pair<YuvToneProcessor.YuvFrame, Profile?> {
-        if (strength <= 0f) return f to null
+    /**
+     * @param isoStrength ISO から決めた強さ。測ったノイズからの強さと大きい方を使う
+     */
+    fun reduce(f: YuvToneProcessor.YuvFrame, isoStrength: Float, scale: Float = 1f): Pair<YuvToneProcessor.YuvFrame, Profile?> {
         val w = f.width
         val h = f.height
         val cw = (w + 1) / 2
@@ -308,6 +321,8 @@ object NoiseReduction {
             })
         }
         val measured = measure(crop(w, h, yAt, 512), crop(cw, ch, uAt, 256), crop(cw, ch, vAt, 256), ly, lc, 255f)
+        val strength = max(isoStrength, strengthFromNoise(measured.luma[0]))
+        if (strength <= 0f) return f to null
         val o = CORNER_OFFSET
         // 四隅の切り出しが画面からはみ出さない大きさ（中心から 0.35 の位置なので、端まで 0.15）。中央も同じ大きさで比べる
         val cs = min(192, (0.3f * min(w, h) / b).toInt())

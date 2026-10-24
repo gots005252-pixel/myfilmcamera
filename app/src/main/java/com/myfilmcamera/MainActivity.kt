@@ -105,6 +105,7 @@ class MainActivity : ComponentActivity() {
     private var scanOn by mutableStateOf(false)
     private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
     private var scanInfo by mutableStateOf("")
+    private var nrInfo by mutableStateOf("")
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
         runOnUiThread {
             if (!scanOn || scanResult != null) return@runOnUiThread
@@ -275,6 +276,7 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
+                if (settings.disp == Disp.FULL) nrInfo = renderer.nrDebug
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)
             }
@@ -355,6 +357,7 @@ class MainActivity : ComponentActivity() {
                         scanOn = scanOn,
                         scanResult = scanResult,
                         scanInfo = scanInfo,
+                        nrInfo = nrInfo,
                         onScan = { setScan(!scanOn) },
                         onScanAction = { onScanAction(it) },
                     )

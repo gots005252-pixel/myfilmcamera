@@ -173,10 +173,22 @@ class NoiseReductionTest {
     }
 
     @Test
-    fun offBelowIsoStart_andStrengthRamps() {
+    fun offWhenIsoLowAndNoiseInvisible_onWhenNoiseVisible() {
+        // ISO が低く、ノイズもほとんどない（1画素の差が 1 未満）→ 何もしない
+        val r = Random(2)
+        val quiet = ByteArray(w * h) { (100 + r.nextGaussian() * 0.3).toInt().toByte() }
+        val c = ByteArray((w / 2) * (h / 2)) { 128.toByte() }
+        val q = YuvToneProcessor.YuvFrame(w, h, quiet, c, c.copyOf(), w, 1, w / 2, 1)
+        val (out, prof) = NoiseReduction.reduce(q, NoiseReduction.strength(100f))
+        assertTrue(out === q && prof == null)
+        // ISO が低く出ても、見えるノイズ（むら σ≈5）があればかける（超広角など）
         val s = scene()
-        val (out, prof) = NoiseReduction.reduce(s.f, NoiseReduction.strength(100f))
-        assertTrue(out === s.f && prof == null)
+        val (out2, prof2) = NoiseReduction.reduce(s.f, NoiseReduction.strength(100f))
+        assertTrue(out2 !== s.f && prof2 != null)
+    }
+
+    @Test
+    fun strengthRamps() {
         assertEquals(0f, NoiseReduction.strength(200f), 0f)
         assertEquals(1f, NoiseReduction.strength(400f), 0f)
     }
