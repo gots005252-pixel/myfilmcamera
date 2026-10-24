@@ -204,10 +204,10 @@ class PreviewRenderer(
      * 白っぽい（無彩色に近い）部分の色度から求めて打ち消す。色温度（青〜アンバー）の方向は ISP のまま（光の雰囲気を残す）
      */
     @Volatile var tintGain: Float = 1f
+        private set
 
     /** レンズの歪みの補正（CameraController.previewLens）。null = なし */
     @Volatile var lens: com.myfilmcamera.lens.LensMapping? = null
-        private set
     /** 片寄りの推定値（ln G − (ln R + ln B)/2、なめらかにした値）。表示用 */
     private var tintEst = 0f
     /** 緑〜マゼンタの片寄りの推定値（記録用） */
