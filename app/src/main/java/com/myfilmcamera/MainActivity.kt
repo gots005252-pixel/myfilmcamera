@@ -828,7 +828,7 @@ class MainActivity : ComponentActivity() {
                 set { it.copy(lensFix = i == 0) }
             }, enabled = nLens > 0))
             add(MenuEntry.Choice(Picto.LENS, "校正撮影", item(onOff, if (calibrating) 0 else 1) { i ->
-                setCalibrating(i == 0)
+                toggleCalibration(i == 0)
             }, enabled = !recording))
             add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nLens}台）" to {
                 lensStore.clear(); controller.lensProfiles = emptyMap(); menuTick++; showMessage("レンズの校正値を消しました")
@@ -852,7 +852,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 校正の撮影の入り切り。本体の歪み補正・手ぶれ補正を切り、写真はセンサーの向き・4:3 の全面で保存する */
-    private fun setCalibrating(on: Boolean) {
+    private fun toggleCalibration(on: Boolean) {
         calibrating = on
         controller.calibration = on
         menuTick++
