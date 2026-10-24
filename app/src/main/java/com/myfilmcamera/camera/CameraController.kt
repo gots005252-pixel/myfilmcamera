@@ -415,7 +415,13 @@ class CameraController(private val context: Context) {
         return maxOf(minOf(byMean, byHighlight), byMean - MAX_PROTECT_EV)
     }
 
-    private fun applyCommon(b: CaptureRequest.Builder) {
+    /** センサーの ISO（直近の撮影結果）と、ISP のノイズリダクションを使っているか（ヒステリシス付き） */
+    @Volatile private var lastIso = 0
+    @Volatile private var ispNrOn = false
+    /** ISP のノイズリダクションを使っているか（表示・記録用） */
+    val ispNoiseReductionOn: Boolean get() = ispNrOn
+
+    private fun applyCommon(b: CaptureRequest.Builder, still: Boolean = false) {
         val s = settings
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
@@ -455,7 +461,7 @@ class CameraController(private val context: Context) {
             if (s.video && s.eis && supportsEis) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
         )
-        isp.applyTo(b)
+        isp.applyTo(b, ispNrOn, still)
     }
 
     /** 1コマを読み出す時間（ローリングシャッター）[ns]。ジャイロの記録に書く */
@@ -465,6 +471,12 @@ class CameraController(private val context: Context) {
     private val repeatingCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
             lastResult = result
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
+                lastIso = iso
+                // ISO 1600 以上で ISP のノイズリダクションを入れ、1100 以下で切る（境目で行ったり来たりしないように）
+                val want = if (ispNrOn) iso > ISP_NR_OFF_ISO else iso >= ISP_NR_ON_ISO
+                if (want != ispNrOn) { ispNrOn = want; handler.post { updateRepeating() } }
+            }
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { rollingShutterNs = it }
             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
             _live.value = LiveInfo(
@@ -618,7 +630,7 @@ class CameraController(private val context: Context) {
             val done = CompletableDeferred<TotalCaptureResult>()
             val still = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(r.surface)
-                applyCommon(this)
+                applyCommon(this, still = true)
             }
             sound.play(MediaActionSound.SHUTTER_CLICK)
             s.capture(still.build(), object : CameraCaptureSession.CaptureCallback() {
@@ -738,6 +750,8 @@ class CameraController(private val context: Context) {
     companion object {
         /** ISPで暗めに撮ってアプリで戻す量 [EV]。8bitでも白点Hまでの情報を残すため */
         const val HEADROOM_EV = 1f
+        private const val ISP_NR_ON_ISO = 1600
+        private const val ISP_NR_OFF_ISO = 1100
         /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */
         private const val AE_DEADBAND_EV = 0.3f
         private const val AE_FEEDBACK = 0.15f   // ゆっくり（約1.5秒）。速い変化はISPのAEに任せる

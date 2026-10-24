@@ -31,7 +31,7 @@ class NoiseLog(private val context: Context, private val appVersion: String) {
     private fun lines(f: File): Int = if (!f.exists()) 0 else f.useLines { s -> s.count { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("time") } }
 
     private fun header(): String = buildString {
-        append("# MyFilmCamera noise log v1; app=").append(appVersion)
+        append("# MyFilmCamera noise log v2; app=").append(appVersion)
         append("; device=").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
         append("; sigma in 8-bit LSB of ISP output at the measurement pitch (sensor-pixel scale); bands=a trous 1,2,4,8,16,32 px\n")
         append(COLUMNS).append('\n')
@@ -82,7 +82,7 @@ class NoiseLog(private val context: Context, private val appVersion: String) {
 
     companion object {
         const val COLUMNS = "time_ms,cam,zoom,scale,iso,exp_ns,gain_ev,mean_ev,strength,tint,radial," +
-            "y0,y1,y2,y3,y4,y5,c0,c1,c2,c3,c4,c5,bin0,bin1,bin2,bin3,n0,n1,n2,n3,preview_w,preview_h"
+            "y0,y1,y2,y3,y4,y5,c0,c1,c2,c3,c4,c5,bin0,bin1,bin2,bin3,n0,n1,n2,n3,preview_w,preview_h,isp_nr"
         private const val MAX_BYTES = 8L * 1024 * 1024
         private const val SHARE_KEEP_MS = 24L * 60 * 60 * 1000
     }

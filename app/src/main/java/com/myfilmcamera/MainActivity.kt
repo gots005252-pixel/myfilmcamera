@@ -290,7 +290,7 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
-                nrInfo = renderer.nrDebug
+                nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else ""
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)
             }
@@ -473,7 +473,7 @@ class MainActivity : ComponentActivity() {
             for (k in 0 until 6) add(lsb(p.chroma, k))
             for (k in 0 until 4) add(lsb(p.binSigma, k))
             for (k in 0 until 4) add((p.binCount?.getOrNull(k) ?: 0).toString())
-            add(n.width.toString()); add(n.height.toString())
+            add(n.width.toString()); add(n.height.toString()); add(if (controller.ispNoiseReductionOn) "1" else "0")
         }.joinToString(",")
     }
 

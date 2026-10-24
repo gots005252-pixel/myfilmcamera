@@ -162,8 +162,13 @@ class PreviewRenderer(
     private var atrousProgram = 0
     private val atrousLoc = HashMap<String, Int>()
     /** 多重解像度の中間画像（s0 = Y・色差に分けた元、s4 = いちばん粗い）と、その FBO */
-    private val nrTex = IntArray(NR_LEVELS + 1)
-    private val nrFbo = IntArray(NR_LEVELS + 1)
+    /** 0〜NR_LEVELS：多重解像度（0 は時間方向で平均した元）、RAW_SLOT：今のコマ、SPARE_SLOT：次の平均の書き込み先 */
+    private val nrTex = IntArray(NR_LEVELS + 3)
+    private val nrFbo = IntArray(NR_LEVELS + 3)
+    private var temporalProgram = 0
+    private val temporalLoc = HashMap<String, Int>()
+    /** 次のコマで時間方向の平均をやり直す（ズーム・カメラの切り替え、作り直し、NR を止めていた後） */
+    private var temporalReset = true
     private var nrW = 0
     private var nrH = 0
     private val identity = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
@@ -211,6 +216,9 @@ class PreviewRenderer(
         noiseProgram = buildProgram(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
         atrousProgram = buildProgram(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
         atrousLoc.clear()
+        temporalProgram = buildProgram(Shaders.VERTEX, Shaders.TEMPORAL_FRAGMENT)
+        temporalLoc.clear()
+        temporalReset = true
         nrW = 0; nrH = 0   // コンテキストが変わったので中間画像を作り直す
         scanW = 0; scanH = 0
         loc.clear()
@@ -294,7 +302,7 @@ class PreviewRenderer(
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
-        if (abs(sc - lastScale) > 0.005f) { lastScale = sc; scaleChangedAt = System.nanoTime() }
+        if (abs(sc - lastScale) > 0.005f) { lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true }
         val src = noiseSource
         if (src != lastSource) {
             noiseProfile?.let { profiles[lastSource] = it }
@@ -302,9 +310,11 @@ class PreviewRenderer(
             val cached = profiles[src]
             if (cached != null) noiseProfile = cached else freshMeasure = true
             scaleChangedAt = System.nanoTime()
+            temporalReset = true
         }
         if (frame % NOISE_EVERY == 0) measureNoise()
         val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
+        if (!nrOn) temporalReset = true
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
         GLES30.glViewport(0, 0, viewW, viewH)
@@ -681,6 +691,7 @@ class PreviewRenderer(
         }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         nrW = w; nrH = h
+        temporalReset = true
         Log.i(TAG, "NR pyramid ${w}x$h ${if (float) "RGBA16F" else "RGBA8"}")
         return true
     }
@@ -716,11 +727,36 @@ class PreviewRenderer(
         val (tw, th) = textureSize
         if (!ensurePyramid(tw, th)) return false
         GLES30.glViewport(0, 0, tw, th)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[0])
+        // 1. 今のコマを Y・色差に分ける
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[RAW_SLOT])
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
         draw(noiseProgram)
+        // 2. 時間方向：前のコマまでの平均（0）と混ぜて予備に書き、0 と入れ替える
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[SPARE_SLOT])
+        GLES30.glUseProgram(temporalProgram)
+        GLES30.glUniformMatrix4fv(u(temporalProgram, temporalLoc, "uTexMatrix"), 1, false, identity, 0)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uRotation"), 0f)
+        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uScale"), 1f, 1f)
+        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uUvScale"), 1f, 1f)
+        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uUvOffset"), 0f, 0f)
+        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uTexel"), 1f / tw, 1f / th)
+        GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uCur"), 1)
+        GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uPrev"), 2)
+        val sigPix = (noiseProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(0.5f / 255f))
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), TEMPORAL_MIN_A)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[RAW_SLOT])
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[0])
+        draw(temporalProgram)
+        temporalReset = false
+        nrTex[0] = nrTex[SPARE_SLOT].also { nrTex[SPARE_SLOT] = nrTex[0] }
+        nrFbo[0] = nrFbo[SPARE_SLOT].also { nrFbo[SPARE_SLOT] = nrFbo[0] }
+        // 3. 多重解像度
         GLES30.glUseProgram(atrousProgram)
         GLES30.glUniformMatrix4fv(u(atrousProgram, atrousLoc, "uTexMatrix"), 1, false, identity, 0)
         GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uRotation"), 0f)
@@ -831,6 +867,12 @@ class PreviewRenderer(
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
         /** 輝度 4 段（1〜8 画素）＋色差だけ 2 段（16・32 画素。大きな色むら用。輝度はこの2段を縮めない） */
         const val NR_LEVELS = 6
+        private const val RAW_SLOT = NR_LEVELS + 1
+        private const val SPARE_SLOT = NR_LEVELS + 2
+        /** 時間方向：止まっている所で今のコマを混ぜる割合（0.25 なら、ならした後のノイズは約 0.38 倍） */
+        private const val TEMPORAL_MIN_A = 0.25f
+        /** いちばん細かい帯域のノイズから 1画素のノイズへの換算（帯域は粗い成分を除いた分だけ小さい） */
+        private const val PIXEL_SIGMA_FROM_BAND = 1.6f
         private const val LUMA_LEVELS = 4
         /** 緑〜マゼンタの補正：打ち消す割合と上限（ln の値。0.15 ≒ 16%） */
         private const val TINT_STRENGTH = 0.8f

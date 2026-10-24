@@ -21,6 +21,8 @@ class IspConfig private constructor(
     /** ISPのトーンが分からず sRGB とみなしている場合 true（精度が落ちる） */
     val transferIsApproximate: Boolean,
     val noiseReductionMode: Int,
+    /** 端末が対応しているノイズリダクションの種類 */
+    private val nrModes: IntArray,
     val edgeMode: Int,
     val aeCompRange: Range<Int>,
     val aeCompStep: Rational,
@@ -50,7 +52,12 @@ class IspConfig private constructor(
 
     fun ispEvOf(steps: Int): Float = steps * stepEv
 
-    fun applyTo(b: CaptureRequest.Builder) {
+    /**
+     * @param highIso 高感度か。高感度では ISP のノイズリダクションを使う（色の補間の前の RAW で処理でき、
+     *   後から 8bit で取るより細部とノイズを見分けやすい）。低感度は細部を残すため切ったまま
+     * @param still 静止画の本撮影（高感度なら高品質の処理）
+     */
+    fun applyTo(b: CaptureRequest.Builder, highIso: Boolean = false, still: Boolean = false) {
         b.set(CaptureRequest.TONEMAP_MODE, tonemapMode)
         when (tonemapMode) {
             CameraMetadata.TONEMAP_MODE_PRESET_CURVE ->
@@ -60,7 +67,13 @@ class IspConfig private constructor(
             CameraMetadata.TONEMAP_MODE_GAMMA_VALUE ->
                 b.set(CaptureRequest.TONEMAP_GAMMA, 2.2f)
         }
-        b.set(CaptureRequest.NOISE_REDUCTION_MODE, noiseReductionMode)
+        val nr = when {
+            !highIso -> noiseReductionMode
+            still && CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in nrModes -> CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            CameraMetadata.NOISE_REDUCTION_MODE_FAST in nrModes -> CameraMetadata.NOISE_REDUCTION_MODE_FAST
+            else -> noiseReductionMode
+        }
+        b.set(CaptureRequest.NOISE_REDUCTION_MODE, nr)
         b.set(CaptureRequest.EDGE_MODE, edgeMode)
     }
 
@@ -106,6 +119,7 @@ class IspConfig private constructor(
                 transfer = transfer,
                 transferIsApproximate = approximate,
                 noiseReductionMode = nr,
+                nrModes = nrModes,
                 edgeMode = edge,
                 aeCompRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0),
                 aeCompStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) ?: Rational(1, 3),

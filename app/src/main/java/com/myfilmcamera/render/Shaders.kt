@@ -79,6 +79,37 @@ void main() {
 }
 """
 
+    /**
+     * 時間方向のノイズリダクション（プレビュー・動画）。前のコマまでの平均と今のコマを混ぜる。
+     * 差がノイズ程度（2σ 以下）の所だけ混ぜ（uMinA = 今のコマの割合）、4σ を超えたら今のコマだけにする（動いた所は残像を出さない）。
+     * A には「ノイズの分散が元の何倍に下がったか」を入れ、仕上げで空間方向のノイズリダクションの強さを合わせる
+     */
+    const val TEMPORAL_FRAGMENT = """#version 300 es
+precision highp float;
+
+out vec4 fragColor;
+
+uniform sampler2D uCur;     // 今のコマ（Y・B−Y+0.5・R−Y+0.5、A = 1）
+uniform sampler2D uPrev;    // 前のコマまでの平均（A = 分散の倍率）
+uniform vec2 uTexel;
+uniform float uSig;         // 1画素のノイズ（輝度、エンコード後）
+uniform float uMinA;
+uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カメラの切り替え直後など）
+
+void main() {
+    vec2 uv = gl_FragCoord.xy * uTexel;
+    vec4 c = texture(uCur, uv);
+    vec4 p = texture(uPrev, uv);
+    float dy = abs(c.r - p.r);
+    vec2 dc = abs(c.gb - p.gb);
+    float d = max(dy, 0.7 * max(dc.x, dc.y));
+    float a = mix(uMinA, 1.0, smoothstep(2.0 * uSig, 4.0 * uSig, d));
+    a = max(a, uReset);
+    float f = a * a + (1.0 - a) * (1.0 - a) * (uReset > 0.5 ? 1.0 : p.a);
+    fragColor = vec4(mix(p.rgb, c.rgb, a), f);
+}
+"""
+
     /** à trous の1段：[1,2,1]/4 の 3×3 を uStep 画素おきに（process/NoiseReduction.atrous と同じ） */
     const val ATROUS_FRAGMENT = """#version 300 es
 precision highp float;
@@ -206,7 +237,8 @@ vec3 nrColor() {
     s[4] = texture(uS4, vUv0);
     s[5] = texture(uS5, vUv0);
     s[6] = texture(uS6, vUv0);
-    float sh = shapeAt(s[4].r);
+    // 時間方向で平均した分だけノイズは小さい（A = 分散の倍率）。空間方向はその分弱める（ならしすぎない）
+    float sh = shapeAt(s[4].r) * sqrt(clamp(s[0].a, 0.05, 1.0));
     if (uRadial > 1.001) {
         vec2 dd = vUv0 - 0.5;
         float a2 = uAspect * uAspect;
