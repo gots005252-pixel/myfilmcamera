@@ -64,6 +64,8 @@ data class LiveInfo(
     val aeLocked: Boolean = false,
     /** タッチAFの位置（プレビュー上の 0〜1）。null = 中央・コンティニュアス */
     val afPoint: Pair<Float, Float>? = null,
+    /** そのコマに実際にかかっていたズーム倍率（要求してから数コマ遅れて反映される） */
+    val zoomRatio: Float? = null,
 )
 
 /**
@@ -469,6 +471,7 @@ class CameraController(private val context: Context) {
                 afLocked = afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED,
                 aeLocked = aeLocked || aeLockUser,
                 afPoint = afPointView,
+                zoomRatio = result.get(CaptureResult.CONTROL_ZOOM_RATIO),
             )
         }
     }

@@ -271,6 +271,9 @@ class MainActivity : ComponentActivity() {
                 // タッチAFの位置で測光する（AF枠と連動）
                 renderer.meterPoint = controller.live.value.afPoint
                 renderer.sensorIso = controller.live.value.iso ?: 0
+                // ノイズリダクションの間隔は、要求した倍率ではなく映像に実際にかかっている倍率に合わせる
+                renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
+                    controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)
             }
@@ -787,7 +790,6 @@ class MainActivity : ComponentActivity() {
     private fun applyZoom(z: Float) {
         controller.zoomRatio = z
         zoom = controller.zoomRatio
-        renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(zoom, controller.zoomRange.lower)
     }
 
 

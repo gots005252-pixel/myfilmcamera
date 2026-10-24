@@ -83,12 +83,15 @@ class PreviewRenderer(
     /** ノイズリダクションの強さ（0〜1、実効 ISO から） */
     @Volatile var noiseStrength: Float = 0f
         private set
-    /** ズームでノイズが引き伸ばされた倍率（NoiseReduction.noiseScale）。帯域の間隔と測り方を合わせる */
+    /**
+     * ズームでノイズが引き伸ばされた倍率（NoiseReduction.noiseScale、映像に実際にかかっている倍率から）。
+     * 多重解像度の間隔と測るときの間引きをこれに合わせるので、ノイズのプロファイルはセンサーの画素の単位になり、
+     * ズームを変えても同じものを使い続けられる（測り直さない）
+     */
     @Volatile var noiseScale: Float = 1f
-    /** プロファイルを測ったときの倍率。変わったらすぐ測り直す */
-    private var measuredScale = 1f
-    /** 多重解像度のいちばん細かい間隔 [画素]（測ったときの間引きと同じ） */
-    private var pyramidBase = 1f
+    private var lastScale = 1f
+    /** 倍率が最後に変わった時刻。動いている間と止まった直後は測らない（古い倍率のコマを新しい間引きで測ると大きく狂う） */
+    private var scaleChangedAt = 0L
     /** QR・バーコードの読み取り先。null = 読まない */
     @Volatile var scanner: com.myfilmcamera.scan.CodeScanner? = null
     /** AEロック中はゲイン（ハイライト優先の分）と白点・黒点を止める */
@@ -241,8 +244,9 @@ class PreviewRenderer(
         st.getTransformMatrix(texMatrix)
 
         if (frame % METER_EVERY == 0) meter()
-        // ズームを動かしたら、待たずに毎コマ近くで測り直す（古い倍率のプロファイルのままだとノイズが残る）
-        if (frame % NOISE_EVERY == 0 || (noiseScale != measuredScale && frame % METER_EVERY == 0)) measureNoise()
+        val sc = noiseScale
+        if (abs(sc - lastScale) > 0.005f) { lastScale = sc; scaleChangedAt = System.nanoTime() }
+        if (frame % NOISE_EVERY == 0) measureNoise()
         val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
@@ -471,10 +475,11 @@ class PreviewRenderer(
         val k = NoiseReduction.strength(isoEff)
         noiseStrength = k
         if (k <= 0f) return
+        // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
+        if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) return
         val (tw, th) = textureSize
         // ズーム中は z 画素おきに切り出す（引き伸ばされたノイズをセンサーの画素に戻して測る）
-        val scale = noiseScale
-        val z = scale.coerceAtMost(minOf(tw, th) / NOISE_N.toFloat())
+        val z = lastScale.coerceAtMost(minOf(tw, th) / NOISE_N.toFloat())
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
         GLES30.glViewport(0, 0, NOISE_N, NOISE_N)
         GLES30.glUseProgram(noiseProgram)
@@ -493,11 +498,7 @@ class PreviewRenderer(
         fun plane(ch: Int) = NoiseReduction.Plane(NOISE_N, NOISE_N, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
         val m = NoiseReduction.measure(plane(0), plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
         val old = noiseProfile
-        val rescaled = scale != measuredScale
-        measuredScale = scale
-        pyramidBase = z
-        // 倍率が変わったときはなめらかにせず、すぐ新しい値にする
-        noiseProfile = if (old == null || rescaled) m else NoiseReduction.Profile(
+        noiseProfile = if (old == null) m else NoiseReduction.Profile(
             FloatArray(NR_LEVELS) { old.luma[it] + (m.luma[it] - old.luma[it]) * 0.3f },
             FloatArray(NR_LEVELS) { old.chroma[it] + (m.chroma[it] - old.chroma[it]) * 0.3f },
             FloatArray(NoiseReduction.BINS) { old.shape[it] + (m.shape[it] - old.shape[it]) * 0.3f },
@@ -607,7 +608,7 @@ class PreviewRenderer(
         for (k in 0 until NR_LEVELS) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[k + 1])
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[k])
-            GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uStep"), pyramidBase * (1 shl k))
+            GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uStep"), lastScale * (1 shl k))
             draw(atrousProgram)
         }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -693,6 +694,8 @@ class PreviewRenderer(
         /** ノイズ測定の大きさと間隔（30fps で約1秒ごと） */
         private const val NOISE_N = 256
         private const val NOISE_EVERY = 30
+        /** ズームが止まってから測り始めるまで（要求がコマに反映されるまでの遅れより十分長く） */
+        private const val ZOOM_SETTLE_NS = 700_000_000L
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
         const val NR_LEVELS = 4
         /** 読み取りに使う画像の長辺と間隔（30fps で毎秒約7回。読み取り中は飛ばす） */
