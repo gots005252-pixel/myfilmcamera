@@ -77,8 +77,11 @@ class PreviewRenderer(
     @Volatile var sensorIso: Int = 0
     /** カメラ映像の大きさ（バッファの画素数）。ノイズリダクションの1画素の大きさに使う */
     @Volatile var textureSize: Pair<Int, Int> = 1440 to 1080
-    /** いまかけているノイズリダクション（ノイズの標準偏差、強さ込み。0 = なし）。表示・記録用 */
-    @Volatile var noiseSigma: Float = 0f
+    /** いま使っているノイズのプロファイル（測った値、強さを掛ける前）。null = まだ測っていない */
+    @Volatile var noiseProfile: NoiseReduction.Profile? = null
+        private set
+    /** ノイズリダクションの強さ（0〜1、実効 ISO から） */
+    @Volatile var noiseStrength: Float = 0f
         private set
     /** AEロック中はゲイン（ハイライト優先の分）と白点・黒点を止める */
     @Volatile var gainLocked: Boolean = false
@@ -113,9 +116,17 @@ class PreviewRenderer(
     private var noiseTex = 0
     private val noiseLoc = HashMap<String, Int>()
     private val noisePixels: ByteBuffer = ByteBuffer.allocateDirect(NOISE_N * NOISE_N * 4).order(ByteOrder.nativeOrder())
-    private val noiseBytes = ByteArray(NOISE_N * NOISE_N)
-    /** 測ったノイズ（強さを掛ける前）。なめらかに追従させる */
-    private var measuredSigma = 0f
+    private var atrousProgram = 0
+    private val atrousLoc = HashMap<String, Int>()
+    /** 多重解像度の中間画像（s0 = Y・色差に分けた元、s4 = いちばん粗い）と、その FBO */
+    private val nrTex = IntArray(NR_LEVELS + 1)
+    private val nrFbo = IntArray(NR_LEVELS + 1)
+    private var nrW = 0
+    private var nrH = 0
+    private val identity = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
+    private val sigY = FloatArray(NR_LEVELS)
+    private val sigC = FloatArray(NR_LEVELS)
+    private val kY = FloatArray(NR_LEVELS) { NoiseReduction.K_LUMA[it] }
     private val rawEvs = FloatArray(METER_W * METER_H)
     private val maxEvs = FloatArray(METER_W * METER_H)
     /** ハイライト優先で足しているゲイン [EV] */
@@ -146,6 +157,9 @@ class PreviewRenderer(
         program = buildProgram(Shaders.VERTEX, Shaders.FRAGMENT)
         meterProgram = buildProgram(Shaders.VERTEX, Shaders.METER_FRAGMENT)
         noiseProgram = buildProgram(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
+        atrousProgram = buildProgram(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
+        atrousLoc.clear()
+        nrW = 0; nrH = 0   // コンテキストが変わったので中間画像を作り直す
         loc.clear()
         meterLoc.clear()
         noiseLoc.clear()
@@ -186,7 +200,7 @@ class PreviewRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, noiseTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        measuredSigma = 0f
+        noiseProfile = null
 
         encoder = null   // コンテキストが作り直されたので、以前の録画先は使えない
 
@@ -214,6 +228,7 @@ class PreviewRenderer(
 
         if (frame % METER_EVERY == 0) meter()
         if (frame % NOISE_EVERY == 0) measureNoise()
+        val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
 
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -237,7 +252,7 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
         val (tw, th) = textureSize
         GLES30.glUniform2f(u(program, loc, "uTexel"), 1f / tw, 1f / th)
-        GLES30.glUniform1f(u(program, loc, "uNoise"), noiseSigma)
+        bindNr(nrOn)
         draw(program)
         encoder?.let {
             if (encoderFirstFrameMs == 0L) {
@@ -431,22 +446,22 @@ class PreviewRenderer(
     }
 
     /**
-     * ノイズを測り、かける強さを決める（約1秒ごと）。強さは実効 ISO（センサーの ISO × ハイライト優先のゲイン）で決め、
-     * ノイズの量は映像の中央 NOISE_N 四方を等倍・最近傍で写し取って測る（補間でノイズが薄まらないように）。
+     * ノイズを測り、かける強さを決める（約1秒ごと）。強さは実効 ISO（センサーの ISO × ハイライト優先のゲイン）で決める。
+     * ノイズは映像の中央 NOISE_N 四方を等倍・最近傍で写し取り（補間でノイズが薄まらないように）、
+     * 静止画と同じ多重解像度の方法で、帯域ごと・明るさごとに測る。
      */
     private fun measureNoise() {
         val isoEff = sensorIso * 2f.pow(protectGainEv)
         val k = NoiseReduction.strength(isoEff)
-        if (k <= 0f) { noiseSigma = 0f; return }
+        noiseStrength = k
+        if (k <= 0f) return
         val (tw, th) = textureSize
-        val swap = (rotationDegrees / 90) % 2 == 1
-        val sx = NOISE_N.toFloat() / (if (swap) th else tw)
-        val sy = NOISE_N.toFloat() / (if (swap) tw else th)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
         GLES30.glViewport(0, 0, NOISE_N, NOISE_N)
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), sx, sy)
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), NOISE_N.toFloat() / tw, NOISE_N.toFloat() / th)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         draw(noiseProgram)
@@ -455,10 +470,103 @@ class PreviewRenderer(
         noisePixels.clear()
         GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        for (i in 0 until NOISE_N * NOISE_N) noiseBytes[i] = noisePixels.get(i * 4)
-        val sigma = NoiseReduction.estimateSigma(noiseBytes, NOISE_N, NOISE_N, NOISE_N, 1, 1)
-        measuredSigma = if (measuredSigma <= 0f) sigma else measuredSigma + (sigma - measuredSigma) * 0.3f
-        noiseSigma = measuredSigma * k
+        val n = NOISE_N * NOISE_N
+        fun plane(ch: Int) = NoiseReduction.Plane(NOISE_N, NOISE_N, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
+        val m = NoiseReduction.measure(plane(0), plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
+        val old = noiseProfile
+        noiseProfile = if (old == null) m else NoiseReduction.Profile(
+            FloatArray(NR_LEVELS) { old.luma[it] + (m.luma[it] - old.luma[it]) * 0.3f },
+            FloatArray(NR_LEVELS) { old.chroma[it] + (m.chroma[it] - old.chroma[it]) * 0.3f },
+            FloatArray(NoiseReduction.BINS) { old.shape[it] + (m.shape[it] - old.shape[it]) * 0.3f },
+        )
+    }
+
+    /** 中間画像（映像と同じ大きさ）を用意する。16bit 浮動小数で描けなければ 8bit */
+    private fun ensurePyramid(w: Int, h: Int): Boolean {
+        if (w == nrW && h == nrH) return true
+        if (nrTex[0] != 0) {
+            GLES30.glDeleteTextures(nrTex.size, nrTex, 0)
+            GLES30.glDeleteFramebuffers(nrFbo.size, nrFbo, 0)
+        }
+        GLES30.glGenTextures(nrTex.size, nrTex, 0)
+        GLES30.glGenFramebuffers(nrFbo.size, nrFbo, 0)
+        var float = true
+        for (i in nrTex.indices) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[i])
+            fun alloc() = if (float) GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
+                else GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            alloc()
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[i])
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, nrTex[i], 0)
+            if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                if (!float) { GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0); nrW = 0; return false }
+                float = false
+                alloc()
+                if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0); nrW = 0; return false
+                }
+            }
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        nrW = w; nrH = h
+        Log.i(TAG, "NR pyramid ${w}x$h ${if (float) "RGBA16F" else "RGBA8"}")
+        return true
+    }
+
+    /** 映像を Y・色差に分け、à trous で NR_LEVELS 段ならした画像を作る */
+    private fun buildPyramid(): Boolean {
+        val (tw, th) = textureSize
+        if (!ensurePyramid(tw, th)) return false
+        GLES30.glViewport(0, 0, tw, th)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[0])
+        GLES30.glUseProgram(noiseProgram)
+        bindCommon(noiseProgram, noiseLoc)
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
+        draw(noiseProgram)
+        GLES30.glUseProgram(atrousProgram)
+        GLES30.glUniformMatrix4fv(u(atrousProgram, atrousLoc, "uTexMatrix"), 1, false, identity, 0)
+        GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uRotation"), 0f)
+        GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uScale"), 1f, 1f)
+        GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uUvScale"), 1f, 1f)
+        GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uTexel"), 1f / tw, 1f / th)
+        GLES30.glUniform1i(u(atrousProgram, atrousLoc, "uSrc"), 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        for (k in 0 until NR_LEVELS) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[k + 1])
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[k])
+            GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uStep"), (1 shl k).toFloat())
+            draw(atrousProgram)
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return true
+    }
+
+    /** 仕上げのシェーダにノイズリダクションの値と中間画像を渡す（使わないときも、標本器の番号は必ず分けておく） */
+    private fun bindNr(on: Boolean) {
+        for (i in 0..NR_LEVELS) {
+            GLES30.glUniform1i(u(program, loc, "uS$i"), 1 + i)
+            if (on) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1 + i)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[i])
+            }
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform1i(u(program, loc, "uNr"), if (on) 1 else 0)
+        if (!on) return
+        val p = noiseProfile ?: return
+        val k = noiseStrength
+        for (i in 0 until NR_LEVELS) { sigY[i] = p.luma[i] * k; sigC[i] = p.chroma[i] * k }
+        GLES30.glUniform1fv(u(program, loc, "uSigY"), NR_LEVELS, sigY, 0)
+        GLES30.glUniform1fv(u(program, loc, "uSigC"), NR_LEVELS, sigC, 0)
+        GLES30.glUniform1fv(u(program, loc, "uKY"), NR_LEVELS, kY, 0)
+        GLES30.glUniform1f(u(program, loc, "uKC"), NoiseReduction.K_CHROMA)
+        GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN)
+        GLES30.glUniform4f(u(program, loc, "uShape"), p.shape[0], p.shape[1], p.shape[2], p.shape[3])
     }
 
     private fun draw(p: Int) {
@@ -514,8 +622,10 @@ class PreviewRenderer(
         /** 白飛びの判定に使う明るい側の割合 */
         private const val HI_FRACTION = 0.02f
         /** ノイズ測定の大きさと間隔（30fps で約1秒ごと） */
-        private const val NOISE_N = 128
+        private const val NOISE_N = 256
         private const val NOISE_EVERY = 30
+        /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
+        const val NR_LEVELS = 4
         /** 明るい部分がこの幅まで上限に近ければ、白飛び防止が効いているとみなす */
         private const val HI_ACTIVE_MARGIN_EV = 0.5f
     }

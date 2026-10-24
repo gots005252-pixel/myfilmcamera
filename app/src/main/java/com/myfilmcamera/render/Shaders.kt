@@ -8,6 +8,7 @@ object Shaders {
     const val VERTEX = """#version 300 es
 in vec2 aPos;
 out vec2 vUv;
+out vec2 vUv0;             // テクスチャ変換の前の座標（ノイズリダクションの中間画像を引く）
 uniform mat4 uTexMatrix;   // SurfaceTexture.getTransformMatrix()
 uniform float uRotation;   // センサーと画面の向きの差 [rad]
 uniform vec2 uScale;       // 描く四角形の拡大率。動画（16:9）では上下をはみ出させて切り落とす
@@ -18,6 +19,7 @@ void main() {
     float cs = cos(uRotation);
     float sn = sin(uRotation);
     uv = vec2(cs * c.x - sn * c.y, sn * c.x + cs * c.y) + 0.5;
+    vUv0 = uv;
     vUv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
     gl_Position = vec4(aPos * uScale, 0.0, 1.0);
 }
@@ -54,7 +56,10 @@ void main() {
 }
 """
 
-    /** ノイズ測定用：ISPの出力の輝度（エンコードのまま）を R に書く。中央を等倍で小さなFBOへ写し、CPUで測る */
+    /**
+     * ノイズリダクション用：ISPの出力（エンコードのまま）を Y・B−Y・R−Y に分けて書く（色差は +0.5）。
+     * 映像全体を写して多重解像度に分ける最初の段と、中央を等倍で切り出してノイズを測る時の両方に使う
+     */
     const val NOISE_FRAGMENT = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
 precision highp float;
@@ -66,7 +71,31 @@ uniform samplerExternalOES uTex;
 
 void main() {
     vec3 e = texture(uTex, vUv).rgb;
-    fragColor = vec4(dot(e, vec3(0.299, 0.587, 0.114)), 0.0, 0.0, 1.0);
+    float y = dot(e, vec3(0.299, 0.587, 0.114));
+    fragColor = vec4(y, e.b - y + 0.5, e.r - y + 0.5, 1.0);
+}
+"""
+
+    /** à trous の1段：[1,2,1]/4 の 3×3 を uStep 画素おきに（process/NoiseReduction.atrous と同じ） */
+    const val ATROUS_FRAGMENT = """#version 300 es
+precision highp float;
+
+out vec4 fragColor;
+
+uniform sampler2D uSrc;
+uniform vec2 uTexel;
+uniform float uStep;
+
+void main() {
+    vec2 uv = gl_FragCoord.xy * uTexel;
+    vec4 acc = vec4(0.0);
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            float w = (i == 0 ? 2.0 : 1.0) * (j == 0 ? 2.0 : 1.0);
+            acc += w * texture(uSrc, uv + vec2(float(i), float(j)) * uStep * uTexel);
+        }
+    }
+    fragColor = acc / 16.0;
 }
 """
 
@@ -92,19 +121,26 @@ uniform float uKShoulder;
 uniform float uSat;
 uniform vec3 uLuma;         // 輝度の混ぜ方（モノクロはパンクロ寄り）
 uniform float uSeed;
-uniform vec2 uTexel;        // 1画素の大きさ（テクスチャ座標）
-uniform float uNoise;       // ノイズの標準偏差（エンコード後、強さを掛けた値）。0 = かけない
+// ノイズリダクション（process/NoiseReduction.kt と同じ指標）。uS0〜uS4 は Y・B−Y+0.5・R−Y+0.5 を
+// 細かい順にならした画像（uS0 = 元、uS4 = いちばん粗い）。帯域 d = s(k) − s(k+1) を d³/(d²+t²) で縮めて足し戻す
+in vec2 vUv0;
+uniform int uNr;
+uniform sampler2D uS0;
+uniform sampler2D uS1;
+uniform sampler2D uS2;
+uniform sampler2D uS3;
+uniform sampler2D uS4;
+uniform float uSigY[4];     // 帯域ごとの輝度ノイズ（強さ込み）
+uniform float uSigC[4];     // 帯域ごとの色差ノイズ
+uniform float uKY[4];
+uniform float uKC;
+uniform float uGrain;
+uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 
 const float DESAT_START = 0.9;
 const float DESAT_MIN = 0.8;
 const float CLIP_START = 0.96;
 const float CLIP_DESAT = 0.35;
-// ノイズリダクション（process/NoiseReduction.kt と同じ指標）
-const float NR_LUMA_RANGE = 2.0;
-const float NR_CHROMA_RANGE = 3.0;
-const float NR_LUMA_KEEP = 0.4;
-const float NR_CHROMA_KEEP = 0.15;
-const vec3 NR_Y = vec3(0.299, 0.587, 0.114);
 const float GAMUT_KEEP = 0.8;
 
 float decodeIn(float v) {
@@ -140,48 +176,42 @@ float curveF(float t) {
     return hermite(t, uT0, 1.0, uM, 1.0, uKMid, uKShoulder);
 }
 
-// 輝度：3×3 で測ったノイズの 2 倍より小さい差だけをならし、40% を戻す。
-// 色：1画素おきの 3×3（5px 四方）で、輝度・色の差が大きい所は混ぜずにならし、15% を戻す
-vec3 denoise(vec3 c0) {
-    float y0 = dot(c0, NR_Y);
-    vec2 ch0 = vec2(c0.b - y0, c0.r - y0);
-    float ly = NR_LUMA_RANGE * uNoise;
-    float lc = NR_CHROMA_RANGE * uNoise;
-    float invY = 0.5 / (ly * ly);
-    float invLc = 0.5 / (lc * lc);
-    float invC = 0.5 / (4.0 * lc * lc);
-    float ySum = 0.0;
-    float yWt = 0.0;
-    vec2 cSum = vec2(0.0);
-    float cWt = 0.0;
-    for (int j = -1; j <= 1; j++) {
-        for (int i = -1; i <= 1; i++) {
-            vec2 o = vec2(float(i), float(j));
-            float sp = exp(-0.5 * dot(o, o));
-            vec3 a = texture(uTex, vUv + o * uTexel).rgb;
-            float ya = dot(a, NR_Y);
-            float dy = ya - y0;
-            float wy = sp * exp(-dy * dy * invY);
-            ySum += ya * wy;
-            yWt += wy;
-            vec3 b = texture(uTex, vUv + 2.0 * o * uTexel).rgb;
-            float yb = dot(b, NR_Y);
-            vec2 cb = vec2(b.b - yb, b.r - yb);
-            float dl = yb - y0;
-            vec2 dc = cb - ch0;
-            float wc = exp(-dl * dl * invLc - dot(dc, dc) * invC);
-            cSum += cb * wc;
-            cWt += wc;
-        }
+float shrinkNr(float d, float t) {
+    float d2 = d * d;
+    return d * d2 / (d2 + t * t + 1e-12);
+}
+
+float shapeAt(float e) {
+    float x = clamp(e * 4.0 - 0.5, 0.0, 3.0);
+    float f = fract(min(x, 2.9999));
+    if (x < 1.0) return mix(uShape.x, uShape.y, f);
+    if (x < 2.0) return mix(uShape.y, uShape.z, f);
+    return mix(uShape.z, uShape.w, x - 2.0);
+}
+
+vec3 nrColor() {
+    vec4 s[5];
+    s[0] = texture(uS0, vUv0);
+    s[1] = texture(uS1, vUv0);
+    s[2] = texture(uS2, vUv0);
+    s[3] = texture(uS3, vUv0);
+    s[4] = texture(uS4, vUv0);
+    float sh = shapeAt(s[4].r);
+    float y = s[4].r;
+    vec2 c = s[4].gb;
+    for (int k = 0; k < 4; k++) {
+        vec4 d = s[k] - s[k + 1];
+        float g = shrinkNr(d.r, uKY[k] * uSigY[k] * sh);
+        if (k == 0) g += (d.r - g) * uGrain;
+        y += g;
+        float tc = uKC * uSigC[k] * sh;
+        c += vec2(shrinkNr(d.g, tc), shrinkNr(d.b, tc));
     }
-    float yf = ySum / yWt;
-    vec2 cf = cSum / cWt;
-    float y = yf + (y0 - yf) * NR_LUMA_KEEP;
-    vec2 cc = cf + (ch0 - cf) * NR_CHROMA_KEEP;
-    float r = y + cc.y;
-    float bl = y + cc.x;
-    float g = (y - 0.299 * r - 0.114 * bl) / 0.587;
-    return clamp(vec3(r, g, bl), 0.0, 1.0);
+    c -= 0.5;
+    float r = y + c.y;
+    float bl = y + c.x;
+    float gg = (y - 0.299 * r - 0.114 * bl) / 0.587;
+    return clamp(vec3(r, gg, bl), 0.0, 1.0);
 }
 
 float rand(vec2 p) {
@@ -189,8 +219,7 @@ float rand(vec2 p) {
 }
 
 void main() {
-    vec3 enc = texture(uTex, vUv).rgb;
-    if (uNoise > 0.0) enc = denoise(enc);
+    vec3 enc = uNr == 1 ? nrColor() : texture(uTex, vUv).rgb;
     vec3 lin = vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) * uGain;
     float yIn = dot(lin, uLuma);
 
