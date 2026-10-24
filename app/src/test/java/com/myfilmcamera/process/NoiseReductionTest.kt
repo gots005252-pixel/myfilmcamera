@@ -156,7 +156,8 @@ class NoiseReductionTest {
         val y = ByteArray(w * h) { (100 + 4.0 * gain(it % w, it / w) * ln[it]).toInt().coerceIn(0, 255).toByte() }
         val cw = w / 2; val ch = h / 2
         val u = ByteArray(cw * ch) { val x = (it % cw) * 2; val yy = (it / cw) * 2; (128 + 5.0 * gain(x, yy) * cn[yy * w + x]).toInt().coerceIn(0, 255).toByte() }
-        val v = ByteArray(cw * ch) { 128.toByte() }
+        val cn2 = blobNoise(r, 2.0)
+        val v = ByteArray(cw * ch) { val x = (it % cw) * 2; val yy = (it / cw) * 2; (128 + 5.0 * gain(x, yy) * cn2[yy * w + x]).toInt().coerceIn(0, 255).toByte() }
         val f = YuvToneProcessor.YuvFrame(w, h, y, u, v, w, 1, cw, 1)
         val (out, prof) = NoiseReduction.reduce(f, 1f)
         println("vignette profile: $prof")
