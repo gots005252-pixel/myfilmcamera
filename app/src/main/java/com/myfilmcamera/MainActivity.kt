@@ -112,7 +112,7 @@ class MainActivity : ComponentActivity() {
     private val noiseLogSentReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(c: android.content.Context, i: android.content.Intent) {
             noiseLog.confirmSent()
-            runOnUiThread { showMessage("送ったノイズ記録を削除しました"); menuTick++ }
+            runOnUiThread { showMessage("ノイズ記録を渡しました（アプリ内の記録は削除）"); menuTick++ }
         }
     }
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
@@ -488,13 +488,17 @@ class MainActivity : ComponentActivity() {
                 putExtra(android.content.Intent.EXTRA_STREAM, uri)
                 putExtra(android.content.Intent.EXTRA_SUBJECT, file.name)
                 putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version のノイズ測定記録（${file.name}）")
+                // 共有先に読む許可を確実に渡す（ClipData にも載せる）
+                clipData = android.content.ClipData.newRawUri(file.name, uri)
                 addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val sent = android.app.PendingIntent.getBroadcast(
                 this@MainActivity, 0, android.content.Intent(noiseLogSentAction).setPackage(packageName),
                 android.app.PendingIntent.FLAG_MUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            runCatching { startActivity(android.content.Intent.createChooser(send, "ノイズの記録を送る", sent.intentSender)) }
+            val chooser = android.content.Intent.createChooser(send, "ノイズの記録を送る", sent.intentSender)
+                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            runCatching { startActivity(chooser) }
                 .onFailure { showMessage("共有できません") }
         }
     }

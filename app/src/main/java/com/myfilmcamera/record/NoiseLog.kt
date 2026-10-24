@@ -58,23 +58,32 @@ class NoiseLog(private val context: Context, private val appVersion: String) {
             }
         }
         if (!sending.exists() || lines(sending) == 0) return@submit null
-        shareDir.listFiles()?.forEach { it.delete() }
+        cleanShareDir()
         val name = "noise_log_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".csv"
         sending.copyTo(File(shareDir, name), overwrite = true)
     }.get()
 
-    /** 共有先が選ばれた：送った分を消す */
+    /**
+     * 共有先が選ばれた：アプリの記録から送った分を消す。
+     * 共有用に渡したファイルはすぐには消さない（共有先のアプリは、送信ボタンを押したときなど後から読みに来るため）。
+     * 1日たったものを、次の共有のときに片付ける
+     */
     fun confirmSent() {
         exec.execute {
             sending.delete()
-            shareDir.listFiles()?.forEach { it.delete() }
             count = lines(live)
         }
+    }
+
+    private fun cleanShareDir() {
+        val old = System.currentTimeMillis() - SHARE_KEEP_MS
+        shareDir.listFiles()?.forEach { if (it.lastModified() < old) it.delete() }
     }
 
     companion object {
         const val COLUMNS = "time_ms,cam,zoom,scale,iso,exp_ns,gain_ev,mean_ev,strength,tint,radial," +
             "y0,y1,y2,y3,y4,y5,c0,c1,c2,c3,c4,c5,bin0,bin1,bin2,bin3,n0,n1,n2,n3,preview_w,preview_h"
         private const val MAX_BYTES = 8L * 1024 * 1024
+        private const val SHARE_KEEP_MS = 24L * 60 * 60 * 1000
     }
 }
