@@ -578,18 +578,22 @@ class PreviewRenderer(
         if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) { updateStrength(); return }
         val (tw, th) = textureSize
         // ズーム中は z 画素おきに切り出す（引き伸ばされたノイズをセンサーの画素に戻して測る）
-        val z = lastScale.coerceAtMost(minOf(tw, th) / NOISE_N.toFloat())
+        // 大きくズームしているときは切り出しを小さくし、間引きの間隔をズームの倍率どおりに保つ
+        // （NOISE_N のままだと映像からはみ出すので間隔が頭打ちになり、引き伸ばされたむらを細かく測りすぎていた）
+        val minDim = minOf(tw, th)
+        val cn = (minDim / lastScale).toInt().coerceIn(MIN_NOISE_N, NOISE_N)
+        val z = lastScale.coerceAtMost(minDim / cn.toFloat())
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
-        GLES30.glViewport(0, 0, NOISE_N, NOISE_N)
+        GLES30.glViewport(0, 0, cn, cn)
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), NOISE_N * z / tw, NOISE_N * z / th)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), cn * z / tw, cn * z / th)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         draw(noiseProgram)
         noisePixels.clear()
-        GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
+        GLES30.glReadPixels(0, 0, cn, cn, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
         // 四隅：半分の大きさで4か所を1枚に並べて写す（周辺減光の補正で四隅ほどノイズが大きい）
         val hn = NOISE_N / 2
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
@@ -606,19 +610,19 @@ class PreviewRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        val n = NOISE_N * NOISE_N
-        fun plane(ch: Int) = NoiseReduction.Plane(NOISE_N, NOISE_N, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
+        val n = cn * cn
+        fun plane(ch: Int) = NoiseReduction.Plane(cn, cn, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
         val yc = plane(0)
         val corners = (0 until 4).map { q ->
             val x0 = (q % 2) * hn
             val y0 = (q / 2) * hn
             NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { (cornerPixels.get(((y0 + it / hn) * NOISE_N + x0 + it % hn) * 4).toInt() and 0xFF) / 255f })
         }
-        val cy = hn / 2
-        val center = NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { yc.v[(cy + it / hn) * NOISE_N + cy + it % hn] })
+        val cy = (cn - hn) / 2
+        val center by lazy { NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { yc.v[(cy + it / hn) * cn + cy + it % hn] }) }
         val measured = NoiseReduction.measure(yc, plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
         // 四隅の切り出しが映像からはみ出す（大きくズームしている）ときは、四隅の倍率を前のまま使う
-        val cornerFits = hn * z / 2f <= 0.15f * minOf(tw, th)
+        val cornerFits = cn >= hn && hn * z / 2f <= 0.15f * minOf(tw, th)
         val radial = if (cornerFits) NoiseReduction.radialRatio(center, corners) else (noiseProfile?.radial ?: 1f)
         val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial, measured.rawLuma, measured.binSigma, measured.binCount)
         // カメラ・ISO・ISP の NR ごとに測定を貯め、下側 25% をとる（場面の模様・陰影の影響を外す）
@@ -892,6 +896,7 @@ class PreviewRenderer(
         private const val HI_FRACTION = 0.02f
         /** ノイズ測定の大きさと間隔（30fps で約1秒ごと） */
         private const val NOISE_N = 256
+        private const val MIN_NOISE_N = 96
         private const val NOISE_EVERY = 30
         /** 覚える単位ごとに貯める測定の数（約40秒分）、覚えた値の重み、保存の間隔と最低数 */
         private const val HISTORY_MAX = 40
