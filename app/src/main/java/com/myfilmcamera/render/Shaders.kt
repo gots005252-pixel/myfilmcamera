@@ -76,10 +76,11 @@ uniform float uSat;
 uniform vec3 uLuma;         // 輝度の混ぜ方（モノクロはパンクロ寄り）
 uniform float uSeed;
 
-const float DESAT_START = 0.8;
-const float DESAT_MIN = 0.4;
-const float CLIP_START = 0.90;
-const float CLIP_DESAT = 0.75;
+const float DESAT_START = 0.9;
+const float DESAT_MIN = 0.8;
+const float CLIP_START = 0.96;
+const float CLIP_DESAT = 0.35;
+const float GAMUT_KEEP = 0.8;
 
 float decodeIn(float v) {
     v = clamp(v, 0.0, 1.0);
@@ -140,9 +141,15 @@ void main() {
     }
     float hi = max(rgb.r, max(rgb.g, rgb.b)) - yOut;
     float lo = yOut - min(rgb.r, min(rgb.g, rgb.b));
-    if (hi > 1e-7) sat = min(sat, (1.0 - yOut) / hi);
-    if (lo > 1e-7) sat = min(sat, yOut / lo);
+    float loFit = lo > 1e-7 ? yOut / lo : 1e9;
+    float fit = min(sat, loFit);
+    if (hi > 1e-7) fit = min(fit, (1.0 - yOut) / hi);
+    // 明るく鮮やかな色が色域（R・G・B ≤ 1）に収まらないとき、彩度だけで合わせると白に引っ張られる。
+    // 足りない分の 8 割は彩度を残し、その分は同じ色相のまま明るさを少し下げて収める
+    sat = min(fit + (sat - fit) * GAMUT_KEEP, loFit);
     rgb = vec3(yOut) + (rgb - vec3(yOut)) * sat;
+    float over = max(rgb.r, max(rgb.g, rgb.b));
+    if (over > 1.0) rgb /= over;
 
     vec3 outEnc = vec3(encodeSrgb(rgb.r), encodeSrgb(rgb.g), encodeSrgb(rgb.b));
     float d = (rand(gl_FragCoord.xy) + rand(gl_FragCoord.yx + 17.0) - 1.0) / 255.0;

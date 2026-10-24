@@ -169,11 +169,16 @@ class YuvToneProcessor(
         }
         val hi = max(r, max(g, b)) - yOut
         val lo = yOut - min(r, min(g, b))
-        if (hi > 1e-7f) sat = min(sat, (1f - yOut) / hi)
-        if (lo > 1e-7f) sat = min(sat, yOut / lo)
+        val loFit = if (lo > 1e-7f) yOut / lo else 1e9f
+        var fit = min(sat, loFit)
+        if (hi > 1e-7f) fit = min(fit, (1f - yOut) / hi)
+        // 色域に収まらない分は、一部を彩度ではなく明るさで収める（シェーダと同じ）
+        sat = min(fit + (sat - fit) * ToneCurve.GAMUT_KEEP, loFit)
         r = yOut + (r - yOut) * sat
         g = yOut + (g - yOut) * sat
         b = yOut + (b - yOut) * sat
+        val over = max(r, max(g, b))
+        if (over > 1f) { r /= over; g /= over; b /= over }
 
         // 8. エンコード＋TPDFディザ（±1LSB）
         var hsh = hash(x, y, seed)
