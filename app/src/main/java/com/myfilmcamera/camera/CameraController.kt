@@ -30,6 +30,7 @@ import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
+import com.myfilmcamera.process.NoiseReduction
 import com.myfilmcamera.process.YuvToneProcessor
 import com.myfilmcamera.save.PhotoSaver
 import com.myfilmcamera.save.ShotMeta
@@ -641,10 +642,17 @@ class CameraController(private val context: Context) {
             cancelAf()
             updateRepeating()
 
-            // 5. トーン処理（CPU）
+            // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
             val takenAt = System.currentTimeMillis()
+            val isoEff = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0) * 2f.pow(appGainEv - HEADROOM_EV)
+            var nrSigma = 0f
             val toned = withContext(Dispatchers.Default) {
-                YuvToneProcessor(curve, isp.transfer, gain).process(frame, (takenAt and 0x7FFFFFFF).toInt())
+                val k = NoiseReduction.strength(isoEff)
+                val src = if (k > 0f) {
+                    nrSigma = NoiseReduction.estimateSigma(frame.y, frame.width, frame.height, frame.yRowStride, frame.yPixelStride, 4) * k
+                    NoiseReduction.reduce(frame, nrSigma)
+                } else frame
+                YuvToneProcessor(curve, isp.transfer, gain).process(src, (takenAt and 0x7FFFFFFF).toInt())
             }
 
             // 6. 向きと縦横比：画素そのものを回転・切り出し、EXIFの向きは「標準」で保存する
@@ -670,6 +678,7 @@ class CameraController(private val context: Context) {
                 mode = set.mode.label,
                 whiteBalance = set.wb.name,
                 metering = set.metering.name,
+                noiseSigma = nrSigma,
             )
             val uri = try {
                 withContext(Dispatchers.IO) { PhotoSaver.saveJpeg(context, finalBitmap, meta) }

@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.Surface
 import com.myfilmcamera.camera.CameraController
 import com.myfilmcamera.camera.Metering
+import com.myfilmcamera.process.NoiseReduction
 import com.myfilmcamera.tone.SceneWindow
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
@@ -72,6 +73,13 @@ class PreviewRenderer(
     @Volatile var textureAspect: Float = 4f / 3f
     /** タッチした位置（映像全体に対する 0〜1、左上原点）。そこを重く測る。null = 測光モードどおり */
     @Volatile var meterPoint: Pair<Float, Float>? = null
+    /** センサーの ISO（撮影結果から。ノイズリダクションの強さを決める） */
+    @Volatile var sensorIso: Int = 0
+    /** カメラ映像の大きさ（バッファの画素数）。ノイズリダクションの1画素の大きさに使う */
+    @Volatile var textureSize: Pair<Int, Int> = 1440 to 1080
+    /** いまかけているノイズリダクション（ノイズの標準偏差、強さ込み。0 = なし）。表示・記録用 */
+    @Volatile var noiseSigma: Float = 0f
+        private set
     /** AEロック中はゲイン（ハイライト優先の分）と白点・黒点を止める */
     @Volatile var gainLocked: Boolean = false
     /** 測光結果：(素の輝度の平均 [EV], 明るい側の色成分 [EV]（評価測光以外は NaN）) */
@@ -100,6 +108,14 @@ class PreviewRenderer(
     private var meterProgram = 0
     private var meterFbo = 0
     private var meterTex = 0
+    private var noiseProgram = 0
+    private var noiseFbo = 0
+    private var noiseTex = 0
+    private val noiseLoc = HashMap<String, Int>()
+    private val noisePixels: ByteBuffer = ByteBuffer.allocateDirect(NOISE_N * NOISE_N * 4).order(ByteOrder.nativeOrder())
+    private val noiseBytes = ByteArray(NOISE_N * NOISE_N)
+    /** 測ったノイズ（強さを掛ける前）。なめらかに追従させる */
+    private var measuredSigma = 0f
     private val rawEvs = FloatArray(METER_W * METER_H)
     private val maxEvs = FloatArray(METER_W * METER_H)
     /** ハイライト優先で足しているゲイン [EV] */
@@ -129,8 +145,10 @@ class PreviewRenderer(
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         program = buildProgram(Shaders.VERTEX, Shaders.FRAGMENT)
         meterProgram = buildProgram(Shaders.VERTEX, Shaders.METER_FRAGMENT)
+        noiseProgram = buildProgram(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
         loc.clear()
         meterLoc.clear()
+        noiseLoc.clear()
 
         val ids = IntArray(1)
         GLES30.glGenTextures(1, ids, 0)
@@ -154,6 +172,21 @@ class PreviewRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, meterTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        // ノイズ測定用のFBO（中央を等倍で写す）
+        GLES30.glGenTextures(1, ids, 0)
+        noiseTex = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, noiseTex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, NOISE_N, NOISE_N, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        noiseFbo = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, noiseTex, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        measuredSigma = 0f
 
         encoder = null   // コンテキストが作り直されたので、以前の録画先は使えない
 
@@ -180,6 +213,7 @@ class PreviewRenderer(
         st.getTransformMatrix(texMatrix)
 
         if (frame % METER_EVERY == 0) meter()
+        if (frame % NOISE_EVERY == 0) measureNoise()
 
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -201,6 +235,9 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uSat"), c[9])
         GLES30.glUniform3f(u(program, loc, "uLuma"), c[10], c[11], c[12])
         GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
+        val (tw, th) = textureSize
+        GLES30.glUniform2f(u(program, loc, "uTexel"), 1f / tw, 1f / th)
+        GLES30.glUniform1f(u(program, loc, "uNoise"), noiseSigma)
         draw(program)
         encoder?.let {
             if (encoderFirstFrameMs == 0L) {
@@ -390,6 +427,38 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(p, cache, "uRotation"), Math.toRadians(rotationDegrees.toDouble()).toFloat())
         GLES30.glUniform1i(u(p, cache, "uTransfer"), transfer.glslId)
         GLES30.glUniform2f(u(p, cache, "uScale"), 1f, 1f)
+        GLES30.glUniform2f(u(p, cache, "uUvScale"), 1f, 1f)
+    }
+
+    /**
+     * ノイズを測り、かける強さを決める（約1秒ごと）。強さは実効 ISO（センサーの ISO × ハイライト優先のゲイン）で決め、
+     * ノイズの量は映像の中央 NOISE_N 四方を等倍・最近傍で写し取って測る（補間でノイズが薄まらないように）。
+     */
+    private fun measureNoise() {
+        val isoEff = sensorIso * 2f.pow(protectGainEv)
+        val k = NoiseReduction.strength(isoEff)
+        if (k <= 0f) { noiseSigma = 0f; return }
+        val (tw, th) = textureSize
+        val swap = (rotationDegrees / 90) % 2 == 1
+        val sx = NOISE_N.toFloat() / (if (swap) th else tw)
+        val sy = NOISE_N.toFloat() / (if (swap) tw else th)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
+        GLES30.glViewport(0, 0, NOISE_N, NOISE_N)
+        GLES30.glUseProgram(noiseProgram)
+        bindCommon(noiseProgram, noiseLoc)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), sx, sy)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        draw(noiseProgram)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        noisePixels.clear()
+        GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        for (i in 0 until NOISE_N * NOISE_N) noiseBytes[i] = noisePixels.get(i * 4)
+        val sigma = NoiseReduction.estimateSigma(noiseBytes, NOISE_N, NOISE_N, NOISE_N, 1, 1)
+        measuredSigma = if (measuredSigma <= 0f) sigma else measuredSigma + (sigma - measuredSigma) * 0.3f
+        noiseSigma = measuredSigma * k
     }
 
     private fun draw(p: Int) {
@@ -444,6 +513,9 @@ class PreviewRenderer(
         private const val DARK_FLOOR_EV = -2.5f
         /** 白飛びの判定に使う明るい側の割合 */
         private const val HI_FRACTION = 0.02f
+        /** ノイズ測定の大きさと間隔（30fps で約1秒ごと） */
+        private const val NOISE_N = 128
+        private const val NOISE_EVERY = 30
         /** 明るい部分がこの幅まで上限に近ければ、白飛び防止が効いているとみなす */
         private const val HI_ACTIVE_MARGIN_EV = 0.5f
     }

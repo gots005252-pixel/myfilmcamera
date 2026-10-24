@@ -258,6 +258,7 @@ class MainActivity : ComponentActivity() {
                 recLevel = recorder?.level()?.let { maxOf(it, recLevel * 0.85f) } ?: 0f
                 // タッチAFの位置で測光する（AF枠と連動）
                 renderer.meterPoint = controller.live.value.afPoint
+                renderer.sensorIso = controller.live.value.iso ?: 0
                 delay(40)
             }
         }
@@ -948,6 +949,7 @@ class MainActivity : ComponentActivity() {
                     val ps = controller.previewSize
                     texAspect = ps.width.toFloat() / ps.height
                     renderer.textureAspect = texAspect
+                    renderer.textureSize = ps.width to ps.height
                 }
                 .onFailure { showMessage(it.message ?: "カメラを開けません") }
         }

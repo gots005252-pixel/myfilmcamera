@@ -30,6 +30,8 @@ data class ShotMeta(
     val mode: String,
     val whiteBalance: String,
     val metering: String,
+    /** かけたノイズリダクション（ノイズの標準偏差 0〜1、強さ込み。0 = なし） */
+    val noiseSigma: Float = 0f,
 )
 
 object PhotoSaver {
@@ -107,6 +109,7 @@ object PhotoSaver {
             append(" mfc:MidSlope=\"${f(t.midSlope)}\"")
             append(" mfc:Saturation=\"${f(t.saturation)}\"")
             append(" mfc:ClipFraction=\"${f(t.clip)}\"")
+            append(" mfc:NoiseSigma=\"${f(m.noiseSigma * 255f)}\"")
             append(" mfc:UserEv=\"${f(m.userEv)}\"")
             append(" mfc:IspEv=\"${f(m.ispEv)}\"")
             append(" mfc:DigitalGain=\"${f(m.digitalGain)}\"")
