@@ -104,7 +104,8 @@ class MainActivity : ComponentActivity() {
     /** QR・バーコードの読み取り中か、読めた内容（読めたら止めて表示する） */
     private var scanOn by mutableStateOf(false)
     private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
-    private val scanner = com.myfilmcamera.scan.CodeScanner { r ->
+    private var scanInfo by mutableStateOf("")
+    private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
         runOnUiThread {
             if (!scanOn || scanResult != null) return@runOnUiThread
             scanResult = r
@@ -270,6 +271,7 @@ class MainActivity : ComponentActivity() {
                 // タッチAFの位置で測光する（AF枠と連動）
                 renderer.meterPoint = controller.live.value.afPoint
                 renderer.sensorIso = controller.live.value.iso ?: 0
+                if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)
             }
         }
@@ -348,6 +350,7 @@ class MainActivity : ComponentActivity() {
                         onMenu = { funcOpen = false; menuOpen = true },
                         scanOn = scanOn,
                         scanResult = scanResult,
+                        scanInfo = scanInfo,
                         onScan = { setScan(!scanOn) },
                         onScanAction = { onScanAction(it) },
                     )
@@ -405,6 +408,8 @@ class MainActivity : ComponentActivity() {
         scanResult = null
         funcOpen = false
         renderer.scanner = if (on) scanner else null
+        // ピントは画面中央の自動追従に戻す（タッチAFで固定していると近くのコードがぼける）
+        if (on) controller.clearFocusPoint()
     }
 
     private fun onScanAction(a: com.myfilmcamera.ui.ScanAction) {

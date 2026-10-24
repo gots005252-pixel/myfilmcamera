@@ -29,8 +29,8 @@ class CodeScannerTest {
 
     @Test
     fun readsQrCode() {
-        val s = CodeScanner {}
-        val r = s.decode(frame("https://example.com/日本語", BarcodeFormat.QR_CODE, 300, 300), 1280, 960)
+        val s = CodeScanner(false) {}
+        val r = s.decodeZxing(frame("https://example.com/日本語", BarcodeFormat.QR_CODE, 300, 300), 1280, 960)
         assertEquals("https://example.com/日本語", r?.text)
         assertEquals("QR", r?.label)
         assertTrue(r!!.openable)
@@ -38,18 +38,18 @@ class CodeScannerTest {
 
     @Test
     fun readsJanBarcodeHorizontalAndVertical() {
-        val s = CodeScanner {}
-        val r = s.decode(frame("4901234567894", BarcodeFormat.EAN_13, 400, 160), 1280, 960)
+        val s = CodeScanner(false) {}
+        val r = s.decodeZxing(frame("4901234567894", BarcodeFormat.EAN_13, 400, 160), 1280, 960)
         assertEquals("4901234567894", r?.text)
         assertEquals("JAN/EAN-13", r?.label)
-        val v = s.decode(frame("4901234567894", BarcodeFormat.EAN_13, 400, 160, rotate90 = true), 1280, 960)
+        val v = s.decodeZxing(frame("4901234567894", BarcodeFormat.EAN_13, 400, 160, rotate90 = true), 1280, 960)
         assertEquals("4901234567894", v?.text)
     }
 
     @Test
     fun emptyFrameGivesNothing() {
-        val s = CodeScanner {}
+        val s = CodeScanner(false) {}
         val r = Random(1)
-        assertEquals(null, s.decode(ByteArray(1280 * 960) { (128 + r.nextGaussian() * 10).toInt().toByte() }, 1280, 960))
+        assertEquals(null, s.decodeZxing(ByteArray(1280 * 960) { (128 + r.nextGaussian() * 10).toInt().toByte() }, 1280, 960))
     }
 }

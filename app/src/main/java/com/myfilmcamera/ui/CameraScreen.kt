@@ -161,6 +161,7 @@ fun CameraScreen(
     onMenu: () -> Unit,
     scanOn: Boolean = false,
     scanResult: ScanResult? = null,
+    scanInfo: String = "",
     onScan: () -> Unit = {},
     onScanAction: (ScanAction) -> Unit = {},
 ) {
@@ -178,7 +179,7 @@ fun CameraScreen(
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
                 zoom = zoom, onPinch = onPinch, texAspect = texAspect, levelDeg = levelDeg,
-                scanOn = scanOn, scanResult = scanResult, onScan = onScan, onScanAction = onScanAction,
+                scanOn = scanOn, scanResult = scanResult, scanInfo = scanInfo, onScan = onScan, onScanAction = onScanAction,
             )
         }
         Panel(
@@ -234,6 +235,7 @@ private fun LcdArea(
     levelDeg: Float?,
     scanOn: Boolean,
     scanResult: ScanResult?,
+    scanInfo: String,
     onScan: () -> Unit,
     onScanAction: (ScanAction) -> Unit,
 ) {
@@ -325,7 +327,7 @@ private fun LcdArea(
 
         // 読み取り中：中央に枠、読めたら内容と操作
         if (scanOn) {
-            if (scanResult == null) ScanGuide(Modifier.align(Alignment.Center))
+            if (scanResult == null) ScanGuide(scanInfo, Modifier.align(Alignment.Center))
             else ScanCard(scanResult, onScanAction, Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
         }
 
@@ -665,7 +667,7 @@ enum class ScanAction { OPEN, COPY, SHARE, CLOSE }
 
 /** 読み取りの目安の枠（四隅のかぎ）と案内 */
 @Composable
-private fun ScanGuide(modifier: Modifier) {
+private fun ScanGuide(info: String, modifier: Modifier) {
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         Canvas(Modifier.size(200.dp, 150.dp)) {
             val c = Color(0xDDFFFFFF)
@@ -679,7 +681,7 @@ private fun ScanGuide(modifier: Modifier) {
             }
         }
         Text(
-            "QR・バーコード", color = Ink, fontSize = 12.sp,
+            "QR・バーコード（$info）", color = Ink, fontSize = 12.sp,
             modifier = Modifier.padding(top = 6.dp).background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
