@@ -101,6 +101,17 @@ class MainActivity : ComponentActivity() {
     private var countdown by mutableStateOf<Int?>(null)
     private var message by mutableStateOf<String?>(null)
     private var menuOpen by mutableStateOf(false)
+    /** QR・バーコードの読み取り中か、読めた内容（読めたら止めて表示する） */
+    private var scanOn by mutableStateOf(false)
+    private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
+    private val scanner = com.myfilmcamera.scan.CodeScanner { r ->
+        runOnUiThread {
+            if (!scanOn || scanResult != null) return@runOnUiThread
+            scanResult = r
+            renderer.scanner = null   // 表示している間は読まない
+            window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        }
+    }
 
     // 動画
     private var recorder: VideoRecorder? = null
@@ -335,6 +346,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onLongPressPreview = { controller.clearFocusPoint() },
                         onMenu = { funcOpen = false; menuOpen = true },
+                        scanOn = scanOn,
+                        scanResult = scanResult,
+                        onScan = { setScan(!scanOn) },
+                        onScanAction = { onScanAction(it) },
                     )
                     if (menuOpen) {
                         key(menuTick) {
@@ -383,7 +398,43 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    // ------------------------------------------------------------ QR・バーコード
+
+    private fun setScan(on: Boolean) {
+        scanOn = on
+        scanResult = null
+        funcOpen = false
+        renderer.scanner = if (on) scanner else null
+    }
+
+    private fun onScanAction(a: com.myfilmcamera.ui.ScanAction) {
+        val r = scanResult ?: return
+        when (a) {
+            com.myfilmcamera.ui.ScanAction.OPEN -> runCatching {
+                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(r.text.trim())))
+            }.onFailure { showMessage("開けるアプリがありません") }
+            com.myfilmcamera.ui.ScanAction.COPY -> {
+                getSystemService(android.content.ClipboardManager::class.java)
+                    ?.setPrimaryClip(android.content.ClipData.newPlainText(r.label, r.text))
+                showMessage("コピーしました")
+            }
+            com.myfilmcamera.ui.ScanAction.SHARE -> runCatching {
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(android.content.Intent.EXTRA_TEXT, r.text)
+                }
+                startActivity(android.content.Intent.createChooser(send, null))
+            }
+            com.myfilmcamera.ui.ScanAction.CLOSE -> {
+                // 次のコードを読めるようにする
+                scanResult = null
+                renderer.scanner = scanner
+            }
+        }
+    }
+
     override fun onDestroy() {
+        scanner.close()
         ble.stop()
         controller.release()
         super.onDestroy()

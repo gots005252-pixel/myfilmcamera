@@ -83,6 +83,8 @@ class PreviewRenderer(
     /** ノイズリダクションの強さ（0〜1、実効 ISO から） */
     @Volatile var noiseStrength: Float = 0f
         private set
+    /** QR・バーコードの読み取り先。null = 読まない */
+    @Volatile var scanner: com.myfilmcamera.scan.CodeScanner? = null
     /** AEロック中はゲイン（ハイライト優先の分）と白点・黒点を止める */
     @Volatile var gainLocked: Boolean = false
     /** 測光結果：(素の輝度の平均 [EV], 明るい側の色成分 [EV]（評価測光以外は NaN）) */
@@ -116,6 +118,11 @@ class PreviewRenderer(
     private var noiseTex = 0
     private val noiseLoc = HashMap<String, Int>()
     private val noisePixels: ByteBuffer = ByteBuffer.allocateDirect(NOISE_N * NOISE_N * 4).order(ByteOrder.nativeOrder())
+    private var scanFbo = 0
+    private var scanTex = 0
+    private var scanW = 0
+    private var scanH = 0
+    private var scanPixels: ByteBuffer? = null
     private var atrousProgram = 0
     private val atrousLoc = HashMap<String, Int>()
     /** 多重解像度の中間画像（s0 = Y・色差に分けた元、s4 = いちばん粗い）と、その FBO */
@@ -160,6 +167,7 @@ class PreviewRenderer(
         atrousProgram = buildProgram(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
         atrousLoc.clear()
         nrW = 0; nrH = 0   // コンテキストが変わったので中間画像を作り直す
+        scanW = 0; scanH = 0
         loc.clear()
         meterLoc.clear()
         noiseLoc.clear()
@@ -229,6 +237,7 @@ class PreviewRenderer(
         if (frame % METER_EVERY == 0) meter()
         if (frame % NOISE_EVERY == 0) measureNoise()
         val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
+        scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
         GLES30.glViewport(0, 0, viewW, viewH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -481,6 +490,52 @@ class PreviewRenderer(
         )
     }
 
+    /**
+     * 読み取り用に、映像の輝度を画面と同じ向きで SCAN_LONG 画素幅に縮めて読み戻し、読み取りへ渡す。
+     * 画素の行は GL では下から並ぶので、上からに並べ直す
+     */
+    private fun captureForScan(sc: com.myfilmcamera.scan.CodeScanner) {
+        val swap = (rotationDegrees / 90) % 2 == 1
+        val aspect = if (swap) 1f / textureAspect else textureAspect
+        val w = SCAN_LONG
+        val h = (SCAN_LONG / aspect).toInt().coerceAtLeast(16)
+        if (w != scanW || h != scanH) {
+            val ids = IntArray(1)
+            if (scanTex != 0) { ids[0] = scanTex; GLES30.glDeleteTextures(1, ids, 0); ids[0] = scanFbo; GLES30.glDeleteFramebuffers(1, ids, 0) }
+            GLES30.glGenTextures(1, ids, 0)
+            scanTex = ids[0]
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, scanTex)
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            GLES30.glGenFramebuffers(1, ids, 0)
+            scanFbo = ids[0]
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scanFbo)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, scanTex, 0)
+            scanW = w; scanH = h
+            scanPixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scanFbo)
+        GLES30.glViewport(0, 0, w, h)
+        GLES30.glUseProgram(noiseProgram)
+        bindCommon(noiseProgram, noiseLoc)
+        draw(noiseProgram)
+        val px = scanPixels!!
+        px.clear()
+        GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, px)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        val rgba = ByteArray(w * h * 4)
+        px.position(0)
+        px.get(rgba)
+        val luma = ByteArray(w * h)
+        for (y in 0 until h) {
+            val src = (h - 1 - y) * w * 4
+            val dst = y * w
+            for (x in 0 until w) luma[dst + x] = rgba[src + x * 4]
+        }
+        sc.submit(luma, w, h)
+    }
+
     /** 中間画像（映像と同じ大きさ）を用意する。16bit 浮動小数で描けなければ 8bit */
     private fun ensurePyramid(w: Int, h: Int): Boolean {
         if (w == nrW && h == nrH) return true
@@ -626,6 +681,9 @@ class PreviewRenderer(
         private const val NOISE_EVERY = 30
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
         const val NR_LEVELS = 4
+        /** 読み取りに使う画像の長辺と間隔（30fps で毎秒約7回。読み取り中は飛ばす） */
+        private const val SCAN_LONG = 1280
+        private const val SCAN_EVERY = 4
         /** 明るい部分がこの幅まで上限に近ければ、白飛び防止が効いているとみなす */
         private const val HI_ACTIVE_MARGIN_EV = 0.5f
     }

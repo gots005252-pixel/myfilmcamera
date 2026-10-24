@@ -53,6 +53,11 @@ enum class Picto {
     CLOSE,      // 閉じる
     GYRO,       // ジャイロ（回転の矢印）
     FILE,       // 動画の形式（拡張子）
+    // 読み取り
+    SCAN,       // QR・バーコード（3つの切り出しシンボル）
+    COPY,       // コピー（重ねた2枚）
+    SHARE,      // 共有（つながった3点）
+    OPEN,       // 開く（枠から外への矢印）
 }
 
 @Composable
@@ -245,6 +250,38 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             drawPath(p, c, style = Stroke(sw))
             val t = Path().apply { moveTo(w * 0.4f, w * 0.42f); lineTo(w * 0.64f, w * 0.58f); lineTo(w * 0.4f, w * 0.74f); close() }
             drawPath(t, c)
+        }
+        Picto.SCAN -> {
+            // QRの切り出しシンボル3つと、右下のモジュール
+            for ((x, y) in listOf(0.1f to 0.1f, 0.58f to 0.1f, 0.1f to 0.58f)) {
+                drawRect(c, Offset(w * x, w * y), Size(w * 0.32f, w * 0.32f), style = Stroke(sw))
+                drawRect(c, Offset(w * (x + 0.1f), w * (y + 0.1f)), Size(w * 0.12f, w * 0.12f))
+            }
+            drawRect(c, Offset(w * 0.6f, w * 0.6f), Size(w * 0.12f, w * 0.12f))
+            drawRect(c, Offset(w * 0.78f, w * 0.78f), Size(w * 0.12f, w * 0.12f))
+            drawRect(c, Offset(w * 0.78f, w * 0.6f), Size(w * 0.12f, w * 0.06f))
+        }
+        Picto.COPY -> {
+            drawRoundRect(c, Offset(w * 0.12f, w * 0.12f), Size(w * 0.5f, w * 0.56f), CornerRadius(w * 0.06f), style = stroke)
+            drawRoundRect(c, Offset(w * 0.36f, w * 0.32f), Size(w * 0.5f, w * 0.56f), CornerRadius(w * 0.06f), style = stroke)
+        }
+        Picto.SHARE -> {
+            val a = Offset(w * 0.75f, w * 0.2f)
+            val b = Offset(w * 0.25f, w * 0.5f)
+            val d = Offset(w * 0.75f, w * 0.8f)
+            drawLine(c, a, b, sw)
+            drawLine(c, b, d, sw)
+            for (p in listOf(a, b, d)) drawCircle(c, w * 0.12f, p)
+        }
+        Picto.OPEN -> {
+            val p = Path().apply {
+                moveTo(w * 0.45f, w * 0.15f); lineTo(w * 0.15f, w * 0.15f); lineTo(w * 0.15f, w * 0.85f)
+                lineTo(w * 0.85f, w * 0.85f); lineTo(w * 0.85f, w * 0.55f)
+            }
+            drawPath(p, c, style = stroke)
+            drawLine(c, Offset(w * 0.45f, w * 0.55f), Offset(w * 0.85f, w * 0.15f), sw, StrokeCap.Round)
+            drawLine(c, Offset(w * 0.58f, w * 0.15f), Offset(w * 0.85f, w * 0.15f), sw, StrokeCap.Round)
+            drawLine(c, Offset(w * 0.85f, w * 0.15f), Offset(w * 0.85f, w * 0.42f), sw, StrokeCap.Round)
         }
         Picto.CLOSE -> {
             drawLine(c, Offset(w * 0.2f, w * 0.2f), Offset(w * 0.8f, w * 0.8f), sw * 1.3f, StrokeCap.Round)

@@ -1,5 +1,8 @@
 package com.myfilmcamera.ui
 
+import com.myfilmcamera.scan.ScanResult
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.layout.widthIn
 import android.opengl.GLSurfaceView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -156,6 +159,10 @@ fun CameraScreen(
     onTapPreview: (Float, Float) -> Unit,
     onLongPressPreview: () -> Unit,
     onMenu: () -> Unit,
+    scanOn: Boolean = false,
+    scanResult: ScanResult? = null,
+    onScan: () -> Unit = {},
+    onScanAction: (ScanAction) -> Unit = {},
 ) {
     Row(Modifier.fillMaxSize().background(Color.Black)) {
         // 映像は操作部に寄せて置く（余った幅は左端に回す）
@@ -171,6 +178,7 @@ fun CameraScreen(
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
                 zoom = zoom, onPinch = onPinch, texAspect = texAspect, levelDeg = levelDeg,
+                scanOn = scanOn, scanResult = scanResult, onScan = onScan, onScanAction = onScanAction,
             )
         }
         Panel(
@@ -224,6 +232,10 @@ private fun LcdArea(
     onPinch: (Float) -> Unit,
     texAspect: Float,
     levelDeg: Float?,
+    scanOn: Boolean,
+    scanResult: ScanResult?,
+    onScan: () -> Unit,
+    onScanAction: (ScanAction) -> Unit,
 ) {
     BoxWithConstraints(modifier.clipToBounds()) {
         // プレビューは 4:3（動画の電子手ぶれ補正では 16:9）。写る範囲（縦横比）だけを見せるよう、はみ出す分は切り落とす
@@ -311,8 +323,15 @@ private fun LcdArea(
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
-        // 右下：表示の切り替えとAEロック（いつでも出す）
+        // 読み取り中：中央に枠、読めたら内容と操作
+        if (scanOn) {
+            if (scanResult == null) ScanGuide(Modifier.align(Alignment.Center))
+            else ScanCard(scanResult, onScanAction, Modifier.align(Alignment.Center).padding(horizontal = 24.dp))
+        }
+
+        // 右下：読み取り・AEロック・表示の切り替え（いつでも出す）
         Row(Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            IconKey(Picto.SCAN, Modifier.size(48.dp, 40.dp), selected = scanOn, onClick = onScan)
             IconKey(Picto.AEL, Modifier.size(48.dp, 40.dp), selected = aeLockOn, onClick = onAeLock)
             IconKey(Picto.DISP, Modifier.size(48.dp, 40.dp), selected = settings.disp != Disp.BASIC, onClick = onDisp)
         }
@@ -638,6 +657,53 @@ private fun IconKey(kind: Picto, modifier: Modifier, selected: Boolean, enabled:
         contentAlignment = Alignment.Center,
     ) {
         Pictogram(kind, if (enabled) Ink else Color(0xFF666666), 22.dp)
+    }
+}
+
+/** 読み取りの操作 */
+enum class ScanAction { OPEN, COPY, SHARE, CLOSE }
+
+/** 読み取りの目安の枠（四隅のかぎ）と案内 */
+@Composable
+private fun ScanGuide(modifier: Modifier) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Canvas(Modifier.size(200.dp, 150.dp)) {
+            val c = Color(0xDDFFFFFF)
+            val l = size.minDimension * 0.18f
+            val sw = 3.dp.toPx()
+            for ((x, y) in listOf(0f to 0f, size.width to 0f, 0f to size.height, size.width to size.height)) {
+                val dx = if (x == 0f) l else -l
+                val dy = if (y == 0f) l else -l
+                drawLine(c, Offset(x, y), Offset(x + dx, y), sw)
+                drawLine(c, Offset(x, y), Offset(x, y + dy), sw)
+            }
+        }
+        Text(
+            "QR・バーコード", color = Ink, fontSize = 12.sp,
+            modifier = Modifier.padding(top = 6.dp).background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+/** 読み取った内容：種類と中身、右に操作（開く・コピー・共有・閉じる） */
+@Composable
+private fun ScanCard(r: ScanResult, onAction: (ScanAction) -> Unit, modifier: Modifier) {
+    Row(
+        modifier.widthIn(max = 520.dp)
+            .background(Color(0xEE141414), RoundedCornerShape(8.dp))
+            .border(1.dp, Accent, RoundedCornerShape(8.dp))
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f, fill = false)) {
+            Text(r.label, color = Accent, fontSize = 12.sp)
+            Text(r.text, color = Ink, fontSize = 16.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+        }
+        if (r.openable) IconKey(Picto.OPEN, Modifier.size(44.dp, 40.dp), selected = false) { onAction(ScanAction.OPEN) }
+        IconKey(Picto.COPY, Modifier.size(44.dp, 40.dp), selected = false) { onAction(ScanAction.COPY) }
+        IconKey(Picto.SHARE, Modifier.size(44.dp, 40.dp), selected = false) { onAction(ScanAction.SHARE) }
+        IconKey(Picto.CLOSE, Modifier.size(44.dp, 40.dp), selected = false) { onAction(ScanAction.CLOSE) }
     }
 }
 
