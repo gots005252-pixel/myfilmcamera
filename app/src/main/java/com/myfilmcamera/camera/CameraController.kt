@@ -600,7 +600,7 @@ class CameraController(private val context: Context) {
      * @param appGainEv アプリ側で掛けるデジタルゲイン [EV]。プレビューの測光で決めた値（見たままに写る）
      * @param curve プレビューで使っているトーンカーブ（場面に合わせた白点・黒点を含む）
      */
-    suspend fun capture(deviceOrientation: Int, appGainEv: Float, curve: ToneCurve): SaveResult = captureMutex.withLock {
+    suspend fun capture(deviceOrientation: Int, appGainEv: Float, curve: ToneCurve, tintG: Float = 1f): SaveResult = captureMutex.withLock {
         val s = session ?: error("カメラが開いていません")
         val dev = device ?: error("カメラが開いていません")
         val r = reader ?: error("カメラが開いていません")
@@ -656,7 +656,7 @@ class CameraController(private val context: Context) {
                 val scale = NoiseReduction.noiseScale(zoomRatio, zoomRange.lower)
                 val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
-                YuvToneProcessor(curve, isp.transfer, gain).process(src, (takenAt and 0x7FFFFFFF).toInt())
+                YuvToneProcessor(curve, isp.transfer, gain, tintG).process(src, (takenAt and 0x7FFFFFFF).toInt())
             }
 
             // 6. 向きと縦横比：画素そのものを回転・切り出し、EXIFの向きは「標準」で保存する

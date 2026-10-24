@@ -855,7 +855,7 @@ class MainActivity : ComponentActivity() {
                 }
                 countdown = null
                 val t0 = System.currentTimeMillis()
-                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve) }
+                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain) }
                     .onSuccess { r ->
                         val ms = System.currentTimeMillis() - t0
                         showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms）")

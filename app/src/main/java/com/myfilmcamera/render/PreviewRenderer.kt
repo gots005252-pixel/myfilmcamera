@@ -25,6 +25,8 @@ import java.util.concurrent.CountDownLatch
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.pow
 
 /** ヒストグラム（仕上がりの輝度）と、標準露出からのずれ [EV] */
@@ -160,6 +162,15 @@ class PreviewRenderer(
     private val sigY = FloatArray(NR_LEVELS)
     private val sigC = FloatArray(NR_LEVELS)
     private val kY = FloatArray(NR_LEVELS) { NoiseReduction.K_LUMA[it] }
+    private val kC = FloatArray(NR_LEVELS) { NoiseReduction.K_CHROMA_LEVELS[it] }
+    /**
+     * 緑〜マゼンタの片寄りの補正（G に掛ける）。ISP のオートホワイトバランスの後に残る緑かぶりを、
+     * 白っぽい（無彩色に近い）部分の色度から求めて打ち消す。色温度（青〜アンバー）の方向は ISP のまま（光の雰囲気を残す）
+     */
+    @Volatile var tintGain: Float = 1f
+        private set
+    /** 片寄りの推定値（ln G − (ln R + ln B)/2、なめらかにした値）。表示用 */
+    private var tintEst = 0f
     private val rawEvs = FloatArray(METER_W * METER_H)
     private val maxEvs = FloatArray(METER_W * METER_H)
     /** ハイライト優先で足しているゲイン [EV] */
@@ -296,6 +307,7 @@ class PreviewRenderer(
 
         val c = curve.uniforms()
         GLES30.glUniform1f(u(program, loc, "uGain"), digitalGain)
+        GLES30.glUniform1f(u(program, loc, "uTintG"), tintGain)
         GLES30.glUniform1f(u(program, loc, "uH"), c[0])
         GLES30.glUniform1f(u(program, loc, "uS"), c[1])
         GLES30.glUniform1f(u(program, loc, "uLb"), c[2])
@@ -410,6 +422,7 @@ class PreviewRenderer(
         }
         val meanEv = sum / wsum
         lastMeterEv = meanEv
+        if (!gainLocked) updateTint()
         // 明るい側の色成分（上位 2%）。評価測光のときだけ、白飛びを防ぐのに使う
         val hiEv = if (evaluative) SceneWindow.percentiles(maxEvs, HI_FRACTION).second else Float.NaN
         onMeter?.invoke(meanEv, hiEv)
@@ -519,7 +532,7 @@ class PreviewRenderer(
             val p = noiseProfile
             noiseStrength = maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
             nrDebug = "NR #$nrCalls " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
-                " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
+                " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
                 " " + (p?.toString() ?: "未測定")
         }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
@@ -663,6 +676,32 @@ class PreviewRenderer(
         return true
     }
 
+    /**
+     * 緑〜マゼンタの片寄りを測る（測光と同じ 64×48）。白っぽい候補：適正付近の明るさ（飽和していない）で、
+     * 色温度の方向（R/B）は広く許し、緑〜マゼンタの方向だけ ±0.25 以内のもの。候補が 3% 未満なら変えない
+     */
+    private fun updateTint() {
+        var acc = 0.0
+        var n = 0
+        for (i in 0 until METER_W * METER_H) {
+            val ev = rawEvs[i]
+            if (ev < -4f || ev > 1.5f || maxEvs[i] > 2.2f) continue
+            val rn = (meterPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f
+            val bn = (meterPixels.get(i * 4 + 3).toInt() and 0xFF) / 255f
+            val gn = 1f - rn - bn
+            if (rn < 0.05f || bn < 0.05f || gn < 0.05f) continue
+            val temp = ln(rn / bn)
+            val tint = ln(gn) - (ln(rn) + ln(bn)) / 2f
+            if (abs(temp) > 0.9f || abs(tint) > 0.25f) continue
+            acc += tint
+            n++
+        }
+        if (n < METER_W * METER_H * 0.03f) return
+        val t = (acc / n).toFloat()
+        tintEst += (t - tintEst) * 0.1f
+        tintGain = exp(-(tintEst * TINT_STRENGTH).coerceIn(-TINT_MAX, TINT_MAX))
+    }
+
     /** 映像を Y・色差に分け、à trous で NR_LEVELS 段ならした画像を作る */
     private fun buildPyramid(): Boolean {
         val (tw, th) = textureSize
@@ -714,7 +753,7 @@ class PreviewRenderer(
         val kb = NoiseReduction.lumaK(m, NR_LEVELS)
         for (i in 0 until NR_LEVELS) kY[i] = kb[i]
         GLES30.glUniform1fv(u(program, loc, "uKY"), NR_LEVELS, kY, 0)
-        GLES30.glUniform1f(u(program, loc, "uKC"), NoiseReduction.K_CHROMA)
+        GLES30.glUniform1fv(u(program, loc, "uKC"), NR_LEVELS, kC, 0)
         GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN / m)
         GLES30.glUniform4f(u(program, loc, "uShape"), p.shape[0], p.shape[1], p.shape[2], p.shape[3])
         GLES30.glUniform1f(u(program, loc, "uRadial"), p.radial)
@@ -780,7 +819,11 @@ class PreviewRenderer(
         /** ズームが止まってから測り始めるまで（要求がコマに反映されるまでの遅れより十分長く） */
         private const val ZOOM_SETTLE_NS = 700_000_000L
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
-        const val NR_LEVELS = 4
+        /** 輝度 4 段（1〜8 画素）＋色差だけ 2 段（16・32 画素。大きな色むら用。輝度はこの2段を縮めない） */
+        const val NR_LEVELS = 6
+        /** 緑〜マゼンタの補正：打ち消す割合と上限（ln の値。0.15 ≒ 16%） */
+        private const val TINT_STRENGTH = 0.8f
+        private const val TINT_MAX = 0.15f
         /** 読み取りに使う画像の長辺と間隔（30fps で毎秒約7回。読み取り中は飛ばす） */
         private const val SCAN_LONG = 1280
         private const val SCAN_EVERY = 4

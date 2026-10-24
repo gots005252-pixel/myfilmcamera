@@ -32,6 +32,13 @@ object NoiseReduction {
     /** 輝度：帯域ごとの係数（細かい順） */
     val K_LUMA = floatArrayOf(1.0f, 1.2f, 1.0f, 0.6f, 0.4f, 0.3f)
     const val K_CHROMA = 4.0f
+    /**
+     * 色差の帯域ごとの係数（細かい順）。高感度の色むらは 8〜32 画素の大きな斑になるので、
+     * 色差は輝度より2段粗い帯域（32 画素おき）まで扱う。粗い帯域は本物の色の変化も含むので少し控える
+     */
+    val K_CHROMA_LEVELS = floatArrayOf(4.0f, 4.0f, 4.0f, 4.0f, 3.0f, 2.5f)
+    /** 色差だけ、輝度より何段多く分けるか */
+    const val CHROMA_EXTRA_LEVELS = 2
     /** いちばん細かい帯域で戻す割合（粒状感） */
     const val GRAIN = 0.3f
     /**
@@ -327,7 +334,7 @@ object NoiseReduction {
         // 帯域の間隔はズームの倍率（整数に丸める）から始める。測るときは同じ間隔で間引いて、センサーの画素に戻す
         val b = scale.roundToInt().coerceAtLeast(1)
         val ly = levelsFor(w / b)
-        val lc = levelsFor(cw / b)
+        val lc = min(levelsFor(cw / b) + CHROMA_EXTRA_LEVELS, MAX_LEVELS)
         // 測るのは中央の切り出し（輝度 512 四方、色差 256 四方）
         fun crop(pw: Int, ph: Int, at: (Int, Int) -> Float, n: Int, ox: Float = 0f, oy: Float = 0f): Plane {
             val s = min(n, min(pw, ph) / b)
@@ -359,7 +366,7 @@ object NoiseReduction {
         val vOut = ByteArray(cw * ch)
         denoisePlane(w, h, yAt, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial)
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAt(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
-        val kc = floatArrayOf(K_CHROMA)
+        val kc = K_CHROMA_LEVELS
         denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
         denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
         return YuvToneProcessor.YuvFrame(w, h, yOut, uOut, vOut, w, 1, cw, 1) to prof

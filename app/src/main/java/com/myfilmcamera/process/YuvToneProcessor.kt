@@ -30,6 +30,8 @@ class YuvToneProcessor(
     private val curve: ToneCurve,
     inputTransfer: Transfer,
     private val digitalGain: Float,
+    /** 緑〜マゼンタの片寄りの補正（G に掛ける。プレビューと同じ値） */
+    private val tintG: Float = 1f,
 ) {
     private val decodeLut = FloatArray(LUT) { inputTransfer.decode(it / (LUT - 1f)) }
 
@@ -140,7 +142,7 @@ class YuvToneProcessor(
     private fun mapPixel(rEnc: Float, gEnc: Float, bEnc: Float, x: Int, y: Int, seed: Int): Int {
         // 2–3. 線形化＋ゲイン
         var r = decode(rEnc) * digitalGain
-        var g = decode(gEnc) * digitalGain
+        var g = decode(gEnc) * digitalGain * tintG
         var b = decode(bEnc) * digitalGain
         val yIn = lumaR * r + lumaG * g + lumaB * b
 

@@ -205,6 +205,25 @@ class NoiseReductionTest {
         assertEquals(2f, NoiseReduction.boost(5f), 1e-6f)
     }
 
+    /** 高感度の大きな色むら（十数〜数十画素の斑）も、色差だけ粗い帯域まで扱って減らす */
+    @Test
+    fun reducesLargeChromaBlotches() {
+        val r = Random(31)
+        val ln = blobNoise(r, 0.9)
+        val cb = blobNoise(r, 6.0)
+        val cr = blobNoise(r, 6.0)
+        val y = ByteArray(w * h) { (90 + 3.0 * ln[it]).toInt().coerceIn(0, 255).toByte() }
+        val cw = w / 2; val ch = h / 2
+        val u = ByteArray(cw * ch) { val i = (it / cw) * 2 * w + (it % cw) * 2; (128 + 6.0 * cb[i]).toInt().coerceIn(0, 255).toByte() }
+        val v = ByteArray(cw * ch) { val i = (it / cw) * 2 * w + (it % cw) * 2; (128 + 6.0 * cr[i]).toInt().coerceIn(0, 255).toByte() }
+        val f = YuvToneProcessor.YuvFrame(w, h, y, u, v, w, 1, cw, 1)
+        val (out, prof) = NoiseReduction.reduce(f, 1f)
+        println("blotch profile: $prof")
+        val before = noiseStd(f.u, null, 8, cw - 8, 8, ch - 8, cw)
+        val after = noiseStd(out.u, null, 8, cw - 8, 8, ch - 8, cw)
+        assertTrue("large chroma blotches before=$before after=$after", after < before * 0.6)
+    }
+
     @Test
     fun strengthRamps() {
         assertEquals(0f, NoiseReduction.strength(200f), 0f)

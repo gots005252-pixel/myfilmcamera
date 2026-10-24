@@ -53,7 +53,9 @@ void main() {
     float ev = log2(max(y, 1e-6) / 0.18);
     // G：いちばん明るい色の成分。オレンジなどは輝度より先に R が飽和するので、白飛びの判定に使う
     float evMax = log2(max(max(l.r, max(l.g, l.b)), 1e-6) / 0.18);
-    fragColor = vec4(clamp((ev + 10.0) / 14.0, 0.0, 1.0), clamp((evMax + 10.0) / 14.0, 0.0, 1.0), 0.0, 1.0);
+    // B・A：色度（r/(r+g+b)、b/(r+g+b)）。緑〜マゼンタの片寄りを、白っぽい部分から求めるのに使う
+    float sum = max(l.r + l.g + l.b, 1e-6);
+    fragColor = vec4(clamp((ev + 10.0) / 14.0, 0.0, 1.0), clamp((evMax + 10.0) / 14.0, 0.0, 1.0), l.r / sum, l.b / sum);
 }
 """
 
@@ -131,10 +133,13 @@ uniform sampler2D uS1;
 uniform sampler2D uS2;
 uniform sampler2D uS3;
 uniform sampler2D uS4;
-uniform float uSigY[4];     // 帯域ごとの輝度ノイズ（強さ込み）
-uniform float uSigC[4];     // 帯域ごとの色差ノイズ
-uniform float uKY[4];
-uniform float uKC;
+uniform sampler2D uS5;
+uniform sampler2D uS6;
+uniform float uSigY[6];     // 帯域ごとの輝度ノイズ（強さ込み）
+uniform float uSigC[6];     // 帯域ごとの色差ノイズ
+uniform float uKY[6];
+uniform float uKC[6];
+uniform float uTintG;       // 緑〜マゼンタの片寄りの補正（G に掛ける。1 = なし）
 uniform float uGrain;
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
@@ -193,12 +198,14 @@ float shapeAt(float e) {
 }
 
 vec3 nrColor() {
-    vec4 s[5];
+    vec4 s[7];
     s[0] = texture(uS0, vUv0);
     s[1] = texture(uS1, vUv0);
     s[2] = texture(uS2, vUv0);
     s[3] = texture(uS3, vUv0);
     s[4] = texture(uS4, vUv0);
+    s[5] = texture(uS5, vUv0);
+    s[6] = texture(uS6, vUv0);
     float sh = shapeAt(s[4].r);
     if (uRadial > 1.001) {
         vec2 dd = vUv0 - 0.5;
@@ -206,14 +213,14 @@ vec3 nrColor() {
         float r2 = (dd.x * dd.x * a2 + dd.y * dd.y) / (0.25 * a2 + 0.25);
         sh *= clamp(1.0 + (uRadial - 1.0) * r2 / 0.49, 1.0, uRadial * 1.3);
     }
-    float y = s[4].r;
-    vec2 c = s[4].gb;
-    for (int k = 0; k < 4; k++) {
+    float y = s[6].r;
+    vec2 c = s[6].gb;
+    for (int k = 0; k < 6; k++) {
         vec4 d = s[k] - s[k + 1];
         float g = shrinkNr(d.r, uKY[k] * uSigY[k] * sh);
         if (k == 0) g += (d.r - g) * uGrain;
         y += g;
-        float tc = uKC * uSigC[k] * sh;
+        float tc = uKC[k] * uSigC[k] * sh;
         c += vec2(shrinkNr(d.g, tc), shrinkNr(d.b, tc));
     }
     c -= 0.5;
@@ -229,7 +236,7 @@ float rand(vec2 p) {
 
 void main() {
     vec3 enc = uNr == 1 ? nrColor() : texture(uTex, vUv).rgb;
-    vec3 lin = vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) * uGain;
+    vec3 lin = vec3(decodeIn(enc.r), decodeIn(enc.g) * uTintG, decodeIn(enc.b)) * uGain;
     float yIn = dot(lin, uLuma);
 
     float ev = log2(max(yIn, 1e-7) / 0.18);
