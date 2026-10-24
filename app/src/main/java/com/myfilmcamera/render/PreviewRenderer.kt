@@ -82,6 +82,14 @@ class PreviewRenderer(
     /** いま使っているノイズのプロファイル（測った値、強さを掛ける前）。null = まだ測っていない */
     @Volatile var noiseProfile: NoiseReduction.Profile? = null
         private set
+    /** ノイズの測定1回分（記録用）。プロファイルはなめらかにする前の生の値 */
+    class NoiseSample(
+        val cam: String, val scale: Float, val iso: Int, val gainEv: Float, val meanEv: Float,
+        val strength: Float, val tint: Float, val profile: NoiseReduction.Profile, val width: Int, val height: Int,
+    )
+    /** ノイズを測るたびに呼ぶ（GLスレッドから） */
+    @Volatile var onNoiseSample: ((NoiseSample) -> Unit)? = null
+
     /** ノイズリダクションの状態（詳細表示で画面に出す。実機での確認用） */
     @Volatile var nrDebug: String = "NR 測定待ち"
         private set
@@ -581,7 +589,7 @@ class PreviewRenderer(
         // 四隅の切り出しが映像からはみ出す（大きくズームしている）ときは、四隅の倍率を前のまま使う
         val cornerFits = hn * z / 2f <= 0.15f * minOf(tw, th)
         val radial = if (cornerFits) NoiseReduction.radialRatio(center, corners) else (noiseProfile?.radial ?: 1f)
-        val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial)
+        val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial, measured.rawLuma, measured.binSigma, measured.binCount)
         val old = noiseProfile
         val fresh = freshMeasure
         freshMeasure = false
@@ -592,6 +600,7 @@ class PreviewRenderer(
             old.radial + (m.radial - old.radial) * 0.3f,
         )
         updateStrength()
+        onNoiseSample?.invoke(NoiseSample(lastSource, lastScale, sensorIso, protectGainEv, lastMeterEv, noiseStrength, tintEst, m, tw, th))
     }
 
     /**

@@ -106,6 +106,15 @@ class MainActivity : ComponentActivity() {
     private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
     private var scanInfo by mutableStateOf("")
     private var nrInfo by mutableStateOf("")
+    /** ノイズの測定記録（プレビュー中に貯め、MENU から共有する） */
+    private val noiseLog by lazy { com.myfilmcamera.record.NoiseLog(this, version) }
+    private val noiseLogSentAction by lazy { "$packageName.NOISE_LOG_SENT" }
+    private val noiseLogSentReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: android.content.Context, i: android.content.Intent) {
+            noiseLog.confirmSent()
+            runOnUiThread { showMessage("送ったノイズ記録を削除しました"); menuTick++ }
+        }
+    }
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
         runOnUiThread {
             if (!scanOn || scanResult != null) return@runOnUiThread
@@ -264,6 +273,11 @@ class MainActivity : ComponentActivity() {
             override fun onOrientationChanged(orientation: Int) { deviceOrientation = orientation }
         }
         // 動画モードのタイムコード表示と、録画中の音の大きさ
+        androidx.core.content.ContextCompat.registerReceiver(
+            this, noiseLogSentReceiver, android.content.IntentFilter(noiseLogSentAction),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        renderer.onNoiseSample = { n -> noiseLog.append(noiseLine(n)) }
         lifecycleScope.launch {
             while (true) {
                 val s = settings
@@ -445,7 +459,48 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 記録の1行（列は NoiseLog.COLUMNS） */
+    private fun noiseLine(n: com.myfilmcamera.render.PreviewRenderer.NoiseSample): String {
+        val l = controller.live.value
+        val p = n.profile
+        fun f(v: Float) = if (v.isNaN()) "" else String.format(java.util.Locale.US, "%.3f", v)
+        fun lsb(a: FloatArray?, k: Int) = a?.getOrNull(k)?.let { f(it * 255f) } ?: ""
+        return buildList {
+            add(System.currentTimeMillis().toString()); add(n.cam.ifEmpty { "-" })
+            add(f(l.zoomRatio ?: zoom)); add(f(n.scale)); add(n.iso.toString()); add((l.exposureTimeNs ?: 0L).toString())
+            add(f(n.gainEv)); add(f(n.meanEv)); add(f(n.strength)); add(f(n.tint)); add(f(p.radial))
+            for (k in 0 until 6) add(lsb(p.rawLuma ?: p.luma, k))
+            for (k in 0 until 6) add(lsb(p.chroma, k))
+            for (k in 0 until 4) add(lsb(p.binSigma, k))
+            for (k in 0 until 4) add((p.binCount?.getOrNull(k) ?: 0).toString())
+            add(n.width.toString()); add(n.height.toString())
+        }.joinToString(",")
+    }
+
+    /** ノイズの記録を共有する。共有先が選ばれたら、送った分を消す */
+    private fun shareNoiseLog() {
+        lifecycleScope.launch {
+            val file = withContext(kotlinx.coroutines.Dispatchers.IO) { noiseLog.prepareShare() }
+            if (file == null) { showMessage("ノイズの記録がまだありません"); return@launch }
+            val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
+            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                putExtra(android.content.Intent.EXTRA_SUBJECT, file.name)
+                putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version のノイズ測定記録（${file.name}）")
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val sent = android.app.PendingIntent.getBroadcast(
+                this@MainActivity, 0, android.content.Intent(noiseLogSentAction).setPackage(packageName),
+                android.app.PendingIntent.FLAG_MUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            runCatching { startActivity(android.content.Intent.createChooser(send, "ノイズの記録を送る", sent.intentSender)) }
+                .onFailure { showMessage("共有できません") }
+        }
+    }
+
     override fun onDestroy() {
+        runCatching { unregisterReceiver(noiseLogSentReceiver) }
         scanner.close()
         ble.stop()
         controller.release()
@@ -716,6 +771,9 @@ class MainActivity : ComponentActivity() {
                     if (s.highRes && hr != null) 1 else 0) { i -> set { it.copy(highRes = i == 1) } },
                 enabled = hr != null,
             ))
+            add(MenuEntry.Divider)
+            // ノイズの測定記録：プレビュー中に貯めたものを共有（送ったら消す）
+            add(MenuEntry.Buttons(Picto.SHARE, "ノイズ記録", listOf("送る（${noiseLog.count}件）" to { shareNoiseLog() })))
         }
 
         // 状態（右端の列に出す）

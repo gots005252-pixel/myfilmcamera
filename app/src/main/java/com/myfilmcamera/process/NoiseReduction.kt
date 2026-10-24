@@ -78,7 +78,14 @@ object NoiseReduction {
      * @param radial 四隅（中心から CORNER_OFFSET の位置）のノイズが中央の何倍か。
      *   周辺減光の補正（特に超広角）で四隅ほど持ち上げられ、ノイズも大きくなる。中心からの距離の2乗で増えるとみなす
      */
-    class Profile(val luma: FloatArray, val chroma: FloatArray, val shape: FloatArray, val radial: Float = 1f) {
+    class Profile(
+        val luma: FloatArray, val chroma: FloatArray, val shape: FloatArray, val radial: Float = 1f,
+        /** 記録用：上限・減衰をかける前の輝度の帯域ごとの測定値 */
+        val rawLuma: FloatArray? = null,
+        /** 記録用：明るさ別（4段階）のいちばん細かい帯域の輝度ノイズ（測れなかった段階は NaN）と画素数 */
+        val binSigma: FloatArray? = null,
+        val binCount: IntArray? = null,
+    ) {
         val levels: Int get() = luma.size
         override fun toString() = "Y=" + luma.joinToString { "%.2f".format(it * 255) } +
             " C=" + chroma.joinToString { "%.2f".format(it * 255) } + " shape=" + shape.joinToString { "%.2f".format(it) } +
@@ -233,7 +240,10 @@ object NoiseReduction {
         // 明るさ別：いちばん粗い輝度で分け、いちばん細かい帯域のノイズを比べる
         val coarse = sy[lumaLevels]
         val scale = valueScale
+        val rawLuma = lumaSig.copyOf()
         val shape = FloatArray(BINS) { Float.NaN }
+        val binSigma = FloatArray(BINS) { Float.NaN }
+        val binCount = IntArray(BINS)
         for (bi in 0 until BINS) {
             var n = 0
             for (yy in m until y.h - m) for (xx in m until y.w - m) {
@@ -241,7 +251,9 @@ object NoiseReduction {
                 val e = coarse.v[i] / scale
                 if (e >= bi.toFloat() / BINS && e < (bi + 1f) / BINS) buf[n++] = sy[0].v[i] - sy[1].v[i]
             }
-            if (n >= 200 && lumaSig[0] > 0f) shape[bi] = (medianAbs(buf, n) / 0.6745f / lumaSig[0]).coerceIn(0.5f, 3f)
+            binCount[bi] = n
+            if (n >= 200) binSigma[bi] = medianAbs(buf, n) / 0.6745f
+            if (n >= 200 && lumaSig[0] > 0f) shape[bi] = (binSigma[bi] / lumaSig[0]).coerceIn(0.5f, 3f)
         }
         fillGaps(shape)
         // 粗い帯域は模様を含みやすいので、細かい帯域の輝度ノイズを基準に上限を置く
@@ -254,7 +266,7 @@ object NoiseReduction {
             for (k in 2 until lumaLevels) lumaSig[k] = min(lumaSig[k], lumaSig[k - 1] * r)
         }
         for (k in 0 until chromaLevels) chromaSig[k] = min(chromaSig[k], CHROMA_CAP * lumaSig[0])
-        return Profile(lumaSig, chromaSig, shape)
+        return Profile(lumaSig, chromaSig, shape, 1f, rawLuma, binSigma, binCount)
     }
 
     private fun fillGaps(s: FloatArray) {
