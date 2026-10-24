@@ -51,7 +51,7 @@ class CodeScanner(private val onResult: (ScanResult) -> Unit) {
             BarcodeFormat.EAN_13, BarcodeFormat.EAN_8, BarcodeFormat.UPC_A, BarcodeFormat.UPC_E,
             BarcodeFormat.CODE_128, BarcodeFormat.CODE_39, BarcodeFormat.CODE_93, BarcodeFormat.CODABAR, BarcodeFormat.ITF,
         )
-        // 斜め・小さめのコードも探す。バーコードは縦向きも試す
+        // 斜め・小さめのコードも探す
         hints[DecodeHintType.TRY_HARDER] = true
         hints[DecodeHintType.CHARACTER_SET] = "UTF-8"
         hints[DecodeHintType.ALSO_INVERTED] = true
@@ -71,7 +71,20 @@ class CodeScanner(private val onResult: (ScanResult) -> Unit) {
         }
     }
 
-    internal fun decode(luma: ByteArray, w: Int, h: Int): ScanResult? {
+    /** そのままの向きで読めなければ、90°回した画像でも読む（縦向きのバーコード用。この画像形式は ZXing 側で回せない） */
+    internal fun decode(luma: ByteArray, w: Int, h: Int): ScanResult? =
+        decodeOnce(luma, w, h) ?: decodeOnce(rotate90(luma, w, h), h, w)
+
+    private fun rotate90(src: ByteArray, w: Int, h: Int): ByteArray {
+        val out = ByteArray(w * h)
+        for (y in 0 until h) {
+            val r = y * w
+            for (x in 0 until w) out[x * h + (h - 1 - y)] = src[r + x]
+        }
+        return out
+    }
+
+    private fun decodeOnce(luma: ByteArray, w: Int, h: Int): ScanResult? {
         val src = PlanarYUVLuminanceSource(luma, w, h, 0, 0, w, h, false)
         return try {
             val r = reader.decodeWithState(BinaryBitmap(HybridBinarizer(src)))

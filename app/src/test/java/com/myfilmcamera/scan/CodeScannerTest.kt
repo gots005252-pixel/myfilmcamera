@@ -1,6 +1,7 @@
 package com.myfilmcamera.scan
 
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
 import com.google.zxing.MultiFormatWriter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -12,7 +13,7 @@ class CodeScannerTest {
 
     private fun frame(text: String, format: BarcodeFormat, cw: Int, ch: Int, rotate90: Boolean = false): ByteArray {
         val w = 1280; val h = 960
-        val m = MultiFormatWriter().encode(text, format, cw, ch)
+        val m = MultiFormatWriter().encode(text, format, cw, ch, mapOf(EncodeHintType.CHARACTER_SET to "UTF-8"))
         val r = Random(3)
         val img = ByteArray(w * h) { (150 + r.nextGaussian() * 6).toInt().coerceIn(0, 255).toByte() }
         val ox = (w - (if (rotate90) ch else cw)) / 2
