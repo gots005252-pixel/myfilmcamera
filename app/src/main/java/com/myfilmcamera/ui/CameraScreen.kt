@@ -327,11 +327,11 @@ private fun LcdArea(
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
-        // 詳細表示：ノイズリダクションの状態（強さ・ISO・ズームの倍率・カメラ・測ったノイズ）
-        if (settings.disp == Disp.FULL && nrInfo.isNotEmpty() && !funcOpen) {
+        // ノイズリダクションの状態（強さ・ISO・ズームの倍率・カメラ・測ったノイズ）。確認用に、表示なし以外で出す
+        if (settings.disp != Disp.NONE && nrInfo.isNotEmpty() && !funcOpen) {
             Text(
-                nrInfo, color = Ink, fontSize = 12.sp, maxLines = 2,
-                modifier = Modifier.align(Alignment.BottomStart).padding(start = 8.dp, end = 170.dp, bottom = 44.dp)
+                nrInfo, color = Ink, fontSize = 12.sp, maxLines = 3,
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp, end = 120.dp)
                     .background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }

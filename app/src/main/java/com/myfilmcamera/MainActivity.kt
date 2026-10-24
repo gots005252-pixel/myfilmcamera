@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
-                if (settings.disp == Disp.FULL) nrInfo = renderer.nrDebug
+                nrInfo = renderer.nrDebug
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)
             }

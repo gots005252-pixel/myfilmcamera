@@ -81,8 +81,10 @@ class PreviewRenderer(
     @Volatile var noiseProfile: NoiseReduction.Profile? = null
         private set
     /** ノイズリダクションの状態（詳細表示で画面に出す。実機での確認用） */
-    @Volatile var nrDebug: String = ""
+    @Volatile var nrDebug: String = "NR 測定待ち"
         private set
+    /** measureNoise を呼んだ回数（表示用。増えなければ測定が動いていない） */
+    private var nrCalls = 0
     /** ノイズリダクションの強さ（0〜1、実効 ISO と測ったノイズから） */
     @Volatile var noiseStrength: Float = 0f
         private set
@@ -508,13 +510,15 @@ class PreviewRenderer(
      * 静止画と同じ多重解像度の方法で、帯域ごと・明るさごとに測る。
      */
     private fun measureNoise() {
+        nrCalls++
         val isoEff = sensorIso * 2f.pow(protectGainEv)
         val kIso = NoiseReduction.strength(isoEff)
+        nrDebug = "NR #$nrCalls ISO$sensorIso ×" + "%.2f".format(noiseScale) + " cam${noiseSource.ifEmpty { "-" }} 測定中"
         // 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける
         fun updateStrength() {
             val p = noiseProfile
             noiseStrength = maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
-            nrDebug = "NR " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
+            nrDebug = "NR #$nrCalls " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
                 " cam${lastSource.ifEmpty { "-" }} " + (p?.toString() ?: "未測定")
         }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
