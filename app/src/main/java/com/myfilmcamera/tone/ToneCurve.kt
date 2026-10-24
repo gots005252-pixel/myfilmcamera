@@ -92,7 +92,7 @@ class ToneCurve(val params: ToneParams) {
 
     companion object {
         const val MID_GREY_OUT = 0.46f   // 18%グレーの出力（sRGBで約0.46）
-        const val TOE_SLOPE = 0.25f      // 黒へ寝かせて着地させる傾き
+        const val TOE_SLOPE = 0.35f      // 黒へ寝かせて着地させる傾き。暗部が sRGB（人の目の感じ方）より沈まない値
         const val SHOULDER_SLOPE = 0.15f // 白へ寝かせて着地させる傾き
         // ハイライトの色は必要な分だけ落とす（白に引っ張りすぎない）
         const val HIGHLIGHT_DESAT_START = 0.9f // この t（白点の約1EV手前）から彩度を下げ始める

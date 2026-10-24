@@ -9,6 +9,7 @@ import android.opengl.GLES30
 import android.opengl.GLSurfaceView
 import android.util.Log
 import android.view.Surface
+import com.myfilmcamera.camera.CameraController
 import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.tone.SceneWindow
 import com.myfilmcamera.tone.ToneCurve
@@ -100,6 +101,8 @@ class PreviewRenderer(
     private var meterTex = 0
     private val rawEvs = FloatArray(METER_W * METER_H)
     private val maxEvs = FloatArray(METER_W * METER_H)
+    /** ハイライト優先で足しているゲイン [EV] */
+    private var protectGainEv = 0f
     private val meterPixels: ByteBuffer = ByteBuffer.allocateDirect(METER_W * METER_H * 4).order(ByteOrder.nativeOrder())
     private var viewW = 1
     private var viewH = 1
@@ -302,7 +305,14 @@ class PreviewRenderer(
 
         val fixed = fixedGainEv
         if (fixed != null) {
-            meteredGainEv = fixed
+            // 白飛びを防ぐためにセンサーの露出を下げている分（評価測光）は、ゲインで中間〜暗部の明るさを戻し、
+            // 明るい部分は白点を同じだけ広げて肩で受け止める（ハイライト優先）。暗い色が黒に沈まないようにするため
+            if (!gainLocked) {
+                val deficit = if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
+                    ((userEv - fixed) - meanEv).coerceIn(0f, CameraController.MAX_PROTECT_EV) else 0f
+                protectGainEv += (deficit - protectGainEv) * SMOOTHING
+            }
+            meteredGainEv = fixed + protectGainEv
         } else if (!gainLocked) {
             val target = (userEv - meanEv).coerceIn(MIN_GAIN_EV, MAX_GAIN_EV)
             meteredGainEv += (target - meteredGainEv) * SMOOTHING
@@ -312,7 +322,8 @@ class PreviewRenderer(
         val base = tone
         if (base.clip > 0f && !gainLocked) {
             val (lo, hi) = SceneWindow.percentiles(rawEvs, base.clip)
-            val (h, sh) = SceneWindow.window(base, lo + meteredGainEv, hi + meteredGainEv)
+            val widened = if (protectGainEv > 0.01f) base.copy(highlightEv = base.highlightEv + protectGainEv) else base
+            val (h, sh) = SceneWindow.window(widened, lo + meteredGainEv, hi + meteredGainEv)
             windowH += (h - windowH) * SMOOTHING
             windowS += (sh - windowS) * SMOOTHING
             curve = ToneCurve(SceneWindow.apply(base, windowH, windowS))
@@ -435,5 +446,7 @@ class PreviewRenderer(
         private const val DARK_FLOOR_EV = -2.5f
         /** 白飛びの判定に使う明るい側の割合 */
         private const val HI_FRACTION = 0.02f
+        /** 明るい部分がこの幅まで上限に近ければ、白飛び防止が効いているとみなす */
+        private const val HI_ACTIVE_MARGIN_EV = 0.5f
     }
 }

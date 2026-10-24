@@ -689,9 +689,9 @@ class CameraController(private val context: Context) {
         private const val AE_FEEDBACK = 0.15f   // ゆっくり（約1.5秒）。速い変化はISPのAEに任せる
         private const val AE_FEEDBACK_DOWN = 0.4f
         /** 明るい色成分をここ（18%グレー基準、ISPの飽和 ≈ +2.47EV の少し下）までに収める */
-        private const val HI_LIMIT_EV = 2.0f
+        const val HI_LIMIT_EV = 2.0f
         /** 白飛びを防ぐために暗くする上限 [EV] */
-        private const val MAX_PROTECT_EV = 1.5f
+        const val MAX_PROTECT_EV = 1.5f
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
 
