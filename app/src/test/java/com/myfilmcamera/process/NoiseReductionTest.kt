@@ -187,6 +187,24 @@ class NoiseReductionTest {
         assertTrue(out2 !== s.f && prof2 != null)
     }
 
+    /** 超高感度（細かい帯域のノイズが目安の 2.5 を大きく超える）では、輝度を強めて半分以下に減らす */
+    @Test
+    fun strongerWhenNoiseIsHigh() {
+        val r = Random(21)
+        val ln = blobNoise(r, 0.5)
+        val cleanY = DoubleArray(w * h) { clean(it % w, it / w) }
+        val y = ByteArray(w * h) { (cleanY[it] + 8.0 * ln[it]).toInt().coerceIn(0, 255).toByte() }
+        val c = ByteArray((w / 2) * (h / 2)) { 128.toByte() }
+        val f = YuvToneProcessor.YuvFrame(w, h, y, c, c.copyOf(), w, 1, w / 2, 1)
+        val (out, prof) = NoiseReduction.reduce(f, 1f)
+        println("high-ISO profile: $prof")
+        val before = noiseStd(f.y, cleanY, 16, w - 16, 8, h / 3 - 8, w)
+        val after = noiseStd(out.y, cleanY, 16, w - 16, 8, h / 3 - 8, w)
+        assertTrue("high noise before=$before after=$after", after < before * 0.55)
+        assertEquals(1f, NoiseReduction.boost(2f), 0f)
+        assertEquals(2f, NoiseReduction.boost(5f), 1e-6f)
+    }
+
     @Test
     fun strengthRamps() {
         assertEquals(0f, NoiseReduction.strength(200f), 0f)

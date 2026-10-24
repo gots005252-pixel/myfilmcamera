@@ -34,6 +34,23 @@ object NoiseReduction {
     const val K_CHROMA = 4.0f
     /** いちばん細かい帯域で戻す割合（粒状感） */
     const val GRAIN = 0.3f
+    /**
+     * 残すノイズの目安（いちばん細かい帯域の輝度、8bit の値、プレビューの画素で）。
+     * ノイズがこれ以下なら控えめのまま（粒状感を残す）。超えるほど、超えた倍率 m だけ輝度を強くかけ、粒状感を戻す割合を 1/m に減らす。
+     * 一定の割合で減らすだけだと、超高感度（超広角の ISO 5000 前後など）でノイズが多く残るため
+     */
+    const val TARGET_LSB = 2.5f
+    /** 強める倍率の上限（帯域ごと、細かい順）。粗い帯域ほど模様・陰影を含むので控える */
+    val BOOST_CAP = floatArrayOf(3.0f, 2.0f, 1.6f, 1.3f, 1.2f, 1.1f)
+    /** プレビューの幅の目安。静止画は画素が細かい分だけ1画素のノイズが大きいので、目安をその分ゆるめる */
+    private const val PREVIEW_WIDTH = 1440f
+
+    /** ノイズ（いちばん細かい帯域の輝度、8bit の値）がどれだけ目安を超えているか（1 以上） */
+    fun boost(sigma0Lsb: Float, target: Float = TARGET_LSB): Float = max(1f, sigma0Lsb / target)
+
+    /** 強めた輝度の係数（帯域ごと） */
+    fun lumaK(m: Float, levels: Int): FloatArray =
+        FloatArray(levels) { K_LUMA[min(it, K_LUMA.size - 1)] * min(m, BOOST_CAP[min(it, BOOST_CAP.size - 1)]) }
     const val BINS = 4
     const val MAX_LEVELS = 6
     /** 粗い帯域のノイズは、最も細かい帯域の輝度ノイズのこの倍までとみなす（模様をノイズと誤って測った時の歯止め） */
@@ -335,10 +352,12 @@ object NoiseReduction {
             radial,
         )
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        // ノイズの多さに応じて輝度を強める（静止画は画素が細かい分、目安をゆるめる）
+        val m = boost(measured.luma[0], TARGET_LSB * kotlin.math.sqrt((w / b / PREVIEW_WIDTH).coerceAtLeast(1f)))
         val yOut = ByteArray(w * h)
         val uOut = ByteArray(cw * ch)
         val vOut = ByteArray(cw * ch)
-        denoisePlane(w, h, yAt, yOut, prof.luma, K_LUMA, GRAIN, prof.shape, null, 255f, threads, b, radial)
+        denoisePlane(w, h, yAt, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial)
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAt(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = floatArrayOf(K_CHROMA)
         denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)

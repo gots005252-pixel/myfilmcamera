@@ -519,7 +519,8 @@ class PreviewRenderer(
             val p = noiseProfile
             noiseStrength = maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
             nrDebug = "NR #$nrCalls " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
-                " cam${lastSource.ifEmpty { "-" }} " + (p?.toString() ?: "未測定")
+                " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
+                " " + (p?.toString() ?: "未測定")
         }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
         if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) { updateStrength(); return }
@@ -708,9 +709,13 @@ class PreviewRenderer(
         for (i in 0 until NR_LEVELS) { sigY[i] = p.luma[i] * k; sigC[i] = p.chroma[i] * k }
         GLES30.glUniform1fv(u(program, loc, "uSigY"), NR_LEVELS, sigY, 0)
         GLES30.glUniform1fv(u(program, loc, "uSigC"), NR_LEVELS, sigC, 0)
+        // ノイズが目安を超えるほど輝度を強め、粒状感を戻す割合を減らす（超高感度でノイズが残らないように）
+        val m = NoiseReduction.boost(p.luma[0] * 255f)
+        val kb = NoiseReduction.lumaK(m, NR_LEVELS)
+        for (i in 0 until NR_LEVELS) kY[i] = kb[i]
         GLES30.glUniform1fv(u(program, loc, "uKY"), NR_LEVELS, kY, 0)
         GLES30.glUniform1f(u(program, loc, "uKC"), NoiseReduction.K_CHROMA)
-        GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN)
+        GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN / m)
         GLES30.glUniform4f(u(program, loc, "uShape"), p.shape[0], p.shape[1], p.shape[2], p.shape[3])
         GLES30.glUniform1f(u(program, loc, "uRadial"), p.radial)
         // vUv0 は映像（テクスチャ）の座標なので、縦横比も映像のまま
