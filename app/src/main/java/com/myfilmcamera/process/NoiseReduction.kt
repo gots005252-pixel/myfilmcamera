@@ -137,6 +137,36 @@ object NoiseReduction {
     fun noiseScale(zoom: Float, zoomMin: Float): Float =
         (if (zoom >= 1f) zoom else zoom / zoomMin.coerceAtMost(1f)).coerceAtLeast(1f)
 
+    /**
+     * 何回分もの測定から、帯域ごとに下側の分位点（q）をとったプロファイル。
+     * 1回の測定は写っている模様・陰影で大きく出ることがある（粗い帯域で中央値が下側 25% の約2倍）。
+     * 本物のノイズはどの場面にもあるので、下側をとれば場面の影響を外せる。明るさ別の倍率と四隅は中央値
+     */
+    fun robustProfile(list: List<Profile>, q: Float = 0.25f): Profile {
+        val n = list.size
+        fun pick(get: (Profile) -> Float, qq: Float): Float {
+            val v = FloatArray(n) { get(list[it]) }.also { it.sort() }
+            return v[((n - 1) * qq).roundToInt().coerceIn(0, n - 1)]
+        }
+        val lv = list.minOf { it.luma.size }
+        val cv = list.minOf { it.chroma.size }
+        return Profile(
+            FloatArray(lv) { k -> pick({ it.luma[k] }, q) },
+            FloatArray(cv) { k -> pick({ it.chroma[k] }, q) },
+            FloatArray(BINS) { k -> pick({ it.shape[k] }, 0.5f) },
+            pick({ it.radial }, 0.5f),
+        )
+    }
+
+    /** 保存用の文字列（輝度;色差;明るさ別;四隅） */
+    fun encode(p: Profile): String = listOf(p.luma, p.chroma, p.shape, floatArrayOf(p.radial))
+        .joinToString(";") { a -> a.joinToString(",") { "%.6f".format(java.util.Locale.US, it) } }
+
+    fun decode(s: String): Profile? = runCatching {
+        val parts = s.split(";").map { part -> part.split(",").map { it.toFloat() }.toFloatArray() }
+        if (parts.size != 4 || parts[2].size != BINS) null else Profile(parts[0], parts[1], parts[2], parts[3][0])
+    }.getOrNull()
+
     /** 測ったノイズ（いちばん細かい帯域の輝度、8bit の値）→ 強さ（0〜1） */
     fun strengthFromNoise(lsb: Float): Float {
         val u = ((lsb - NOISE_LSB_START) / (NOISE_LSB_FULL - NOISE_LSB_START)).coerceIn(0f, 1f)

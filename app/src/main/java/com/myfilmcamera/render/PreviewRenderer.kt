@@ -28,6 +28,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /** ヒストグラム（仕上がりの輝度）と、標準露出からのずれ [EV] */
 class MeterInfo(val histogram: IntArray = IntArray(0), val offsetEv: Float = 0f)
@@ -110,9 +111,31 @@ class PreviewRenderer(
      */
     @Volatile var noiseSource: String = ""
     private var lastSource = ""
-    private val profiles = HashMap<String, NoiseReduction.Profile>()
-    /** 次の測定をなめらかにせずそのまま使う（初めてのカメラ） */
-    private var freshMeasure = false
+    /** ISP のノイズリダクションを使っているか（ノイズの性質が変わるので、覚える単位を分ける） */
+    @Volatile var ispNr: Boolean = false
+    /** 覚える単位（カメラ｜ISO を 1/3 段で丸めた値｜ISP の NR）ごとの、最近の測定 */
+    private val history = HashMap<String, ArrayDeque<NoiseReduction.Profile>>()
+    /** 端末に保存してある、覚えたプロファイル（次に起動したときもここから始める） */
+    private val learned = java.util.concurrent.ConcurrentHashMap<String, NoiseReduction.Profile>()
+    /** 覚えたプロファイルが更新されたら呼ぶ（保存用、GLスレッドから） */
+    @Volatile var onLearned: ((String, NoiseReduction.Profile) -> Unit)? = null
+    private var lastKey = ""
+    private var nLearn = 0
+
+    /** 保存してあった覚えたプロファイルを読み込む */
+    fun seedLearned(map: Map<String, NoiseReduction.Profile>) { learned.putAll(map) }
+
+    private fun noiseKey(): String {
+        val bin = (3f * kotlin.math.log2(maxOf(sensorIso, 25) / 100f)).roundToInt()
+        return "${lastSource.ifEmpty { "-" }}|$bin|${if (ispNr) 1 else 0}"
+    }
+
+    /** その単位の、最近の測定と覚えた値から作る頑健なプロファイル。覚えた値は、測定が貯まるまで重みを持たせる */
+    private fun robustFor(key: String): NoiseReduction.Profile? {
+        val list = ArrayList<NoiseReduction.Profile>(history[key] ?: emptyList())
+        learned[key]?.let { l -> repeat(maxOf(0, LEARN_SEED_WEIGHT - list.size)) { list.add(l) } }
+        return if (list.isEmpty()) null else NoiseReduction.robustProfile(list)
+    }
     private var cornerFbo = 0
     private var cornerTex = 0
     private val cornerPixels: ByteBuffer = ByteBuffer.allocateDirect(NOISE_N * NOISE_N * 4).order(ByteOrder.nativeOrder())
@@ -262,7 +285,7 @@ class PreviewRenderer(
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, noiseTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         noiseProfile = null
-        profiles.clear()
+        history.clear()
         GLES30.glGenTextures(1, ids, 0)
         cornerTex = ids[0]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, cornerTex)
@@ -305,10 +328,8 @@ class PreviewRenderer(
         if (abs(sc - lastScale) > 0.005f) { lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true }
         val src = noiseSource
         if (src != lastSource) {
-            noiseProfile?.let { profiles[lastSource] = it }
             lastSource = src
-            val cached = profiles[src]
-            if (cached != null) noiseProfile = cached else freshMeasure = true
+            robustFor(noiseKey())?.let { noiseProfile = it }
             scaleChangedAt = System.nanoTime()
             temporalReset = true
         }
@@ -600,15 +621,17 @@ class PreviewRenderer(
         val cornerFits = hn * z / 2f <= 0.15f * minOf(tw, th)
         val radial = if (cornerFits) NoiseReduction.radialRatio(center, corners) else (noiseProfile?.radial ?: 1f)
         val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial, measured.rawLuma, measured.binSigma, measured.binCount)
-        val old = noiseProfile
-        val fresh = freshMeasure
-        freshMeasure = false
-        noiseProfile = if (old == null || fresh) m else NoiseReduction.Profile(
-            FloatArray(NR_LEVELS) { old.luma[it] + (m.luma[it] - old.luma[it]) * 0.3f },
-            FloatArray(NR_LEVELS) { old.chroma[it] + (m.chroma[it] - old.chroma[it]) * 0.3f },
-            FloatArray(NoiseReduction.BINS) { old.shape[it] + (m.shape[it] - old.shape[it]) * 0.3f },
-            old.radial + (m.radial - old.radial) * 0.3f,
-        )
+        // カメラ・ISO・ISP の NR ごとに測定を貯め、下側 25% をとる（場面の模様・陰影の影響を外す）
+        val key = noiseKey()
+        val dq = history.getOrPut(key) { ArrayDeque() }
+        dq.addLast(m)
+        if (dq.size > HISTORY_MAX) dq.removeFirst()
+        lastKey = key
+        noiseProfile = robustFor(key)
+        nLearn++
+        if (nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
+            noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }
+        }
         updateStrength()
         onNoiseSample?.invoke(NoiseSample(lastSource, lastScale, sensorIso, protectGainEv, lastMeterEv, noiseStrength, tintEst, m, tw, th))
     }
@@ -866,6 +889,11 @@ class PreviewRenderer(
         /** ノイズ測定の大きさと間隔（30fps で約1秒ごと） */
         private const val NOISE_N = 256
         private const val NOISE_EVERY = 30
+        /** 覚える単位ごとに貯める測定の数（約40秒分）、覚えた値の重み、保存の間隔と最低数 */
+        private const val HISTORY_MAX = 40
+        private const val LEARN_SEED_WEIGHT = 10
+        private const val LEARN_SAVE_EVERY = 10
+        private const val LEARN_MIN_SAMPLES = 8
         /** ズームが止まってから測り始めるまで（要求がコマに反映されるまでの遅れより十分長く） */
         private const val ZOOM_SETTLE_NS = 700_000_000L
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */

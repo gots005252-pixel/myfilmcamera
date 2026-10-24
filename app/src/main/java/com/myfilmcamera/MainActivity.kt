@@ -278,6 +278,12 @@ class MainActivity : ComponentActivity() {
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         renderer.onNoiseSample = { n -> noiseLog.append(noiseLine(n)) }
+        // 覚えたノイズ（カメラ・ISO・ISP の NR ごと）を読み込み、更新されたら保存する
+        val learnedPrefs = getSharedPreferences("noise_learned", MODE_PRIVATE)
+        renderer.seedLearned(learnedPrefs.all.mapNotNull { (k, v) ->
+            (v as? String)?.let { com.myfilmcamera.process.NoiseReduction.decode(it) }?.let { k to it }
+        }.toMap())
+        renderer.onLearned = { k, p -> learnedPrefs.edit().putString(k, com.myfilmcamera.process.NoiseReduction.encode(p)).apply() }
         lifecycleScope.launch {
             while (true) {
                 val s = settings
@@ -290,6 +296,7 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
+                renderer.ispNr = controller.ispNoiseReductionOn
                 nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else ""
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)

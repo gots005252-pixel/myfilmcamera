@@ -256,6 +256,18 @@ class NoiseReductionTest {
         assertTrue("coarse shading kept=$kept", kept > 0.85)
     }
 
+    /** 何回分もの測定の下側 25% をとると、模様で大きく出た回に引っ張られない。保存と読み込みで値が変わらない */
+    @Test
+    fun robustProfileIgnoresContentAndRoundTrips() {
+        fun prof(v: Float) = NoiseReduction.Profile(FloatArray(6) { v }, FloatArray(6) { v }, FloatArray(4) { 1f }, 1.2f)
+        val list = List(12) { prof(1f) } + List(8) { prof(5f) }   // 4割は模様で大きく出た
+        val r = NoiseReduction.robustProfile(list)
+        assertEquals(1f, r.luma[3], 1e-6f)
+        val back = NoiseReduction.decode(NoiseReduction.encode(r))!!
+        assertEquals(r.luma.toList(), back.luma.toList())
+        assertEquals(r.radial, back.radial, 1e-6f)
+    }
+
     @Test
     fun strengthRamps() {
         assertEquals(0f, NoiseReduction.strength(200f), 0f)
