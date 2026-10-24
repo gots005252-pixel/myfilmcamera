@@ -58,6 +58,7 @@ enum class Picto {
     COPY,       // コピー（重ねた2枚）
     SHARE,      // 共有（つながった3点）
     OPEN,       // 開く（枠から外への矢印）
+    LENS,       // 歪み（樽型に膨らんだ格子）
 }
 
 @Composable
@@ -250,6 +251,21 @@ private fun DrawScope.draw(kind: Picto, c: Color) {
             drawPath(p, c, style = Stroke(sw))
             val t = Path().apply { moveTo(w * 0.4f, w * 0.42f); lineTo(w * 0.64f, w * 0.58f); lineTo(w * 0.4f, w * 0.74f); close() }
             drawPath(t, c)
+        }
+        Picto.LENS -> {
+            // 外枠を樽型に膨らませ、中に縦横の直線（直すと格子がまっすぐになる）
+            val b = w * 0.07f
+            val p = Path().apply {
+                moveTo(w * 0.15f, w * 0.15f)
+                quadraticTo(w * 0.5f, w * 0.15f - b * 2, w * 0.85f, w * 0.15f)
+                quadraticTo(w * 0.85f + b * 2, w * 0.5f, w * 0.85f, w * 0.85f)
+                quadraticTo(w * 0.5f, w * 0.85f + b * 2, w * 0.15f, w * 0.85f)
+                quadraticTo(w * 0.15f - b * 2, w * 0.5f, w * 0.15f, w * 0.15f)
+                close()
+            }
+            drawPath(p, c, style = stroke)
+            drawLine(c, Offset(w * 0.5f, w * 0.12f), Offset(w * 0.5f, w * 0.88f), sw * 0.8f)
+            drawLine(c, Offset(w * 0.12f, w * 0.5f), Offset(w * 0.88f, w * 0.5f), sw * 0.8f)
         }
         Picto.SCAN -> {
             // QRの切り出しシンボル3つと、右下のモジュール

@@ -30,6 +30,9 @@ import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
+import com.myfilmcamera.lens.LensMapping
+import com.myfilmcamera.lens.LensProfile
+import com.myfilmcamera.lens.LensRemap
 import com.myfilmcamera.process.NoiseReduction
 import com.myfilmcamera.process.YuvToneProcessor
 import com.myfilmcamera.save.PhotoSaver
@@ -143,6 +146,59 @@ class CameraController(private val context: Context) {
     private val captureMutex = Mutex()
 
     @Volatile private var lastResult: TotalCaptureResult? = null
+
+    // ------------------------------------------------------------ レンズの歪み
+    /** 本体の歪み補正で選べる値 */
+    private val distModes: IntArray by lazy {
+        characteristics.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
+    }
+    /** 本体の歪み補正を切れるか */
+    val supportsDistortionOff: Boolean get() = CameraMetadata.DISTORTION_CORRECTION_MODE_OFF in distModes
+    /** 実測の校正値（物理カメラごと）。あるカメラでは本体の補正を切ってアプリで直す */
+    @Volatile var lensProfiles: Map<String, LensProfile> = emptyMap()
+        set(value) { field = value; handler.post { updateRepeating() } }
+    /** 校正値で直すか（MENU） */
+    @Volatile var lensFix: Boolean = true
+        set(value) { field = value; handler.post { updateRepeating() } }
+    /** 校正の撮影：本体の歪み補正と手ぶれ補正を切り、回転・切り出しをせずに保存する */
+    @Volatile var calibration: Boolean = false
+        set(value) { field = value; handler.post { updateRepeating() } }
+    /** プレビュー（と録画）に掛ける補正。null = なし */
+    @Volatile var previewLens: LensMapping? = null
+        private set
+    @Volatile private var activeCam = "-"
+    @Volatile private var distOffRequested = false
+    private var previewLensKey: Any? = null
+
+    /** そのカメラで使う校正値（使わない状況なら null） */
+    private fun lensFor(cam: String): LensProfile? {
+        val s = settings
+        if (calibration || !lensFix) return null
+        // 本体の手ぶれ補正（動画）はコマごとに形を変えるので、上から直しても合わない
+        if (s.video && s.eis && supportsEis) return null
+        return lensProfiles[cam]
+    }
+
+    private fun wantDistortionOff(): Boolean =
+        supportsDistortionOff && (calibration || lensFor(activeCam)?.ispOff == true)
+
+    /** そのコマ（結果）に合う補正の写像。本体の補正が残っているコマには掛けない（二重に直さない） */
+    private fun mappingFor(result: CaptureResult, aspect: Double): LensMapping? {
+        val cam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: "-"
+        val p = lensFor(cam) ?: return null
+        val mode = result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
+        if (p.ispOff && mode != null && mode != CameraMetadata.DISTORTION_CORRECTION_MODE_OFF) return null
+        val z = result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: zoomRatio
+        return LensMapping.of(p, (z / p.zoom).toDouble(), aspect)
+    }
+
+    /** 写真に書く、歪みの扱い */
+    private fun lensLabel(result: CaptureResult, applied: Boolean): String {
+        if (calibration) return "cal"
+        if (applied) return "app"
+        val mode = result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
+        return if (mode == null || mode == CameraMetadata.DISTORTION_CORRECTION_MODE_OFF) "off" else "isp"
+    }
     private val _live = MutableStateFlow(LiveInfo())
     val live: StateFlow<LiveInfo> = _live
 
@@ -261,7 +317,39 @@ class CameraController(private val context: Context) {
             "RAW" to yn(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps),
             "10bit出力" to (if (tenBit) (if (hlg) "あり（HLG10）" else "あり") else "なし"),
             "端末の拡張機能" to (extNames.joinToString("・").ifEmpty { "なし" }),
-        )
+        ) + lensInfo(manager)
+    }
+
+    /** 本体の歪み補正と、メーカーが入れているレンズの値（物理カメラごと。校正値と比べる用） */
+    private fun lensInfo(manager: CameraManager): List<Pair<String, String>> {
+        val modes = (characteristics.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)).map {
+            when (it) {
+                CameraMetadata.DISTORTION_CORRECTION_MODE_OFF -> "切"
+                CameraMetadata.DISTORTION_CORRECTION_MODE_FAST -> "速"
+                CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY -> "高画質"
+                else -> it.toString()
+            }
+        }
+        val rows = mutableListOf("本体の歪み補正" to (modes.joinToString("・").ifEmpty { "設定できない" }))
+        val ids = runCatching { characteristics.physicalCameraIds }.getOrNull().orEmpty().ifEmpty { setOf("-") }
+        for (id in ids.sorted()) {
+            val ch = if (id == "-") characteristics else runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val d = ch.get(CameraCharacteristics.LENS_DISTORTION)
+            val k = ch.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+            val pre = ch.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val w = pre?.width()?.toFloat() ?: 0f
+            val text = buildString {
+                focal?.let { append(String.format(java.util.Locale.US, "%.2fmm ", it)) }
+                if (k != null && k.size >= 4 && w > 0) append(String.format(java.util.Locale.US, "f %.3f/%.3f c %.3f/%.3f ",
+                    k[0] / w, k[1] / w, k[2] / w, k[3] / w))
+                if (d != null && d.size >= 5) append(String.format(java.util.Locale.US, "k %+.4f %+.4f %+.4f p %+.5f %+.5f",
+                    d[0], d[1], d[2], d[3], d[4]))
+                else append("歪みの値なし")
+            }
+            rows += "レンズ値（カメラ$id）" to text
+        }
+        return rows
     }
 
     /** 設定に合うプレビュー・撮影のサイズ */
@@ -458,9 +546,12 @@ class CameraController(private val context: Context) {
         if (hasOis) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
         b.set(
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-            if (s.video && s.eis && supportsEis) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            if (s.video && s.eis && supportsEis && !calibration) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
         )
+        // 歪み：校正中と、校正値で直すカメラでは本体の補正を切る（それ以外は本体の既定のまま）
+        distOffRequested = wantDistortionOff()
+        if (distOffRequested) b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
         isp.applyTo(b, ispNrOn, still)
     }
 
@@ -478,6 +569,13 @@ class CameraController(private val context: Context) {
                 if (want != ispNrOn) { ispNrOn = want; handler.post { updateRepeating() } }
             }
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { rollingShutterNs = it }
+            // 歪み：カメラが切り替わったら本体の補正の入り切りを合わせ、プレビューの写像を作り直す
+            activeCam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: "-"
+            if (wantDistortionOff() != distOffRequested) handler.post { updateRepeating() }
+            val aspect = previewSize.height.toDouble() / previewSize.width
+            val key = listOf(activeCam, result.get(CaptureResult.CONTROL_ZOOM_RATIO), result.get(CaptureResult.DISTORTION_CORRECTION_MODE),
+                lensFor(activeCam), aspect)
+            if (key != previewLensKey) { previewLensKey = key; previewLens = mappingFor(result, aspect) }
             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
             _live.value = LiveInfo(
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
@@ -663,17 +761,22 @@ class CameraController(private val context: Context) {
             // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
             val takenAt = System.currentTimeMillis()
             val isoEff = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0) * 2f.pow(appGainEv - HEADROOM_EV)
+            val calib = calibration
+            val lensMap = mappingFor(result, frame.height.toDouble() / frame.width)
             var nrSigma = 0f
             val toned = withContext(Dispatchers.Default) {
                 val scale = NoiseReduction.noiseScale(zoomRatio, zoomRange.lower)
                 val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
-                YuvToneProcessor(curve, isp.transfer, gain, tintG).process(src, (takenAt and 0x7FFFFFFF).toInt())
+                // 歪み：ノイズを除いた後、トーンの前に直す（プレビューと同じ写像）
+                val fixed = lensMap?.let { LensRemap.apply(src, it) } ?: src
+                YuvToneProcessor(curve, isp.transfer, gain, tintG).process(fixed, (takenAt and 0x7FFFFFFF).toInt())
             }
 
             // 6. 向きと縦横比：画素そのものを回転・切り出し、EXIFの向きは「標準」で保存する
-            val rotation = jpegRotation(deviceOrientation)
-            val finalBitmap = withContext(Dispatchers.Default) { orientAndCrop(toned, rotation, set.aspect) }
+            // 校正の写真はセンサーの向き・4:3 の全面のまま（歪みの位置を動かさない）
+            val rotation = if (calib) 0 else jpegRotation(deviceOrientation)
+            val finalBitmap = withContext(Dispatchers.Default) { orientAndCrop(toned, rotation, if (calib) Aspect.R4_3 else set.aspect) }
 
             // 7. 保存
             val portrait = finalBitmap.height > finalBitmap.width
@@ -695,6 +798,8 @@ class CameraController(private val context: Context) {
                 whiteBalance = set.wb.name,
                 metering = set.metering.name,
                 noiseSigma = nrSigma,
+                calib = if (!calib) null else calibTag(result),
+                lens = lensLabel(result, lensMap != null),
             )
             val uri = try {
                 withContext(Dispatchers.IO) { PhotoSaver.saveJpeg(context, finalBitmap, meta) }
@@ -710,6 +815,15 @@ class CameraController(private val context: Context) {
                 updateRepeating()
             }
         }
+    }
+
+    /** 校正の写真の名前に入れる印：c<カメラ>_z<倍率>_d<本体の補正 0=切った 1=入っていた> */
+    private fun calibTag(result: CaptureResult): String {
+        val cam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: "-"
+        val z = result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: zoomRatio
+        val mode = result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
+        val off = mode == null || mode == CameraMetadata.DISTORTION_CORRECTION_MODE_OFF
+        return String.format(java.util.Locale.US, "c%s_z%.3f_d%d", cam, z, if (off && supportsDistortionOff) 0 else 1)
     }
 
     /** 回転してから、長辺:短辺 が指定の比になるよう中央を切り出す。元のBitmapは解放する */

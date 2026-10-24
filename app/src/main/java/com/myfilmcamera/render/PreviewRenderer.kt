@@ -204,6 +204,9 @@ class PreviewRenderer(
      * 白っぽい（無彩色に近い）部分の色度から求めて打ち消す。色温度（青〜アンバー）の方向は ISP のまま（光の雰囲気を残す）
      */
     @Volatile var tintGain: Float = 1f
+
+    /** レンズの歪みの補正（CameraController.previewLens）。null = なし */
+    @Volatile var lens: com.myfilmcamera.lens.LensMapping? = null
         private set
     /** 片寄りの推定値（ln G − (ln R + ln B)/2、なめらかにした値）。表示用 */
     private var tintEst = 0f
@@ -364,6 +367,7 @@ class PreviewRenderer(
         val (tw, th) = textureSize
         GLES30.glUniform2f(u(program, loc, "uTexel"), 1f / tw, 1f / th)
         bindNr(nrOn)
+        bindLens()
         draw(program)
         encoder?.let {
             if (encoderFirstFrameMs == 0L) {
@@ -842,6 +846,16 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uRadial"), p.radial)
         // vUv0 は映像（テクスチャ）の座標なので、縦横比も映像のまま
         GLES30.glUniform1f(u(program, loc, "uAspect"), textureAspect)
+    }
+
+    private fun bindLens() {
+        val m = lens
+        GLES30.glUniform1i(u(program, loc, "uLens"), if (m != null) 1 else 0)
+        if (m == null) return
+        GLES30.glUniform4f(u(program, loc, "uLensAB"), m.ax.toFloat(), m.ay.toFloat(), m.bx.toFloat(), m.by.toFloat())
+        GLES30.glUniform4f(u(program, loc, "uLensCD"), m.cx.toFloat(), m.cy.toFloat(), m.dx.toFloat(), m.dy.toFloat())
+        GLES30.glUniform3f(u(program, loc, "uLensK"), m.k1.toFloat(), m.k2.toFloat(), m.k3.toFloat())
+        GLES30.glUniform2f(u(program, loc, "uLensP"), m.p1.toFloat(), m.p2.toFloat())
     }
 
     private fun draw(p: Int) {

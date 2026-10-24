@@ -129,9 +129,19 @@ class MainActivity : ComponentActivity() {
             runOnUiThread { showMessage("ノイズ記録を渡しました（アプリ内の記録は削除）"); menuTick++ }
         }
     }
+    /** レンズの校正値（QR で受け取る） */
+    private val lensStore by lazy { com.myfilmcamera.lens.LensStore(this) }
+    /** 校正の撮影中（保存しない一時的な状態） */
+    private var calibrating by mutableStateOf(false)
+    private var lastLensCode: String? = null
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
         runOnUiThread {
             if (!scanOn || scanResult != null) return@runOnUiThread
+            // 校正値の QR：カードは出さずに登録する
+            if (com.myfilmcamera.lens.LensProfile.isLensCode(r.text)) {
+                if (r.text != lastLensCode) { lastLensCode = r.text; registerLens(r.text) }
+                return@runOnUiThread
+            }
             scanResult = r
             renderer.scanner = null   // 表示している間は読まない
             window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
@@ -243,6 +253,7 @@ class MainActivity : ComponentActivity() {
         }
 
         controller = CameraController(this)
+        controller.lensProfiles = lensStore.profiles
         ble = BleTimecodeSync(this)
         // 外部マイクの抜き差しで MENU の表示を更新する
         getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(object : android.media.AudioDeviceCallback() {
@@ -314,7 +325,9 @@ class MainActivity : ComponentActivity() {
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
                 renderer.ispNr = controller.ispNoiseReductionOn
-                nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else ""
+                renderer.lens = controller.previewLens
+                nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else "" +
+                    (if (calibrating) " ／校正撮影（本体の歪み補正 切）" else if (controller.previewLens != null) " ／歪み:校正値" else "")
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 // 録画中：使っている値を 1/4 秒ごとに記録
                 nrMeta?.let { m ->
@@ -574,6 +587,7 @@ class MainActivity : ComponentActivity() {
         settings = s
         val e = s.effective()
         controller.settings = e
+        controller.lensFix = e.lensFix
         renderer.tone = e.toneApplied
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
@@ -808,12 +822,26 @@ class MainActivity : ComponentActivity() {
                 enabled = hr != null,
             ))
             add(MenuEntry.Divider)
+            // レンズの歪み：実測の校正値で直すか、本体の補正のままか。校正の撮影
+            val nLens = lensStore.profiles.size
+            add(MenuEntry.Choice(Picto.LENS, "歪み補正", item(listOf("校正値", "本体"), if (s.lensFix) 0 else 1) { i ->
+                set { it.copy(lensFix = i == 0) }
+            }, enabled = nLens > 0))
+            add(MenuEntry.Choice(Picto.LENS, "校正撮影", item(onOff, if (calibrating) 0 else 1) { i ->
+                setCalibrating(i == 0)
+            }, enabled = !recording))
+            add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nLens}台）" to {
+                lensStore.clear(); controller.lensProfiles = emptyMap(); menuTick++; showMessage("レンズの校正値を消しました")
+            }), enabled = nLens > 0))
+            add(MenuEntry.Divider)
             // ノイズの測定記録：プレビュー中に貯めたものを共有（送ったら消す）
             add(MenuEntry.Buttons(Picto.SHARE, "ノイズ記録", listOf("送る（${noiseLog.count}件）" to { shareNoiseLog() })))
         }
 
         // 状態（右端の列に出す）
         val status = listOf(
+            "レンズ校正" to (lensStore.profiles.values.sortedBy { it.cam }.joinToString("、") { "カメラ${it.cam}（${it.summary()}）" }
+                .ifEmpty { "なし（本体の補正）" } + if (calibrating) "・校正撮影中" else ""),
             "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
             "BT同期" to (if (!ble.available) "非対応" else bleStatus.text.ifEmpty { "オフ" }),
             "時刻のずれ" to (if (synced == 0L) "未同期" else
@@ -821,6 +849,31 @@ class MainActivity : ComponentActivity() {
                     java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + "）"),
         )
         return MenuLayout(left, right, status, controller.sensorInfo)
+    }
+
+    /** 校正の撮影の入り切り。本体の歪み補正・手ぶれ補正を切り、写真はセンサーの向き・4:3 の全面で保存する */
+    private fun setCalibrating(on: Boolean) {
+        calibrating = on
+        controller.calibration = on
+        menuTick++
+        showMessage(if (on) "校正撮影：本体の歪み補正を切っています。超広角は最も広角、標準は1.0倍で、格子を画面いっぱいに角度を変えて15枚ほど"
+            else "校正撮影を終えました")
+    }
+
+    /** QR で読んだ校正値を登録する */
+    private fun registerLens(text: String) {
+        val p = com.myfilmcamera.lens.LensProfile.parse(text)
+        when {
+            p == null -> showMessage("校正値を読めません（形が違います）")
+            !lensStore.put(p) -> showMessage("別の機種（${p.device}）の校正値です")
+            else -> {
+                controller.lensProfiles = lensStore.profiles
+                if (!settings.lensFix) applySettings(settings.copy(lensFix = true))
+                window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                showMessage("カメラ${p.cam} の校正値を登録しました（${p.summary()}）")
+                menuTick++
+            }
+        }
     }
 
     private fun syncTimecode() {
