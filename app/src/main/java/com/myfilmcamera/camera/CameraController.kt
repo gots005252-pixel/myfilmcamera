@@ -218,6 +218,44 @@ class CameraController(private val context: Context) {
             "高画素出力" to (highResCaptureSize?.let { mp(it) } ?: "なし"),
             "光学手ぶれ補正" to (if (hasOis) "あり・常にオン" else "なし"),
             "電子手ぶれ補正" to (if (supportsEis) "動画のみ・画角が少し狭まる" else "なし"),
+        ) + capabilityInfo(manager, caps)
+    }
+
+    /** 露出を変えた連写合成（HDR）や10bit・RAWに使える機能があるか（実機での確認用） */
+    private fun capabilityInfo(manager: android.hardware.camera2.CameraManager, caps: IntArray): List<Pair<String, String>> {
+        fun yn(b: Boolean) = if (b) "あり" else "なし"
+        val level = when (characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+            CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+            CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+            CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+            CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+            else -> "LEGACY"
+        }
+        val tenBit = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT in caps
+        val profiles = runCatching {
+            characteristics.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles
+        }.getOrNull().orEmpty()
+        val hlg = android.hardware.camera2.params.DynamicRangeProfiles.HLG10 in profiles
+        val ext = runCatching { manager.getCameraExtensionCharacteristics(cameraId).supportedExtensions }.getOrNull().orEmpty()
+        val extNames = ext.mapNotNull {
+            when (it) {
+                android.hardware.camera2.CameraExtensionCharacteristics.EXTENSION_HDR -> "HDR"
+                android.hardware.camera2.CameraExtensionCharacteristics.EXTENSION_NIGHT -> "夜景"
+                android.hardware.camera2.CameraExtensionCharacteristics.EXTENSION_BOKEH -> "ボケ"
+                android.hardware.camera2.CameraExtensionCharacteristics.EXTENSION_AUTOMATIC -> "自動"
+                android.hardware.camera2.CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH -> "美肌"
+                else -> null
+            }
+        }
+        val fps60 = fpsRanges.any { it.upper >= 60 }
+        return listOf(
+            "ハードウェア" to level,
+            "露出の手動切替（連写合成）" to yn(supportsManual),
+            "高速連写" to yn(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE in caps),
+            "60fps" to yn(fps60),
+            "RAW" to yn(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps),
+            "10bit出力" to (if (tenBit) (if (hlg) "あり（HLG10）" else "あり") else "なし"),
+            "端末の拡張機能" to (extNames.joinToString("・").ifEmpty { "なし" }),
         )
     }
 
