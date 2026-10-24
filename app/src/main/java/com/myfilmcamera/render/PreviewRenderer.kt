@@ -680,6 +680,10 @@ class PreviewRenderer(
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[i])
             GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, nrTex[i], 0)
+            // 中身は不定（NaN のこともある）なので、確保したら 0 で埋める
+            GLES30.glViewport(0, 0, w, h)
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
                 if (!float) { GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0); nrW = 0; return false }
                 float = false

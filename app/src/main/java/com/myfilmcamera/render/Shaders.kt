@@ -100,12 +100,18 @@ void main() {
     vec2 uv = gl_FragCoord.xy * uTexel;
     vec4 c = texture(uCur, uv);
     vec4 p = texture(uPrev, uv);
+    // やり直し・前のコマが不正（確保した直後の不定値など）なら、今のコマだけ。
+    // mix で前のコマに 0 を掛けても、NaN は NaN のまま残って広がるので、選ぶ形にする
+    bool bad = any(isnan(p)) || any(isinf(p)) || p.a <= 0.0 || p.a > 1.0;
+    if (uReset > 0.5 || bad) {
+        fragColor = vec4(c.rgb, 1.0);
+        return;
+    }
     float dy = abs(c.r - p.r);
     vec2 dc = abs(c.gb - p.gb);
     float d = max(dy, 0.7 * max(dc.x, dc.y));
     float a = mix(uMinA, 1.0, smoothstep(2.0 * uSig, 4.0 * uSig, d));
-    a = max(a, uReset);
-    float f = a * a + (1.0 - a) * (1.0 - a) * (uReset > 0.5 ? 1.0 : p.a);
+    float f = a * a + (1.0 - a) * (1.0 - a) * p.a;
     fragColor = vec4(mix(p.rgb, c.rgb, a), f);
 }
 """
