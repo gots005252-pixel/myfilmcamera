@@ -106,6 +106,20 @@ class MainActivity : ComponentActivity() {
     private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
     private var scanInfo by mutableStateOf("")
     private var nrInfo by mutableStateOf("")
+    /** 録画中のノイズリダクションの記録（止めたら動画に埋め込む） */
+    @Volatile private var nrMeta: com.myfilmcamera.record.NrMetaLog? = null
+    private var nrMetaLastMs = 0L
+
+    /** 記録の1行を作る（S = 使っている値、M = 測った値） */
+    private fun nrMetaRow(kind: Char, profile: com.myfilmcamera.process.NoiseReduction.Profile?, strength: Float, iso: Int): com.myfilmcamera.record.NrMetaLog.Row? {
+        val first = renderer.encoderFirstFrameMs.takeIf { it > 0 } ?: return null
+        val l = controller.live.value
+        return com.myfilmcamera.record.NrMetaLog.Row(
+            kind, (System.currentTimeMillis() - first) / 1000.0, l.physicalId ?: "", l.zoomRatio ?: zoom, renderer.noiseScale,
+            iso, l.exposureTimeNs ?: 0L, renderer.meteredGainEv, strength, controller.ispNoiseReductionOn,
+            renderer.tintEstimate, renderer.tintGain, profile,
+        )
+    }
     /** ノイズの測定記録（プレビュー中に貯め、MENU から共有する） */
     private val noiseLog by lazy { com.myfilmcamera.record.NoiseLog(this, version) }
     private val noiseLogSentAction by lazy { "$packageName.NOISE_LOG_SENT" }
@@ -277,7 +291,10 @@ class MainActivity : ComponentActivity() {
             this, noiseLogSentReceiver, android.content.IntentFilter(noiseLogSentAction),
             androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        renderer.onNoiseSample = { n -> noiseLog.append(noiseLine(n)) }
+        renderer.onNoiseSample = { n ->
+            noiseLog.append(noiseLine(n))
+            nrMeta?.let { m -> nrMetaRow('M', n.profile, n.strength, n.iso)?.let(m::add) }
+        }
         // 覚えたノイズ（カメラ・ISO・ISP の NR ごと）を読み込み、更新されたら保存する
         val learnedPrefs = getSharedPreferences("noise_learned", MODE_PRIVATE)
         renderer.seedLearned(learnedPrefs.all.mapNotNull { (k, v) ->
@@ -299,6 +316,14 @@ class MainActivity : ComponentActivity() {
                 renderer.ispNr = controller.ispNoiseReductionOn
                 nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else ""
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
+                // 録画中：使っている値を 1/4 秒ごとに記録
+                nrMeta?.let { m ->
+                    val now = System.currentTimeMillis()
+                    if (now - nrMetaLastMs >= 250) {
+                        nrMetaLastMs = now
+                        nrMetaRow('S', renderer.noiseProfile, renderer.noiseStrength, controller.live.value.iso ?: 0)?.let(m::add)
+                    }
+                }
                 delay(40)
             }
         }
@@ -991,6 +1016,7 @@ class MainActivity : ComponentActivity() {
         }
         recorder = rec
         gyro = if (s.gyro) GyroLogger(this).takeIf { it.available }?.also { it.start() } else null
+        nrMeta = com.myfilmcamera.record.NrMetaLog(version, s.videoFps)
         recording = true
         recSeconds = 0
         controller.playRecordSound(true)
@@ -1036,7 +1062,9 @@ class MainActivity : ComponentActivity() {
     private fun finishRecording(rec: VideoRecorder, s: CameraSettings): com.myfilmcamera.record.VideoResult? {
         val first = renderer.encoderFirstFrameMs.takeIf { it > 0 } ?: recStartWallMs
         val start = Timecode.startFrames(this, s.tcMode, s.videoFps, first)
-        val result = rec.stop(start)
+        val meta = nrMeta
+        nrMeta = null
+        val result = rec.stop(start) { meta?.csv() }
         // ジャイロ：動画と同じ名前の .gcsv（Gyroflow 用）を Documents/MyFilmCamera に
         gyro?.let { g ->
             gyro = null

@@ -207,6 +207,8 @@ class PreviewRenderer(
         private set
     /** 片寄りの推定値（ln G − (ln R + ln B)/2、なめらかにした値）。表示用 */
     private var tintEst = 0f
+    /** 緑〜マゼンタの片寄りの推定値（記録用） */
+    val tintEstimate: Float get() = tintEst
     private val rawEvs = FloatArray(METER_W * METER_H)
     private val maxEvs = FloatArray(METER_W * METER_H)
     /** ハイライト優先で足しているゲイン [EV] */

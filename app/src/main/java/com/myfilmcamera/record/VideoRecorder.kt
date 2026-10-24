@@ -124,8 +124,9 @@ class VideoRecorder(private val context: Context) {
     /**
      * 録画を止めて保存する。1コマも書けていなければ消して null を返す。
      * @param tcStartFrames 開始タイムコード [フレーム]。null = タイムコードを書かない
+     * @param nrMeta 埋め込むノイズリダクションの記録（CSV）。null = 書かない
      */
-    fun stop(tcStartFrames: Long?): VideoResult? {
+    fun stop(tcStartFrames: Long?, nrMeta: (() -> String?)? = null): VideoResult? {
         val ok = runCatching { recorder?.stop() }.isSuccess
         runCatching { recorder?.release() }
         recorder = null
@@ -136,6 +137,11 @@ class VideoRecorder(private val context: Context) {
         }
         if (ok && config?.container == VideoContainer.MOV) {
             pfd?.let { fd -> runCatching { Mp4Timecode.markQuickTime(FdIo(fd.fileDescriptor)) } }
+        }
+        // ノイズリダクションの記録は最後に（タイムコードの書き込みが moov を書き直すため、その後で末尾に足す）
+        if (ok) {
+            val csv = runCatching { nrMeta?.invoke() }.getOrNull()
+            if (csv != null) pfd?.let { fd -> runCatching { Mp4NrMeta.append(FdIo(fd.fileDescriptor), csv) } }
         }
         val u = cleanup(keep = ok) ?: return null
         return VideoResult(u, fileName, frames, tcStartFrames?.let { Timecode.format(it, fps) })

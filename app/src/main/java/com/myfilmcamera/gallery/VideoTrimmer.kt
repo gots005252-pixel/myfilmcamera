@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
 import android.provider.MediaStore
+import com.myfilmcamera.record.Mp4NrMeta
 import com.myfilmcamera.record.Mp4Timecode
 import com.myfilmcamera.record.VideoRecorder
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +91,15 @@ object VideoTrimmer {
                 if (tc != null) {
                     val (start, fps) = tc
                     runCatching { Mp4Timecode.write(VideoRecorder.FdIo(out.fileDescriptor), start + baseUs * fps / 1_000_000, fps) }
+                }
+                // ノイズリダクションの記録：切り出した範囲だけを、時刻を合わせて写す
+                val meta = runCatching {
+                    resolver.openFileDescriptor(item.uri, "r")?.use { Mp4NrMeta.read(VideoRecorder.FdIo(it.fileDescriptor)) }
+                }.getOrNull()
+                if (meta != null) {
+                    runCatching {
+                        Mp4NrMeta.append(VideoRecorder.FdIo(out.fileDescriptor), Mp4NrMeta.slice(meta, baseUs / 1e6, endUs / 1e6))
+                    }
                 }
             }
             resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
