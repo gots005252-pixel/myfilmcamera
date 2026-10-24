@@ -624,12 +624,16 @@ class PreviewRenderer(
         // カメラ・ISO・ISP の NR ごとに測定を貯め、下側 25% をとる（場面の模様・陰影の影響を外す）
         val key = noiseKey()
         val dq = history.getOrPut(key) { ArrayDeque() }
-        dq.addLast(m)
-        if (dq.size > HISTORY_MAX) dq.removeFirst()
+        // 測れなかった回（白飛びで一面が飽和して差が 0、など）は貯めない。0 が 4 分の 1 を超えると NR が切れてしまう
+        val valid = m.luma[0] > MIN_VALID_SIGMA && lastMeterEv < MAX_VALID_MEAN_EV
+        if (valid) {
+            dq.addLast(m)
+            if (dq.size > HISTORY_MAX) dq.removeFirst()
+        }
         lastKey = key
-        noiseProfile = robustFor(key)
-        nLearn++
-        if (nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
+        robustFor(key)?.let { noiseProfile = it }
+        if (valid) nLearn++
+        if (valid && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
             noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }
         }
         updateStrength()
@@ -894,6 +898,9 @@ class PreviewRenderer(
         private const val LEARN_SEED_WEIGHT = 10
         private const val LEARN_SAVE_EVERY = 10
         private const val LEARN_MIN_SAMPLES = 8
+        /** 有効な測定とみなす下限（8bit で 0.05）と、白飛びしすぎた場面の上限（平均の明るさ [EV]） */
+        private const val MIN_VALID_SIGMA = 0.05f / 255f
+        private const val MAX_VALID_MEAN_EV = 1.5f
         /** ズームが止まってから測り始めるまで（要求がコマに反映されるまでの遅れより十分長く） */
         private const val ZOOM_SETTLE_NS = 700_000_000L
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
