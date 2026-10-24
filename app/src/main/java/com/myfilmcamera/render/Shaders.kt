@@ -13,9 +13,10 @@ uniform mat4 uTexMatrix;   // SurfaceTexture.getTransformMatrix()
 uniform float uRotation;   // センサーと画面の向きの差 [rad]
 uniform vec2 uScale;       // 描く四角形の拡大率。動画（16:9）では上下をはみ出させて切り落とす
 uniform vec2 uUvScale;     // 映像のどれだけを使うか（1 = 全体。ノイズの測定では中央を等倍で切り出す）
+uniform vec2 uUvOffset;    // 切り出す位置（中心からのずれ。ノイズの測定で四隅を見る）
 void main() {
     vec2 uv = aPos * 0.5 + 0.5;
-    vec2 c = (uv - 0.5) * uUvScale;
+    vec2 c = (uv - 0.5) * uUvScale + uUvOffset;
     float cs = cos(uRotation);
     float sn = sin(uRotation);
     uv = vec2(cs * c.x - sn * c.y, sn * c.x + cs * c.y) + 0.5;
@@ -136,6 +137,8 @@ uniform float uKY[4];
 uniform float uKC;
 uniform float uGrain;
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
+uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
+uniform float uAspect;      // 映像の横÷縦（中心からの距離を測る）
 
 const float DESAT_START = 0.9;
 const float DESAT_MIN = 0.8;
@@ -197,6 +200,12 @@ vec3 nrColor() {
     s[3] = texture(uS3, vUv0);
     s[4] = texture(uS4, vUv0);
     float sh = shapeAt(s[4].r);
+    if (uRadial > 1.001) {
+        vec2 dd = vUv0 - 0.5;
+        float a2 = uAspect * uAspect;
+        float r2 = (dd.x * dd.x * a2 + dd.y * dd.y) / (0.25 * a2 + 0.25);
+        sh *= clamp(1.0 + (uRadial - 1.0) * r2 / 0.49, 1.0, uRadial * 1.3);
+    }
     float y = s[4].r;
     vec2 c = s[4].gb;
     for (int k = 0; k < 4; k++) {

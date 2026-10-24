@@ -42,10 +42,52 @@ object NoiseReduction {
     private const val WIDTH_PER_COARSE_STEP = 180f
 
     /** 帯域ごとのノイズの大きさ（帯域の係数の標準偏差、0〜1 または 0〜255 の値の単位）と明るさ別の倍率 */
-    class Profile(val luma: FloatArray, val chroma: FloatArray, val shape: FloatArray) {
+    /**
+     * @param radial 四隅（中心から CORNER_OFFSET の位置）のノイズが中央の何倍か。
+     *   周辺減光の補正（特に超広角）で四隅ほど持ち上げられ、ノイズも大きくなる。中心からの距離の2乗で増えるとみなす
+     */
+    class Profile(val luma: FloatArray, val chroma: FloatArray, val shape: FloatArray, val radial: Float = 1f) {
         val levels: Int get() = luma.size
         override fun toString() = "Y=" + luma.joinToString { "%.2f".format(it * 255) } +
-            " C=" + chroma.joinToString { "%.2f".format(it * 255) } + " shape=" + shape.joinToString { "%.2f".format(it) }
+            " C=" + chroma.joinToString { "%.2f".format(it * 255) } + " shape=" + shape.joinToString { "%.2f".format(it) } +
+            " radial=%.2f".format(radial)
+    }
+
+    /** 四隅を測る位置（画面の中心からの位置、幅・高さに対する割合。±0.5 が端） */
+    const val CORNER_OFFSET = 0.35f
+    const val MAX_RADIAL = 4f
+
+    /**
+     * 画面上の位置（中心からの割合 dx・dy、±0.5 が端）でのノイズの倍率。
+     * 距離は画面の隅を 1 とし、四隅を測った位置（約 0.49）で radial になるよう 2乗で増やす
+     */
+    fun radialFactor(radial: Float, dx: Float, dy: Float, aspect: Float): Float {
+        if (radial <= 1.001f) return 1f
+        val a2 = aspect * aspect
+        val r2 = (dx * dx * a2 + dy * dy) / (0.25f * a2 + 0.25f)
+        val rc2 = 2f * CORNER_OFFSET * CORNER_OFFSET / 0.5f
+        return (1f + (radial - 1f) * r2 / rc2).coerceIn(1f, radial * 1.3f)
+    }
+
+    /** 中央と四隅の切り出しから、四隅のノイズが中央の何倍かを求める（細かい2帯域の輝度。四隅は中央値で、模様のある隅に引っ張られない） */
+    fun radialRatio(center: Plane, corners: List<Plane>): Float {
+        fun fine(p: Plane): Float {
+            val s = decompose(p, 2)
+            val m = min(4, min(p.w, p.h) / 4)
+            val buf = FloatArray(p.w * p.h)
+            var tot = 0f
+            for (k in 0..1) {
+                var n = 0
+                for (yy in m until p.h - m) for (xx in m until p.w - m) { val i = yy * p.w + xx; buf[n++] = s[k].v[i] - s[k + 1].v[i] }
+                tot += medianAbs(buf, n)
+            }
+            return tot
+        }
+        val c = fine(center)
+        if (c <= 0f || corners.isEmpty()) return 1f
+        val r = corners.map { fine(it) / c }.sorted()
+        val med = if (r.size % 2 == 1) r[r.size / 2] else (r[r.size / 2 - 1] + r[r.size / 2]) / 2f
+        return med.coerceIn(1f, MAX_RADIAL)
     }
 
     /**
@@ -191,8 +233,9 @@ object NoiseReduction {
     fun denoisePlane(
         w: Int, h: Int, src: (Int, Int) -> Float, out: ByteArray,
         sig: FloatArray, k: FloatArray, grain: Float, shape: FloatArray,
-        guide: ((Int, Int) -> Float)?, valueScale: Float, threads: Int, baseStep: Int = 1,
+        guide: ((Int, Int) -> Float)?, valueScale: Float, threads: Int, baseStep: Int = 1, radial: Float = 1f,
     ) {
+        val aspect = w.toFloat() / h
         val levels = sig.size
         val apron = baseStep shl levels
         val tile = 256
@@ -219,7 +262,8 @@ object NoiseReduction {
                     for (yy in 0 until chh) for (xx in 0 until cw) {
                         val i = (yy + apron) * pw + xx + apron
                         val e = guide?.invoke(tx + xx, ty + yy) ?: (pads[levels].v[i] / valueScale)
-                        val sh = shapeAt(shape, e)
+                        val sh = shapeAt(shape, e) *
+                            radialFactor(radial, (tx + xx + 0.5f) / w - 0.5f, (ty + yy + 0.5f) / h - 0.5f, aspect)
                         var v = pads[levels].v[i]
                         for (l in 0 until levels) {
                             val d = pads[l].v[i] - pads[l + 1].v[i]
@@ -255,27 +299,35 @@ object NoiseReduction {
         val ly = levelsFor(w / b)
         val lc = levelsFor(cw / b)
         // 測るのは中央の切り出し（輝度 512 四方、色差 256 四方）
-        fun crop(pw: Int, ph: Int, at: (Int, Int) -> Float, n: Int): Plane {
+        fun crop(pw: Int, ph: Int, at: (Int, Int) -> Float, n: Int, ox: Float = 0f, oy: Float = 0f): Plane {
             val s = min(n, min(pw, ph) / b)
+            val cx = (pw * (0.5f + ox)).toInt()
+            val cy = (ph * (0.5f + oy)).toInt()
             return Plane(s, s, FloatArray(s * s) {
-                at((pw / 2 + (it % s - s / 2) * b).coerceIn(0, pw - 1), (ph / 2 + (it / s - s / 2) * b).coerceIn(0, ph - 1))
+                at((cx + (it % s - s / 2) * b).coerceIn(0, pw - 1), (cy + (it / s - s / 2) * b).coerceIn(0, ph - 1))
             })
         }
         val measured = measure(crop(w, h, yAt, 512), crop(cw, ch, uAt, 256), crop(cw, ch, vAt, 256), ly, lc, 255f)
+        val o = CORNER_OFFSET
+        // 四隅の切り出しが画面からはみ出さない大きさ（中心から 0.35 の位置なので、端まで 0.15）。中央も同じ大きさで比べる
+        val cs = min(192, (0.3f * min(w, h) / b).toInt())
+        val corners = listOf(-o to -o, o to -o, -o to o, o to o).map { (ox, oy) -> crop(w, h, yAt, cs, ox, oy) }
+        val radial = radialRatio(crop(w, h, yAt, cs), corners)
         val prof = Profile(
             FloatArray(ly) { measured.luma[it] * strength },
             FloatArray(lc) { measured.chroma[it] * strength },
             measured.shape,
+            radial,
         )
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
         val yOut = ByteArray(w * h)
         val uOut = ByteArray(cw * ch)
         val vOut = ByteArray(cw * ch)
-        denoisePlane(w, h, yAt, yOut, prof.luma, K_LUMA, GRAIN, prof.shape, null, 255f, threads, b)
+        denoisePlane(w, h, yAt, yOut, prof.luma, K_LUMA, GRAIN, prof.shape, null, 255f, threads, b, radial)
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAt(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = floatArrayOf(K_CHROMA)
-        denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b)
-        denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b)
+        denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
+        denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
         return YuvToneProcessor.YuvFrame(w, h, yOut, uOut, vOut, w, 1, cw, 1) to prof
     }
 }

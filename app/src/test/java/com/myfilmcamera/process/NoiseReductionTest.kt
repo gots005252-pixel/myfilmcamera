@@ -142,6 +142,35 @@ class NoiseReductionTest {
         assertEquals(1.4f, NoiseReduction.noiseScale(0.7f, 0.5f), 1e-4f)
     }
 
+    /** 周辺減光の補正（超広角で強い）で四隅ほどノイズが大きい場合も、四隅を測って効かせる */
+    @Test
+    fun handlesNoiseGrowingTowardCorners() {
+        val r = Random(11)
+        val ln = blobNoise(r, 0.9)
+        val cn = blobNoise(r, 2.0)
+        fun gain(x: Int, y: Int): Double {
+            val dx = (x + 0.5) / w - 0.5; val dy = (y + 0.5) / h - 0.5
+            val a = w.toDouble() / h
+            return 1.0 + 2.0 * (dx * dx * a * a + dy * dy) / (0.25 * a * a + 0.25)
+        }
+        val y = ByteArray(w * h) { (100 + 4.0 * gain(it % w, it / w) * ln[it]).toInt().coerceIn(0, 255).toByte() }
+        val cw = w / 2; val ch = h / 2
+        val u = ByteArray(cw * ch) { val x = (it % cw) * 2; val yy = (it / cw) * 2; (128 + 5.0 * gain(x, yy) * cn[yy * w + x]).toInt().coerceIn(0, 255).toByte() }
+        val v = ByteArray(cw * ch) { 128.toByte() }
+        val f = YuvToneProcessor.YuvFrame(w, h, y, u, v, w, 1, cw, 1)
+        val (out, prof) = NoiseReduction.reduce(f, 1f)
+        println("vignette profile: $prof")
+        assertTrue("radial=${prof!!.radial}", prof.radial in 1.5f..3.5f)
+        val cornerBefore = noiseStd(f.y, DoubleArray(w * h) { 100.0 }, 4, 40, 4, 30, w)
+        val cornerAfter = noiseStd(out.y, DoubleArray(w * h) { 100.0 }, 4, 40, 4, 30, w)
+        assertTrue("corner luma before=$cornerBefore after=$cornerAfter", cornerAfter < cornerBefore * 0.75)
+        val cb = noiseStd(f.u, null, 2, 20, 2, 15, cw)
+        val ca = noiseStd(out.u, null, 2, 20, 2, 15, cw)
+        assertTrue("corner chroma before=$cb after=$ca", ca < cb * 0.5)
+        assertEquals(1f, NoiseReduction.radialFactor(2f, 0f, 0f, 4f / 3f), 1e-6f)
+        assertEquals(2f, NoiseReduction.radialFactor(2f, 0.35f, 0.35f, 4f / 3f), 1e-4f)
+    }
+
     @Test
     fun offBelowIsoStart_andStrengthRamps() {
         val s = scene()

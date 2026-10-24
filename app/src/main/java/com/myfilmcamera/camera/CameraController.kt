@@ -66,6 +66,8 @@ data class LiveInfo(
     val afPoint: Pair<Float, Float>? = null,
     /** そのコマに実際にかかっていたズーム倍率（要求してから数コマ遅れて反映される） */
     val zoomRatio: Float? = null,
+    /** そのコマを撮っている物理カメラ（広角・超広角の切り替え）。単一のカメラなら null */
+    val physicalId: String? = null,
 )
 
 /**
@@ -472,6 +474,7 @@ class CameraController(private val context: Context) {
                 aeLocked = aeLocked || aeLockUser,
                 afPoint = afPointView,
                 zoomRatio = result.get(CaptureResult.CONTROL_ZOOM_RATIO),
+                physicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID),
             )
         }
     }

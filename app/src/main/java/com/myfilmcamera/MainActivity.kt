@@ -274,6 +274,7 @@ class MainActivity : ComponentActivity() {
                 // ノイズリダクションの間隔は、要求した倍率ではなく映像に実際にかかっている倍率に合わせる
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
+                renderer.noiseSource = controller.live.value.physicalId ?: ""
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 delay(40)
             }

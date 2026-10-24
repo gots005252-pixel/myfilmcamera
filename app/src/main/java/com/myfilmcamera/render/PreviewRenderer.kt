@@ -89,6 +89,18 @@ class PreviewRenderer(
      * ズームを変えても同じものを使い続けられる（測り直さない）
      */
     @Volatile var noiseScale: Float = 1f
+    /**
+     * いま映像を撮っている物理カメラ（ズームで広角と超広角が切り替わる）。カメラごとにノイズが違うので、
+     * プロファイルはカメラごとに覚えておき、切り替わったらそのカメラのものに替える（初めてなら最初の測定をそのまま使う）
+     */
+    @Volatile var noiseSource: String = ""
+    private var lastSource = ""
+    private val profiles = HashMap<String, NoiseReduction.Profile>()
+    /** 次の測定をなめらかにせずそのまま使う（初めてのカメラ） */
+    private var freshMeasure = false
+    private var cornerFbo = 0
+    private var cornerTex = 0
+    private val cornerPixels: ByteBuffer = ByteBuffer.allocateDirect(NOISE_N * NOISE_N * 4).order(ByteOrder.nativeOrder())
     private var lastScale = 1f
     /** 倍率が最後に変わった時刻。動いている間と止まった直後は測らない（古い倍率のコマを新しい間引きで測ると大きく狂う） */
     private var scaleChangedAt = 0L
@@ -218,6 +230,19 @@ class PreviewRenderer(
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, noiseTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         noiseProfile = null
+        profiles.clear()
+        GLES30.glGenTextures(1, ids, 0)
+        cornerTex = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, cornerTex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, NOISE_N, NOISE_N, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        cornerFbo = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, cornerTex, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         encoder = null   // コンテキストが作り直されたので、以前の録画先は使えない
 
@@ -246,6 +271,14 @@ class PreviewRenderer(
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
         if (abs(sc - lastScale) > 0.005f) { lastScale = sc; scaleChangedAt = System.nanoTime() }
+        val src = noiseSource
+        if (src != lastSource) {
+            noiseProfile?.let { profiles[lastSource] = it }
+            lastSource = src
+            val cached = profiles[src]
+            if (cached != null) noiseProfile = cached else freshMeasure = true
+            scaleChangedAt = System.nanoTime()
+        }
         if (frame % NOISE_EVERY == 0) measureNoise()
         val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
@@ -463,6 +496,7 @@ class PreviewRenderer(
         GLES30.glUniform1i(u(p, cache, "uTransfer"), transfer.glslId)
         GLES30.glUniform2f(u(p, cache, "uScale"), 1f, 1f)
         GLES30.glUniform2f(u(p, cache, "uUvScale"), 1f, 1f)
+        GLES30.glUniform2f(u(p, cache, "uUvOffset"), 0f, 0f)
     }
 
     /**
@@ -489,19 +523,47 @@ class PreviewRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         draw(noiseProgram)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         noisePixels.clear()
         GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
+        // 四隅：半分の大きさで4か所を1枚に並べて写す（周辺減光の補正で四隅ほどノイズが大きい）
+        val hn = NOISE_N / 2
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), hn * z / tw, hn * z / th)
+        val o = NoiseReduction.CORNER_OFFSET
+        for (q in 0 until 4) {
+            GLES30.glViewport((q % 2) * hn, (q / 2) * hn, hn, hn)
+            GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), if (q % 2 == 0) -o else o, if (q / 2 == 0) -o else o)
+            draw(noiseProgram)
+        }
+        cornerPixels.clear()
+        GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, cornerPixels)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), 0f, 0f)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         val n = NOISE_N * NOISE_N
         fun plane(ch: Int) = NoiseReduction.Plane(NOISE_N, NOISE_N, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
-        val m = NoiseReduction.measure(plane(0), plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
+        val yc = plane(0)
+        val corners = (0 until 4).map { q ->
+            val x0 = (q % 2) * hn
+            val y0 = (q / 2) * hn
+            NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { (cornerPixels.get(((y0 + it / hn) * NOISE_N + x0 + it % hn) * 4).toInt() and 0xFF) / 255f })
+        }
+        val cy = hn / 2
+        val center = NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { yc.v[(cy + it / hn) * NOISE_N + cy + it % hn] })
+        val measured = NoiseReduction.measure(yc, plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
+        // 四隅の切り出しが映像からはみ出す（大きくズームしている）ときは、四隅の倍率を前のまま使う
+        val cornerFits = hn * z / 2f <= 0.15f * minOf(tw, th)
+        val radial = if (cornerFits) NoiseReduction.radialRatio(center, corners) else (noiseProfile?.radial ?: 1f)
+        val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial)
         val old = noiseProfile
-        noiseProfile = if (old == null) m else NoiseReduction.Profile(
+        val fresh = freshMeasure
+        freshMeasure = false
+        noiseProfile = if (old == null || fresh) m else NoiseReduction.Profile(
             FloatArray(NR_LEVELS) { old.luma[it] + (m.luma[it] - old.luma[it]) * 0.3f },
             FloatArray(NR_LEVELS) { old.chroma[it] + (m.chroma[it] - old.chroma[it]) * 0.3f },
             FloatArray(NoiseReduction.BINS) { old.shape[it] + (m.shape[it] - old.shape[it]) * 0.3f },
+            old.radial + (m.radial - old.radial) * 0.3f,
         )
     }
 
@@ -637,6 +699,9 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uKC"), NoiseReduction.K_CHROMA)
         GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN)
         GLES30.glUniform4f(u(program, loc, "uShape"), p.shape[0], p.shape[1], p.shape[2], p.shape[3])
+        GLES30.glUniform1f(u(program, loc, "uRadial"), p.radial)
+        // vUv0 は映像（テクスチャ）の座標なので、縦横比も映像のまま
+        GLES30.glUniform1f(u(program, loc, "uAspect"), textureAspect)
     }
 
     private fun draw(p: Int) {
