@@ -225,6 +225,37 @@ class NoiseReductionTest {
         assertTrue("large chroma blotches before=$before after=$after", after < before * 0.6)
     }
 
+    /** 粗い輝度の形・陰影（24 画素周期、振幅 8）はノイズとみなさず残す（ぼやけない） */
+    @Test
+    fun keepsCoarseLumaShading() {
+        val ww = 1440; val hh = 360
+        val r = Random(41)
+        val n = DoubleArray(ww * hh) { r.nextGaussian() }
+        // 数画素に広がったノイズ（3×3 平均で相関をつける）
+        val nb = DoubleArray(ww * hh) { i ->
+            val x = i % ww; val y = i / ww; var a = 0.0
+            for (dy in -1..1) for (dx in -1..1) a += n[(y + dy).coerceIn(0, hh - 1) * ww + (x + dx).coerceIn(0, ww - 1)]
+            a / 3.0
+        }
+        val cleanY = DoubleArray(ww * hh) { 100.0 + 8.0 * sin(2 * PI * (it % ww) / 24.0) }
+        val y = ByteArray(ww * hh) { (cleanY[it] + 6.0 * nb[it]).toInt().coerceIn(0, 255).toByte() }
+        val c = ByteArray((ww / 2) * (hh / 2)) { 128.toByte() }
+        val f = YuvToneProcessor.YuvFrame(ww, hh, y, c, c.copyOf(), ww, 1, ww / 2, 1)
+        val (out, prof) = NoiseReduction.reduce(f, 1f)
+        println("coarse shading profile: $prof")
+        fun amp(a: ByteArray): Double {
+            var acc = 0.0; var rows = 0
+            for (yy in 40 until hh - 40 step 4) {
+                var re = 0.0; var im = 0.0
+                for (x in 48 until ww - 48) { val v = b(a, yy * ww + x); re += v * Math.cos(2 * PI * x / 24.0); im += v * sin(2 * PI * x / 24.0) }
+                acc += sqrt(re * re + im * im) / ((ww - 96) / 2.0); rows++
+            }
+            return acc / rows
+        }
+        val kept = amp(out.y) / 8.0
+        assertTrue("coarse shading kept=$kept", kept > 0.85)
+    }
+
     @Test
     fun strengthRamps() {
         assertEquals(0f, NoiseReduction.strength(200f), 0f)

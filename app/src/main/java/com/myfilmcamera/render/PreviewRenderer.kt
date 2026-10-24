@@ -751,7 +751,8 @@ class PreviewRenderer(
         // ノイズが目安を超えるほど輝度を強め、粒状感を戻す割合を減らす（超高感度でノイズが残らないように）
         val m = NoiseReduction.boost(p.luma[0] * 255f)
         val kb = NoiseReduction.lumaK(m, NR_LEVELS)
-        for (i in 0 until NR_LEVELS) kY[i] = kb[i]
+        // 輝度は 4 段（1〜8 画素）まで。追加の 2 段（16・32 画素）は色差だけに使う（輝度の形・陰影を崩さない）
+        for (i in 0 until NR_LEVELS) kY[i] = if (i < LUMA_LEVELS) kb[i] else 0f
         GLES30.glUniform1fv(u(program, loc, "uKY"), NR_LEVELS, kY, 0)
         GLES30.glUniform1fv(u(program, loc, "uKC"), NR_LEVELS, kC, 0)
         GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN / m)
@@ -821,6 +822,7 @@ class PreviewRenderer(
         /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
         /** 輝度 4 段（1〜8 画素）＋色差だけ 2 段（16・32 画素。大きな色むら用。輝度はこの2段を縮めない） */
         const val NR_LEVELS = 6
+        private const val LUMA_LEVELS = 4
         /** 緑〜マゼンタの補正：打ち消す割合と上限（ln の値。0.15 ≒ 16%） */
         private const val TINT_STRENGTH = 0.8f
         private const val TINT_MAX = 0.15f

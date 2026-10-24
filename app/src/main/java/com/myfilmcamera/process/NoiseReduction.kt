@@ -48,7 +48,7 @@ object NoiseReduction {
      */
     const val TARGET_LSB = 2.5f
     /** 強める倍率の上限（帯域ごと、細かい順）。粗い帯域ほど模様・陰影を含むので控える */
-    val BOOST_CAP = floatArrayOf(3.0f, 2.0f, 1.6f, 1.3f, 1.2f, 1.1f)
+    val BOOST_CAP = floatArrayOf(3.0f, 2.0f, 1.4f, 1.15f, 1.1f, 1.0f)
     /** プレビューの幅の目安。静止画は画素が細かい分だけ1画素のノイズが大きいので、目安をその分ゆるめる */
     private const val PREVIEW_WIDTH = 1440f
 
@@ -62,6 +62,9 @@ object NoiseReduction {
     const val MAX_LEVELS = 6
     /** 粗い帯域のノイズは、最も細かい帯域の輝度ノイズのこの倍までとみなす（模様をノイズと誤って測った時の歯止め） */
     const val COARSE_CAP = 2.0f
+    /** 輝度ノイズが帯域ごとに減る割合の範囲（粗い帯域の上限の見積もりに使う） */
+    const val LUMA_DECAY_MIN = 0.35f
+    const val LUMA_DECAY_MAX = 0.8f
     /** 色差は輝度より粗く大きいむらになりやすいので、上限を広くとる */
     const val CHROMA_CAP = 3.0f
     /** 測ったノイズ（いちばん細かい帯域の輝度、センサーの画素の単位、8bit の値）でも強さを決める。ISO が低く出るカメラ（超広角など）でも、見えるノイズがあればかける */
@@ -242,8 +245,14 @@ object NoiseReduction {
         }
         fillGaps(shape)
         // 粗い帯域は模様を含みやすいので、細かい帯域の輝度ノイズを基準に上限を置く
+        // 輝度の粗い帯域は、ほとんどが本物の形・陰影で、中央値でも「ノイズ」として大きく測ってしまう（ぼやけの原因）。
+        // 本物のノイズは粗くなるほど小さくなるので、細かい2帯域の比 r（0.35〜0.8）で順に減らした値を上限にする
         val cap = COARSE_CAP * lumaSig[0]
-        for (k in 1 until lumaLevels) lumaSig[k] = min(lumaSig[k], cap)
+        if (lumaLevels > 1) lumaSig[1] = min(lumaSig[1], cap)
+        if (lumaLevels > 2 && lumaSig[0] > 0f) {
+            val r = (lumaSig[1] / lumaSig[0]).coerceIn(LUMA_DECAY_MIN, LUMA_DECAY_MAX)
+            for (k in 2 until lumaLevels) lumaSig[k] = min(lumaSig[k], lumaSig[k - 1] * r)
+        }
         for (k in 0 until chromaLevels) chromaSig[k] = min(chromaSig[k], CHROMA_CAP * lumaSig[0])
         return Profile(lumaSig, chromaSig, shape)
     }
