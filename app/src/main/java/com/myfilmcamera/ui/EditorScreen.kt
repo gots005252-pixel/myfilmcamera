@@ -13,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -96,6 +97,9 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
     var note by remember { mutableStateOf<String?>(null) }
     var exporting by remember { mutableStateOf<String?>(null) }
     var cancel by remember { mutableStateOf(false) }
+    /** 書き出しに失敗したときの詳しい記録（送れるように残す） */
+    var errorLog by remember { mutableStateOf<String?>(null) }
+    var lastStage by remember { mutableStateOf("") }
     val player = remember { EditPlayer(context) }
     DisposableEffect(Unit) { onDispose { player.release() } }
     LaunchedEffect(note) { if (note != null) { delay(3000); note = null } }
@@ -119,9 +123,9 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
     }
 
     Box(Modifier.fillMaxSize().background(Color(0xFF0C0C0C)).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}) {
-        Row(Modifier.fillMaxSize()) {
-            // 左：プレビュー・タイムライン
-            Column(Modifier.weight(1f).fillMaxHeight().padding(6.dp)) {
+        // プレビュー・タイムライン
+        val previewPane: @Composable (Modifier) -> Unit = { m ->
+            Column(m.padding(6.dp)) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     val (src, _) = edit.sourceAt(playhead)
                     val s = srcs[src]
@@ -181,9 +185,11 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
                     }
                 }
             }
-            // 右：操作
+        }
+        // 操作
+        val controlsPane: @Composable (Modifier) -> Unit = { m ->
             Column(
-                Modifier.width(236.dp).fillMaxHeight().background(Body).verticalScroll(rememberScrollState()).padding(8.dp),
+                m.background(Body).verticalScroll(rememberScrollState()).padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -217,12 +223,23 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
                     scope.launch {
                         val r = withContext(Dispatchers.IO) {
                             runCatching {
-                                EditExporter.export(context, edit, { what, f -> exporting = "$what ${(f * 100).toInt()}%" }, { cancel })
+                                EditExporter.export(context, edit, { what, f -> lastStage = what; exporting = "$what ${(f * 100).toInt()}%" }, { cancel })
                             }
                         }
                         exporting = null
-                        r.onSuccess { onExported("書き出しました（元の動画は残っています）") }
-                            .onFailure { note = "書き出せません：${it.message}" }
+                        r.onSuccess { errorLog = null; onExported("書き出しました（元の動画は残っています）") }
+                            .onFailure { t ->
+                                note = "書き出せません：${t.message ?: t.javaClass.simpleName}"
+                                errorLog = buildString {
+                                    append("MyFilmCamera 書き出しのエラー\n")
+                                    append(android.os.Build.MODEL).append(" Android ").append(android.os.Build.VERSION.RELEASE).append("\n")
+                                    append("段階：").append(lastStage).append("\n")
+                                    srcs.forEach { append("素材 ${it.label}: ${it.name} ${it.width}x${it.height} rot${it.rotation} ${it.fps}fps ${it.durationUs / 1000}ms tc=${it.tcStartFrames} lpcm=${it.lpcm} audio=${it.hasAudio}\n") }
+                                    edit.segments.forEach { append("片 ${srcs[it.src].label} ${it.inUs}〜${it.outUs}\n") }
+                                    append("テロップ ${edit.titles.size}件・音声 ${edit.audioMaster}\n\n")
+                                    append(android.util.Log.getStackTraceString(t))
+                                }
+                            }
                     }
                 }
                 if (exporting != null) EdButton("中止", danger = true) { cancel = true }
@@ -231,6 +248,19 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
                         (if (srcs[edit.segments.firstOrNull()?.src ?: 0].mov) "MOV：音声は無圧縮" else "MP4：音声は AAC"),
                     color = Quiet, fontSize = 11.sp,
                 )
+                errorLog?.let { log ->
+                    EdButton("エラーの記録を送る", danger = true) { shareText(context, "MyFilmCamera 書き出しのエラー", log) }
+                }
+            }
+        }
+        // 縦持ちは上下（プレビュー・操作）、横持ちは左右に並べる
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            if (maxHeight > maxWidth) Column(Modifier.fillMaxSize()) {
+                previewPane(Modifier.weight(0.48f).fillMaxWidth())
+                controlsPane(Modifier.weight(0.52f).fillMaxWidth())
+            } else Row(Modifier.fillMaxSize()) {
+                previewPane(Modifier.weight(1f).fillMaxHeight())
+                controlsPane(Modifier.width(236.dp).fillMaxHeight())
             }
         }
         note?.let {
@@ -369,6 +399,12 @@ private fun TitlePanel(edit: EditState, playhead: Long, onEdit: (EditState) -> U
 }
 
 // ============================================================ 部品
+
+private fun shareText(context: Context, subject: String, text: String) {
+    val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
+        .putExtra(android.content.Intent.EXTRA_SUBJECT, subject).putExtra(android.content.Intent.EXTRA_TEXT, text)
+    context.startActivity(android.content.Intent.createChooser(send, subject).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+}
 
 @Composable
 private fun EdButton(label: String, enabled: Boolean = true, active: Boolean = false, danger: Boolean = false, small: Boolean = false, onClick: () -> Unit) {

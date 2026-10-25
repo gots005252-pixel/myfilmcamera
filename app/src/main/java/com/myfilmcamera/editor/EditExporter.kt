@@ -204,14 +204,29 @@ object EditExporter {
             muxer = MediaMuxer(fd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             if (outRot != 0) muxer.setOrientationHint(outRot)
             val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+            // エンコーダが受け付けるビットレート・コマ数の範囲に収める（超えると設定で失敗する）
+            val want = if (outW * outH > 2_500_000) 80_000_000 else 40_000_000
+            val list = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS)
+            val probe = MediaFormat.createVideoFormat(mime, outW, outH)
+            val encName = list.findEncoderForFormat(probe)
+            val caps = encName?.let { n -> list.codecInfos.firstOrNull { it.name == n }?.getCapabilitiesForType(mime)?.videoCapabilities }
+            val bitrate = caps?.bitrateRange?.clamp(want) ?: 20_000_000
             val vf = MediaFormat.createVideoFormat(mime, outW, outH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, if (outW * outH > 2_500_000) 80_000_000 else 40_000_000)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(1, 60))
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            enc = MediaCodec.createEncoderByType(mime)
-            enc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            enc = if (encName != null) MediaCodec.createByCodecName(encName) else MediaCodec.createEncoderByType(mime)
+            try {
+                enc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                // 控えめな設定でやり直す
+                vf.setInteger(MediaFormat.KEY_BIT_RATE, 20_000_000)
+                vf.setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+                enc.reset()
+                enc.configure(vf, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val input = enc.createInputSurface()
             enc.start()
             if (pcm != null && audioFrames > 0) {
@@ -237,7 +252,8 @@ object EditExporter {
                 // 残りの音声
                 feedAudioUntil(Long.MAX_VALUE)
                 while (!audioOutDone) { feedAudioUntil(Long.MAX_VALUE); drainAudio(); if (!audioOutDone) Thread.sleep(2) }
-                if (muxStarted) muxer.stop()
+                if (!muxStarted) error("映像を書き出せませんでした（コマが1枚も出ませんでした）")
+                muxer.stop()
             } finally {
                 runCatching { muxer.release() }
                 runCatching { enc.stop() }; runCatching { enc.release() }
@@ -257,6 +273,8 @@ object EditExporter {
             ex.setDataSource(context, Uri.parse(src.uri), null)
             val ti = (0 until ex.trackCount).first { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
             val fmt = ex.getTrackFormat(ti)
+            // 向きはこちらで回すので、デコーダには回させない（二重に回るのを防ぐ）
+            if (fmt.containsKey(MediaFormat.KEY_ROTATION)) fmt.setInteger(MediaFormat.KEY_ROTATION, 0)
             ex.selectTrack(ti)
             ex.seekTo(seg.inUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             val dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
@@ -288,8 +306,7 @@ object EditExporter {
                         val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                         val use = info.size > 0 && pts >= seg.inUs && pts < seg.outUs && pts > lastOut
                         dec.releaseOutputBuffer(oi, use)
-                        if (use) {
-                            awaitFrame()
+                        if (use && awaitFrame()) {
                             val outPts = baseUs + (pts - seg.inUs)
                             draw(src, outPts)
                             EGLExt.eglPresentationTimeANDROID(dpy, surf, outPts * 1000L)
@@ -309,18 +326,26 @@ object EditExporter {
             }
         }
 
-        private fun awaitFrame() {
+        private var missed = 0
+
+        /** デコードしたコマが届くのを待つ。届かなければ false（そのコマは飛ばす。続けば失敗） */
+        private fun awaitFrame(): Boolean {
             synchronized(frameLock) {
-                val until = System.currentTimeMillis() + 2500
+                val until = System.currentTimeMillis() + 1500
                 while (!frameReady) {
                     val left = until - System.currentTimeMillis()
-                    if (left <= 0) error("デコードしたコマが届きません")
+                    if (left <= 0) {
+                        if (++missed > 10) error("デコードしたコマが届きません")
+                        return false
+                    }
                     frameLock.wait(left)
                 }
                 frameReady = false
             }
+            missed = 0
             st.updateTexImage()
             st.getTransformMatrix(tex)
+            return true
         }
 
         // ---------------------------------------------------- 符号化の取り出し

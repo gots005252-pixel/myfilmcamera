@@ -895,11 +895,14 @@ class MainActivity : ComponentActivity() {
         openJob?.cancel()
         controller.close()          // 見ている間はカメラを止める
         val need = listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO).filter { !hasPermission(it) }
+        // 閲覧・編集は縦持ちでも使える（カメラは横向きのまま）
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
         if (need.isEmpty()) galleryOpen = true else mediaPermissionLauncher.launch(need.toTypedArray())
     }
 
     private fun closeGallery() {
         galleryOpen = false
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         maybeOpenCamera()
     }
 
