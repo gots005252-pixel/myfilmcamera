@@ -127,14 +127,17 @@ class PreviewRenderer(
 
     private fun noiseKey(): String {
         val bin = (3f * kotlin.math.log2(maxOf(sensorIso, 25) / 100f)).roundToInt()
-        return "${lastSource.ifEmpty { "-" }}|$bin|${if (ispNr) 1 else 0}"
+        // ズームの段（1・2・4・8倍）でも分ける。デジタルズームでは本体の拡大・処理でノイズの出方が変わり、
+        // 1倍で覚えた値を 5倍で使うと 3〜4 分の1 に小さく見積もってしまう
+        val zb = kotlin.math.log2(lastScale.coerceAtLeast(1f)).roundToInt()
+        return "${lastSource.ifEmpty { "-" }}|$bin|${if (ispNr) 1 else 0}|z$zb"
     }
 
     /** その単位の、最近の測定と覚えた値から作る頑健なプロファイル。覚えた値は、測定が貯まるまで重みを持たせる */
     private fun robustFor(key: String): NoiseReduction.Profile? {
         val list = ArrayList<NoiseReduction.Profile>(history[key] ?: emptyList())
         learned[key]?.let { l -> repeat(maxOf(0, LEARN_SEED_WEIGHT - list.size)) { list.add(l) } }
-        return if (list.isEmpty()) null else NoiseReduction.robustProfile(list)
+        return if (list.isEmpty()) null else NoiseReduction.robustProfile(list, LEARN_QUANTILE)
     }
     private var cornerFbo = 0
     private var cornerTex = 0
@@ -387,7 +390,10 @@ class PreviewRenderer(
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
-        if (abs(sc - lastScale) > 0.005f) { lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true }
+        if (abs(sc - lastScale) > 0.005f) {
+            lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true
+            robustFor(noiseKey())?.let { noiseProfile = it }   // ズームの段が変わったら、その段で覚えた値に
+        }
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
@@ -1076,6 +1082,11 @@ class PreviewRenderer(
         private const val NOISE_EVERY = 30
         /** 覚える単位ごとに貯める測定の数（約40秒分）、覚えた値の重み、保存の間隔と最低数 */
         private const val HISTORY_MAX = 40
+        /**
+         * 覚えた値から使う分位点。0.25 では、暗いコマ・量子化で小さく出た回に引っ張られて弱くなりすぎた
+         * （動画で、使った値が測った値の 0.6〜0.8 倍）。模様に引っ張られない程度に中央へ寄せる
+         */
+        private const val LEARN_QUANTILE = 0.4f
         private const val LEARN_SEED_WEIGHT = 10
         private const val LEARN_SAVE_EVERY = 10
         private const val LEARN_MIN_SAMPLES = 8
