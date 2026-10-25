@@ -162,7 +162,6 @@ fun CameraScreen(
     scanOn: Boolean = false,
     scanResult: ScanResult? = null,
     scanInfo: String = "",
-    nrInfo: String = "",
     onScan: () -> Unit = {},
     onScanAction: (ScanAction) -> Unit = {},
 ) {
@@ -180,7 +179,7 @@ fun CameraScreen(
                 countdown = countdown, message = message,
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
                 zoom = zoom, onPinch = onPinch, texAspect = texAspect, levelDeg = levelDeg,
-                scanOn = scanOn, scanResult = scanResult, scanInfo = scanInfo, nrInfo = nrInfo, onScan = onScan, onScanAction = onScanAction,
+                scanOn = scanOn, scanResult = scanResult, scanInfo = scanInfo, onScan = onScan, onScanAction = onScanAction,
             )
         }
         Panel(
@@ -237,7 +236,6 @@ private fun LcdArea(
     scanOn: Boolean,
     scanResult: ScanResult?,
     scanInfo: String,
-    nrInfo: String,
     onScan: () -> Unit,
     onScanAction: (ScanAction) -> Unit,
 ) {
@@ -325,15 +323,6 @@ private fun LcdArea(
         if (settings.disp != Disp.NONE || recording) {
             TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth())
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
-        }
-
-        // ノイズリダクションの状態（強さ・ISO・ズームの倍率・カメラ・測ったノイズ）。確認用に、表示なし以外で出す
-        if (settings.disp != Disp.NONE && nrInfo.isNotEmpty() && !funcOpen) {
-            Text(
-                nrInfo, color = Ink, fontSize = 12.sp, maxLines = 3,
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 8.dp, end = 120.dp)
-                    .background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
-            )
         }
 
         // 読み取り中：中央に枠、読めたら内容と操作

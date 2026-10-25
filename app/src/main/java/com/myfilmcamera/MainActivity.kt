@@ -105,7 +105,6 @@ class MainActivity : ComponentActivity() {
     private var scanOn by mutableStateOf(false)
     private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
     private var scanInfo by mutableStateOf("")
-    private var nrInfo by mutableStateOf("")
     /** 録画中のノイズリダクションの記録（止めたら動画に埋め込む） */
     @Volatile private var nrMeta: com.myfilmcamera.record.NrMetaLog? = null
     private var nrMetaLastMs = 0L
@@ -344,9 +343,6 @@ class MainActivity : ComponentActivity() {
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.extraGainEv = controller.residualEv
                 renderer.shading = controller.shadingMap
-                nrInfo = renderer.nrDebug + (if (controller.ispNoiseReductionOn) " ISP-NR" else "") +
-                    String.format(java.util.Locale.US, " ／描画 %.0fms・間隔 %.0fms", renderer.frameMs, renderer.frameIntervalMs) +
-                    (if (developing > 0) " ／現像中 $developing" else "")
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 // 録画中：使っている値を 1/4 秒ごとに記録
                 nrMeta?.let { m ->
@@ -435,7 +431,6 @@ class MainActivity : ComponentActivity() {
                         scanOn = scanOn,
                         scanResult = scanResult,
                         scanInfo = scanInfo,
-                        nrInfo = nrInfo,
                         onScan = { setScan(!scanOn) },
                         onScanAction = { onScanAction(it) },
                     )
