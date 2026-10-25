@@ -47,7 +47,7 @@ class Mp4TimecodeTest {
         }
     }
 
-    /** 無圧縮の音声（24bit）を書き足して読み戻せる。build/tc-test/*_lpcm.mov を CI の ffprobe で確かめる */
+    /** 無圧縮の音声（24bit）を書き足して読み戻せる。書いたファイル（build/tc-test の _lpcm.mov）は CI の ffprobe で確かめる */
     @Test
     fun appendLpcmThenRead() {
         val outDir = File("build/tc-test").apply { mkdirs() }
