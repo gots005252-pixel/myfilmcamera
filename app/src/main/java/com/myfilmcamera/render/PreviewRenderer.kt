@@ -178,6 +178,13 @@ class PreviewRenderer(
     private val blackPixels: ByteBuffer = ByteBuffer.allocateDirect(64 * 48 * 4).order(ByteOrder.nativeOrder())
     private val blackLuma = FloatArray(64 * 48)
     private val blackOff = FloatArray(3)
+    private var blackTick = 0
+    /** 描画の時間（1コマの処理）と、実際のコマの間隔 [ms]。重さの確認用 */
+    @Volatile var frameMs: Float = 0f
+        private set
+    @Volatile var frameIntervalMs: Float = 0f
+        private set
+    private var lastFrameStartNs = 0L
     /** 黒の底の色ずれ（線形 R・G・B）。写真の処理にも同じ値を渡す */
     @Volatile var blackLevel: FloatArray = FloatArray(3)
         private set
@@ -350,6 +357,14 @@ class PreviewRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        val start = System.nanoTime()
+        if (lastFrameStartNs != 0L) frameIntervalMs += ((start - lastFrameStartNs) / 1e6f - frameIntervalMs) * 0.1f
+        lastFrameStartNs = start
+        drawFrame()
+        frameMs += ((System.nanoTime() - start) / 1e6f - frameMs) * 0.1f
+    }
+
+    private fun drawFrame() {
         val st = surfaceTexture ?: return
         try {
             st.updateTexImage()
@@ -801,6 +816,14 @@ class PreviewRenderer(
      * 暗い所が本当に黒に近く（ずれが目立つ所）、感度が高いときだけ使う（暗い色の物を灰色にしないため）
      */
     private fun measureBlack() {
+        // 低感度では使わない（読み戻しも省く）。使っていた分はなめらかに戻す
+        if (sensorIso < BLACK_ISO_START) {
+            for (j in 0..2) blackOff[j] *= 1f - SMOOTHING
+            blackLevel = blackOff.copyOf()
+            darkDesat = 0f
+            return
+        }
+        if (++blackTick % 2 != 0) return   // 毎秒 2.5 回で十分
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blackFbo)
         GLES30.glViewport(0, 0, METER_W, METER_H)
         GLES30.glUseProgram(blackProgram)

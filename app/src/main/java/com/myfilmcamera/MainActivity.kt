@@ -243,8 +243,47 @@ class MainActivity : ComponentActivity() {
             showMessage(if (granted) "録画ボタンをもう一度押すと録画します" else "マイクの権限がないため音なしで録ります。もう一度押してください")
         }
 
+    /** アプリが落ちたときの記録（次に起動したとき知らせ、MENU から送れる） */
+    private val crashFile by lazy { java.io.File(filesDir, "last_crash.txt") }
+
+    private fun installCrashLog() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            runCatching {
+                val sw = java.io.StringWriter()
+                e.printStackTrace(java.io.PrintWriter(sw))
+                crashFile.writeText("MyFilmCamera $version ${android.os.Build.MODEL} Android ${android.os.Build.VERSION.RELEASE}\n" +
+                    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date()) +
+                    " thread=${t.name} recording=$recording settings=$settings\n\n$sw")
+            }
+            prev?.uncaughtException(t, e)
+        }
+    }
+
+    private fun shareCrashLog() {
+        if (!crashFile.exists()) { showMessage("停止の記録はありません"); return }
+        val dir = java.io.File(cacheDir, "share").apply { mkdirs() }
+        val f = java.io.File(dir, "crash_${System.currentTimeMillis()}.txt")
+        crashFile.copyTo(f, overwrite = true)
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
+        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+            putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version の停止の記録")
+            clipData = android.content.ClipData.newRawUri(f.name, uri)
+            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(android.content.Intent.createChooser(send, "停止の記録を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+            .onFailure { showMessage("共有できません") }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLog()
+        lifecycleScope.launch {
+            delay(2000)
+            if (crashFile.exists()) showMessage("前回アプリが停止しました。MENU の「停止の記録」から送れます")
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -326,7 +365,9 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.lens = controller.previewLens
-                nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else "" +
+                nrInfo = renderer.nrDebug + (if (controller.ispNoiseReductionOn) " ISP-NR" else "") +
+                    String.format(java.util.Locale.US, " ／描画 %.0fms・間隔 %.0fms", renderer.frameMs, renderer.frameIntervalMs) +
+                    (if (developing > 0) " ／現像中 $developing" else "") +
                     (if (calibrating) " ／校正撮影 カメラ${controller.live.value.physicalId ?: "-"}・" +
                         String.format(java.util.Locale.US, "%.2f倍", controller.live.value.zoomRatio ?: zoom) + "・本体の歪み補正 " +
                         when (controller.lastDistortionMode) { null -> "不明"; android.hardware.camera2.CameraMetadata.DISTORTION_CORRECTION_MODE_OFF -> "切"; else -> "入（切れていない）" } else if (controller.previewLens != null) " ／歪み:校正値" else "")
@@ -874,6 +915,8 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Divider)
             // ノイズの測定記録：プレビュー中に貯めたものを共有（送ったら消す）
             add(MenuEntry.Buttons(Picto.SHARE, "ノイズ記録", listOf("送る（${noiseLog.count}件）" to { shareNoiseLog() })))
+            add(MenuEntry.Buttons(Picto.SHARE, "停止の記録", listOf((if (crashFile.exists()) "送る（あり）" else "なし") to { shareCrashLog() }),
+                enabled = crashFile.exists()))
         }
 
         // 状態（右端の列に出す）
@@ -1078,6 +1121,10 @@ class MainActivity : ComponentActivity() {
         controller.releaseHalfPress()
     }
 
+    /** 裏で現像中の写真（同時に2枚まで） */
+    private val developSlots = kotlinx.coroutines.sync.Semaphore(2)
+    private var developing by mutableStateOf(0)
+
     private fun fullPress() {
         if (menuOpen || galleryOpen) return
         if (recording || recStarting) return      // 録画中はシャッターを使わない
@@ -1093,16 +1140,34 @@ class MainActivity : ComponentActivity() {
                     delay(1000)
                 }
                 countdown = null
+                // 現像中の写真が多いときは待つ（メモリを使いすぎないように）
+                developSlots.acquire()
                 val t0 = System.currentTimeMillis()
-                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain,
+                val shot = runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain,
                     renderer.blackLevel, renderer.darkDesat) }
-                    .onSuccess { r ->
-                        val ms = System.currentTimeMillis() - t0
-                        showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms）")
+                shot.onFailure {
+                    developSlots.release()
+                    showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "撮影エラー：${it.message}")
+                }
+                // 撮れたらすぐ次を撮れるようにし、現像（ノイズリダクション・トーン・保存）は裏で行う
+                shot.onSuccess { sh ->
+                    developing++
+                    lifecycleScope.launch {
+                        try {
+                            runCatching { sh.develop() }
+                                .onSuccess { r ->
+                                    val ms = System.currentTimeMillis() - t0
+                                    showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms：${r.timing}）")
+                                }
+                                .onFailure {
+                                    showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "保存エラー：${it.message}")
+                                }
+                        } finally {
+                            developing--
+                            developSlots.release()
+                        }
                     }
-                    .onFailure {
-                        showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "撮影エラー：${it.message}")
-                    }
+                }
             } finally {
                 countdown = null
                 halfJob = null

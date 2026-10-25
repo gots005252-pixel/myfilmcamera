@@ -56,8 +56,16 @@ import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/** 保存結果。向きの確認用に、検出した端末の向きと回転角も返す */
-data class SaveResult(val uri: Uri, val portrait: Boolean, val deviceOrientation: Int, val rotation: Int)
+/** 保存結果。向きの確認用に、検出した端末の向きと回転角も返す。timing は各段階の時間（表示・調査用） */
+data class SaveResult(val uri: Uri, val portrait: Boolean, val deviceOrientation: Int, val rotation: Int, val timing: String = "")
+
+/**
+ * 撮った直後の1枚。カメラはもうプレビューに戻っていて、次の撮影ができる。
+ * 現像（ノイズリダクション・トーン・保存）は develop() で、裏で行う
+ */
+class Shot(val captureTiming: String, private val job: suspend () -> SaveResult) {
+    suspend fun develop(): SaveResult = job()
+}
 
 /** プレビュー中に画面へ出す撮影情報 */
 data class LiveInfo(
@@ -718,7 +726,7 @@ class CameraController(private val context: Context) {
      * @param curve プレビューで使っているトーンカーブ（場面に合わせた白点・黒点を含む）
      */
     suspend fun capture(deviceOrientation: Int, appGainEv: Float, curve: ToneCurve, tintG: Float = 1f,
-        black: FloatArray = FloatArray(3), darkDesat: Float = 0f): SaveResult = captureMutex.withLock {
+        black: FloatArray = FloatArray(3), darkDesat: Float = 0f): Shot = captureMutex.withLock {
         val s = session ?: error("カメラが開いていません")
         val dev = device ?: error("カメラが開いていません")
         val r = reader ?: error("カメラが開いていません")
@@ -727,9 +735,11 @@ class CameraController(private val context: Context) {
         val manual = manualExposure(set)
         val steps = isp.aeCompSteps(set.userEv + aeBiasEv, HEADROOM_EV)
 
+        val t0 = System.currentTimeMillis()
         try {
             // 1. AF（半押し済みならそのまま）
             if (!afHeld) triggerAfAndWait()
+            val tAf = System.currentTimeMillis()
 
             // 2. 本撮影（YUV）
             while (true) { images.tryReceive().getOrNull()?.close() ?: break }
@@ -758,6 +768,8 @@ class CameraController(private val context: Context) {
                 image.close()
             }
 
+            val tShot = System.currentTimeMillis()
+
             // 4. AF・AEのロックを解いてプレビューへ戻す
             afHeld = false
             aeLocked = false
@@ -766,20 +778,28 @@ class CameraController(private val context: Context) {
             cancelAf()
             updateRepeating()
 
+            val captureTiming = "AF ${tAf - t0}・撮影 ${tShot - tAf}"
+            val zoomNow = zoomRatio
+            val calibNow = calibration
+            Shot(captureTiming) {
+            val td0 = System.currentTimeMillis()
             // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
             val takenAt = System.currentTimeMillis()
             val isoEff = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0) * 2f.pow(appGainEv - HEADROOM_EV)
-            val calib = calibration
+            val calib = calibNow
             val lensMap = mappingFor(result, frame.height.toDouble() / frame.width)
             var nrSigma = 0f
+            var tNr = td0
             val toned = withContext(Dispatchers.Default) {
-                val scale = NoiseReduction.noiseScale(zoomRatio, zoomRange.lower)
+                val scale = NoiseReduction.noiseScale(zoomNow, zoomRange.lower)
                 val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
+                tNr = System.currentTimeMillis()
                 // 歪み：ノイズを除いた後、トーンの前に直す（プレビューと同じ写像）
                 val fixed = lensMap?.let { LensRemap.apply(src, it) } ?: src
                 YuvToneProcessor(curve, isp.transfer, gain, tintG, black, darkDesat).process(fixed, (takenAt and 0x7FFFFFFF).toInt())
             }
+            val tTone = System.currentTimeMillis()
 
             // 6. 向きと縦横比：画素そのものを回転・切り出し、EXIFの向きは「標準」で保存する
             // 校正の写真はセンサーの向き・4:3 の全面のまま（歪みの位置を動かさない）
@@ -814,7 +834,10 @@ class CameraController(private val context: Context) {
             } finally {
                 finalBitmap.recycle()
             }
-            SaveResult(uri, portrait = portrait, deviceOrientation = deviceOrientation, rotation = rotation)
+            val tSave = System.currentTimeMillis()
+            SaveResult(uri, portrait = portrait, deviceOrientation = deviceOrientation, rotation = rotation,
+                timing = "$captureTiming・NR ${tNr - td0}・トーン ${tTone - tNr}・保存 ${tSave - tTone} ms")
+            }
         } finally {
             if (afHeld || aeLocked) {
                 afHeld = false

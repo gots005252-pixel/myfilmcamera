@@ -96,14 +96,6 @@ uniform float uSig;         // 1画素のノイズ（輝度、エンコード後
 uniform float uMinA;
 uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カメラの切り替え直後など）
 
-// 3×3 の平均。1画素の差ではなく平均の差で動きを判定する（ノイズの 1/3 になり、ノイズを動きと取り違えない）
-vec3 mean3(sampler2D s, vec2 uv) {
-    vec3 a = vec3(0.0);
-    for (int i = -1; i <= 1; i++)
-        for (int j = -1; j <= 1; j++)
-            a += texture(s, uv + vec2(float(i), float(j)) * uTexel).rgb;
-    return a / 9.0;
-}
 
 void main() {
     vec2 uv = gl_FragCoord.xy * uTexel;
@@ -116,8 +108,13 @@ void main() {
         fragColor = vec4(c.rgb, 1.0);
         return;
     }
-    vec3 mc = mean3(uCur, uv);
-    vec3 mp = mean3(uPrev, uv);
+    // 1画素の差ではなく、周り 3×3（1-2-1 の重み）の平均の差で動きを判定する（ノイズは約 0.38 倍になり、
+    // ノイズを動きと取り違えない）。半画素ずらした 4 点の線形補間で求めるので、読み込みは 4 回で済む
+    vec2 h = 0.5 * uTexel;
+    vec3 mc = 0.25 * (texture(uCur, uv + vec2(-h.x, -h.y)).rgb + texture(uCur, uv + vec2(h.x, -h.y)).rgb
+                    + texture(uCur, uv + vec2(-h.x, h.y)).rgb + texture(uCur, uv + h).rgb);
+    vec3 mp = 0.25 * (texture(uPrev, uv + vec2(-h.x, -h.y)).rgb + texture(uPrev, uv + vec2(h.x, -h.y)).rgb
+                    + texture(uPrev, uv + vec2(-h.x, h.y)).rgb + texture(uPrev, uv + h).rgb);
     float dy = abs(mc.r - mp.r);
     vec2 dc = abs(mc.gb - mp.gb);
     float d = max(dy, 0.7 * max(dc.x, dc.y));
