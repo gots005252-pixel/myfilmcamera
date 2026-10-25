@@ -58,6 +58,8 @@ class PreviewRenderer(
             field = value
             windowH = value.highlightEv
             windowS = value.shadowEv
+            shownH = windowH
+            shownS = windowS
             curve = ToneCurve(value)
         }
     /** いま使っているトーンカーブ（場面に合わせた窓）。撮影もこのカーブで仕上げる */
@@ -65,6 +67,15 @@ class PreviewRenderer(
         private set
     private var windowH = ToneParams.STANDARD.highlightEv
     private var windowS = ToneParams.STANDARD.shadowEv
+    /**
+     * 画面に出している値。測光（6コマごと）で決めた目標へ、毎コマ少しずつ近づける。
+     * 6コマごとに段で変えると、高感度で測光が揺れるときに 0.2 秒おきのチラつきになる
+     */
+    private var shownH = windowH
+    private var shownS = windowS
+    private var targetGainEv = CameraController.HEADROOM_EV
+    private var tintTarget = 1f
+    private val shownBlack = FloatArray(3)
     @Volatile var transfer: Transfer = Transfer.SRGB
     @Volatile var rotationDegrees: Int = 0
     /** ユーザーの露出補正 [EV]。測光の目標に足す */
@@ -182,6 +193,7 @@ class PreviewRenderer(
     private val blackLuma = FloatArray(64 * 48)
     private val blackOff = FloatArray(3)
     private var blackTick = 0
+    private var darkDesatTarget = 0f
     /** 本体の周辺減光の補正の倍率（CameraController.shadingMap）。黒のずれを場所ごとに引くのに使う */
     @Volatile var shading: com.myfilmcamera.process.ShadingMap? = null
     private var shadeTex = 0
@@ -385,7 +397,23 @@ class PreviewRenderer(
         frameMs += ((System.nanoTime() - start) / 1e6f - frameMs) * 0.1f
     }
 
+    /** 測光で決めた目標へ、毎コマ少しずつ近づける（段差でチラつかないように） */
+    private fun easeParams() {
+        val k = EASE_PER_FRAME
+        meteredGainEv += (targetGainEv - meteredGainEv) * k
+        tintGain += (tintTarget - tintGain) * k
+        for (j in 0..2) shownBlack[j] += (blackOff[j] - shownBlack[j]) * k
+        blackLevel = shownBlack.copyOf()
+        darkDesat += (darkDesatTarget - darkDesat) * k
+        if (abs(windowH - shownH) > 0.0005f || abs(windowS - shownS) > 0.0005f) {
+            shownH += (windowH - shownH) * k
+            shownS += (windowS - shownS) * k
+            curve = ToneCurve(SceneWindow.apply(tone, shownH, shownS))
+        }
+    }
+
     private fun drawFrame() {
+        easeParams()
         val st = surfaceTexture ?: return
         try {
             st.updateTexImage()
@@ -555,7 +583,7 @@ class PreviewRenderer(
             protectGainEv += (deficit - protectGainEv) * SMOOTHING
         }
         if (!gainLocked) appliedExtraEv = extraGainEv
-        meteredGainEv = headroom + protectGainEv + appliedExtraEv
+        targetGainEv = headroom + protectGainEv + appliedExtraEv
 
         // 白点・黒点（AEロック中は止める）。白点はハイライト優先の分だけ広げる。
         // ネガ・モノクロは、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める
@@ -566,11 +594,8 @@ class PreviewRenderer(
                 val (lo, hi) = SceneWindow.percentiles(rawEvs, base.clip)
                 SceneWindow.window(widened, lo + meteredGainEv, hi + meteredGainEv)
             } else widened.highlightEv to widened.shadowEv
-            if (abs(h - windowH) > 0.005f || abs(sh - windowS) > 0.005f) {
-                windowH += (h - windowH) * SMOOTHING
-                windowS += (sh - windowS) * SMOOTHING
-                curve = ToneCurve(SceneWindow.apply(base, windowH, windowS))
-            }
+            windowH += (h - windowH) * SMOOTHING
+            windowS += (sh - windowS) * SMOOTHING
         }
 
         // ヒストグラム：仕上がり（トーンカーブ後）の輝度で数える
@@ -842,7 +867,7 @@ class PreviewRenderer(
         if (n < METER_W * METER_H * 0.03f) return
         val t = (acc / n).toFloat()
         tintEst += (t - tintEst) * 0.1f
-        tintGain = exp(-(tintEst * TINT_STRENGTH).coerceIn(-TINT_MAX, TINT_MAX))
+        tintTarget = exp(-(tintEst * TINT_STRENGTH).coerceIn(-TINT_MAX, TINT_MAX))
     }
 
     /**
@@ -854,8 +879,7 @@ class PreviewRenderer(
         // 低感度では使わない（読み戻しも省く）。使っていた分はなめらかに戻す
         if (sensorIso < BLACK_ISO_START) {
             for (j in 0..2) blackOff[j] *= 1f - SMOOTHING
-            blackLevel = blackOff.copyOf()
-            darkDesat = 0f
+            darkDesatTarget = 0f
             return
         }
         if (++blackTick % 2 != 0) return   // 毎秒 2.5 回で十分
@@ -908,10 +932,9 @@ class PreviewRenderer(
         val target = floatArrayOf(r - m, g - m, b - m)
         for (j in 0..2) {
             val t = (target[j] * w).coerceIn(0f, BLACK_MAX)
-            blackOff[j] += (t - blackOff[j]) * SMOOTHING
+            blackOff[j] += (t - blackOff[j]) * BLACK_SMOOTHING   // 高感度で揺れる測定をゆっくり追う
         }
-        blackLevel = blackOff.copyOf()
-        darkDesat = isoF * DARK_DESAT_MAX
+        darkDesatTarget = isoF * DARK_DESAT_MAX
     }
 
     private fun smooth(e0: Float, e1: Float, x: Float): Float {
@@ -1163,6 +1186,10 @@ class PreviewRenderer(
         private const val SPARE_SLOT = NR_LEVELS + 2
         /** 時間方向：止まっている所で今のコマを混ぜる割合（0.25 なら、ならした後のノイズは約 0.38 倍） */
         private const val TEMPORAL_MIN_A = 0.25f
+        /** 測光で決めた値に毎コマ近づける割合（約 0.4 秒で 63%。以前の 6コマごと 0.25 とほぼ同じ速さ） */
+        private const val EASE_PER_FRAME = 0.08f
+        /** 黒のずれの目標の追い方（測るたび。約2秒で 63%） */
+        private const val BLACK_SMOOTHING = 0.15f
         /** 時間方向の動き判定に使うノイズの下限 [8bit]：低感度〜高感度 */
         private const val TEMPORAL_SIG_MIN = 0.5f
         private const val TEMPORAL_SIG_HIGH = 1.0f
