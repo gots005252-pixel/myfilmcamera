@@ -277,12 +277,49 @@ class CameraController(private val context: Context) {
         val ultra = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in caps
         sensorInfo = listOf(
             "センサー" to (pixelArray?.let { mp(it) } ?: "-"),
-            "センサー（最大）" to (if (ultra && maxRes != null) mp(maxRes) + "（別モード）" else "公開なし"),
+            "センサー（最大）" to (if (ultra && maxRes != null) mp(maxRes) + "（別モード）" else if (maxRes != null) mp(maxRes) + "（値のみ・切替不可）" else "公開なし"),
             "写真の記録（全面）" to mp(standardCaptureSize),
             "高画素出力" to (highResCaptureSize?.let { mp(it) } ?: "なし"),
             "光学手ぶれ補正" to (if (hasOis) "あり・常にオン" else "なし"),
             "電子手ぶれ補正" to (if (supportsEis) "動画のみ・画角が少し狭まる" else "なし"),
-        ) + capabilityInfo(manager, caps)
+        ) + physicalSensorInfo(manager) + capabilityInfo(manager, caps)
+    }
+
+    /**
+     * 物理カメラ（標準・超広角）ごとのセンサーの情報。アプリに見えるのは論理カメラ（2台をまとめたもの）なので、
+     * 全画素（ビニングしない最大の解像度）を公開しているかは物理カメラの側も調べる
+     */
+    private fun physicalSensorInfo(manager: android.hardware.camera2.CameraManager): List<Pair<String, String>> {
+        val ids = runCatching { characteristics.physicalCameraIds }.getOrNull().orEmpty()
+        return ids.sorted().mapNotNull { id ->
+            val ch = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: return@mapNotNull null
+            fun mp(sz: Size) = String.format(java.util.Locale.US, "%.1fMP", sz.width * sz.height / 1e6)
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+            val px = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val max = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE_MAXIMUM_RESOLUTION)
+            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            val ultra = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in caps
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val big = (map?.getHighResolutionOutputSizes(ImageFormat.YUV_420_888).orEmpty() +
+                map?.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty()).maxByOrNull { it.width.toLong() * it.height }
+            val maxMap = runCatching { ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION) }.getOrNull()
+            val maxOut = maxMap?.let { (it.getOutputSizes(ImageFormat.YUV_420_888).orEmpty() + it.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty())
+                .maxByOrNull { s -> s.width.toLong() * s.height } }
+            val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val text = buildString {
+                focal?.let { append(String.format(java.util.Locale.US, "%.2fmm ", it)) }
+                sensor?.let { append(String.format(java.util.Locale.US, "%.1f×%.1fmm ", it.width, it.height)) }
+                append("通常 ").append(px?.let { mp(it) } ?: "-")
+                append("・全画素 ").append(when {
+                    max != null && ultra -> mp(max) + "（使える）"
+                    max != null -> mp(max) + "（値のみ・切替不可）"
+                    else -> "公開なし"
+                })
+                maxOut?.let { append("・全画素の出力 ").append(mp(it)) }
+                big?.let { append("・高画素出力 ").append(mp(it)) }
+            }
+            "センサー（カメラ$id）" to text
+        }
     }
 
     /** 露出を変えた連写合成（HDR）や10bit・RAWに使える機能があるか（実機での確認用） */
