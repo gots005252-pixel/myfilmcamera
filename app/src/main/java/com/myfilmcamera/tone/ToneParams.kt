@@ -9,8 +9,8 @@ package com.myfilmcamera.tone
  * @param outWhite    Lw：出力の白（同上）。純白を出さない
  * @param midSlope    c：中間点の傾き。1未満で軟調、1超で硬調
  * @param saturation  彩度の倍率。0でモノクロ
- * @param clip        白飛び・黒つぶれを許す画面の割合（白側・黒側それぞれ）。
- *                    H と S は場面に合わせて「この割合だけが窓の外に出る」まで狭める（プリセットの値が上限）
+ * @param clip        黒つぶれを許す画面の割合。S は場面に合わせて「この割合だけが窓の外に出る」まで狭める（プリセットの値が上限）
+ * @param clipWhite   白飛びを許す画面の割合（H を同じように狭める）。0 = 白点は動かさない
  */
 data class ToneParams(
     val id: String,      // XMPなどに書くASCIIの識別子
@@ -26,16 +26,20 @@ data class ToneParams(
     val lumaR: Float = 0.2126f,
     val lumaG: Float = 0.7152f,
     val lumaB: Float = 0.0722f,
+    val clipWhite: Float = clip,
+    /** 黒側の窓を狭めても、中間の傾き（出力/EV）を変えない（ネガ：場面によって硬くならないように） */
+    val keepMidContrast: Boolean = false,
 ) {
     /*
      * ネガ・モノクロは、スタイルに「かぶせる」だけでなく、次の指標を満たすように決めている（README にも記載）。
      *  1. 露出の基準：18%グレー → 0.46（どの組み合わせも同じ。明るさが変わらない）
      *  2. 中間の傾き（出力/EV）：カラーの基準は sRGB 並み（約0.15）。
      *     モノクロは +15%（色の差がなくなる分を明暗の差で補う）。
-     *     ネガは窓いっぱいで −20%。場面に合わせて窓を5%まで狭めると、実際の中間の傾きは元のスタイルとほぼ同じになる
+     *     ネガは元のスタイルの −20%（出力の幅 0.88 と、白点を 1EV 広げた分）。場面で黒側の窓を狭めても、この傾きは変えない
      *  3. 端の扱い：カラーは窓を場面で動かさない（白飛び・黒つぶれは露出とカーブで防ぐ）。
- *     モノクロ1%・ネガ5% だけはみ出しを許して窓を狭める。ネガは出力を 0.06〜0.94 に収める
-     *  4. 色：ネガは彩度 ×0.85（ハイライトはさらに下げる）、肩を 0.5EV 広げて白を粘らせる。
+     *     モノクロは白黒とも1%、ネガは黒側だけ3% はみ出しを許して窓を狭める。
+     *     ネガは露出オーバーに強く、アンダーで暗部が締まらなくなるフィルムなので、白点は場面で狭めない
+     *  4. 色：ネガは彩度 ×0.85（ハイライトはさらに下げる）、出力を 0.06〜0.94 に収める。
      *     モノクロは彩度0、輝度は R0.30・G0.59・B0.11（パンクロフィルム寄り：肌は明るく、空は落ち着く）
      */
 
@@ -49,6 +53,8 @@ data class ToneParams(
         midSlope = midSlope * NEGA_MID,
         saturation = saturation * NEGA_SAT,
         clip = maxOf(clip, CLIP_NEGA),
+        clipWhite = 0f,
+        keepMidContrast = true,
     )
 
     /** モノクロ（どのスタイルにも、ネガにも重ねられる） */
@@ -58,20 +64,23 @@ data class ToneParams(
         midSlope = midSlope * MONO_MID,
         saturation = 0f,
         clip = maxOf(clip, CLIP_MONO),
+        // ネガに重ねたときは、ネガの白の扱い（白点を動かさない）を残す
+        clipWhite = if (keepMidContrast) clipWhite else maxOf(clipWhite, CLIP_MONO),
         lumaR = 0.30f, lumaG = 0.59f, lumaB = 0.11f,
     )
 
     companion object {
         /** カラーの素直な絵作り：窓は場面で動かさない（白飛び・黒つぶれは露出とカーブの肩・足で防ぐ） */
         const val CLIP_CLEAR = 0f
-        /** ネガ系：各5%まで白飛び・黒つぶれを許す */
-        const val CLIP_NEGA = 0.05f
+        /** ネガ：黒側だけ3%まで黒つぶれを許す（白側は許さない） */
+        const val CLIP_NEGA = 0.03f
         const val CLIP_MONO = 0.01f
         const val NEGA_BLACK = 0.06f
         const val NEGA_WHITE = 0.94f
-        const val NEGA_MID = 0.95f       // 出力の幅が 0.88 に縮む分と合わせて、窓いっぱいで中間 −20%
+        const val NEGA_MID = 1.0f        // 出力の幅が 0.88 に縮む分と白点を広げた分で、中間 −20%
         const val NEGA_SAT = 0.85f
-        const val NEGA_SHOULDER_EV = 0.5f
+        /** 白点を広げる量。ネガの露出オーバーへの強さ。0.5 だと白へ急いで、中間より明るい所が硬くなっていた */
+        const val NEGA_SHOULDER_EV = 1.0f
         const val MONO_MID = 1.15f
 
         // ピクチャースタイル：素直な絵作り。白点は 18%グレーの約3EV上（ハイライト優先で露出を下げたときはその分広げる）。

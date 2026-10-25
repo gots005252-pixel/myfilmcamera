@@ -61,7 +61,9 @@ class SceneWindowTest {
         for (p in ToneParams.PRESETS) {
             assertEquals(p.highlightEv to p.shadowEv, SceneWindow.window(p, -2f, 1f))
             val n = p.nega()
-            assertTrue(SceneWindow.window(n, -2f, 1f).first < n.highlightEv)
+            // ネガ：白点は動かさず、黒側だけ狭める
+            assertEquals(n.highlightEv, SceneWindow.window(n, -2f, 1f).first, 0f)
+            if (n.shadowEv > SceneWindow.MIN_SHADOW_EV) assertTrue(SceneWindow.window(n, -2f, 1f).second < n.shadowEv)
             val m = p.mono()
             if (m.shadowEv > SceneWindow.MIN_SHADOW_EV) assertTrue(SceneWindow.window(m, -2f, 1f).second < m.shadowEv)
         }
@@ -84,6 +86,26 @@ class SceneWindowTest {
                     prev = out
                     ev += 0.01f
                 }
+            }
+        }
+    }
+
+    /** ネガは黒側の窓を狭めても、中間のコントラスト（出力/EV）が変わらず、元のスタイルより常に軟らかい */
+    @Test
+    fun negaMidContrastStaysSoftForAnyWindow() {
+        fun midSlopePerEv(p: ToneParams): Float {
+            val c = ToneCurve(p)
+            return (c.outputEncoded(0.18f * 2f.pow(0.02f)) - c.outputEncoded(0.18f * 2f.pow(-0.02f))) / 0.04f
+        }
+        for (p in ToneParams.PRESETS) {
+            val base = midSlopePerEv(p)
+            val n = p.nega()
+            val full = midSlopePerEv(n)
+            assertTrue(p.name, full < base * 0.85f && full > base * 0.7f)
+            for (lo in listOf(-7f, -6f, -5f, -3f)) {
+                val (h, s) = SceneWindow.window(n, lo, Float.NaN)
+                val w = midSlopePerEv(SceneWindow.apply(n, h, s))
+                assertEquals("${p.name} lo=$lo", full, w, full * 0.03f)
             }
         }
     }

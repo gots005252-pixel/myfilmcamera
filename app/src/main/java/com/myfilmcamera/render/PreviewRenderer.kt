@@ -639,13 +639,14 @@ class PreviewRenderer(
         targetGainEv = headroom + protectGainEv + appliedExtraEv
 
         // 白点・黒点（AEロック中は止める）。白点はハイライト優先の分だけ広げる。
-        // ネガ・モノクロは、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める
+        // ネガ（黒側だけ）・モノクロ（両側）は、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める
         val base = tone
         if (!gainLocked) {
             val widened = if (protectGainEv > 0.01f) base.copy(highlightEv = base.highlightEv + protectGainEv) else base
-            val (h, sh) = if (base.clip > 0f) {
-                val (lo, hi) = SceneWindow.percentiles(rawEvs, base.clip)
-                SceneWindow.window(widened, lo + meteredGainEv, hi + meteredGainEv)
+            val (h, sh) = if (base.clip > 0f || base.clipWhite > 0f) {
+                val lo = if (base.clip > 0f) SceneWindow.percentiles(rawEvs, base.clip).first + meteredGainEv else Float.NaN
+                val hi = if (base.clipWhite > 0f) SceneWindow.percentiles(rawEvs, base.clipWhite).second + meteredGainEv else Float.NaN
+                SceneWindow.window(widened, lo, hi)
             } else widened.highlightEv to widened.shadowEv
             windowH += (h - windowH) * SMOOTHING
             windowS += (sh - windowS) * SMOOTHING

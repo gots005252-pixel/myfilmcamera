@@ -26,14 +26,26 @@ object SceneWindow {
         return sorted[k] to sorted[n - 1 - k]
     }
 
-    /** 場面の白点・黒点の候補 [EV] から、使う H・S を決める */
+    /**
+     * 場面の白点・黒点の候補 [EV] から、使う H・S を決める。
+     * loEv は clip、hiEv は clipWhite の位置で測った値（その割合が 0 の側は使わず、プリセットのまま）
+     */
     fun window(base: ToneParams, loEv: Float, hiEv: Float): Pair<Float, Float> {
-        if (base.clip <= 0f) return base.highlightEv to base.shadowEv
-        val h = hiEv.coerceIn(minOf(MIN_HIGHLIGHT_EV, base.highlightEv), base.highlightEv)
-        val s = (-loEv).coerceIn(minOf(MIN_SHADOW_EV, base.shadowEv), base.shadowEv)
+        val h = if (base.clipWhite <= 0f || hiEv.isNaN()) base.highlightEv
+            else hiEv.coerceIn(minOf(MIN_HIGHLIGHT_EV, base.highlightEv), base.highlightEv)
+        val s = if (base.clip <= 0f || loEv.isNaN()) base.shadowEv
+            else (-loEv).coerceIn(minOf(MIN_SHADOW_EV, base.shadowEv), base.shadowEv)
         return h to s
     }
 
-    fun apply(base: ToneParams, highlightEv: Float, shadowEv: Float): ToneParams =
-        base.copy(highlightEv = highlightEv, shadowEv = shadowEv)
+    /**
+     * 窓を当てはめたトーン。keepMidContrast（ネガ）のときは、黒側を狭めた分だけ中間の傾き c を下げ、
+     * 出力/EV で見た中間のコントラストを窓いっぱいのときと同じに保つ（出力/EV ∝ c / (S + H)）。
+     * 白点が広がった分（ハイライト優先）は従来どおり（ほかのスタイルと同じ扱い）
+     */
+    fun apply(base: ToneParams, highlightEv: Float, shadowEv: Float): ToneParams {
+        val c = if (base.keepMidContrast && shadowEv < base.shadowEv)
+            base.midSlope * (shadowEv + highlightEv) / (base.shadowEv + highlightEv) else base.midSlope
+        return base.copy(highlightEv = highlightEv, shadowEv = shadowEv, midSlope = c)
+    }
 }
