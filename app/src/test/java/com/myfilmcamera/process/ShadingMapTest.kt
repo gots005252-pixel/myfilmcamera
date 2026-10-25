@@ -18,7 +18,7 @@ class ShadingMapTest {
     @Test fun zoomCropMovesTowardCenter() {
         val m = ShadingMap(3, 3, g, 2f)
         val o = FloatArray(3)
-        // 2倍の切り出しでは映像の隅は全面の 1/4 の位置 → 中央と隅の中間
-        m.at(0f, 0f, 0.75f, o); assertEquals(2.5f, o[0], 1e-5f)
+        // 2倍の切り出しでは映像の隅は全面の 1/4 の位置 → 周りの3点が 4、中央が 1 の真ん中で 3.25
+        m.at(0f, 0f, 0.75f, o); assertEquals(3.25f, o[0], 1e-5f)
     }
 }
