@@ -108,6 +108,8 @@ fun GalleryScreen(
     var note by remember { mutableStateOf<String?>(null) }
     /** 一覧で選んでいるもの（一括削除・一括共有）。null = 選んでいない */
     var selected by remember { mutableStateOf<Set<Uri>?>(null) }
+    /** 編集中の動画（撮った順）。null = 編集していない */
+    var editing by remember { mutableStateOf<List<MediaItem>?>(null) }
 
     LaunchedEffect(refresh) {
         items = MediaLibrary.list(context)
@@ -121,6 +123,13 @@ fun GalleryScreen(
         Filter.VIDEO -> items.filter { it.video }
     }
     val current = shown.getOrNull(index)
+
+    editing?.let { list ->
+        EditorScreen(list, onClose = { editing = null }, onExported = { msg ->
+            editing = null; selected = null; note = msg; filter = Filter.ALL; index = 0; refresh++
+        })
+        return
+    }
 
     BackHandler {
         when (mode) {
@@ -147,6 +156,10 @@ fun GalleryScreen(
                     }
                 },
                 onShareSelected = { shareAll(context, shown.filter { it.uri in selected.orEmpty() }) },
+                onEditSelected = {
+                    val vids = shown.filter { it.video && it.uri in selected.orEmpty() }.sortedBy { it.dateMs }
+                    if (vids.isNotEmpty()) editing = vids
+                },
                 onClose = onClose,
             )
             mode == Mode.VIEW -> ViewPage(
@@ -155,6 +168,7 @@ fun GalleryScreen(
                 onPrev = { index-- }, onNext = { index++ },
                 onBack = { mode = Mode.GRID },
                 onEdit = { mode = if (current.video) Mode.TRIM else Mode.EDIT_PHOTO },
+                onEditVideo = { editing = listOf(current) },
                 onShare = { share(context, current) },
                 onDelete = {
                     requestDelete(listOf(current.uri)) { ok ->
@@ -274,6 +288,7 @@ private fun GridPage(
     onSelect: (Set<Uri>?) -> Unit,
     onDeleteSelected: () -> Unit,
     onShareSelected: () -> Unit,
+    onEditSelected: () -> Unit,
     onClose: () -> Unit,
 ) {
     val selecting = selected != null
@@ -311,6 +326,8 @@ private fun GridPage(
                 val all = items.isNotEmpty() && sel.size >= items.size
                 SideButton(if (all) "選択を解除" else "すべて選択") { onSelect(if (all) emptySet() else items.map { it.uri }.toSet()) }
                 SideButton("共有", enabled = sel.isNotEmpty(), onClick = onShareSelected)
+                val nVid = items.count { it.video && it.uri in sel }
+                SideButton(if (nVid > 0) "動画を編集（${nVid}本）" else "動画を編集", enabled = nVid > 0, onClick = onEditSelected)
                 SideButton("削除", enabled = sel.isNotEmpty(), danger = true, onClick = onDeleteSelected)
                 Label("削除の前に確認が出ます")
             }
@@ -363,6 +380,7 @@ private fun ViewPage(
     onNext: () -> Unit,
     onBack: () -> Unit,
     onEdit: () -> Unit,
+    onEditVideo: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -389,6 +407,7 @@ private fun ViewPage(
             }
             if (item.video) SideButton(if (player.playing) "一時停止" else "再生", active = player.playing) { player.toggle() }
             SideButton(if (item.video) "トリミング" else "編集", onClick = onEdit)
+            if (item.video) SideButton("動画を編集", onClick = onEditVideo)
             SideButton("共有", onClick = onShare)
             SideButton("削除", danger = true, onClick = onDelete)
             Label(item.name)
