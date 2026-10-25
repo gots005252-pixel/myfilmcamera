@@ -437,10 +437,12 @@ class CameraController(private val context: Context) {
     /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
     private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
         if (!s.manualSensor || !supportsManual) return null
-        val t = when (s.mode) {
+        var t = when (s.mode) {
             ExposureMode.TV -> s.shutterNs
             ExposureMode.P -> autoExposureNs
         }
+        // 動画：1コマより長い露出はできない
+        if (s.video) t = minOf(t, s.frameNs)
         val iso = s.iso ?: autoIso
         return t.coerceIn(exposureRange.lower, exposureRange.upper) to iso.coerceIn(isoRange.lower, isoRange.upper)
     }
@@ -485,7 +487,7 @@ class CameraController(private val context: Context) {
             if (!isoFixed) {
                 autoIso = (e / t0).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
             } else {
-                val maxT = minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS)
+                val maxT = minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS, if (s.video) s.frameNs else Long.MAX_VALUE)
                 autoExposureNs = (e / iso0).toLong().coerceIn(exposureRange.lower, maxT)
             }
             updateRepeating()
@@ -521,7 +523,8 @@ class CameraController(private val context: Context) {
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, manual.first)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, manual.second)
-            b.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(manual.first, 33_333_333L))
+            // 動画はコマ数どおりの間隔にする（露出がそれより短くてもコマを詰めない）
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, if (s.video) s.frameNs else maxOf(manual.first, 33_333_333L))
         } else {
             val steps = isp.aeCompSteps(s.userEv + aeBiasEv, HEADROOM_EV)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)

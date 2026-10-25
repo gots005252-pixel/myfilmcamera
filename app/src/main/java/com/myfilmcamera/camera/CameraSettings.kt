@@ -87,8 +87,14 @@ data class CameraSettings(
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
 
-    /** 実際に使う設定：動画では露出を P・ISOオートにする */
-    fun effective(): CameraSettings = if (video) copy(mode = ExposureMode.P, iso = null) else this
+    /**
+     * 実際に使う設定。動画でも Tv・ISO固定がそのまま効く（ノイズの測定など、露出を固定して撮るため）。
+     * シャッター速度は 1コマの長さを超えられない（CameraController で切り詰める）
+     */
+    fun effective(): CameraSettings = this
+
+    /** 動画の1コマの長さ [ns] */
+    val frameNs: Long get() = 1_000_000_000L / videoFps.coerceAtLeast(1)
 
     /** 実際に使うトーン（スタイルにネガ・モノクロを重ねたもの） */
     val toneApplied: ToneParams get() = tone.let { if (nega) it.nega() else it }.let { if (mono) it.mono() else it }

@@ -859,12 +859,13 @@ private fun BottomInfo(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        val shutterSet = s.mode == ExposureMode.TV && !s.video
-        ExpoItem("Tv", CameraSettings.shutterLabel(if (shutterSet) s.shutterNs else live.exposureTimeNs),
+        val shutterSet = s.mode == ExposureMode.TV
+        val setNs = if (s.video) minOf(s.shutterNs, s.frameNs) else s.shutterNs
+        ExpoItem("Tv", CameraSettings.shutterLabel(if (shutterSet) setNs else live.exposureTimeNs),
             active = target == DialTarget.SHUTTER, dial = wheel == DialTarget.SHUTTER, enabled = shutterSet) { onTarget(DialTarget.SHUTTER) }
         ExpoItem("Av", "F" + (aperture?.let { String.format(Locale.US, "%.1f", it) } ?: "-"), active = false, dial = false, enabled = false) {}
         ExpoItem(if (s.iso == null) "ISO A" else "ISO", (s.iso ?: live.iso)?.toString() ?: "-",
-            active = target == DialTarget.ISO, dial = wheel == DialTarget.ISO, enabled = !s.video) { onTarget(DialTarget.ISO) }
+            active = target == DialTarget.ISO, dial = wheel == DialTarget.ISO, enabled = true) { onTarget(DialTarget.ISO) }
         ExpoItem("±", CameraSettings.evLabel(s.userEv), active = target == DialTarget.EV, dial = wheel == DialTarget.EV, enabled = true) { onTarget(DialTarget.EV) }
     }
 }

@@ -658,7 +658,6 @@ class MainActivity : ComponentActivity() {
 
     /** ダイヤル（コントロールホイール）の割り当て：P＝露出補正、Tv・M＝シャッター速度、動画＝露出補正 */
     private fun wheelTarget(s: CameraSettings): DialTarget = when {
-        s.video -> DialTarget.EV
         s.mode == ExposureMode.P -> DialTarget.EV
         else -> DialTarget.SHUTTER
     }
@@ -671,7 +670,7 @@ class MainActivity : ComponentActivity() {
 
     /** 音量キーで動かす項目：P と動画は露出補正に固定、Tv・M は露出表示で選んだ項目 */
     private fun volumeTarget(): DialTarget =
-        if (settings.video || settings.mode == ExposureMode.P) DialTarget.EV else dialTarget
+        if (settings.mode == ExposureMode.P) DialTarget.EV else dialTarget
 
     /** いまの割り当てを知らせる */
     private fun showAssignment() {
@@ -688,8 +687,6 @@ class MainActivity : ComponentActivity() {
 
     private fun selectDialTarget(t: DialTarget) {
         when {
-            settings.video && t != DialTarget.EV ->
-                showMessage("動画は露出補正だけを動かせます")
             settings.mode == ExposureMode.P && t != DialTarget.EV ->
                 showMessage("P はダイヤル・音量キーとも露出補正です（ISOは FUNC で）")
             t == DialTarget.SHUTTER && settings.mode == ExposureMode.P ->
@@ -747,7 +744,8 @@ class MainActivity : ComponentActivity() {
         when (target) {
             DialTarget.EV -> applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
             DialTarget.SHUTTER -> if (settings.mode != ExposureMode.P) {
-                val list = controller.shutterChoices   // 長い順
+                // 長い順。動画では1コマより長い速度は選べない
+                val list = controller.shutterChoices.let { l -> if (settings.video) l.filter { it <= settings.frameNs + 1_000_000L }.ifEmpty { l } else l }
                 val i = list.indexOf(nearest(list, settings.shutterNs))
                 applySettings(settings.copy(shutterNs = list[(i - d).coerceIn(0, list.size - 1)]))
             }
@@ -768,7 +766,7 @@ class MainActivity : ComponentActivity() {
                 ToneParams.PRESETS.indexOf(s.tone), icon = Picto.STYLE, optionIcons = ToneParams.PRESETS.map { styleIcon(it) }) { i ->
                 applySettings(s.copy(tone = ToneParams.PRESETS[i]))
             },
-            if (s.video) null else FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
+            FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
                 isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
                 if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
                 else applySettings(s.copy(iso = isoOptions[i]))
