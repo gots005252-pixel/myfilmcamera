@@ -815,6 +815,18 @@ class MainActivity : ComponentActivity() {
         return MenuLayout(left, right, status, controller.sensorInfo)
     }
 
+    private fun syncTimecode() {
+        if (tcSyncing) return
+        tcSyncing = true
+        lifecycleScope.launch {
+            runCatching { Timecode.syncWithNetwork(this@MainActivity) }
+                .onSuccess { showMessage(String.format(java.util.Locale.US, "同期しました（ずれ %+.3f 秒）", it / 1000.0)) }
+                .onFailure { showMessage("同期できません：ネットワークを確認してください") }
+            tcSyncing = false
+            menuTick++
+        }
+    }
+
     /** いまのタイムコード [フレーム] */
     private fun tcNow(s: CameraSettings): Long = when (s.tcMode) {
         TcMode.OFF -> 0L
