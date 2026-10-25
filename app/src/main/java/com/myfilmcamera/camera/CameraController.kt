@@ -212,6 +212,8 @@ class CameraController(private val context: Context) {
         private set
     /** アプリのノイズ処理（静止画）。MENU で切れる */
     @Volatile var appNr: Boolean = true
+    /** シャープネスの設定（静止画。プレビュー・動画はレンダラー） */
+    @Volatile var sharpness: Int = 2
 
     /** ISPのAEのずれを打ち消すための露出補正 [EV]（P・ISOオートのとき、測光から少しずつ決める） */
     @Volatile private var aeBiasEv = 0f
@@ -802,6 +804,7 @@ class CameraController(private val context: Context) {
 
             val captureTiming = "AF ${tAf - t0}・撮影 ${tShot - tAf}"
             val zoomNow = zoomRatio
+            val sharpNow = sharpness
             Shot(captureTiming) {
             val td0 = System.currentTimeMillis()
             // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
@@ -811,7 +814,7 @@ class CameraController(private val context: Context) {
             var tNr = td0
             val toned = withContext(Dispatchers.Default) {
                 val scale = NoiseReduction.noiseScale(zoomNow, zoomRange.lower)
-                val (src, prof) = if (!appNr) frame to null else NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
+                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale, nrOn = appNr, sharpness = sharpNow)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
                 tNr = System.currentTimeMillis()
                 YuvToneProcessor(curve, isp.transfer, gain, tintG, black, darkDesat, shading).process(src, (takenAt and 0x7FFFFFFF).toInt())

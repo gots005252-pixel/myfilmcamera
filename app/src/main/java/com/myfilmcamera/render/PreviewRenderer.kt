@@ -255,6 +255,9 @@ class PreviewRenderer(
 
     /** アプリのノイズ処理（MENU で切って本体の処理だけと比べられる） */
     @Volatile var nrEnabled: Boolean = true
+    /** シャープネスの設定（0 = 切、1 = 弱、2 = 中、3 = 強。process/Sharpen） */
+    @Volatile var sharpness: Int = 2
+    private val sigN = FloatArray(3)
     /** 露出が端に張り付いて合わせきれない分 [EV]（CameraController.residualEv）。ゲインに足す */
     @Volatile var extraGainEv: Float = 0f
     private var appliedExtraEv = 0f
@@ -493,7 +496,8 @@ class PreviewRenderer(
             temporalReset = true
         }
         if (frame % NOISE_EVERY == 0) measureNoise()
-        val nrOn = noiseStrength > 0f && noiseProfile != null && buildPyramid()
+        // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
+        val nrOn = (noiseStrength > 0f || sharpness > 0) && noiseProfile != null && buildPyramid()
         if (!nrOn) temporalReset = true
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
@@ -1017,7 +1021,8 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"),
             if (noiseStrength > 0f) maxOf(sigPix0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
         val sigC0 = (noiseProfile?.chroma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
-        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckC"), maxOf(sigC0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f))
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckC"),
+            if (noiseStrength > 0f) maxOf(sigC0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
         draw(noiseProgram)
         // 2. 時間方向：前のコマまでの平均（0）と混ぜて予備に書き、0 と入れ替える
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[SPARE_SLOT])
@@ -1035,7 +1040,8 @@ class PreviewRenderer(
         // （下限がないと、残ったまだらの揺らぎを「動き」と判定して、前のコマと混ぜなくなる）
         val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(sigFloor))
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), TEMPORAL_MIN_A)
+        // ノイズリダクションを使わない（シャープネスだけの）ときは、前のコマと混ぜない
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), if (noiseStrength > 0f) TEMPORAL_MIN_A else 1f)
         val sh = noiseProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)
@@ -1119,6 +1125,12 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uRadial"), p.radial)
         // vUv0 は映像（テクスチャ）の座標なので、縦横比も映像のまま
         GLES30.glUniform1f(u(program, loc, "uAspect"), textureAspect)
+        // シャープネス：測ったノイズ（強さを掛ける前）と、全体の強さ（設定 × ノイズの多さ）
+        for (i in 0 until 3) sigN[i] = p.luma.getOrElse(i) { 0f }
+        GLES30.glUniform1fv(u(program, loc, "uSigN"), 3, sigN, 0)
+        GLES30.glUniform1f(u(program, loc, "uSharp"),
+            com.myfilmcamera.process.Sharpen.gain(sharpness) * com.myfilmcamera.process.Sharpen.noiseFactor(p.luma[0] * 255f))
+        GLES30.glUniform1f(u(program, loc, "uMotion"), if (k > 0f) 1f else 0f)
     }
 
     /** 周辺減光の補正の倍率を小さなテクスチャ（8番）にして渡す。変わったときだけ送り直す */

@@ -83,6 +83,8 @@ data class CameraSettings(
     val gyro: Boolean = true,
     /** アプリのノイズ処理（オフにすると本体の処理だけ。比べる用） */
     val appNr: Boolean = true,
+    /** シャープネス（0 = 切、1 = 弱、2 = 中、3 = 強）。場所ごとに強さを変える（process/Sharpen） */
+    val sharpness: Int = 2,
 ) {
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
@@ -130,6 +132,7 @@ data class CameraSettings(
             .putString("container", container.name)
             .putBoolean("gyro", gyro)
             .putBoolean("appNr", appNr)
+            .putInt("sharpness", sharpness)
             .putInt("ver", VERSION)
             .apply()
     }
@@ -178,6 +181,7 @@ data class CameraSettings(
                 container = pick(VideoContainer.entries.toTypedArray(), "container", d.container),
                 gyro = p.getBoolean("gyro", d.gyro),
                 appNr = p.getBoolean("appNr", d.appNr),
+                sharpness = p.getInt("sharpness", d.sharpness).coerceIn(0, 3),
             )
         }
 

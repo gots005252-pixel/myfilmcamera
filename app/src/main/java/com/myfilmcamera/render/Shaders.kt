@@ -301,6 +301,11 @@ uniform float uGrain;
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
 uniform float uAspect;      // 映像の横÷縦（中心からの距離を測る）
+// シャープネス（process/Sharpen.kt と同じ式）
+uniform float uSharp;       // 全体の強さ（設定 × ノイズの多さ）。0 = しない
+uniform float uSigN[3];     // 帯域ごとの輝度ノイズ（強さを掛ける前の測った値）
+uniform vec2 uTexel;        // 映像の1画素（周りの範囲を見る）
+uniform float uMotion;      // 1 = 時間方向の平均を使っている（動いている所を見分けられる）
 
 const float DESAT_START = 0.9;
 const float DESAT_MIN = 0.8;
@@ -375,15 +380,47 @@ vec3 nrColor(vec2 uv) {
     }
     float y = s[6].r;
     vec2 c = s[6].gb;
+    float extra = 0.0;
+    // 明るさ・動きによる重み（黒・白の近く、動いている所は控える）
+    float lw = smoothstep(0.04, 0.15, s[6].r) * (1.0 - smoothstep(0.88, 0.98, s[6].r));
+    float sw = uSharp * lw * mix(1.0, 0.75, smoothstep(0.5, 1.0, s[0].a) * uMotion);
     for (int k = 0; k < 6; k++) {
         vec4 d = s[k] - s[k + 1];
         float g = shrinkNr(d.r, uKY[k] * uSigY[k] * sh);
         if (k == 0) g += (d.r - g) * uGrain;
         y += g;
+        if (k < 3 && sw > 0.0) {
+            // ノイズより十分大きい細部だけ強め、強い輪郭は控える
+            float n = max(uSigN[k] * sh * 2.0, 0.8 / 255.0);
+            float g2 = g * g;
+            float e = g / 0.04;
+            float bw = k == 0 ? 1.0 : (k == 1 ? 0.6 : 0.3);
+            extra += g * sw * bw * (g2 / (g2 + n * n)) / (1.0 + e * e);
+        }
         float tc = uKC[k] * uSigC[k] * sh;
         c += vec2(shrinkNr(d.g, tc), shrinkNr(d.b, tc));
     }
     c -= 0.5;
+    if (extra != 0.0) {
+        // 周りの明るさの範囲を大きく越えない（ハローを出さない）
+        float n1 = texture(uS0, uv + vec2(uTexel.x, 0.0)).r;
+        float n2 = texture(uS0, uv - vec2(uTexel.x, 0.0)).r;
+        float n3 = texture(uS0, uv + vec2(0.0, uTexel.y)).r;
+        float n4 = texture(uS0, uv - vec2(0.0, uTexel.y)).r;
+        float lo = min(min(min(n1, n2), min(n3, n4)), y);
+        float hi = max(max(max(n1, n2), max(n3, n4)), y);
+        float m = max((hi - lo) * 0.15, 1.5 / 255.0);
+        float ys = clamp(y + extra, lo - m, hi + m);
+        // RGB のどれも 0〜1 を出ない所まで（色差は変えないので、色相は動かない）
+        float r0 = y + c.y;
+        float b0 = y + c.x;
+        float g0 = (y - 0.299 * r0 - 0.114 * b0) / 0.587;
+        float mn = min(min(r0, g0), b0);
+        float mx = max(max(r0, g0), b0);
+        float dy = ys - y;
+        dy = dy > 0.0 ? min(dy, max(1.0 - mx, 0.0)) : max(dy, -max(mn, 0.0));
+        y += dy;
+    }
     float r = y + c.y;
     float bl = y + c.x;
     float gg = (y - 0.299 * r - 0.114 * bl) / 0.587;

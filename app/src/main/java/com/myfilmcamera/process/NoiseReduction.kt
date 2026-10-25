@@ -413,6 +413,7 @@ object NoiseReduction {
         w: Int, h: Int, src: (Int, Int) -> Float, out: ByteArray,
         sig: FloatArray, k: FloatArray, grain: Float, shape: FloatArray,
         guide: ((Int, Int) -> Float)?, valueScale: Float, threads: Int, baseStep: Int = 1, radial: Float = 1f,
+        sharp: SharpParams? = null,
     ) {
         val aspect = w.toFloat() / h
         val levels = sig.size
@@ -452,11 +453,32 @@ object NoiseReduction {
                         val sh = shapeAt(shape, e) *
                             radialFactor(radial, (tx + xx + 0.5f) / w - 0.5f, (ty + yy + 0.5f) / h - 0.5f, aspect)
                         var v = vals[levels]
+                        var extra = 0f
+                        val sw = if (sharp == null) 0f else sharp.gain * Sharpen.lumaWeight(vals[levels] / valueScale)
                         for (l in 0 until levels) {
                             val d = vals[l] - vals[l + 1]
                             var g = shrink(d, k[min(l, k.size - 1)] * sig[l] * sh)
                             if (l == 0) g += (d - g) * grain
                             v += g
+                            if (sw > 0f && l < Sharpen.BANDS) {
+                                extra += Sharpen.extra(g / valueScale, sharp!!.noise[min(l, sharp.noise.size - 1)] / valueScale * sh, l, sw) * valueScale
+                            }
+                        }
+                        if (extra != 0f && sharp != null) {
+                            // 周りの範囲を大きく越えない・RGB が 0〜1 を出ない所まで（Sharpen の説明）
+                            val q0 = pads[0].v
+                            val n1 = q0[i + 1]; val n2 = q0[i - 1]; val n3 = q0[i + pw]; val n4 = q0[i - pw]
+                            val y0 = v / valueScale
+                            val lo = minOf(minOf(n1, n2), minOf(n3, n4)) / valueScale
+                            val hi = maxOf(maxOf(n1, n2), maxOf(n3, n4)) / valueScale
+                            val ys = Sharpen.limit(y0 + extra / valueScale, y0, lo, hi)
+                            val gx = tx + xx; val gy = ty + yy
+                            val cb = sharp.cb(gx, gy); val cr = sharp.cr(gx, gy)
+                            val r0 = (v + 1.402f * cr) / valueScale
+                            val g0 = (v - 0.344136f * cb - 0.714136f * cr) / valueScale
+                            val b0 = (v + 1.772f * cb) / valueScale
+                            val dy = Sharpen.gamutLimit(ys - y0, minOf(r0, minOf(g0, b0)), maxOf(r0, maxOf(g0, b0)))
+                            v += dy * valueScale
                         }
                         out[(ty + yy) * w + tx + xx] = (v + 0.5f).toInt().coerceIn(0, 255).toByte()
                     }
@@ -475,7 +497,14 @@ object NoiseReduction {
     /**
      * @param isoStrength ISO から決めた強さ。測ったノイズからの強さと大きい方を使う
      */
-    fun reduce(f: YuvToneProcessor.YuvFrame, isoStrength: Float, scale: Float = 1f): Pair<YuvToneProcessor.YuvFrame, Profile?> {
+    /** シャープネスの指定（静止画）。noise は帯域ごとの測ったノイズ（強さを掛ける前、平面の値の単位）、cb・cr は輝度の座標での色差（−128〜127） */
+    class SharpParams(val gain: Float, val noise: FloatArray, val cb: (Int, Int) -> Float, val cr: (Int, Int) -> Float)
+
+    /**
+     * @param nrOn ノイズリダクションをかけるか（MENU の NR）
+     * @param sharpness シャープネスの設定（0 = 切 … 3 = 強）
+     */
+    fun reduce(f: YuvToneProcessor.YuvFrame, isoStrength: Float, scale: Float = 1f, nrOn: Boolean = true, sharpness: Int = 0): Pair<YuvToneProcessor.YuvFrame, Profile?> {
         val w = f.width
         val h = f.height
         val cw = (w + 1) / 2
@@ -497,8 +526,9 @@ object NoiseReduction {
             })
         }
         val measured = measure(crop(w, h, yAt, 512), crop(cw, ch, uAt, 256), crop(cw, ch, vAt, 256), ly, lc, 255f)
-        val strength = max(isoStrength, strengthFromNoise(measured.luma[0]))
-        if (strength <= 0f) return f to null
+        val strength = if (!nrOn) 0f else max(isoStrength, strengthFromNoise(measured.luma[0]))
+        val sharpGain = Sharpen.gain(sharpness) * Sharpen.noiseFactor(measured.luma[0])
+        if (strength <= 0f && sharpGain <= 0f) return f to null
         val o = CORNER_OFFSET
         // 四隅の切り出しが画面からはみ出さない大きさ（中心から 0.35 の位置なので、端まで 0.15）。中央も同じ大きさで比べる
         val cs = min(192, (0.3f * min(w, h) / b).toInt())
@@ -513,14 +543,28 @@ object NoiseReduction {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
         // 点状のノイズを先に消す（プレビューと同じ）。以後の輝度はこの結果から読む
         val sigPix = measured.luma[0] * 1.6f
-        val yClean = despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN), luma = true)
+        val yClean = if (strength <= 0f) ByteArray(w * h).also { o -> for (yy in 0 until h) for (x in 0 until w) o[yy * w + x] = f.y[yy * f.yRowStride + x * f.yPixelStride] }
+            else despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN), luma = true)
         val yAtC: (Int, Int) -> Float = { x, yy -> (yClean[yy * w + x].toInt() and 0xFF).toFloat() }
         // ノイズの多さに応じて輝度を強める（静止画は画素が細かい分、目安をゆるめる）
         val m = boost(measured.luma[0], TARGET_LSB * kotlin.math.sqrt((w / b / PREVIEW_WIDTH).coerceAtLeast(1f)))
         val yOut = ByteArray(w * h)
         val uOut = ByteArray(cw * ch)
         val vOut = ByteArray(cw * ch)
-        denoisePlane(w, h, yAtC, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial)
+        val sharp = if (sharpGain <= 0f) null else SharpParams(
+            sharpGain, measured.luma,
+            cb = { x, yy -> uAt(min(x / 2, cw - 1), min(yy / 2, ch - 1)) - 128f },
+            cr = { x, yy -> vAt(min(x / 2, cw - 1), min(yy / 2, ch - 1)) - 128f },
+        )
+        denoisePlane(w, h, yAtC, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial, sharp)
+        // ノイズリダクションなし（シャープネスだけ）：色差は元のまま
+        if (strength <= 0f) {
+            for (yy in 0 until ch) for (x in 0 until cw) {
+                uOut[yy * cw + x] = f.u[yy * f.uvRowStride + x * f.uvPixelStride]
+                vOut[yy * cw + x] = f.v[yy * f.uvRowStride + x * f.uvPixelStride]
+            }
+            return YuvToneProcessor.YuvFrame(w, h, yOut, uOut, vOut, w, 1, cw, 1) to prof
+        }
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAtC(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = K_CHROMA_LEVELS
         // 色の点：色差の平面ごとに、周りのどれとも違う孤立した点を周りの平均にする（プレビューの despeckle と同じ考え）

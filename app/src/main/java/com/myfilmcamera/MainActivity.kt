@@ -566,6 +566,8 @@ class MainActivity : ComponentActivity() {
         controller.settings = e
         controller.appNr = e.appNr
         renderer.nrEnabled = e.appNr
+        controller.sharpness = e.sharpness
+        renderer.sharpness = e.sharpness
         renderer.tone = e.toneApplied
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
@@ -800,6 +802,9 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Divider)
             add(MenuEntry.Divider)
             // ノイズ処理：アプリの処理を切って本体の処理だけと比べられる
+            add(MenuEntry.Choice(Picto.QUALITY, "シャープ", item(listOf("切", "弱", "中", "強"), s.sharpness.coerceIn(0, 3)) { i ->
+                applySettings(settings.copy(sharpness = i))
+            }))
             add(MenuEntry.Choice(Picto.QUALITY, "NR", item(listOf("アプリ＋本体", "本体のみ"), if (s.appNr) 0 else 1) { i ->
                 applySettings(settings.copy(appNr = i == 0))
             }))
