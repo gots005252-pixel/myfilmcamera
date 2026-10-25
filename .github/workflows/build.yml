@@ -44,7 +44,7 @@ jobs:
         run: |
           which ffprobe || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null)
           for f in app/build/tc-test/*.mp4 app/build/tc-test/*.mov; do
-            r=$(ffprobe -v error -show_entries format=format_name:stream=codec_type,codec_tag_string:stream_tags=timecode -of compact "$f" | tr '\n' ' ')
+            r=$(ffprobe -v error -show_entries format=format_name:stream=codec_type,codec_name,codec_tag_string,sample_rate,channels,bits_per_raw_sample,duration:stream_tags=timecode -of compact "$f" | tr '\n' ' ')
             d=$(ffmpeg -v error -i "$f" -f null - 2>&1 | head -3 | tr '\n' ' ')
             echo "::notice::$(basename $f): $r decode-errors=[$d]"
           done

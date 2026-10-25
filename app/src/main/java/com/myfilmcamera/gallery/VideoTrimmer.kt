@@ -53,9 +53,14 @@ object VideoTrimmer {
     suspend fun trim(context: Context, item: MediaItem, startUs: Long, endUs: Long): Uri = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val base = item.name.substringBeforeLast('.')
+        val mov = item.name.endsWith(".mov", ignoreCase = true)
+        // 元の無圧縮の音声（MOV）。MediaExtractor は 24bit の無圧縮を読めないので、自前で写す
+        val lpcm = runCatching {
+            resolver.openFileDescriptor(item.uri, "r")?.use { Mp4Timecode.readLpcm(VideoRecorder.FdIo(it.fileDescriptor)) }
+        }.getOrNull()
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "${base}_trim_${System.currentTimeMillis() % 100000}.mp4")
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.DISPLAY_NAME, "${base}_trim_${System.currentTimeMillis() % 100000}.${if (mov) "mov" else "mp4"}")
+            put(MediaStore.Video.Media.MIME_TYPE, if (mov) "video/quicktime" else "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, FOLDER)
             put(MediaStore.Video.Media.DATE_TAKEN, item.dateMs)
             put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -75,6 +80,7 @@ object VideoTrimmer {
                     val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
                     val video = mime.startsWith("video/")
                     if (!video && !mime.startsWith("audio/")) continue   // タイムコードなどは後で書き直す
+                    if (!video && (lpcm != null || mime == MediaFormat.MIMETYPE_AUDIO_RAW)) continue   // 無圧縮は後で写す
                     if (video && f.containsKey(MediaFormat.KEY_ROTATION)) muxer.setOrientationHint(f.getInteger(MediaFormat.KEY_ROTATION))
                     if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxInput = maxOf(maxInput, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                     val ex = MediaExtractor().apply { setDataSource(context, item.uri, null); selectTrack(i) }
@@ -111,6 +117,20 @@ object VideoTrimmer {
                 muxer.stop()
                 muxer.release()
 
+                // 無圧縮の音声：映像と同じ位置から切り出して写す
+                if (lpcm != null) {
+                    runCatching {
+                        resolver.openFileDescriptor(item.uri, "r")?.use { src ->
+                            val read = Mp4Timecode.lpcmReader(VideoRecorder.FdIo(src.fileDescriptor), lpcm)
+                            val from = baseUs * lpcm.rate / 1_000_000
+                            val to = minOf(lpcm.frames, endUs * lpcm.rate / 1_000_000)
+                            if (to > from) Mp4Timecode.appendLpcm(VideoRecorder.FdIo(out.fileDescriptor), lpcm.rate, lpcm.channels, to - from) { f, n ->
+                                read(from + f, n)
+                            }
+                        }
+                    }
+                }
+
                 // タイムコード：元の開始＋切り出した位置
                 val tc = runCatching {
                     resolver.openFileDescriptor(item.uri, "r")?.use { Mp4Timecode.read(VideoRecorder.FdIo(it.fileDescriptor)) }
@@ -119,6 +139,7 @@ object VideoTrimmer {
                     val (start, fps) = tc
                     runCatching { Mp4Timecode.write(VideoRecorder.FdIo(out.fileDescriptor), start + baseUs * fps / 1_000_000, fps) }
                 }
+                if (mov) runCatching { Mp4Timecode.markQuickTime(VideoRecorder.FdIo(out.fileDescriptor)) }
                 // ノイズリダクションの記録：切り出した範囲だけを、時刻を合わせて写す
                 val meta = runCatching {
                     resolver.openFileDescriptor(item.uri, "r")?.use { Mp4NrMeta.read(VideoRecorder.FdIo(it.fileDescriptor)) }

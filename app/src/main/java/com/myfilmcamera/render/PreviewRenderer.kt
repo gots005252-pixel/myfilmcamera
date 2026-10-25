@@ -336,6 +336,9 @@ class PreviewRenderer(
     /** 録画の最初のコマのカメラのタイムスタンプ [ns]（ジャイロの記録と合わせる） */
     @Volatile var encoderFirstFrameTs: Long = 0L
         private set
+    /** 録画の最初のコマに付けた時刻 [ns]（System.nanoTime の時計。MediaRecorder はここを 0 秒にする） */
+    @Volatile var encoderFirstPtsNs: Long = 0L
+        private set
 
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -551,6 +554,7 @@ class PreviewRenderer(
         val now = System.nanoTime()
         val boot = android.os.SystemClock.elapsedRealtimeNanos()
         val pts = if (abs(timestampNs - boot) < abs(timestampNs - now)) timestampNs - (boot - now) else timestampNs
+        if (encoderFirstPtsNs == 0L) encoderFirstPtsNs = pts
         EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, pts)
         EGL14.eglSwapBuffers(dpy, enc.surface)
         EGL14.eglMakeCurrent(dpy, draw, read, ctx)
@@ -573,6 +577,7 @@ class PreviewRenderer(
                 if (es == null || es == EGL14.EGL_NO_SURFACE) error("録画用サーフェスを作れません（${EGL14.eglGetError()}）")
                 encoderFirstFrameMs = 0L
                 encoderFirstFrameTs = 0L
+                encoderFirstPtsNs = 0L
                 encoder = Encoder(es, width, height)
             }.onFailure { Log.e(TAG, "attachEncoder", it) }.isSuccess
             onResult(ok)

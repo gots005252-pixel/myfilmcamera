@@ -21,7 +21,10 @@ enum class VideoCodec(val label: String, val encoder: Int) {
     HEVC("H.265", MediaRecorder.VideoEncoder.HEVC),
 }
 
-/** 動画の入れ物（拡張子）。中身（映像・音声・タイムコード）は同じで、MOV は QuickTime の印に書き換える */
+/**
+ * 動画の入れ物（拡張子）。
+ * MP4：音声は AAC（どこでも再生できる）。MOV：音声は無圧縮の 24bit・48kHz（編集向け。QuickTime の印に書き換える）
+ */
 enum class VideoContainer(val label: String, val ext: String, val mime: String) {
     MP4("MP4", "mp4", "video/mp4"),
     MOV("MOV", "mov", "video/quicktime"),
@@ -62,6 +65,11 @@ class VideoRecorder(private val context: Context) {
     private var pfd: ParcelFileDescriptor? = null
     private var uri: Uri? = null
     private var config: VideoConfig? = null
+    /** MOV の無圧縮の録音（null = AAC を MediaRecorder で録る） */
+    private var pcm: PcmCapture? = null
+    /** いまの録音の形式（表示用） */
+    var audioLabel: String = ""
+        private set
     /** 保存するファイル名（拡張子つき） */
     var fileName: String = ""
         private set
@@ -87,12 +95,18 @@ class VideoRecorder(private val context: Context) {
             pfd = fd
             val r = MediaRecorder(context)
             recorder = r
-            if (c.audio) {
-                r.setAudioSource(
-                    if (c.rawAudio && supportsRawAudio(context)) MediaRecorder.AudioSource.UNPROCESSED
-                    else MediaRecorder.AudioSource.CAMCORDER
-                )
+            val source = if (c.rawAudio && supportsRawAudio(context)) MediaRecorder.AudioSource.UNPROCESSED
+                else MediaRecorder.AudioSource.CAMCORDER
+            // MOV：音声は別に無圧縮で録り、止めたあとで書き足す。用意できなければ AAC に戻す
+            val cap = if (c.audio && c.container == VideoContainer.MOV) PcmCapture.create(context, source, micDevice(context, c.mic)) else null
+            pcm = cap
+            val aac = c.audio && cap == null
+            audioLabel = when {
+                !c.audio -> ""
+                cap != null -> "無圧縮 ${cap.rate / 1000}kHz・24bit（受け：${cap.sourceFormat}）"
+                else -> "AAC 48kHz・${AAC_BITRATE / 1000}kbps"
             }
+            if (aac) r.setAudioSource(source)
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setOutputFile(fd.fileDescriptor)
@@ -100,16 +114,17 @@ class VideoRecorder(private val context: Context) {
             r.setVideoEncodingBitRate(c.bitrate)
             r.setVideoFrameRate(c.fps)
             r.setVideoSize(c.width, c.height)
-            if (c.audio) {
+            if (aac) {
                 r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 r.setAudioSamplingRate(48_000)
-                r.setAudioEncodingBitRate(256_000)
+                r.setAudioEncodingBitRate(AAC_BITRATE)
                 r.setAudioChannels(2)
                 micDevice(context, c.mic)?.let { r.setPreferredDevice(it) }
             }
             r.setOrientationHint(c.orientationHint)
             r.prepare()
             val surface = r.surface
+            cap?.start()
             r.start()
             return surface
         } catch (e: Exception) {
@@ -119,17 +134,26 @@ class VideoRecorder(private val context: Context) {
     }
 
     /** 録音の大きさ（0〜1、前回呼んでからの最大）。音なしなら 0 */
-    fun level(): Float = runCatching { (recorder?.maxAmplitude ?: 0) / 32767f }.getOrDefault(0f)
+    fun level(): Float = pcm?.level() ?: runCatching { (recorder?.maxAmplitude ?: 0) / 32767f }.getOrDefault(0f)
 
     /**
      * 録画を止めて保存する。1コマも書けていなければ消して null を返す。
      * @param tcStartFrames 開始タイムコード [フレーム]。null = タイムコードを書かない
+     * @param videoStartNs 映像の最初のコマの時刻 [ns]（System.nanoTime の時計）。無圧縮の音声の頭合わせに使う。0 = 不明
      * @param nrMeta 埋め込むノイズリダクションの記録（CSV）。null = 書かない
      */
-    fun stop(tcStartFrames: Long?, nrMeta: (() -> String?)? = null): VideoResult? {
+    fun stop(tcStartFrames: Long?, videoStartNs: Long = 0L, nrMeta: (() -> String?)? = null): VideoResult? {
         val ok = runCatching { recorder?.stop() }.isSuccess
         runCatching { recorder?.release() }
         recorder = null
+        val cap = pcm
+        pcm = null
+        cap?.stop()
+        // 無圧縮の音声を最初に書き足す（タイムコードはその後で moov を書き直す）
+        if (ok && cap != null) {
+            pfd?.let { fd -> runCatching { appendPcm(FdIo(fd.fileDescriptor), cap, videoStartNs) } }
+        }
+        cap?.file?.delete()
         var frames: Long? = null
         val fps = config?.fps ?: 30
         if (ok && tcStartFrames != null) {
@@ -147,9 +171,37 @@ class VideoRecorder(private val context: Context) {
         return VideoResult(u, fileName, frames, tcStartFrames?.let { Timecode.format(it, fps) })
     }
 
+    /**
+     * 録った音声を映像の頭に合わせて書き足す。音声が先に始まっていればその分を捨て、遅れていれば無音を足す
+     */
+    private fun appendPcm(io: FdIo, cap: PcmCapture, videoStartNs: Long) {
+        if (cap.frames <= 0) return
+        val offset = if (videoStartNs > 0 && cap.startNs > 0)
+            Math.round((cap.startNs - videoStartNs) / 1e9 * cap.rate) else 0L
+        val pad = maxOf(0L, offset)
+        val skip = maxOf(0L, -offset).coerceAtMost(cap.frames)
+        val bpf = cap.bytesPerFrame
+        java.io.RandomAccessFile(cap.file, "r").use { raf ->
+            Mp4Timecode.appendLpcm(io, cap.rate, cap.channels, pad + cap.frames - skip) { from, n ->
+                val out = ByteArray(n * bpf)
+                // 先頭の無音の分は 0 のまま、残りをファイルから読む
+                val fileFrom = from - pad
+                val zeros = if (fileFrom < 0) minOf((-fileFrom).toInt(), n) else 0
+                val readN = n - zeros
+                if (readN > 0) {
+                    raf.seek((skip + maxOf(fileFrom, 0L)) * bpf)
+                    raf.readFully(out, zeros * bpf, readN * bpf)
+                }
+                out
+            }
+        }
+    }
+
     private fun cleanup(keep: Boolean): Uri? {
         runCatching { recorder?.release() }
         recorder = null
+        pcm?.let { runCatching { it.stop() }; it.file.delete() }
+        pcm = null
         runCatching { pfd?.close() }
         pfd = null
         val u = uri ?: return null
@@ -190,6 +242,7 @@ class VideoRecorder(private val context: Context) {
 
     companion object {
         private const val FOLDER = "Movies/MyFilmCamera"
+        private const val AAC_BITRATE = 256_000
         const val WIDTH = 1920
         const val HEIGHT = 1080
 

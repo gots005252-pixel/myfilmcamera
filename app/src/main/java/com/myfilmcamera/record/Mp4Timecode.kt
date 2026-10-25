@@ -129,6 +129,196 @@ object Mp4Timecode {
         return start to fps
     }
 
+
+    // ------------------------------------------------------------ 無圧縮の音声（MOV）
+
+    /** 書き足した無圧縮の音声トラックの中身の並び（読み出し・切り出し用） */
+    class Lpcm(val rate: Int, val channels: Int, val bytesPerFrame: Int, val frames: Long,
+               /** チャンク（ファイル上の位置, フレーム数）。並び順 */
+               val chunks: List<Pair<Long, Int>>)
+
+    /**
+     * 無圧縮の音声トラック（24bit・リトルエンディアン、QuickTime の lpcm v2）を書き足す。
+     * 業務用カメラの MOV と同じ形なので、Premiere Pro・DaVinci Resolve・Final Cut Pro でそのまま扱える。
+     * 長さは動画（mvhd）より長ければ動画の長さで切る。
+     * @param totalFrames 書きたいフレーム数
+     * @param source (先頭からのフレーム位置, フレーム数) → その分のバイト列（フレーム数 × チャンネル数 × 3）
+     * @return 書いたフレーム数。書けなければ null
+     */
+    fun appendLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, source: (Long, Int) -> ByteArray): Long? {
+        val top = topLevel(io)
+        val moovIdx = top.indexOfFirst { it.type == "moov" }
+        if (moovIdx < 0) return null
+        val moov = top[moovIdx]
+        if (moov.size > MAX_MOOV) return null
+        val moovBytes = io.read(moov.start, moov.size.toInt())
+        val kids = children(moovBytes, moov.header, moovBytes.size)
+        val mvhd = kids.firstOrNull { it.type == "mvhd" } ?: return null
+        val mv = ByteBuffer.wrap(moovBytes)
+        val body = mvhd.start + mvhd.header
+        val v1 = moovBytes[body].toInt() == 1
+        val timescale = (if (v1) mv.getInt(body + 20) else mv.getInt(body + 12)).toUInt().toLong()
+        val duration = if (v1) mv.getLong(body + 24) else mv.getInt(body + 16).toUInt().toLong()
+        val nextIdPos = if (v1) body + 108 else body + 96
+        if (timescale <= 0) return null
+        val trackId = mv.getInt(nextIdPos)
+        val movieFrames = if (duration > 0) duration * rate / timescale else Long.MAX_VALUE
+        val frames = minOf(totalFrames, movieFrames)
+        if (frames <= 0) return null
+        val bpf = channels * 3
+
+        val tailIsMoov = top.drop(moovIdx + 1).all { it.type == "free" || it.type == "skip" }
+        val writePos = if (tailIsMoov) moov.start else io.size()
+        if (!tailIsMoov) io.write(moov.start + 4, "free".toByteArray())
+        // 新しい mdat（大きくなるので 64bit の大きさで書く）
+        val dataStart = writePos + 16
+        io.write(writePos, Buf().apply { u32(1); raw("mdat"); u64(16 + frames * bpf) }.bytes())
+        var f = 0L
+        while (f < frames) {
+            val n = minOf(COPY_FRAMES.toLong(), frames - f).toInt()
+            val b = source(f, n)
+            require(b.size == n * bpf) { "音声の長さが合いません" }
+            io.write(dataStart + f * bpf, b)
+            f += n
+        }
+        val nChunks = ((frames + CHUNK_FRAMES - 1) / CHUNK_FRAMES).toInt()
+        val offsets = LongArray(nChunks) { dataStart + it.toLong() * CHUNK_FRAMES * bpf }
+        val lastFrames = (frames - (nChunks - 1).toLong() * CHUNK_FRAMES).toInt()
+        val trak = lpcmTrak(trackId, frames * timescale / rate, rate, channels, frames, offsets, lastFrames)
+
+        val out = ByteArrayOutputStream()
+        val lastTrak = kids.lastOrNull { it.type == "trak" }
+        for (k in kids) {
+            if (k === mvhd) {
+                val copy = moovBytes.copyOfRange(k.start, k.end)
+                ByteBuffer.wrap(copy).putInt(nextIdPos - k.start, trackId + 1)
+                out.write(copy)
+            } else out.write(moovBytes, k.start, k.end - k.start)
+            if (k === lastTrak) out.write(trak)
+        }
+        if (lastTrak == null) out.write(trak)
+        val newMoov = box("moov", out.toByteArray())
+        val moovPos = dataStart + frames * bpf
+        io.write(moovPos, newMoov)
+        io.truncate(moovPos + newMoov.size)
+        return frames
+    }
+
+    /** 無圧縮の音声トラック（lpcm）があれば、その並びを返す */
+    fun readLpcm(io: Io): Lpcm? {
+        val moov = topLevel(io).firstOrNull { it.type == "moov" } ?: return null
+        if (moov.size > MAX_MOOV) return null
+        val b = io.read(moov.start, moov.size.toInt())
+        val bb = ByteBuffer.wrap(b)
+        for (trak in children(b, moov.header, b.size).filter { it.type == "trak" && handler(b, it) == "soun" }) {
+            val stbl = path(b, trak, "mdia", "minf", "stbl") ?: continue
+            val kids = children(b, stbl.start + stbl.header, stbl.end)
+            val stsd = kids.firstOrNull { it.type == "stsd" } ?: continue
+            val e = stsd.start + stsd.header + 8
+            if (e + 72 > stsd.end || String(b, e + 4, 4, Charsets.ISO_8859_1) != "lpcm") continue
+            if (bb.getShort(e + 16).toInt() != 2) continue
+            val rate = java.lang.Double.longBitsToDouble(bb.getLong(e + 40)).toInt()
+            val channels = bb.getInt(e + 48)
+            val bits = bb.getInt(e + 56)
+            val bpf = bb.getInt(e + 64)
+            if (rate <= 0 || channels <= 0 || bits != 24 || bpf != channels * 3) continue
+            val offsets: LongArray = kids.firstOrNull { it.type == "co64" }?.let { c ->
+                val n = bb.getInt(c.start + c.header + 4)
+                LongArray(n) { bb.getLong(c.start + c.header + 8 + it * 8) }
+            } ?: kids.firstOrNull { it.type == "stco" }?.let { c ->
+                val n = bb.getInt(c.start + c.header + 4)
+                LongArray(n) { bb.getInt(c.start + c.header + 8 + it * 4).toUInt().toLong() }
+            } ?: continue
+            val stsc = kids.firstOrNull { it.type == "stsc" } ?: continue
+            val nE = bb.getInt(stsc.start + stsc.header + 4)
+            val firsts = IntArray(nE) { bb.getInt(stsc.start + stsc.header + 8 + it * 12) }
+            val per = IntArray(nE) { bb.getInt(stsc.start + stsc.header + 12 + it * 12) }
+            val chunks = ArrayList<Pair<Long, Int>>(offsets.size)
+            var total = 0L
+            for (i in offsets.indices) {
+                val k = (nE - 1 downTo 0).firstOrNull { firsts[it] <= i + 1 } ?: 0
+                chunks += offsets[i] to per[k]
+                total += per[k]
+            }
+            return Lpcm(rate, channels, bpf, total, chunks)
+        }
+        return null
+    }
+
+    /** readLpcm の並びから、(フレーム位置, フレーム数) のバイト列を読む口を作る */
+    fun lpcmReader(io: Io, l: Lpcm): (Long, Int) -> ByteArray {
+        val starts = LongArray(l.chunks.size)
+        var acc = 0L
+        for (i in l.chunks.indices) { starts[i] = acc; acc += l.chunks[i].second }
+        return { from, n ->
+            val out = ByteArray(n * l.bytesPerFrame)
+            var done = 0
+            var i = starts.indexOfLast { it <= from }.coerceAtLeast(0)
+            while (done < n && i < l.chunks.size) {
+                val (off, cf) = l.chunks[i]
+                val inChunk = (from + done - starts[i]).coerceAtLeast(0L)
+                val take = minOf((cf - inChunk).toInt(), n - done)
+                if (take > 0) {
+                    val bytes = io.read(off + inChunk * l.bytesPerFrame, take * l.bytesPerFrame)
+                    System.arraycopy(bytes, 0, out, done * l.bytesPerFrame, bytes.size)
+                    done += take
+                }
+                i++
+            }
+            out
+        }
+    }
+
+    private fun lpcmTrak(trackId: Int, movieDuration: Long, rate: Int, channels: Int, frames: Long, offsets: LongArray, lastFrames: Int): ByteArray {
+        val bpf = channels * 3
+        val tkhd = fullBox("tkhd", 0, 0x7, Buf().apply {
+            u32(0); u32(0); u32(trackId.toLong()); u32(0); u32(movieDuration.coerceAtMost(0xFFFFFFFFL))
+            u32(0); u32(0); u16(0); u16(1); u16(0x0100); u16(0)
+            matrix(); u32(0); u32(0)
+        }.bytes())
+        val mdhd = fullBox("mdhd", 0, 0, Buf().apply {
+            u32(0); u32(0); u32(rate.toLong()); u32(frames.coerceAtMost(0xFFFFFFFFL)); u16(0x55C4); u16(0)
+        }.bytes())
+        val hdlr = fullBox("hdlr", 0, 0, Buf().apply {
+            u32(0); raw("soun"); u32(0); u32(0); u32(0); raw("SoundHandler"); u8(0)
+        }.bytes())
+        val smhd = fullBox("smhd", 0, 0, Buf().apply { u16(0); u16(0) }.bytes())
+        val dinf = box("dinf", fullBox("dref", 0, 0, Buf().apply { u32(1) }.bytes() + fullBox("url ", 0, 1, ByteArray(0))))
+        // QuickTime のサウンド記述 v2（Apple の仕様どおり。72バイト）
+        val entry = box("lpcm", Buf().apply {
+            repeat(6) { u8(0) }; u16(1)                   // 予約・データ参照
+            u16(2); u16(0); u32(0)                        // 版 2・改訂・ベンダー
+            u16(3); u16(16); u16(0xFFFE); u16(0); u32(0x10000)
+            u32(72)                                       // この記述の大きさ
+            u64(java.lang.Double.doubleToRawLongBits(rate.toDouble()))
+            u32(channels.toLong())
+            u32(0x7F000000)
+            u32(24)                                       // 1サンプルのビット数
+            u32(0x0C)                                     // 符号付き整数・詰めて並べる（リトルエンディアン）
+            u32(bpf.toLong())                             // 1フレームのバイト数
+            u32(1)                                        // 1パケット = 1フレーム
+        }.bytes())
+        val stsd = fullBox("stsd", 0, 0, Buf().apply { u32(1) }.bytes() + entry)
+        val stts = fullBox("stts", 0, 0, Buf().apply { u32(1); u32(frames.coerceAtMost(0xFFFFFFFFL)); u32(1) }.bytes())
+        val stsc = fullBox("stsc", 0, 0, Buf().apply {
+            if (lastFrames == CHUNK_FRAMES || offsets.size == 1) {
+                u32(1); u32(1); u32(if (offsets.size == 1) lastFrames.toLong() else CHUNK_FRAMES.toLong()); u32(1)
+            } else {
+                u32(2); u32(1); u32(CHUNK_FRAMES.toLong()); u32(1); u32(offsets.size.toLong()); u32(lastFrames.toLong()); u32(1)
+            }
+        }.bytes())
+        val stsz = fullBox("stsz", 0, 0, Buf().apply { u32(bpf.toLong()); u32(frames.coerceAtMost(0xFFFFFFFFL)) }.bytes())
+        val co64 = fullBox("co64", 0, 0, Buf().apply { u32(offsets.size.toLong()); offsets.forEach { u64(it) } }.bytes())
+        val stbl = box("stbl", stsd + stts + stsc + stsz + co64)
+        val minf = box("minf", smhd + dinf + stbl)
+        val mdia = box("mdia", mdhd + hdlr + minf)
+        return box("trak", tkhd + mdia)
+    }
+
+    /** 音声のチャンク（0.1秒）と、1回に写すフレーム数 */
+    private const val CHUNK_FRAMES = 4800
+    private const val COPY_FRAMES = 48000
+
     // ------------------------------------------------------------ 組み立て
 
     private fun tmcdTrak(trackId: Int, movieDuration: Long, fps: Int, durFrames: Long, sampleOffset: Long): ByteArray {

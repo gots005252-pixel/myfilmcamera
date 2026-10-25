@@ -1075,7 +1075,7 @@ class MainActivity : ComponentActivity() {
         val start = Timecode.startFrames(this, s.tcMode, s.videoFps, first)
         val meta = nrMeta
         nrMeta = null
-        val result = rec.stop(start) { meta?.csv() }
+        val result = rec.stop(start, renderer.encoderFirstPtsNs) { meta?.csv() }
         // ジャイロ：動画と同じ名前の .gcsv（Gyroflow 用）を Documents/MyFilmCamera に
         gyro?.let { g ->
             gyro = null
