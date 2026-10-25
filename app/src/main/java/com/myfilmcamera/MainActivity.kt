@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
         return com.myfilmcamera.record.NrMetaLog.Row(
             kind, (System.currentTimeMillis() - first) / 1000.0, l.physicalId ?: "", l.zoomRatio ?: zoom, renderer.noiseScale,
             iso, l.exposureTimeNs ?: 0L, renderer.meteredGainEv, strength, controller.ispNoiseReductionOn,
-            renderer.tintEstimate, renderer.tintGain, profile,
+            renderer.tintEstimate, renderer.tintGain, profile, renderer.blackLevel, renderer.darkDesat,
         )
     }
     /** ノイズの測定記録（プレビュー中に貯め、MENU から共有する） */
@@ -1094,7 +1094,8 @@ class MainActivity : ComponentActivity() {
                 }
                 countdown = null
                 val t0 = System.currentTimeMillis()
-                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain) }
+                runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain,
+                    renderer.blackLevel, renderer.darkDesat) }
                     .onSuccess { r ->
                         val ms = System.currentTimeMillis() - t0
                         showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms）")

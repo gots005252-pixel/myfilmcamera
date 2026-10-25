@@ -96,6 +96,15 @@ uniform float uSig;         // 1画素のノイズ（輝度、エンコード後
 uniform float uMinA;
 uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カメラの切り替え直後など）
 
+// 3×3 の平均。1画素の差ではなく平均の差で動きを判定する（ノイズの 1/3 になり、ノイズを動きと取り違えない）
+vec3 mean3(sampler2D s, vec2 uv) {
+    vec3 a = vec3(0.0);
+    for (int i = -1; i <= 1; i++)
+        for (int j = -1; j <= 1; j++)
+            a += texture(s, uv + vec2(float(i), float(j)) * uTexel).rgb;
+    return a / 9.0;
+}
+
 void main() {
     vec2 uv = gl_FragCoord.xy * uTexel;
     vec4 c = texture(uCur, uv);
@@ -107,10 +116,13 @@ void main() {
         fragColor = vec4(c.rgb, 1.0);
         return;
     }
-    float dy = abs(c.r - p.r);
-    vec2 dc = abs(c.gb - p.gb);
+    vec3 mc = mean3(uCur, uv);
+    vec3 mp = mean3(uPrev, uv);
+    float dy = abs(mc.r - mp.r);
+    vec2 dc = abs(mc.gb - mp.gb);
     float d = max(dy, 0.7 * max(dc.x, dc.y));
-    float a = mix(uMinA, 1.0, smoothstep(2.0 * uSig, 4.0 * uSig, d));
+    // 平均のノイズは uSig/3。その 4.5〜10 倍の差から動きとみなす（静かな所は前のコマと混ぜて揺らぎを止める）
+    float a = mix(uMinA, 1.0, smoothstep(1.5 * uSig, 3.5 * uSig, d));
     float f = a * a + (1.0 - a) * (1.0 - a) * p.a;
     fragColor = vec4(mix(p.rgb, c.rgb, a), f);
 }
@@ -136,6 +148,31 @@ void main() {
         }
     }
     fragColor = acc / 16.0;
+}
+"""
+
+    /**
+     * 黒の底を測る：小さな FBO（測光と同じ 64×48）の1マスに、その範囲の 3×3 点の平均（ISP の出力のまま）を書く。
+     * 高感度ではノイズが大きいので、1点ではなく平均で見る
+     */
+    const val BLACK_FRAGMENT = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+uniform samplerExternalOES uTex;
+uniform vec2 uCell;         // 1マスの大きさ（テクスチャ座標）
+
+void main() {
+    vec3 acc = vec3(0.0);
+    for (int i = -1; i <= 1; i++) {
+        for (int j = -1; j <= 1; j++) {
+            acc += texture(uTex, vUv + vec2(float(i), float(j)) * uCell / 3.0).rgb;
+        }
+    }
+    fragColor = vec4(acc / 9.0, 1.0);
 }
 """
 
@@ -177,6 +214,8 @@ uniform float uSigC[6];     // 帯域ごとの色差ノイズ
 uniform float uKY[6];
 uniform float uKC[6];
 uniform float uTintG;       // 緑〜マゼンタの片寄りの補正（G に掛ける。1 = なし）
+uniform vec3 uBlack;        // 黒の底の色ずれ（線形）。ISP の出力から差し引く
+uniform float uDarkDesat;   // 黒の近くで彩度を落とす強さ（高感度ほど強い）
 uniform float uGrain;
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
@@ -194,6 +233,7 @@ const float DESAT_MIN = 0.8;
 const float CLIP_START = 0.96;
 const float CLIP_DESAT = 0.35;
 const float GAMUT_KEEP = 0.8;
+const float DARK_DESAT_Y = 0.02;
 
 float decodeIn(float v) {
     v = clamp(v, 0.0, 1.0);
@@ -300,7 +340,7 @@ void main() {
         uvT = (uTexMatrix * vec4(uv0, 0.0, 1.0)).xy;
     }
     vec3 enc = uNr == 1 ? nrColor(uv0) : texture(uTex, uvT).rgb;
-    vec3 lin = vec3(decodeIn(enc.r), decodeIn(enc.g) * uTintG, decodeIn(enc.b)) * uGain;
+    vec3 lin = max(vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) - uBlack, 0.0) * vec3(1.0, uTintG, 1.0) * uGain;
     float yIn = dot(lin, uLuma);
 
     float ev = log2(max(yIn, 1e-7) / 0.18);
@@ -318,6 +358,7 @@ void main() {
         float a = (t - DESAT_START) / (1.0 - DESAT_START);
         sat *= mix(1.0, DESAT_MIN, a);
     }
+    if (uDarkDesat > 0.0) sat *= 1.0 - uDarkDesat * (1.0 - smoothstep(0.0, DARK_DESAT_Y, yOut));
     float hi = max(rgb.r, max(rgb.g, rgb.b)) - yOut;
     float lo = yOut - min(rgb.r, min(rgb.g, rgb.b));
     float loFit = lo > 1e-7 ? yOut / lo : 1e9;

@@ -99,6 +99,8 @@ class ToneCurve(val params: ToneParams) {
         const val HIGHLIGHT_DESAT_MIN = 0.8f   // t=1 での彩度の倍率
         const val CLIP_START = 0.96f           // ISPの出力（エンコード後）がこれを超えたら飽和に近いとみなす
         const val CLIP_DESAT = 0.35f           // 飽和したときに彩度を下げる割合（色相のずれを目立たなくする程度）
+        /** 黒の近くで彩度を落とし始める出力の明るさ（線形）。高感度で黒に残る色むらを目立たせない */
+        const val DARK_DESAT_Y = 0.02f
         const val GAMUT_KEEP = 0.8f            // 色域に収まらない分のうち、彩度を残して明るさで収める割合
         private val LN2 = ln(2f)
     }

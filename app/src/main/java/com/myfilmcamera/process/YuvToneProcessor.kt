@@ -32,6 +32,10 @@ class YuvToneProcessor(
     private val digitalGain: Float,
     /** 緑〜マゼンタの片寄りの補正（G に掛ける。プレビューと同じ値） */
     private val tintG: Float = 1f,
+    /** 黒の底の色ずれ（線形、R・G・B）。ISP の出力から差し引く（プレビューと同じ値） */
+    private val black: FloatArray = FloatArray(3),
+    /** 黒の近くで彩度を落とす強さ 0〜1（高感度ほど強い。プレビューと同じ値） */
+    private val darkDesat: Float = 0f,
 ) {
     private val decodeLut = FloatArray(LUT) { inputTransfer.decode(it / (LUT - 1f)) }
 
@@ -141,9 +145,9 @@ class YuvToneProcessor(
 
     private fun mapPixel(rEnc: Float, gEnc: Float, bEnc: Float, x: Int, y: Int, seed: Int): Int {
         // 2–3. 線形化＋ゲイン
-        var r = decode(rEnc) * digitalGain
-        var g = decode(gEnc) * digitalGain * tintG
-        var b = decode(bEnc) * digitalGain
+        var r = max(decode(rEnc) - black[0], 0f) * digitalGain
+        var g = max(decode(gEnc) - black[1], 0f) * digitalGain * tintG
+        var b = max(decode(bEnc) - black[2], 0f) * digitalGain
         val yIn = lumaR * r + lumaG * g + lumaB * b
 
         // 4–5. EV → DR窓 → カーブ
@@ -168,6 +172,10 @@ class YuvToneProcessor(
         if (t > ToneCurve.HIGHLIGHT_DESAT_START) {
             val a = (t - ToneCurve.HIGHLIGHT_DESAT_START) / (1f - ToneCurve.HIGHLIGHT_DESAT_START)
             sat *= 1f + (ToneCurve.HIGHLIGHT_DESAT_MIN - 1f) * a
+        }
+        if (darkDesat > 0f && yOut < ToneCurve.DARK_DESAT_Y) {
+            val u = yOut / ToneCurve.DARK_DESAT_Y
+            sat *= 1f - darkDesat * (1f - u * u * (3f - 2f * u))
         }
         val hi = max(r, max(g, b)) - yOut
         val lo = yOut - min(r, min(g, b))

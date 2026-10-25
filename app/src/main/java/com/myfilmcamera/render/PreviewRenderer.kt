@@ -170,6 +170,20 @@ class PreviewRenderer(
     private var texId = 0
     private var program = 0
     private var meterProgram = 0
+    // 黒の底（色ずれ）の測定
+    private var blackProgram = 0
+    private val blackLoc = HashMap<String, Int>()
+    private var blackFbo = 0
+    private var blackTex = 0
+    private val blackPixels: ByteBuffer = ByteBuffer.allocateDirect(64 * 48 * 4).order(ByteOrder.nativeOrder())
+    private val blackLuma = FloatArray(64 * 48)
+    private val blackOff = FloatArray(3)
+    /** 黒の底の色ずれ（線形 R・G・B）。写真の処理にも同じ値を渡す */
+    @Volatile var blackLevel: FloatArray = FloatArray(3)
+        private set
+    /** 黒の近くで彩度を落とす強さ（0〜1） */
+    @Volatile var darkDesat: Float = 0f
+        private set
     private var meterFbo = 0
     private var meterTex = 0
     private var noiseProgram = 0
@@ -241,6 +255,8 @@ class PreviewRenderer(
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         program = buildProgram(Shaders.VERTEX, Shaders.FRAGMENT)
         meterProgram = buildProgram(Shaders.VERTEX, Shaders.METER_FRAGMENT)
+        blackProgram = buildProgram(Shaders.VERTEX, Shaders.BLACK_FRAGMENT)
+        blackLoc.clear()
         noiseProgram = buildProgram(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
         atrousProgram = buildProgram(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
         atrousLoc.clear()
@@ -274,6 +290,20 @@ class PreviewRenderer(
         meterFbo = ids[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, meterTex, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        // 黒の底を測るFBO（測光と同じ大きさ）
+        GLES30.glGenTextures(1, ids, 0)
+        blackTex = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blackTex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, METER_W, METER_H, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        blackFbo = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blackFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, blackTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         // ノイズ測定用のFBO（中央を等倍で写す）
@@ -352,6 +382,8 @@ class PreviewRenderer(
         val c = curve.uniforms()
         GLES30.glUniform1f(u(program, loc, "uGain"), digitalGain)
         GLES30.glUniform1f(u(program, loc, "uTintG"), tintGain)
+        blackLevel.let { GLES30.glUniform3f(u(program, loc, "uBlack"), it[0], it[1], it[2]) }
+        GLES30.glUniform1f(u(program, loc, "uDarkDesat"), darkDesat)
         GLES30.glUniform1f(u(program, loc, "uH"), c[0])
         GLES30.glUniform1f(u(program, loc, "uS"), c[1])
         GLES30.glUniform1f(u(program, loc, "uLb"), c[2])
@@ -467,7 +499,7 @@ class PreviewRenderer(
         }
         val meanEv = sum / wsum
         lastMeterEv = meanEv
-        if (!gainLocked) updateTint()
+        if (!gainLocked) { updateTint(); measureBlack() }
         // 明るい側の色成分（上位 2%）。評価測光のときだけ、白飛びを防ぐのに使う
         val hiEv = if (evaluative) SceneWindow.percentiles(maxEvs, HI_FRACTION).second else Float.NaN
         onMeter?.invoke(meanEv, hiEv)
@@ -763,6 +795,61 @@ class PreviewRenderer(
         tintGain = exp(-(tintEst * TINT_STRENGTH).coerceIn(-TINT_MAX, TINT_MAX))
     }
 
+    /**
+     * 黒の底の色ずれを測る。高感度では、センサーの黒の基準のわずかなずれにホワイトバランスの倍率が掛かり、
+     * 黒が赤紫などに持ち上がる。画面で最も暗い 3% のマスの平均色から、いちばん低い成分との差を「ずれ」とみなす。
+     * 暗い所が本当に黒に近く（ずれが目立つ所）、感度が高いときだけ使う（暗い色の物を灰色にしないため）
+     */
+    private fun measureBlack() {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blackFbo)
+        GLES30.glViewport(0, 0, METER_W, METER_H)
+        GLES30.glUseProgram(blackProgram)
+        bindCommon(blackProgram, blackLoc)
+        GLES30.glUniform2f(u(blackProgram, blackLoc, "uCell"), 1f / METER_W, 1f / METER_H)
+        draw(blackProgram)
+        blackPixels.clear()
+        GLES30.glReadPixels(0, 0, METER_W, METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, blackPixels)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        val n = METER_W * METER_H
+        val tr = transfer
+        for (i in 0 until n) {
+            val r = tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f)
+            val g = tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f)
+            val b = tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f)
+            blackLuma[i] = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        }
+        val k = maxOf(8, (n * BLACK_FRACTION).toInt())
+        val limit = blackLuma.copyOf().also { it.sort() }[k - 1]
+        var sr = 0.0; var sg = 0.0; var sb = 0.0; var c = 0
+        for (i in 0 until n) {
+            if (blackLuma[i] > limit || c >= k) continue
+            sr += tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f)
+            sg += tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f)
+            sb += tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f)
+            c++
+        }
+        if (c == 0) return
+        val r = (sr / c).toFloat(); val g = (sg / c).toFloat(); val b = (sb / c).toFloat()
+        val m = minOf(r, minOf(g, b))
+        val yd = 0.2126f * r + 0.7152f * g + 0.0722f * b
+        val isoF = smooth(BLACK_ISO_START, BLACK_ISO_FULL, sensorIso.toFloat())
+        val nearBlack = 1f - smooth(BLACK_Y_FULL, BLACK_Y_MAX, yd)
+        val w = isoF * nearBlack
+        val target = floatArrayOf(r - m, g - m, b - m)
+        for (j in 0..2) {
+            val t = (target[j] * w).coerceIn(0f, BLACK_MAX)
+            blackOff[j] += (t - blackOff[j]) * SMOOTHING
+        }
+        blackLevel = blackOff.copyOf()
+        darkDesat = isoF * DARK_DESAT_MAX
+    }
+
+    private fun smooth(e0: Float, e1: Float, x: Float): Float {
+        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
+
     /** 映像を Y・色差に分け、à trous で NR_LEVELS 段ならした画像を作る */
     private fun buildPyramid(): Boolean {
         val (tw, th) = textureSize
@@ -786,7 +873,10 @@ class PreviewRenderer(
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uCur"), 1)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uPrev"), 2)
         val sigPix = (noiseProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(0.5f / 255f))
+        // 測ったノイズは本体のノイズ処理で細かい粒が消えた後の値で小さく出るので、感度に応じた下限を設ける
+        // （下限がないと、残ったまだらの揺らぎを「動き」と判定して、前のコマと混ぜなくなる）
+        val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(sigFloor))
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), TEMPORAL_MIN_A)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -931,6 +1021,18 @@ class PreviewRenderer(
         private const val SPARE_SLOT = NR_LEVELS + 2
         /** 時間方向：止まっている所で今のコマを混ぜる割合（0.25 なら、ならした後のノイズは約 0.38 倍） */
         private const val TEMPORAL_MIN_A = 0.25f
+        /** 時間方向の動き判定に使うノイズの下限 [8bit]：低感度〜高感度 */
+        private const val TEMPORAL_SIG_MIN = 0.5f
+        private const val TEMPORAL_SIG_HIGH = 2.0f
+        /** 黒の底：最も暗い何割のマスで見るか、使い始める・全部使う感度、黒とみなす明るさ（線形）、上限 */
+        private const val BLACK_FRACTION = 0.03f
+        private const val BLACK_ISO_START = 800f
+        private const val BLACK_ISO_FULL = 3200f
+        private const val BLACK_Y_FULL = 0.01f
+        private const val BLACK_Y_MAX = 0.04f
+        private const val BLACK_MAX = 0.03f
+        /** 黒の近くの彩度を落とす最大の強さ */
+        private const val DARK_DESAT_MAX = 0.7f
         /** いちばん細かい帯域のノイズから 1画素のノイズへの換算（帯域は粗い成分を除いた分だけ小さい） */
         private const val PIXEL_SIGMA_FROM_BAND = 1.6f
         private const val LUMA_LEVELS = 4
