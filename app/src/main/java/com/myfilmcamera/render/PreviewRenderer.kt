@@ -1033,6 +1033,9 @@ class PreviewRenderer(
         val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(sigFloor))
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), TEMPORAL_MIN_A)
+        val sh = noiseProfile?.shape
+        if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
+        else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[RAW_SLOT])

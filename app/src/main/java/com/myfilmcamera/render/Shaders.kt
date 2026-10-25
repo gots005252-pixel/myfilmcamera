@@ -98,7 +98,10 @@ vec3 despeckle(vec3 c) {
         sum += r;
     }
     float yc = dot(c, vec3(0.299, 0.587, 0.114));
-    if (yc < mn - uSpeckT || yc > mx + uSpeckT) return sum / 8.0;
+    // 明るい小さな点（レースの穴から差す光・照り返し）は本物。消すとコマごとに消えたり残ったりして瞬く。
+    // 明るい側の点は、明るい所では消さず、暗い所でもノイズ程度（uSpeckT の 3 倍まで）に飛び出たものだけ消す
+    if (yc < mn - uSpeckT) return sum / 8.0;
+    if (yc <= 0.6 && yc > mx + uSpeckT && yc < mx + max(uSpeckT * 3.0, 0.1)) return sum / 8.0;
     // 色だけ飛び出た点（明るさは周りと同じ、色が周りのどれとも違う）：明るさは残し、色を周りの平均にする
     vec2 cc = vec2(c.b - yc, c.r - yc);
     if (any(lessThan(cc, cmn - uSpeckC)) || any(greaterThan(cc, cmx + uSpeckC))) {
@@ -131,7 +134,15 @@ uniform vec2 uTexel;
 uniform float uSig;         // 1画素のノイズ（輝度、エンコード後）
 uniform float uMinA;
 uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カメラの切り替え直後など）
+uniform vec4 uShape;        // 明るさ別のノイズの倍率（仕上げの shapeAt と同じ）
 
+float shapeAt(float e) {
+    float x = clamp(e * 4.0 - 0.5, 0.0, 3.0);
+    float f = fract(min(x, 2.9999));
+    if (x < 1.0) return mix(uShape.x, uShape.y, f);
+    if (x < 2.0) return mix(uShape.y, uShape.z, f);
+    return mix(uShape.z, uShape.w, x - 2.0);
+}
 
 void main() {
     vec2 uv = gl_FragCoord.xy * uTexel;
@@ -154,8 +165,13 @@ void main() {
     float dy = abs(mc.r - mp.r);
     vec2 dc = abs(mc.gb - mp.gb);
     float d = max(dy, 0.7 * max(dc.x, dc.y));
-    // 平均のノイズは uSig/3。その 4.5〜10 倍の差から動きとみなす（静かな所は前のコマと混ぜて揺らぎを止める）
-    float a = mix(uMinA, 1.0, smoothstep(1.5 * uSig, 3.5 * uSig, d));
+    // ノイズは明るさで違う（明るい所ほど大きい）。1つの値で判定すると、明るい所ではノイズを動きと取り違え、
+    // コマごとに「混ぜる・混ぜない」が入れ替わって白っぽい所がチラつく。明るさ別の倍率を掛けて判定する。
+    // 白に近い所（本体の輪郭強調・圧縮の揺らぎが大きい）はさらに余裕を持たせる
+    float sig = uSig * max(shapeAt(mc.r), 1.0) * (1.0 + 1.5 * smoothstep(0.7, 0.95, mc.r));
+    // しばらく止まっていた所（A が小さい）は、動きとみなす差を少し大きくする（判定が行ったり来たりしない）
+    sig *= mix(1.0, 1.4, smoothstep(0.6, 0.25, p.a));
+    float a = mix(uMinA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));
     float f = a * a + (1.0 - a) * (1.0 - a) * p.a;
     fragColor = vec4(mix(p.rgb, c.rgb, a), f);
 }
@@ -369,7 +385,8 @@ vec3 nrColor(vec2 uv) {
     s[5] = texture(uS5, uv);
     s[6] = texture(uS6, uv);
     // 時間方向で平均した分だけノイズは小さい（A = 分散の倍率）。空間方向はその分弱める（ならしすぎない）
-    float sh = shapeAt(s[4].r) * sqrt(clamp(s[0].a, 0.05, 1.0));
+    // ただし画素ごとの判定に合わせすぎると、判定の入れ替わりで空間方向の強さもコマごとに揺れるので、半分だけ合わせる
+    float sh = shapeAt(s[4].r) * mix(1.0, sqrt(clamp(s[0].a, 0.05, 1.0)), 0.5);
     if (uRadial > 1.001) {
         vec2 dd = uv - 0.5;
         float a2 = uAspect * uAspect;

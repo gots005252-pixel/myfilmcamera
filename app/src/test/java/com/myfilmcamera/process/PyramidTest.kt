@@ -55,4 +55,15 @@ class DespeckleTest {
         for (x in 0 until w) assertEquals(30, out[12 * w + x].toInt() and 0xFF)
         assertEquals(100, out[0].toInt() and 0xFF)
     }
+
+    @Test
+    fun brightPointsAreKept() {
+        val w = 16; val h = 16
+        val src = ByteArray(w * h) { 100 }
+        src[4 * w + 4] = 118.toByte()   // ノイズ程度の明るい点 → 消す
+        src[10 * w + 10] = 200.toByte() // 強い光の点 → 残す
+        val out = NoiseReduction.despeckle(src, w, h, w, 1, 10f, luma = true)
+        assertEquals(100, out[4 * w + 4].toInt() and 0xFF)
+        assertEquals(200, out[10 * w + 10].toInt() and 0xFF)
+    }
 }

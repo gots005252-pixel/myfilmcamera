@@ -69,7 +69,13 @@ object NoiseReduction {
      * 点状のノイズを消す（シェーダの despeckle と同じ）。2 画素離れた周りの 8 点のどれよりも t 以上暗い・明るい点を、
      * 周りの平均に置き換える。輝度だけ（静止画の色差は縦横 1/2 で、色のむらは色差のノイズ処理で消える）
      */
-    fun despeckle(src: ByteArray, w: Int, h: Int, row: Int, pix: Int, t: Float): ByteArray {
+    /**
+     * 孤立した点を周りの平均にする（プレビューの Shaders.NOISE_FRAGMENT の despeckle と同じ考え方）。
+     * 暗い点は消す。明るい点は本物の光の点のことが多いので、luma のときは明るい所（153 超）では残し、
+     * それ以外でも t の 3 倍（下限 25.5）を超えて飛び出た点は残す
+     */
+    fun despeckle(src: ByteArray, w: Int, h: Int, row: Int, pix: Int, t: Float, luma: Boolean = false): ByteArray {
+        val lim = maxOf(t * 3f, 25.5f)
         val out = ByteArray(w * h)
         val ox = intArrayOf(2, 2, 0, -2, -2, -2, 0, 2)
         val oy = intArrayOf(0, 2, 2, 2, 0, -2, -2, -2)
@@ -78,7 +84,8 @@ object NoiseReduction {
             val c = at(x, y)
             var mn = 255; var mx = 0; var sum = 0
             for (i in 0 until 8) { val r = at(x + ox[i], y + oy[i]); if (r < mn) mn = r; if (r > mx) mx = r; sum += r }
-            out[y * w + x] = (if (c < mn - t || c > mx + t) (sum + 4) / 8 else c).toByte()
+            val bright = c > mx + t && c < mx + lim && !(luma && c > 153)
+            out[y * w + x] = (if (c < mn - t || bright) (sum + 4) / 8 else c).toByte()
         } }
         return out
     }
@@ -506,7 +513,7 @@ object NoiseReduction {
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
         // 点状のノイズを先に消す（プレビューと同じ）。以後の輝度はこの結果から読む
         val sigPix = measured.luma[0] * 1.6f
-        val yClean = despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN))
+        val yClean = despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN), luma = true)
         val yAtC: (Int, Int) -> Float = { x, yy -> (yClean[yy * w + x].toInt() and 0xFF).toFloat() }
         // ノイズの多さに応じて輝度を強める（静止画は画素が細かい分、目安をゆるめる）
         val m = boost(measured.luma[0], TARGET_LSB * kotlin.math.sqrt((w / b / PREVIEW_WIDTH).coerceAtLeast(1f)))
