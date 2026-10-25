@@ -127,13 +127,14 @@ class DualProbe(private val context: Context, private val cameraId: String) {
         var session: CameraCaptureSession? = null
         var summary: String
         try {
-            dev = suspendCancellableCoroutine { cont ->
+            val d: CameraDevice = suspendCancellableCoroutine { cont ->
                 manager.openCamera(cameraId, exec, object : CameraDevice.StateCallback() {
                     override fun onOpened(c: CameraDevice) { if (cont.isActive) cont.resume(c) else c.close() }
                     override fun onDisconnected(c: CameraDevice) { c.close() }
                     override fun onError(c: CameraDevice, e: Int) { c.close(); if (cont.isActive) cont.resumeWithException(IllegalStateException("open error $e")) }
                 })
             }
+            dev = d
             val oU = OutputConfiguration(rU.surface).apply { setPhysicalCameraId(uw.first) }
             val oM = OutputConfiguration(rM.surface).apply { setPhysicalCameraId(main.first) }
             val cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(oU, oM), exec,
@@ -141,12 +142,12 @@ class DualProbe(private val context: Context, private val cameraId: String) {
                     override fun onConfigured(s: CameraCaptureSession) {}
                     override fun onConfigureFailed(s: CameraCaptureSession) {}
                 })
-            val supported = runCatching { dev.isSessionConfigurationSupported(cfg) }
+            val supported = runCatching { d.isSessionConfigurationSupported(cfg) }
             line("query_two_physical_yuv=${supported.getOrElse { "例外 ${it.javaClass.simpleName}" }}")
             session = runCatching {
                 withTimeoutOrNull(5000) {
                     suspendCancellableCoroutine<CameraCaptureSession> { cont ->
-                        dev.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(oU, oM), exec,
+                        d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, listOf(oU, oM), exec,
                             object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(s: CameraCaptureSession) { if (cont.isActive) cont.resume(s) }
                                 override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -163,7 +164,7 @@ class DualProbe(private val context: Context, private val cameraId: String) {
             line("session=作成できた")
 
             // 自動露出で同時に流す
-            val a = stream(session, dev, rU, rM, uw.first, main.first, handler, frames = 30, manual = null)
+            val a = stream(session, d, rU, rM, uw.first, main.first, handler, frames = 30, manual = null)
             report("auto", a, uw.first, main.first)
             a.lastPair?.let { (u, m) ->
                 files += save(dir, "A_auto_uw", u, size); files += save(dir, "A_auto_main", m, size)
@@ -178,7 +179,7 @@ class DualProbe(private val context: Context, private val cameraId: String) {
             } else {
                 val want = mapOf(uw.first to (ua.exp / 4 to ua.iso), main.first to (ma.exp to ma.iso))
                 line("request: uw exp=${want[uw.first]!!.first} iso=${want[uw.first]!!.second}  main exp=${ma.exp} iso=${ma.iso}")
-                val b = stream(session, dev, rU, rM, uw.first, main.first, handler, frames = 20, manual = want)
+                val b = stream(session, d, rU, rM, uw.first, main.first, handler, frames = 20, manual = want)
                 report("split", b, uw.first, main.first)
                 b.lastPair?.let { (u, m) ->
                     files += save(dir, "B_split_uw_m2ev", u, size); files += save(dir, "B_split_main", m, size)
