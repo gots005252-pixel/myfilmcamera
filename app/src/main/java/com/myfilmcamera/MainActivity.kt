@@ -523,6 +523,40 @@ class MainActivity : ComponentActivity() {
     }
 
     /** ノイズの記録を共有する。共有先が選ばれたら、送った分を消す */
+    private var dualTesting by mutableStateOf(false)
+
+    /** 2眼テスト：いつものカメラを閉じて超広角・標準を同時に流し、結果を共有する */
+    private fun runDualProbe() {
+        if (recording || dualTesting) return
+        dualTesting = true
+        menuTick++
+        showMessage("2眼テスト中（数秒、プレビューが止まります）")
+        openJob?.cancel()
+        lifecycleScope.launch {
+            controller.close()
+            val r = runCatching {
+                withContext(kotlinx.coroutines.Dispatchers.Default) { com.myfilmcamera.camera.DualProbe(this@MainActivity, controller.cameraId).run() }
+            }
+            dualTesting = false
+            menuTick++
+            maybeOpenCamera()
+            r.onFailure { showMessage("2眼テストに失敗：${it.message}") }
+            r.onSuccess { res ->
+                showMessage(res.summary)
+                val uris = ArrayList(res.files.map { androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", it) })
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = "*/*"
+                    putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
+                    putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version の2眼テスト（${res.summary}）")
+                    clipData = android.content.ClipData.newRawUri("dual", uris.first()).also { c -> uris.drop(1).forEach { c.addItem(android.content.ClipData.Item(it)) } }
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching { startActivity(android.content.Intent.createChooser(send, "2眼テストの結果を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                    .onFailure { showMessage("共有できません") }
+            }
+        }
+    }
+
     private fun shareNoiseLog() {
         lifecycleScope.launch {
             val file = withContext(kotlinx.coroutines.Dispatchers.IO) { noiseLog.prepareShare() }
@@ -833,6 +867,8 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nLens}台）" to {
                 lensStore.clear(); controller.lensProfiles = emptyMap(); menuTick++; showMessage("レンズの校正値を消しました")
             }), enabled = nLens > 0))
+            add(MenuEntry.Buttons(Picto.LENS, "2眼テスト", listOf((if (dualTesting) "実行中" else "実行して送る") to { runDualProbe() }),
+                enabled = !recording && !dualTesting))
             add(MenuEntry.Divider)
             // ノイズの測定記録：プレビュー中に貯めたものを共有（送ったら消す）
             add(MenuEntry.Buttons(Picto.SHARE, "ノイズ記録", listOf("送る（${noiseLog.count}件）" to { shareNoiseLog() })))
