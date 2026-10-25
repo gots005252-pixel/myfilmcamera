@@ -223,6 +223,8 @@ class CameraController(private val context: Context) {
     /** 露出が端に張り付いて合わせきれない分 [EV]。レンダラーがゲインで補う（+ で明るく） */
     @Volatile var residualEv: Float = 0f
         private set
+    /** アプリのノイズ処理（静止画）。MENU で切れる */
+    @Volatile var appNr: Boolean = true
 
     /** ISPのAEのずれを打ち消すための露出補正 [EV]（P・ISOオートのとき、測光から少しずつ決める） */
     @Volatile private var aeBiasEv = 0f
@@ -816,7 +818,7 @@ class CameraController(private val context: Context) {
             var tNr = td0
             val toned = withContext(Dispatchers.Default) {
                 val scale = NoiseReduction.noiseScale(zoomNow, zoomRange.lower)
-                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
+                val (src, prof) = if (!appNr) frame to null else NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
                 tNr = System.currentTimeMillis()
                 // 歪み：ノイズを除いた後、トーンの前に直す（プレビューと同じ写像）

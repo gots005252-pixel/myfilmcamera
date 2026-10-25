@@ -179,6 +179,8 @@ class PreviewRenderer(
     private val blackLuma = FloatArray(64 * 48)
     private val blackOff = FloatArray(3)
     private var blackTick = 0
+    /** アプリのノイズ処理（MENU で切って本体の処理だけと比べられる） */
+    @Volatile var nrEnabled: Boolean = true
     /** 露出が端に張り付いて合わせきれない分 [EV]（CameraController.residualEv）。ゲインに足す */
     @Volatile var extraGainEv: Float = 0f
     private var appliedExtraEv = 0f
@@ -635,7 +637,7 @@ class PreviewRenderer(
         // 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける
         fun updateStrength() {
             val p = noiseProfile
-            noiseStrength = maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
+            noiseStrength = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
             nrDebug = "NR #$nrCalls " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
                 " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
                 " " + (p?.toString() ?: "未測定")
@@ -654,6 +656,7 @@ class PreviewRenderer(
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"), 0f)   // 測るときは元のまま
         GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), cn * z / tw, cn * z / th)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
@@ -902,6 +905,11 @@ class PreviewRenderer(
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
+        // 点状のノイズ：1画素のノイズの SPECK_K 倍（下限あり）より飛び出た孤立点を消す
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uPix"), 1f / tw, 1f / th)
+        val sigPix0 = (noiseProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"),
+            if (noiseStrength > 0f) maxOf(sigPix0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
         draw(noiseProgram)
         // 2. 時間方向：前のコマまでの平均（0）と混ぜて予備に書き、0 と入れ替える
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[SPARE_SLOT])
@@ -1085,7 +1093,7 @@ class PreviewRenderer(
         private const val TEMPORAL_MIN_A = 0.25f
         /** 時間方向の動き判定に使うノイズの下限 [8bit]：低感度〜高感度 */
         private const val TEMPORAL_SIG_MIN = 0.5f
-        private const val TEMPORAL_SIG_HIGH = 2.0f
+        private const val TEMPORAL_SIG_HIGH = 1.0f
         /** 黒の底：最も暗い何割のマスで見るか、使い始める・全部使う感度、黒とみなす明るさ（線形）、上限 */
         private const val BLACK_FRACTION = 0.03f
         private const val BLACK_ISO_START = 800f

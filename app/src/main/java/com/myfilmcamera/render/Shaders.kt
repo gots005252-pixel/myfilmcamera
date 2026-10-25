@@ -71,9 +71,32 @@ in vec2 vUv;
 out vec4 fragColor;
 
 uniform samplerExternalOES uTex;
+uniform vec2 uPix;          // 映像の1画素（テクスチャ座標）
+uniform float uSpeckT;      // 点状のノイズとみなす差（エンコード後の輝度）。0 = しない
+
+// 点状のノイズ（高感度で本体の処理が残す 1〜3 画素の黒い点・明るい点）を消す。
+// 2 画素離れた周りの 8 点のどれよりも、uSpeckT 以上暗い（明るい）ときだけ、周りの平均に置き換える。
+// 線や輪郭は周りの点のどれかが同じ側にあるので残り、孤立した点だけが消える
+vec3 despeckle(vec3 c) {
+    if (uSpeckT <= 0.0) return c;
+    vec3 sum = vec3(0.0);
+    float mn = 1e9;
+    float mx = -1e9;
+    const vec2 RING[8] = vec2[8](vec2(2.0, 0.0), vec2(2.0, 2.0), vec2(0.0, 2.0), vec2(-2.0, 2.0),
+                                 vec2(-2.0, 0.0), vec2(-2.0, -2.0), vec2(0.0, -2.0), vec2(2.0, -2.0));
+    for (int i = 0; i < 8; i++) {
+        vec3 r = texture(uTex, vUv + RING[i] * uPix).rgb;
+        float yr = dot(r, vec3(0.299, 0.587, 0.114));
+        mn = min(mn, yr);
+        mx = max(mx, yr);
+        sum += r;
+    }
+    float yc = dot(c, vec3(0.299, 0.587, 0.114));
+    return (yc < mn - uSpeckT || yc > mx + uSpeckT) ? sum / 8.0 : c;
+}
 
 void main() {
-    vec3 e = texture(uTex, vUv).rgb;
+    vec3 e = despeckle(texture(uTex, vUv).rgb);
     float y = dot(e, vec3(0.299, 0.587, 0.114));
     fragColor = vec4(y, e.b - y + 0.5, e.r - y + 0.5, 1.0);
 }

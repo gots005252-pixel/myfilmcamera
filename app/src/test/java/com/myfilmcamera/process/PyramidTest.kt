@@ -42,3 +42,17 @@ class PyramidTest {
         assertTrue("max err $maxErr", maxErr <= 1)
     }
 }
+
+class DespeckleTest {
+    @Test fun removesIsolatedDotKeepsLine() {
+        val w = 20
+        val h = 20
+        val src = ByteArray(w * h) { 100 }
+        src[5 * w + 5] = 20                        // 孤立した黒い点
+        for (x in 0 until w) src[12 * w + x] = 30  // 横線
+        val out = NoiseReduction.despeckle(src, w, h, w, 1, 10f)
+        assertEquals(100, out[5 * w + 5].toInt() and 0xFF)
+        for (x in 0 until w) assertEquals(30, out[12 * w + x].toInt() and 0xFF)
+        assertEquals(100, out[0].toInt() and 0xFF)
+    }
+}

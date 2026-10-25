@@ -61,6 +61,27 @@ object NoiseReduction {
     const val BINS = 4
     /** 元の解像度のまま分ける細かい段の数（それより粗い段は縮めて処理する。2 段なら仕上がりは全段 à trous とほぼ同じ） */
     const val FULL_LEVELS = 2
+    /** 点状のノイズ：1画素のノイズの何倍飛び出た孤立点を消すか、その下限（8bit） */
+    const val SPECK_K = 4f
+    const val SPECK_MIN = 6f
+
+    /**
+     * 点状のノイズを消す（シェーダの despeckle と同じ）。2 画素離れた周りの 8 点のどれよりも t 以上暗い・明るい点を、
+     * 周りの平均に置き換える。輝度だけ（静止画の色差は縦横 1/2 で、色のむらは色差のノイズ処理で消える）
+     */
+    fun despeckle(src: ByteArray, w: Int, h: Int, row: Int, pix: Int, t: Float): ByteArray {
+        val out = ByteArray(w * h)
+        val ox = intArrayOf(2, 2, 0, -2, -2, -2, 0, 2)
+        val oy = intArrayOf(0, 2, 2, 2, 0, -2, -2, -2)
+        fun at(x: Int, y: Int) = (src[y.coerceIn(0, h - 1) * row + x.coerceIn(0, w - 1) * pix].toInt() and 0xFF)
+        java.util.stream.IntStream.range(0, h).parallel().forEach { y -> for (x in 0 until w) {
+            val c = at(x, y)
+            var mn = 255; var mx = 0; var sum = 0
+            for (i in 0 until 8) { val r = at(x + ox[i], y + oy[i]); if (r < mn) mn = r; if (r > mx) mx = r; sum += r }
+            out[y * w + x] = (if (c < mn - t || c > mx + t) (sum + 4) / 8 else c).toByte()
+        } }
+        return out
+    }
     const val MAX_LEVELS = 6
     /** 粗い帯域のノイズは、最も細かい帯域の輝度ノイズのこの倍までとみなす（模様をノイズと誤って測った時の歯止め） */
     const val COARSE_CAP = 2.0f
@@ -483,13 +504,17 @@ object NoiseReduction {
             radial,
         )
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
+        // 点状のノイズを先に消す（プレビューと同じ）。以後の輝度はこの結果から読む
+        val sigPix = measured.luma[0] * 1.6f
+        val yClean = despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN))
+        val yAtC: (Int, Int) -> Float = { x, yy -> (yClean[yy * w + x].toInt() and 0xFF).toFloat() }
         // ノイズの多さに応じて輝度を強める（静止画は画素が細かい分、目安をゆるめる）
         val m = boost(measured.luma[0], TARGET_LSB * kotlin.math.sqrt((w / b / PREVIEW_WIDTH).coerceAtLeast(1f)))
         val yOut = ByteArray(w * h)
         val uOut = ByteArray(cw * ch)
         val vOut = ByteArray(cw * ch)
-        denoisePlane(w, h, yAt, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial)
-        val lumaGuide: (Int, Int) -> Float = { x, yy -> yAt(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
+        denoisePlane(w, h, yAtC, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial)
+        val lumaGuide: (Int, Int) -> Float = { x, yy -> yAtC(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = K_CHROMA_LEVELS
         denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
         denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)

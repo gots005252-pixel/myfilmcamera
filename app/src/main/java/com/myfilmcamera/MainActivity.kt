@@ -666,6 +666,8 @@ class MainActivity : ComponentActivity() {
         val e = s.effective()
         controller.settings = e
         controller.lensFix = e.lensFix
+        controller.appNr = e.appNr
+        renderer.nrEnabled = e.appNr
         renderer.tone = e.toneApplied
         renderer.transfer = controller.isp.transfer
         renderer.userEv = e.userEv
@@ -915,6 +917,9 @@ class MainActivity : ComponentActivity() {
                 enabled = !recording && !dualTesting))
             add(MenuEntry.Divider)
             // ノイズの測定記録：プレビュー中に貯めたものを共有（送ったら消す）
+            add(MenuEntry.Choice(Picto.QUALITY, "NR", item(listOf("アプリ＋本体", "本体のみ"), if (s.appNr) 0 else 1) { i ->
+                applySettings(settings.copy(appNr = i == 0))
+            }))
             add(MenuEntry.Buttons(Picto.SHARE, "ノイズ記録", listOf("送る（${noiseLog.count}件）" to { shareNoiseLog() })))
             add(MenuEntry.Buttons(Picto.SHARE, "停止の記録", listOf((if (crashFile.exists()) "送る（あり）" else "なし") to { shareCrashLog() }),
                 enabled = crashFile.exists()))
