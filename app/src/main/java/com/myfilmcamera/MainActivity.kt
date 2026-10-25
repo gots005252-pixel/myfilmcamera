@@ -245,6 +245,9 @@ class MainActivity : ComponentActivity() {
         val dir = java.io.File(cacheDir, "share").apply { mkdirs() }
         val f = java.io.File(dir, "crash_${System.currentTimeMillis()}.txt")
         crashFile.copyTo(f, overwrite = true)
+        // 送ったら消す（同じ記録を何度も知らせない。次に落ちたら新しく書く）
+        crashFile.delete()
+        menuTick++
         val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
         val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -262,7 +265,12 @@ class MainActivity : ComponentActivity() {
         installCrashLog()
         lifecycleScope.launch {
             delay(2000)
-            if (crashFile.exists()) showMessage("前回アプリが停止しました。MENU の「停止の記録」から送れます")
+            // 知らせるのは新しい記録だけ（一度知らせた記録は、起動のたびには出さない）
+            val prefs = getSharedPreferences("crash", MODE_PRIVATE)
+            if (crashFile.exists() && prefs.getLong("notified", 0L) != crashFile.lastModified()) {
+                prefs.edit().putLong("notified", crashFile.lastModified()).apply()
+                showMessage("前回アプリが停止しました。MENU の「停止の記録」から送れます")
+            }
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
