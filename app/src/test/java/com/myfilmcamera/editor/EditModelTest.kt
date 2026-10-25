@@ -35,9 +35,9 @@ class EditModelTest {
         assertEquals("01:00:02:15", EditState.tcText(e.tcFramesAt(2_500_000)!!.first, 30))
         // TC で移動・TC で切る
         val tc = EditState.parseTc("01:00:05:00", 30)!!
-        assertEquals(5_000_000L, e.timeOfTc(tc)!!, 40)
+        assertEquals(5_000_000.0, e.timeOfTc(tc)!!.toDouble(), 40.0)
         val t = e.trimByTc(0, inTcUs = EditState.parseTc("01:00:01:00", 30), outTcUs = EditState.parseTc("01:00:03:00", 30))
-        assertEquals(2_000_000L, t.totalUs, 40)
+        assertEquals(2_000_000.0, t.totalUs.toDouble(), 40.0)
         assertEquals(3600L * 30 + 30, t.outputTc()!!.first)
         assertNull(EditState.parseTc("25:00:00:00", 30))
         assertEquals(EditState.parseTc("00:00:01:05", 30), EditState.parseTc("1:05", 30))
@@ -66,7 +66,7 @@ class EditModelTest {
         assertEquals(e.totalUs, 40_000_000L)
         // 音は A のまま、同じタイムコードの所
         val (srcA, startA) = e.audioFor(1)
-        assertEquals(0, srcA); assertEquals(20_000_000L, startA, 40)
+        assertEquals(0, srcA); assertEquals(20_000_000.0, startA.toDouble(), 40.0)
         // 戻す
         e = e.switchCamera(20_000_000, 0)
         assertEquals(3, e.segments.size)
