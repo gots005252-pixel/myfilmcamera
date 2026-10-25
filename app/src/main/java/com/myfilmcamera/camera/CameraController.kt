@@ -300,11 +300,13 @@ class CameraController(private val context: Context) {
             val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
             val ultra = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR in caps
             val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val big = (map?.getHighResolutionOutputSizes(ImageFormat.YUV_420_888).orEmpty() +
-                map?.getHighResolutionOutputSizes(ImageFormat.JPEG).orEmpty()).maxByOrNull { it.width.toLong() * it.height }
+            fun sizes(a: Array<Size>?): List<Size> = a?.toList() ?: emptyList()
+            fun largest(l: List<Size>): Size? = l.maxByOrNull { it.width.toLong() * it.height }
+            val big = largest(sizes(map?.getHighResolutionOutputSizes(ImageFormat.YUV_420_888)) +
+                sizes(map?.getHighResolutionOutputSizes(ImageFormat.JPEG)))
             val maxMap = runCatching { ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION) }.getOrNull()
-            val maxOut = maxMap?.let { (it.getOutputSizes(ImageFormat.YUV_420_888).orEmpty() + it.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty())
-                .maxByOrNull { s -> s.width.toLong() * s.height } }
+            val maxOut = if (maxMap == null) null else largest(sizes(runCatching { maxMap.getOutputSizes(ImageFormat.YUV_420_888) }.getOrNull()) +
+                sizes(runCatching { maxMap.getOutputSizes(ImageFormat.RAW_SENSOR) }.getOrNull()))
             val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
             val text = buildString {
                 focal?.let { append(String.format(java.util.Locale.US, "%.2fmm ", it)) }
