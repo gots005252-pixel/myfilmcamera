@@ -110,6 +110,8 @@ class PreviewRenderer(
     /** ノイズリダクションの強さ（0〜1、実効 ISO と測ったノイズから） */
     @Volatile var noiseStrength: Float = 0f
         private set
+    /** 測定で決めた強さ。表示に使う noiseStrength は毎コマ少しずつこれに近づける（約1秒ごとの段でチラつかないように） */
+    private var strengthTarget = 0f
     /**
      * ズームでノイズが引き伸ばされた倍率（NoiseReduction.noiseScale、映像に実際にかかっている倍率から）。
      * 多重解像度の間隔と測るときの間引きをこれに合わせるので、ノイズのプロファイルはセンサーの画素の単位になり、
@@ -179,6 +181,57 @@ class PreviewRenderer(
         private set
 
     val digitalGain: Float get() = 2f.pow(meteredGainEv)
+
+    /*
+     * 露出の段の打ち消し。アプリが露出（シャッター速度・ISO）を変えると、センサーの明るさは1コマで段になって変わる。
+     * 撮影結果の露出量（露出時間 × ISO × 本体のデジタルゲイン）をコマの時刻で照らし合わせ、
+     * 段の分をゲインで逆に打ち消してから、毎コマ少しずつ戻す（見た目の明るさはなめらかに変わる）。
+     */
+    private val expTs = LongArray(EXP_RING)
+    private val expLog = FloatArray(EXP_RING)
+    private var expHead = 0
+    private val expLock = Any()
+    private var expRef = Float.NaN
+    /** 打ち消しのゲイン [EV]（表示・記録用） */
+    @Volatile var expCompEv: Float = 0f
+        private set
+    /** 照らし合わせができたコマの割合（確認用） */
+    @Volatile var expMatchRate: Float = 0f
+        private set
+
+    /** 撮影結果ごとに呼ぶ（カメラのスレッドから） */
+    fun onSensorResult(timestampNs: Long, exposureNs: Long, iso: Int, boost: Int) {
+        if (exposureNs <= 0 || iso <= 0) return
+        val l = kotlin.math.log2(exposureNs.toDouble() * iso * (boost.coerceAtLeast(100) / 100.0)).toFloat()
+        synchronized(expLock) {
+            expTs[expHead] = timestampNs
+            expLog[expHead] = l
+            expHead = (expHead + 1) % EXP_RING
+        }
+    }
+
+    private fun exposureFor(ts: Long): Float {
+        synchronized(expLock) {
+            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) return expLog[i]
+            // 照らし合わせがほとんどできない端末（時刻の基準が違う・結果が遅い）では、いちばん新しい結果で代える
+            if (expMatchRate < 0.3f) {
+                val last = (expHead + EXP_RING - 1) % EXP_RING
+                if (expTs[last] != 0L) return expLog[last]
+            }
+        }
+        return Float.NaN
+    }
+
+    private fun updateExposureComp(ts: Long) {
+        val exact = synchronized(expLock) { (0 until EXP_RING).any { expTs[it] != 0L && abs(expTs[it] - ts) < EXP_MATCH_NS } }
+        expMatchRate += ((if (exact) 1f else 0f) - expMatchRate) * 0.02f
+        val l = exposureFor(ts)
+        // 結果がまだ届いていないコマは、前のコマの打ち消しのまま
+        if (l.isNaN()) return
+        if (expRef.isNaN() || abs(l - expRef) > EXP_RESET_EV) expRef = l
+        else expRef += (l - expRef) * EXP_EASE
+        expCompEv = (expRef - l).coerceIn(-EXP_RESET_EV, EXP_RESET_EV)
+    }
 
     private var surfaceTexture: SurfaceTexture? = null
     private var texId = 0
@@ -401,6 +454,7 @@ class PreviewRenderer(
     private fun easeParams() {
         val k = EASE_PER_FRAME
         meteredGainEv += (targetGainEv - meteredGainEv) * k
+        noiseStrength = if (strengthTarget <= 0f) 0f else noiseStrength + (strengthTarget - noiseStrength) * k
         tintGain += (tintTarget - tintGain) * k
         for (j in 0..2) shownBlack[j] += (blackOff[j] - shownBlack[j]) * k
         blackLevel = shownBlack.copyOf()
@@ -421,6 +475,7 @@ class PreviewRenderer(
             return // SurfaceTexture がすでに破棄されている
         }
         st.getTransformMatrix(texMatrix)
+        updateExposureComp(st.timestamp)
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
@@ -431,6 +486,7 @@ class PreviewRenderer(
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
+            expRef = Float.NaN  // カメラが替わると露出量の基準も違う
             robustFor(noiseKey())?.let { noiseProfile = it }
             scaleChangedAt = System.nanoTime()
             temporalReset = true
@@ -447,7 +503,7 @@ class PreviewRenderer(
         bindCommon(program, loc)
 
         val c = curve.uniforms()
-        GLES30.glUniform1f(u(program, loc, "uGain"), digitalGain)
+        GLES30.glUniform1f(u(program, loc, "uGain"), 2f.pow(meteredGainEv + expCompEv))
         GLES30.glUniform1f(u(program, loc, "uTintG"), tintGain)
         blackLevel.let { GLES30.glUniform3f(u(program, loc, "uBlack"), it[0], it[1], it[2]) }
         bindShading()
@@ -675,9 +731,9 @@ class PreviewRenderer(
         // 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける
         fun updateStrength() {
             val p = noiseProfile
-            noiseStrength = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
-            nrDebug = "NR #$nrCalls " + "%.2f".format(noiseStrength) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
-                " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
+            strengthTarget = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
+            nrDebug = "NR #$nrCalls " + "%.2f".format(strengthTarget) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
+                " exp" + "%+.2f".format(expCompEv) + "(" + (expMatchRate * 100).toInt() + "%)" + " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
                 " " + (p?.toString() ?: "未測定")
         }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
@@ -1188,6 +1244,13 @@ class PreviewRenderer(
         private const val TEMPORAL_MIN_A = 0.25f
         /** 測光で決めた値に毎コマ近づける割合（約 0.4 秒で 63%。以前の 6コマごと 0.25 とほぼ同じ速さ） */
         private const val EASE_PER_FRAME = 0.08f
+        private const val EXP_RING = 16
+        /** コマの時刻と撮影結果の時刻がこれより近ければ同じコマ */
+        private const val EXP_MATCH_NS = 2_000_000L
+        /** 打ち消した段を戻す速さ（1コマあたり） */
+        private const val EXP_EASE = 0.08f
+        /** これより大きい段（カメラの切り替えなど）は打ち消さない [EV] */
+        private const val EXP_RESET_EV = 1f
         /** 黒のずれの目標の追い方（測るたび。約2秒で 63%） */
         private const val BLACK_SMOOTHING = 0.15f
         /** 時間方向の動き判定に使うノイズの下限 [8bit]：低感度〜高感度 */

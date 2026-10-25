@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
         val l = controller.live.value
         return com.myfilmcamera.record.NrMetaLog.Row(
             kind, (System.currentTimeMillis() - first) / 1000.0, l.physicalId ?: "", l.zoomRatio ?: zoom, renderer.noiseScale,
-            iso, l.exposureTimeNs ?: 0L, renderer.meteredGainEv, strength, controller.ispNoiseReductionOn,
+            iso, l.exposureTimeNs ?: 0L, renderer.meteredGainEv + renderer.expCompEv, strength, controller.ispNoiseReductionOn,
             renderer.tintEstimate, renderer.tintGain, profile, renderer.blackLevel, renderer.darkDesat,
         )
     }
@@ -307,6 +307,7 @@ class MainActivity : ComponentActivity() {
             maybeOpenCamera()
         }
         renderer.onMeter = { mean, hi -> controller.onMeter(mean, hi) }
+        controller.onSensorResult = { ts, t, iso, boost -> renderer.onSensorResult(ts, t, iso, boost) }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
         glView.setEGLConfigChooser { egl, display ->

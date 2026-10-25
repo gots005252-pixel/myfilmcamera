@@ -507,6 +507,9 @@ class CameraController(private val context: Context) {
      * レンダラーの測光結果（素の輝度の対数平均 [EV]）。GLスレッドから呼ばれる。
      * マニュアル系のモードで、固定されていない方（ISO か シャッター速度）を動かす。
      */
+    /** プレビューの撮影結果ごと（コマの時刻・露出時間・ISO・本体のデジタルゲイン）。露出の段を描画で打ち消すのに使う */
+    @Volatile var onSensorResult: ((Long, Long, Int, Int) -> Unit)? = null
+
     fun onMeter(meanRawEv: Float, hiRawEv: Float = Float.NaN) {
         handler.post {
             val s = settings
@@ -549,7 +552,8 @@ class CameraController(private val context: Context) {
 
             val delta = err.coerceIn(-2f, 2f)
             if (abs(delta) < 0.1f) return@post
-            val factor = 2.0.pow(delta * 0.5)
+            // 1回に動かすのは明るくは最大 1/4 EV・暗くは 1/2 EV（段は描画側で打ち消してなめらかにするが、大きな段は打ち消しきれないコマが出る）
+            val factor = 2.0.pow((delta * 0.5f).coerceIn(-MAX_STEP_DOWN_EV, MAX_STEP_UP_EV).toDouble())
 
             val t0 = if (shutterFixed) s.shutterNs else autoExposureNs
             val iso0 = if (isoFixed) s.iso!! else autoIso
@@ -639,6 +643,12 @@ class CameraController(private val context: Context) {
     private val repeatingCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
             lastResult = result
+            onSensorResult?.let { cb ->
+                val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                val t = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                if (ts != null && t != null && iso != null) cb(ts, t, iso, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
+            }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
                 lastIso = iso
                 // ISO 1600 以上で ISP のノイズリダクションを入れ、1100 以下で切る（境目で行ったり来たりしないように）
@@ -974,6 +984,8 @@ class CameraController(private val context: Context) {
         const val MAX_PROTECT_EV = 1.5f
         /** 張り付いた分をゲインで補う範囲 [EV]（明るくする側はノイズが増えるので控えめ） */
         private const val RESIDUAL_MIN_EV = -4f
+        private const val MAX_STEP_UP_EV = 0.25f
+        private const val MAX_STEP_DOWN_EV = 0.5f
         private const val RESIDUAL_MAX_EV = 2f
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
