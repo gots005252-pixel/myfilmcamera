@@ -212,6 +212,11 @@ class PreviewRenderer(
     /** 0〜NR_LEVELS：多重解像度（0 は時間方向で平均した元）、RAW_SLOT：今のコマ、SPARE_SLOT：次の平均の書き込み先 */
     private val nrTex = IntArray(NR_LEVELS + 3)
     private val nrFbo = IntArray(NR_LEVELS + 3)
+    private var downProgram = 0
+    private val downLoc = HashMap<String, Int>()
+    /** 多重解像度の各段の大きさ（細かい段は元のまま、粗い段は縦横 1/2 ずつ） */
+    private val nrSizeW = IntArray(NR_LEVELS + 3)
+    private val nrSizeH = IntArray(NR_LEVELS + 3)
     private var temporalProgram = 0
     private val temporalLoc = HashMap<String, Int>()
     /** 次のコマで時間方向の平均をやり直す（ズーム・カメラの切り替え、作り直し、NR を止めていた後） */
@@ -270,6 +275,8 @@ class PreviewRenderer(
         noiseProgram = buildProgram(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
         atrousProgram = buildProgram(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
         atrousLoc.clear()
+        downProgram = buildProgram(Shaders.VERTEX, Shaders.DOWN_FRAGMENT)
+        downLoc.clear()
         temporalProgram = buildProgram(Shaders.VERTEX, Shaders.TEMPORAL_FRAGMENT)
         temporalLoc.clear()
         temporalReset = true
@@ -760,9 +767,15 @@ class PreviewRenderer(
         GLES30.glGenFramebuffers(nrFbo.size, nrFbo, 0)
         var float = true
         for (i in nrTex.indices) {
+            // 段 FULL_LEVELS までと、今のコマ・予備は元の大きさ。それより粗い段は1段ごとに縦横 1/2
+            if (i in 1..NR_LEVELS && i > NoiseReduction.FULL_LEVELS) {
+                nrSizeW[i] = (nrSizeW[i - 1] + 1) / 2; nrSizeH[i] = (nrSizeH[i - 1] + 1) / 2
+            } else { nrSizeW[i] = w; nrSizeH[i] = h }
+            val lw = nrSizeW[i]
+            val lh = nrSizeH[i]
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[i])
-            fun alloc() = if (float) GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, w, h, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
-                else GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            fun alloc() = if (float) GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, lw, lh, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
+                else GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, lw, lh, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
             alloc()
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -771,7 +784,7 @@ class PreviewRenderer(
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[i])
             GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, nrTex[i], 0)
             // 中身は不定（NaN のこともある）なので、確保したら 0 で埋める
-            GLES30.glViewport(0, 0, w, h)
+            GLES30.glViewport(0, 0, lw, lh)
             GLES30.glClearColor(0f, 0f, 0f, 0f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
             if (GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER) != GLES30.GL_FRAMEBUFFER_COMPLETE) {
@@ -925,11 +938,31 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uTexel"), 1f / tw, 1f / th)
         GLES30.glUniform1i(u(atrousProgram, atrousLoc, "uSrc"), 1)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        for (k in 0 until NR_LEVELS) {
+        val full = minOf(NoiseReduction.FULL_LEVELS, NR_LEVELS)
+        for (k in 0 until full) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[k + 1])
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[k])
             GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uStep"), lastScale * (1 shl k))
             draw(atrousProgram)
+        }
+        // 粗い段：縦横 1/2 ずつ縮めながら（間隔はその段の画素で lastScale・2^FULL_LEVELS）
+        if (full < NR_LEVELS) {
+            GLES30.glUseProgram(downProgram)
+            GLES30.glUniformMatrix4fv(u(downProgram, downLoc, "uTexMatrix"), 1, false, identity, 0)
+            GLES30.glUniform1f(u(downProgram, downLoc, "uRotation"), 0f)
+            GLES30.glUniform2f(u(downProgram, downLoc, "uScale"), 1f, 1f)
+            GLES30.glUniform2f(u(downProgram, downLoc, "uUvScale"), 1f, 1f)
+            GLES30.glUniform2f(u(downProgram, downLoc, "uUvOffset"), 0f, 0f)
+            GLES30.glUniform1i(u(downProgram, downLoc, "uSrc"), 1)
+            GLES30.glUniform1f(u(downProgram, downLoc, "uStep"), lastScale * (1 shl NoiseReduction.FULL_LEVELS))
+            for (k in full until NR_LEVELS) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[k + 1])
+                GLES30.glViewport(0, 0, nrSizeW[k + 1], nrSizeH[k + 1])
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[k])
+                GLES30.glUniform2f(u(downProgram, downLoc, "uSrcTexel"), 1f / nrSizeW[k], 1f / nrSizeH[k])
+                GLES30.glUniform2f(u(downProgram, downLoc, "uDstTexel"), 1f / nrSizeW[k + 1], 1f / nrSizeH[k + 1])
+                draw(downProgram)
+            }
         }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)

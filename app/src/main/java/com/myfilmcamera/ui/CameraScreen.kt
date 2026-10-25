@@ -864,7 +864,9 @@ private fun BottomInfo(
         ExpoItem("Tv", CameraSettings.shutterLabel(if (shutterSet) setNs else live.exposureTimeNs),
             active = target == DialTarget.SHUTTER, dial = wheel == DialTarget.SHUTTER, enabled = shutterSet) { onTarget(DialTarget.SHUTTER) }
         ExpoItem("Av", "F" + (aperture?.let { String.format(Locale.US, "%.1f", it) } ?: "-"), active = false, dial = false, enabled = false) {}
-        ExpoItem(if (s.iso == null) "ISO A" else "ISO", (s.iso ?: live.iso)?.toString() ?: "-",
+        // Tv で ISO を固定したときは、その値を上限に自動で動く
+        val tvCap = s.mode == ExposureMode.TV && s.iso != null
+        ExpoItem(if (s.iso == null) "ISO A" else if (tvCap) "ISO A≤${s.iso}" else "ISO", (if (tvCap) live.iso else s.iso ?: live.iso)?.toString() ?: "-",
             active = target == DialTarget.ISO, dial = wheel == DialTarget.ISO, enabled = true) { onTarget(DialTarget.ISO) }
         ExpoItem("±", CameraSettings.evLabel(s.userEv), active = target == DialTarget.EV, dial = wheel == DialTarget.EV, enabled = true) { onTarget(DialTarget.EV) }
     }

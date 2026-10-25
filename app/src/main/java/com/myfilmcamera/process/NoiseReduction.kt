@@ -59,6 +59,8 @@ object NoiseReduction {
     fun lumaK(m: Float, levels: Int): FloatArray =
         FloatArray(levels) { K_LUMA[min(it, K_LUMA.size - 1)] * min(m, BOOST_CAP[min(it, BOOST_CAP.size - 1)]) }
     const val BINS = 4
+    /** 元の解像度のまま分ける細かい段の数（それより粗い段は縮めて処理する。2 段なら仕上がりは全段 à trous とほぼ同じ） */
+    const val FULL_LEVELS = 2
     const val MAX_LEVELS = 6
     /** 粗い帯域のノイズは、最も細かい帯域の輝度ノイズのこの倍までとみなす（模様をノイズと誤って測った時の歯止め） */
     const val COARSE_CAP = 2.0f
@@ -223,12 +225,75 @@ object NoiseReduction {
         }
     }
 
-    /** s0〜sL（s0 = 元、sL = いちばん粗い） */
+    /**
+     * 縮小の1段：出力（縦横 1/2）の各画素で、元の平面を [1,2,1]×[1,2,1]/16 の 9 点（step 画素おき）で
+     * 双線形に読んで平均する。シェーダ（Shaders.DOWN_FRAGMENT）と同じ座標・同じ式
+     */
+    fun down(src: Plane, step: Int): Plane {
+        val dw = (src.w + 1) / 2
+        val dh = (src.h + 1) / 2
+        val dst = Plane(dw, dh)
+        val sx = step.toFloat() / src.w
+        val sy = step.toFloat() / src.h
+        for (j in 0 until dh) {
+            val v = (j + 0.5f) / dh
+            for (i in 0 until dw) {
+                val u = (i + 0.5f) / dw
+                var acc = 0f
+                for (dj in -1..1) for (di in -1..1) {
+                    val wgt = (if (di == 0) 2f else 1f) * (if (dj == 0) 2f else 1f)
+                    acc += wgt * sample(src, u + di * sx, v + dj * sy)
+                }
+                dst.v[j * dw + i] = acc / 16f
+            }
+        }
+        return dst
+    }
+
+    /** 双線形の読み出し（u・v は 0〜1、画素の中心が (i+0.5)/w。端は端の値。GL の LINEAR・CLAMP_TO_EDGE と同じ） */
+    fun sample(p: Plane, u: Float, v: Float): Float {
+        val x = (u * p.w - 0.5f).coerceIn(0f, p.w - 1f)
+        val y = (v * p.h - 0.5f).coerceIn(0f, p.h - 1f)
+        val x0 = x.toInt()
+        val y0 = y.toInt()
+        val x1 = min(x0 + 1, p.w - 1)
+        val y1 = min(y0 + 1, p.h - 1)
+        val fx = x - x0
+        val fy = y - y0
+        val r0 = y0 * p.w
+        val r1 = y1 * p.w
+        val a = p.v[r0 + x0] + (p.v[r0 + x1] - p.v[r0 + x0]) * fx
+        val b = p.v[r1 + x0] + (p.v[r1 + x1] - p.v[r1 + x0]) * fx
+        return a + (b - a) * fy
+    }
+
+    /**
+     * 多重解像度：s0〜sL（s0 = 元、sL = いちばん粗い）。細かい FULL_LEVELS 段は元の解像度の à trous、
+     * それより粗い段は1段ごとに縦横 1/2 に縮める（粗い帯域は低い解像度で足りる。計算は数分の1）。
+     * 縮めた段の間隔は step = baseStep・2^FULL_LEVELS（その段の画素で）なので、元の画素での広がりは à trous と同じく倍々
+     */
+    fun pyramid(p: Plane, levels: Int, baseStep: Int = 1): Array<Plane> {
+        val out = arrayOfNulls<Plane>(levels + 1)
+        out[0] = p
+        val full = min(FULL_LEVELS, levels)
+        if (full > 0) {
+            val tmp = Plane(p.w, p.h)
+            for (k in 0 until full) { val d = Plane(p.w, p.h); atrous(out[k]!!, baseStep shl k, tmp, d); out[k + 1] = d }
+        }
+        for (k in full until levels) out[k + 1] = down(out[k]!!, baseStep shl FULL_LEVELS)
+        @Suppress("UNCHECKED_CAST")
+        return out as Array<Plane>
+    }
+
+    /** 粗い段を元の大きさに戻した（双線形）s0〜sL。測定用 */
     private fun decompose(p: Plane, levels: Int): Array<Plane> {
-        val out = Array(levels + 1) { if (it == 0) p else Plane(p.w, p.h) }
-        val tmp = Plane(p.w, p.h)
-        for (k in 0 until levels) atrous(out[k], 1 shl k, tmp, out[k + 1])
-        return out
+        val lv = pyramid(p, levels)
+        return Array(levels + 1) { k ->
+            val q = lv[k]
+            if (q.w == p.w && q.h == p.h) q else Plane(p.w, p.h, FloatArray(p.w * p.h) { i ->
+                sample(q, (i % p.w + 0.5f) / p.w, (i / p.w + 0.5f) / p.h)
+            })
+        }
     }
 
     private fun medianAbs(values: FloatArray, n: Int): Float {
@@ -323,36 +388,44 @@ object NoiseReduction {
     ) {
         val aspect = w.toFloat() / h
         val levels = sig.size
+        // 余白は最も粗い段が届く幅。縮める段の格子が画像全体でそろうよう、2^levels の倍数（区画の原点も同じ倍数）
         val apron = baseStep shl levels
-        val tile = 256
+        val tile = 512
         val tilesX = (w + tile - 1) / tile
         val tilesY = (h + tile - 1) / tile
         val jobs = (0 until tilesX * tilesY).toList()
         val workers = (0 until threads).map { t ->
             Thread {
                 val pw = tile + 2 * apron
-                val pads = Array(levels + 1) { Plane(pw, pw) }
-                val tmp = Plane(pw, pw)
+                val p0 = Plane(pw, pw)
+                val vals = FloatArray(levels + 1)
                 var j = t
                 while (j < jobs.size) {
                     val tx = (j % tilesX) * tile
                     val ty = (j / tilesX) * tile
-                    val p0 = pads[0]
                     for (yy in 0 until pw) {
                         val sy = (ty - apron + yy).coerceIn(0, h - 1)
                         for (xx in 0 until pw) p0.v[yy * pw + xx] = src((tx - apron + xx).coerceIn(0, w - 1), sy)
                     }
-                    for (l in 0 until levels) atrous(pads[l], baseStep shl l, tmp, pads[l + 1])
+                    val pads = pyramid(p0, levels, baseStep)
                     val cw = min(tile, w - tx)
                     val chh = min(tile, h - ty)
                     for (yy in 0 until chh) for (xx in 0 until cw) {
-                        val i = (yy + apron) * pw + xx + apron
-                        val e = guide?.invoke(tx + xx, ty + yy) ?: (pads[levels].v[i] / valueScale)
+                        val px = xx + apron
+                        val py = yy + apron
+                        val i = py * pw + px
+                        val u = (px + 0.5f) / pw
+                        val v0 = (py + 0.5f) / pw
+                        for (l in 0..levels) {
+                            val q = pads[l]
+                            vals[l] = if (q.w == pw) q.v[i] else sample(q, u, v0)
+                        }
+                        val e = guide?.invoke(tx + xx, ty + yy) ?: (vals[levels] / valueScale)
                         val sh = shapeAt(shape, e) *
                             radialFactor(radial, (tx + xx + 0.5f) / w - 0.5f, (ty + yy + 0.5f) / h - 0.5f, aspect)
-                        var v = pads[levels].v[i]
+                        var v = vals[levels]
                         for (l in 0 until levels) {
-                            val d = pads[l].v[i] - pads[l + 1].v[i]
+                            val d = vals[l] - vals[l + 1]
                             var g = shrink(d, k[min(l, k.size - 1)] * sig[l] * sh)
                             if (l == 0) g += (d - g) * grain
                             v += g

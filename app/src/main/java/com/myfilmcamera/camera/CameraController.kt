@@ -446,6 +446,10 @@ class CameraController(private val context: Context) {
     // ---------------------------------------------------------------- 露出
 
     /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
+    /** 自動で動かす ISO の上限（Tv で ISO を固定したときはその値） */
+    private fun isoCap(s: CameraSettings): Int =
+        if (s.mode == ExposureMode.TV && s.iso != null) s.iso.coerceIn(isoRange.lower, isoRange.upper) else isoRange.upper
+
     private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
         if (!s.manualSensor || !supportsManual) return null
         var t = when (s.mode) {
@@ -454,7 +458,8 @@ class CameraController(private val context: Context) {
         }
         // 動画：1コマより長い露出はできない
         if (s.video) t = minOf(t, s.frameNs)
-        val iso = s.iso ?: autoIso
+        // Tv：ISO は自動（固定した値は上限）。P：固定した ISO はそのまま
+        val iso = if (s.mode == ExposureMode.TV) autoIso.coerceAtMost(isoCap(s)) else s.iso ?: autoIso
         return t.coerceIn(exposureRange.lower, exposureRange.upper) to iso.coerceIn(isoRange.lower, isoRange.upper)
     }
 
@@ -486,7 +491,9 @@ class CameraController(private val context: Context) {
             }
             if (!supportsManual) return@post
             val shutterFixed = s.mode != ExposureMode.P
-            val isoFixed = s.iso != null
+            // Tv では ISO を固定しても自動で動かす（固定した値は上限）。キヤノン機の Tv は絞りで合わせるが、スマホには絞りがない
+            val isoFixed = s.mode == ExposureMode.P && s.iso != null
+            val cap = isoCap(s)
             if (shutterFixed && isoFixed) { residualEv = 0f; return@post }
 
             // 動かせる側（シャッター速度か ISO）が端に張り付いて、それ以上合わせられない分は、
@@ -495,7 +502,7 @@ class CameraController(private val context: Context) {
             val atLimit = if (isoFixed) {
                 (err < 0f && autoExposureNs <= exposureRange.lower) || (err > 0f && autoExposureNs >= maxT)
             } else {
-                (err < 0f && autoIso <= isoRange.lower) || (err > 0f && autoIso >= isoRange.upper)
+                (err < 0f && autoIso <= isoRange.lower) || (err > 0f && autoIso >= cap)
             }
             residualEv = if (atLimit) residualEv + (err.coerceIn(RESIDUAL_MIN_EV, RESIDUAL_MAX_EV) - residualEv) * 0.4f
                 else residualEv * 0.7f
@@ -505,10 +512,10 @@ class CameraController(private val context: Context) {
             val factor = 2.0.pow(delta * 0.5)
 
             val t0 = if (shutterFixed) s.shutterNs else autoExposureNs
-            val iso0 = s.iso ?: autoIso
+            val iso0 = if (isoFixed) s.iso!! else autoIso
             val e = t0.toDouble() * iso0 * factor
             if (!isoFixed) {
-                autoIso = (e / t0).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+                autoIso = (e / t0).roundToInt().coerceIn(isoRange.lower, cap)
             } else {
                 autoExposureNs = (e / iso0).toLong().coerceIn(exposureRange.lower, maxT)
             }

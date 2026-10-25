@@ -126,6 +126,33 @@ void main() {
 """
 
     /** à trous の1段：[1,2,1]/4 の 3×3 を uStep 画素おきに（process/NoiseReduction.atrous と同じ） */
+    /**
+     * 縮小の1段（process/NoiseReduction.down と同じ式）：出力（縦横 1/2）の各画素で、元を [1,2,1]×[1,2,1]/16 の
+     * 9 点（uStep 画素おき）で双線形に読んで平均する。粗い帯域は低い解像度で足りるので、計算が数分の1で済む
+     */
+    const val DOWN_FRAGMENT = """#version 300 es
+precision highp float;
+
+out vec4 fragColor;
+
+uniform sampler2D uSrc;
+uniform vec2 uSrcTexel;     // 元の1画素（テクスチャ座標）
+uniform vec2 uDstTexel;     // 出力の1画素
+uniform float uStep;
+
+void main() {
+    vec2 uv = gl_FragCoord.xy * uDstTexel;
+    vec4 acc = vec4(0.0);
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            float w = (i == 0 ? 2.0 : 1.0) * (j == 0 ? 2.0 : 1.0);
+            acc += w * texture(uSrc, uv + vec2(float(i), float(j)) * uStep * uSrcTexel);
+        }
+    }
+    fragColor = acc / 16.0;
+}
+"""
+
     const val ATROUS_FRAGMENT = """#version 300 es
 precision highp float;
 
