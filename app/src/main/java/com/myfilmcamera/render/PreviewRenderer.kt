@@ -182,6 +182,12 @@ class PreviewRenderer(
     private val blackLuma = FloatArray(64 * 48)
     private val blackOff = FloatArray(3)
     private var blackTick = 0
+    /** 本体の周辺減光の補正の倍率（CameraController.shadingMap）。黒のずれを場所ごとに引くのに使う */
+    @Volatile var shading: com.myfilmcamera.process.ShadingMap? = null
+    private var shadeTex = 0
+    private var uploadedShading: com.myfilmcamera.process.ShadingMap? = null
+    private val shadeBuf = FloatArray(3)
+
     /** アプリのノイズ処理（MENU で切って本体の処理だけと比べられる） */
     @Volatile var nrEnabled: Boolean = true
     /** 露出が端に張り付いて合わせきれない分 [EV]（CameraController.residualEv）。ゲインに足す */
@@ -416,6 +422,7 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uGain"), digitalGain)
         GLES30.glUniform1f(u(program, loc, "uTintG"), tintGain)
         blackLevel.let { GLES30.glUniform3f(u(program, loc, "uBlack"), it[0], it[1], it[2]) }
+        bindShading()
         GLES30.glUniform1f(u(program, loc, "uDarkDesat"), darkDesat)
         GLES30.glUniform1f(u(program, loc, "uH"), c[0])
         GLES30.glUniform1f(u(program, loc, "uS"), c[1])
@@ -856,6 +863,7 @@ class PreviewRenderer(
         GLES30.glViewport(0, 0, METER_W, METER_H)
         GLES30.glUseProgram(blackProgram)
         bindCommon(blackProgram, blackLoc)
+        GLES30.glUniform1f(u(blackProgram, blackLoc, "uRotation"), 0f)   // マスを映像（センサー）の向きに合わせる
         GLES30.glUniform2f(u(blackProgram, blackLoc, "uCell"), 1f / METER_W, 1f / METER_H)
         draw(blackProgram)
         blackPixels.clear()
@@ -872,12 +880,22 @@ class PreviewRenderer(
         }
         val k = maxOf(8, (n * BLACK_FRACTION).toInt())
         val limit = blackLuma.copyOf().also { it.sort() }[k - 1]
+        // 本体の倍率が分かれば、その場所の倍率で割って「倍率を掛ける前のずれ」にそろえる（周辺も中央も同じ物差し）
+        val sm = shading
+        val streamAspect = 1f / textureAspect
         var sr = 0.0; var sg = 0.0; var sb = 0.0; var c = 0
         for (i in 0 until n) {
             if (blackLuma[i] > limit || c >= k) continue
-            sr += tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f)
-            sg += tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f)
-            sb += tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f)
+            var gr = 1f; var gg = 1f; var gb = 1f
+            if (sm != null) {
+                val qx = (i % METER_W + 0.5f) / METER_W
+                val qy = 1f - (i / METER_W + 0.5f) / METER_H
+                sm.at(qx, qy, streamAspect, shadeBuf)
+                gr = shadeBuf[0].coerceAtLeast(0.5f); gg = shadeBuf[1].coerceAtLeast(0.5f); gb = shadeBuf[2].coerceAtLeast(0.5f)
+            }
+            sr += tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f) / gr
+            sg += tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f) / gg
+            sb += tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f) / gb
             c++
         }
         if (c == 0) return
@@ -916,6 +934,8 @@ class PreviewRenderer(
         val sigPix0 = (noiseProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"),
             if (noiseStrength > 0f) maxOf(sigPix0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
+        val sigC0 = (noiseProfile?.chroma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckC"), maxOf(sigC0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f))
         draw(noiseProgram)
         // 2. 時間方向：前のコマまでの平均（0）と混ぜて予備に書き、0 と入れ替える
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[SPARE_SLOT])
@@ -1004,7 +1024,9 @@ class PreviewRenderer(
         val m = NoiseReduction.boost(p.luma[0] * 255f)
         val kb = NoiseReduction.lumaK(m, NR_LEVELS)
         // 輝度は 4 段（1〜8 画素）まで。追加の 2 段（16・32 画素）は色差だけに使う（輝度の形・陰影を崩さない）
-        for (i in 0 until NR_LEVELS) kY[i] = if (i < LUMA_LEVELS) kb[i] else 0f
+        // 高感度では、輝度の 16 画素の段も（弱めに）かけて、残るまだらを減らす（細部より滑らかさを優先する）
+        val lumaLevels = if (sensorIso >= HIGH_ISO_LUMA) LUMA_LEVELS + 1 else LUMA_LEVELS
+        for (i in 0 until NR_LEVELS) kY[i] = if (i < lumaLevels) kb[i] else 0f
         GLES30.glUniform1fv(u(program, loc, "uKY"), NR_LEVELS, kY, 0)
         GLES30.glUniform1fv(u(program, loc, "uKC"), NR_LEVELS, kC, 0)
         GLES30.glUniform1f(u(program, loc, "uGrain"), NoiseReduction.GRAIN / m)
@@ -1012,6 +1034,45 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uRadial"), p.radial)
         // vUv0 は映像（テクスチャ）の座標なので、縦横比も映像のまま
         GLES30.glUniform1f(u(program, loc, "uAspect"), textureAspect)
+    }
+
+    /** 周辺減光の補正の倍率を小さなテクスチャ（8番）にして渡す。変わったときだけ送り直す */
+    private fun bindShading() {
+        val m = shading
+        if (m !== uploadedShading && m != null) {
+            if (shadeTex == 0) {
+                val ids = IntArray(1)
+                GLES30.glGenTextures(1, ids, 0)
+                shadeTex = ids[0]
+            }
+            val buf = ByteBuffer.allocateDirect(m.cols * m.rows * 4 * 2).order(ByteOrder.nativeOrder())
+            for (i in 0 until m.cols * m.rows) {
+                for (k in 0..2) buf.putShort(android.util.Half.toHalf(m.gains[i * 3 + k]))
+                buf.putShort(android.util.Half.toHalf(1f))
+            }
+            buf.position(0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE8)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadeTex)
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, m.cols, m.rows, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, buf)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            uploadedShading = m
+        }
+        val on = m != null && shadeTex != 0
+        GLES30.glUniform1i(u(program, loc, "uShadeOn"), if (on) 1 else 0)
+        GLES30.glUniform1i(u(program, loc, "uShade"), 8)
+        if (!on) return
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE8)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, shadeTex)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        val c = m!!.crop.coerceAtLeast(1f)
+        val streamAspect = 1f / textureAspect
+        GLES30.glUniform2f(u(program, loc, "uShadeScale"), 1f / c, streamAspect / com.myfilmcamera.process.ShadingMap.SENSOR_ASPECT / c)
+        GLES30.glUniform2f(u(program, loc, "uShadeGrid"), m.cols.toFloat(), m.rows.toFloat())
     }
 
     private fun bindLens() {
@@ -1117,6 +1178,8 @@ class PreviewRenderer(
         /** いちばん細かい帯域のノイズから 1画素のノイズへの換算（帯域は粗い成分を除いた分だけ小さい） */
         private const val PIXEL_SIGMA_FROM_BAND = 1.6f
         private const val LUMA_LEVELS = 4
+        /** この ISO 以上では輝度を 1 段多く（16 画素まで）かける */
+        private const val HIGH_ISO_LUMA = 3200
         /** 緑〜マゼンタの補正：打ち消す割合と上限（ln の値。0.15 ≒ 16%） */
         private const val TINT_STRENGTH = 0.8f
         private const val TINT_MAX = 0.15f

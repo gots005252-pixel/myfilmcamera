@@ -36,7 +36,12 @@ class YuvToneProcessor(
     private val black: FloatArray = FloatArray(3),
     /** 黒の近くで彩度を落とす強さ 0〜1（高感度ほど強い。プレビューと同じ値） */
     private val darkDesat: Float = 0f,
+    /** 本体が場所ごとに掛けている倍率。黒の底のずれは「black × この倍率」として場所ごとに引く（プレビューと同じ） */
+    private val shading: ShadingMap? = null,
 ) {
+    private val shadeBuf = ThreadLocal.withInitial { FloatArray(3) }
+    @Volatile private var imgW = 1
+    @Volatile private var imgH = 1
     private val decodeLut = FloatArray(LUT) { inputTransfer.decode(it / (LUT - 1f)) }
 
     /** t（0〜1）→ 出力の線形輝度 */
@@ -83,6 +88,7 @@ class YuvToneProcessor(
     suspend fun process(frame: YuvFrame, seed: Int): Bitmap = coroutineScope {
         val w = frame.width
         val h = frame.height
+        imgW = w; imgH = h
         val yBytes = frame.y
         val uBytes = frame.u
         val vBytes = frame.v
@@ -145,9 +151,16 @@ class YuvToneProcessor(
 
     private fun mapPixel(rEnc: Float, gEnc: Float, bEnc: Float, x: Int, y: Int, seed: Int): Int {
         // 2–3. 線形化＋ゲイン
-        var r = max(decode(rEnc) - black[0], 0f) * digitalGain
-        var g = max(decode(gEnc) - black[1], 0f) * digitalGain * tintG
-        var b = max(decode(bEnc) - black[2], 0f) * digitalGain
+        var br = black[0]; var bg = black[1]; var bb = black[2]
+        val sm = shading
+        if (sm != null && (br > 0f || bg > 0f || bb > 0f)) {
+            val s = shadeBuf.get()!!
+            sm.at((x + 0.5f) / imgW, (y + 0.5f) / imgH, imgH.toFloat() / imgW, s)
+            br *= s[0]; bg *= s[1]; bb *= s[2]
+        }
+        var r = max(decode(rEnc) - br, 0f) * digitalGain
+        var g = max(decode(gEnc) - bg, 0f) * digitalGain * tintG
+        var b = max(decode(bEnc) - bb, 0f) * digitalGain
         val yIn = lumaR * r + lumaG * g + lumaB * b
 
         // 4–5. EV → DR窓 → カーブ

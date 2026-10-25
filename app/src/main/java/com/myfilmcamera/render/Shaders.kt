@@ -73,6 +73,7 @@ out vec4 fragColor;
 uniform samplerExternalOES uTex;
 uniform vec2 uPix;          // 映像の1画素（テクスチャ座標）
 uniform float uSpeckT;      // 点状のノイズとみなす差（エンコード後の輝度）。0 = しない
+uniform float uSpeckC;      // 色の点とみなす差（色差）
 
 // 点状のノイズ（高感度で本体の処理が残す 1〜3 画素の黒い点・明るい点）を消す。
 // 2 画素離れた周りの 8 点のどれよりも、uSpeckT 以上暗い（明るい）ときだけ、周りの平均に置き換える。
@@ -82,6 +83,8 @@ vec3 despeckle(vec3 c) {
     vec3 sum = vec3(0.0);
     float mn = 1e9;
     float mx = -1e9;
+    vec2 cmn = vec2(1e9);
+    vec2 cmx = vec2(-1e9);
     const vec2 RING[8] = vec2[8](vec2(2.0, 0.0), vec2(2.0, 2.0), vec2(0.0, 2.0), vec2(-2.0, 2.0),
                                  vec2(-2.0, 0.0), vec2(-2.0, -2.0), vec2(0.0, -2.0), vec2(2.0, -2.0));
     for (int i = 0; i < 8; i++) {
@@ -89,10 +92,20 @@ vec3 despeckle(vec3 c) {
         float yr = dot(r, vec3(0.299, 0.587, 0.114));
         mn = min(mn, yr);
         mx = max(mx, yr);
+        vec2 cr = vec2(r.b - yr, r.r - yr);
+        cmn = min(cmn, cr);
+        cmx = max(cmx, cr);
         sum += r;
     }
     float yc = dot(c, vec3(0.299, 0.587, 0.114));
-    return (yc < mn - uSpeckT || yc > mx + uSpeckT) ? sum / 8.0 : c;
+    if (yc < mn - uSpeckT || yc > mx + uSpeckT) return sum / 8.0;
+    // 色だけ飛び出た点（明るさは周りと同じ、色が周りのどれとも違う）：明るさは残し、色を周りの平均にする
+    vec2 cc = vec2(c.b - yc, c.r - yc);
+    if (any(lessThan(cc, cmn - uSpeckC)) || any(greaterThan(cc, cmx + uSpeckC))) {
+        vec3 m = sum / 8.0;
+        return m + (yc - dot(m, vec3(0.299, 0.587, 0.114)));
+    }
+    return c;
 }
 
 void main() {
@@ -263,6 +276,11 @@ uniform float uKC[6];
 uniform float uTintG;       // 緑〜マゼンタの片寄りの補正（G に掛ける。1 = なし）
 uniform vec3 uBlack;        // 黒の底の色ずれ（線形）。ISP の出力から差し引く
 uniform float uDarkDesat;   // 黒の近くで彩度を落とす強さ（高感度ほど強い）
+// 本体が場所ごとに掛けている周辺減光の補正の倍率（process/ShadingMap.kt と同じ写像）。黒のずれは uBlack × この倍率
+uniform sampler2D uShade;
+uniform int uShadeOn;
+uniform vec2 uShadeScale;   // 映像の点 → センサー全面の点（中心から 1/切り出し）
+uniform vec2 uShadeGrid;    // 格子の数（列・行）
 uniform float uGrain;
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
@@ -387,7 +405,13 @@ void main() {
         uvT = (uTexMatrix * vec4(uv0, 0.0, 1.0)).xy;
     }
     vec3 enc = uNr == 1 ? nrColor(uv0) : texture(uTex, uvT).rgb;
-    vec3 lin = max(vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) - uBlack, 0.0) * vec3(1.0, uTintG, 1.0) * uGain;
+    vec3 blk = uBlack;
+    if (uShadeOn == 1) {
+        vec2 q = vec2(uv0.x, 1.0 - uv0.y);
+        vec2 a = clamp(0.5 + (q - 0.5) * uShadeScale, 0.0, 1.0);
+        blk *= texture(uShade, (a * (uShadeGrid - 1.0) + 0.5) / uShadeGrid).rgb;
+    }
+    vec3 lin = max(vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) - blk, 0.0) * vec3(1.0, uTintG, 1.0) * uGain;
     float yIn = dot(lin, uLuma);
 
     float ev = log2(max(yIn, 1e-7) / 0.18);

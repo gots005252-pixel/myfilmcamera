@@ -516,8 +516,14 @@ object NoiseReduction {
         denoisePlane(w, h, yAtC, yOut, prof.luma, lumaK(m, ly), GRAIN / m, prof.shape, null, 255f, threads, b, radial)
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAtC(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = K_CHROMA_LEVELS
-        denoisePlane(cw, ch, uAt, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
-        denoisePlane(cw, ch, vAt, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
+        // 色の点：色差の平面ごとに、周りのどれとも違う孤立した点を周りの平均にする（プレビューの despeckle と同じ考え）
+        val tC = max(measured.chroma[0] * 1.6f * SPECK_K, SPECK_MIN)
+        val uClean = despeckle(f.u, cw, ch, f.uvRowStride, f.uvPixelStride, tC)
+        val vClean = despeckle(f.v, cw, ch, f.uvRowStride, f.uvPixelStride, tC)
+        val uAtC: (Int, Int) -> Float = { x, yy -> (uClean[yy * cw + x].toInt() and 0xFF).toFloat() }
+        val vAtC: (Int, Int) -> Float = { x, yy -> (vClean[yy * cw + x].toInt() and 0xFF).toFloat() }
+        denoisePlane(cw, ch, uAtC, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
+        denoisePlane(cw, ch, vAtC, vOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)
         return YuvToneProcessor.YuvFrame(w, h, yOut, uOut, vOut, w, 1, cw, 1) to prof
     }
 }

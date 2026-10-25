@@ -366,6 +366,7 @@ class MainActivity : ComponentActivity() {
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.lens = controller.previewLens
                 renderer.extraGainEv = controller.residualEv
+                renderer.shading = controller.shadingMap
                 nrInfo = renderer.nrDebug + (if (controller.ispNoiseReductionOn) " ISP-NR" else "") +
                     String.format(java.util.Locale.US, " ／描画 %.0fms・間隔 %.0fms", renderer.frameMs, renderer.frameIntervalMs) +
                     (if (developing > 0) " ／現像中 $developing" else "") +
@@ -1150,7 +1151,7 @@ class MainActivity : ComponentActivity() {
                 developSlots.acquire()
                 val t0 = System.currentTimeMillis()
                 val shot = runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain,
-                    renderer.blackLevel, renderer.darkDesat) }
+                    renderer.blackLevel, renderer.darkDesat, renderer.shading) }
                 shot.onFailure {
                     developSlots.release()
                     showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "撮影エラー：${it.message}")

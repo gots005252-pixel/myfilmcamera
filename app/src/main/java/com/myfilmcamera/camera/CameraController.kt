@@ -157,6 +157,44 @@ class CameraController(private val context: Context) {
 
     // ------------------------------------------------------------ レンズの歪み
     /** 本体の歪み補正で選べる値 */
+    // ------------------------------------------------------------ 周辺減光の補正の倍率（偽色の対策）
+    private val supportsShadingMap: Boolean by lazy {
+        CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON in
+            (characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES) ?: IntArray(0))
+    }
+    /** 超広角の物理カメラ（焦点距離がいちばん短い）。全面が写る倍率がズームの下限になる */
+    private val ultraWideId: String? by lazy {
+        val ids = runCatching { characteristics.physicalCameraIds }.getOrNull().orEmpty()
+        if (ids.size < 2) null else ids.minByOrNull { id ->
+            runCatching { manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() }
+                .getOrNull() ?: Float.MAX_VALUE
+        }
+    }
+    /** 本体が場所ごとに掛けている倍率（約1秒ごとに更新）。null = 取れない */
+    @Volatile var shadingMap: com.myfilmcamera.process.ShadingMap? = null
+        private set
+    private var shadingFrame = 0
+
+    private fun updateShading(result: CaptureResult) {
+        if (!supportsShadingMap || shadingFrame++ % 30 != 0) return
+        val m = runCatching { result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP) }.getOrNull() ?: return
+        val cols = m.columnCount
+        val rows = m.rowCount
+        if (cols < 2 || rows < 2) return
+        val g = FloatArray(cols * rows * 3)
+        for (r in 0 until rows) for (c in 0 until cols) {
+            val i = (r * cols + c) * 3
+            g[i] = m.getGainFactor(android.hardware.camera2.params.RggbChannelVector.RED, c, r)
+            g[i + 1] = (m.getGainFactor(android.hardware.camera2.params.RggbChannelVector.GREEN_EVEN, c, r) +
+                m.getGainFactor(android.hardware.camera2.params.RggbChannelVector.GREEN_ODD, c, r)) / 2f
+            g[i + 2] = m.getGainFactor(android.hardware.camera2.params.RggbChannelVector.BLUE, c, r)
+        }
+        val cam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val z = result.get(CaptureResult.CONTROL_ZOOM_RATIO) ?: zoomRatio
+        val base = if (cam != null && cam == ultraWideId) zoomRange.lower else 1f
+        shadingMap = com.myfilmcamera.process.ShadingMap(cols, rows, g, (z / base).coerceAtLeast(1f))
+    }
+
     private val distModes: IntArray by lazy {
         characteristics.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES) ?: IntArray(0)
     }
@@ -586,6 +624,8 @@ class CameraController(private val context: Context) {
             if (s.video && s.eis && supportsEis && !calibration) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
             else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
         )
+        // 周辺減光の補正の倍率を結果に載せてもらう（暗部の偽色を、場所ごとに直すのに使う）
+        if (supportsShadingMap) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         // 歪み：校正中と、校正値で直すカメラでは本体の補正を切る（それ以外は本体の既定のまま）
         distOffRequested = wantDistortionOff()
         if (distOffRequested) b.set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraMetadata.DISTORTION_CORRECTION_MODE_OFF)
@@ -609,6 +649,7 @@ class CameraController(private val context: Context) {
             // 歪み：カメラが切り替わったら本体の補正の入り切りを合わせ、プレビューの写像を作り直す
             activeCam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: "-"
             lastDistortionMode = result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
+            updateShading(result)
             if (wantDistortionOff() != distOffRequested) handler.post { updateRepeating() }
             val aspect = previewSize.height.toDouble() / previewSize.width
             val key = listOf(activeCam, result.get(CaptureResult.CONTROL_ZOOM_RATIO), result.get(CaptureResult.DISTORTION_CORRECTION_MODE),
@@ -752,7 +793,7 @@ class CameraController(private val context: Context) {
      * @param curve プレビューで使っているトーンカーブ（場面に合わせた白点・黒点を含む）
      */
     suspend fun capture(deviceOrientation: Int, appGainEv: Float, curve: ToneCurve, tintG: Float = 1f,
-        black: FloatArray = FloatArray(3), darkDesat: Float = 0f): Shot = captureMutex.withLock {
+        black: FloatArray = FloatArray(3), darkDesat: Float = 0f, shading: com.myfilmcamera.process.ShadingMap? = null): Shot = captureMutex.withLock {
         val s = session ?: error("カメラが開いていません")
         val dev = device ?: error("カメラが開いていません")
         val r = reader ?: error("カメラが開いていません")
@@ -823,7 +864,7 @@ class CameraController(private val context: Context) {
                 tNr = System.currentTimeMillis()
                 // 歪み：ノイズを除いた後、トーンの前に直す（プレビューと同じ写像）
                 val fixed = lensMap?.let { LensRemap.apply(src, it) } ?: src
-                YuvToneProcessor(curve, isp.transfer, gain, tintG, black, darkDesat).process(fixed, (takenAt and 0x7FFFFFFF).toInt())
+                YuvToneProcessor(curve, isp.transfer, gain, tintG, black, darkDesat, shading).process(fixed, (takenAt and 0x7FFFFFFF).toInt())
             }
             val tTone = System.currentTimeMillis()
 
