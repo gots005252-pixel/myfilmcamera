@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,7 +94,7 @@ private enum class Mode { GRID, VIEW, EDIT_PHOTO, TRIM }
 @Composable
 fun GalleryScreen(
     version: String,
-    requestDelete: (Uri, (Boolean) -> Unit) -> Unit,
+    requestDelete: (List<Uri>, (Boolean) -> Unit) -> Unit,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -105,6 +106,8 @@ fun GalleryScreen(
     var index by remember { mutableIntStateOf(0) }
     var mode by remember { mutableStateOf(Mode.GRID) }
     var note by remember { mutableStateOf<String?>(null) }
+    /** 一覧で選んでいるもの（一括削除・一括共有）。null = 選んでいない */
+    var selected by remember { mutableStateOf<Set<Uri>?>(null) }
 
     LaunchedEffect(refresh) {
         items = MediaLibrary.list(context)
@@ -121,7 +124,7 @@ fun GalleryScreen(
 
     BackHandler {
         when (mode) {
-            Mode.GRID -> onClose()
+            Mode.GRID -> if (selected != null) selected = null else onClose()
             Mode.VIEW -> mode = Mode.GRID
             Mode.EDIT_PHOTO, Mode.TRIM -> mode = Mode.VIEW
         }
@@ -133,9 +136,17 @@ fun GalleryScreen(
     ) {
         when {
             mode == Mode.GRID || current == null -> GridPage(
-                shown, loaded, filter,
+                shown, loaded, filter, selected,
                 onFilter = { filter = it; index = 0 },
                 onOpen = { i -> index = i; mode = Mode.VIEW },
+                onSelect = { selected = it },
+                onDeleteSelected = {
+                    val list = shown.filter { it.uri in selected.orEmpty() }.map { it.uri }
+                    if (list.isNotEmpty()) requestDelete(list) { ok ->
+                        if (ok) { note = "${list.size}件を削除しました"; selected = null; index = 0; refresh++ }
+                    }
+                },
+                onShareSelected = { shareAll(context, shown.filter { it.uri in selected.orEmpty() }) },
                 onClose = onClose,
             )
             mode == Mode.VIEW -> ViewPage(
@@ -146,7 +157,7 @@ fun GalleryScreen(
                 onEdit = { mode = if (current.video) Mode.TRIM else Mode.EDIT_PHOTO },
                 onShare = { share(context, current) },
                 onDelete = {
-                    requestDelete(current.uri) { ok ->
+                    requestDelete(listOf(current.uri)) { ok ->
                         if (ok) {
                             note = "削除しました"
                             if (index >= shown.size - 1) index = (shown.size - 2).coerceAtLeast(0)
@@ -189,6 +200,19 @@ fun GalleryScreen(
             )
         }
     }
+}
+
+/** まとめて共有（写真と動画が混ざっていてもよい） */
+private fun shareAll(context: Context, items: List<MediaItem>) {
+    if (items.isEmpty()) return
+    if (items.size == 1) { share(context, items[0]); return }
+    val uris = ArrayList(items.map { it.uri })
+    val type = when { items.all { it.video } -> "video/*"; items.none { it.video } -> "image/*"; else -> "*/*" }
+    val send = Intent(Intent.ACTION_SEND_MULTIPLE).setType(type)
+        .putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    send.clipData = android.content.ClipData.newRawUri("", uris.first()).also { c -> uris.drop(1).forEach { c.addItem(android.content.ClipData.Item(it)) } }
+    context.startActivity(Intent.createChooser(send, "共有").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 }
 
 private fun share(context: Context, item: MediaItem) {
@@ -244,10 +268,16 @@ private fun GridPage(
     items: List<MediaItem>,
     loaded: Boolean,
     filter: Filter,
+    selected: Set<Uri>?,
     onFilter: (Filter) -> Unit,
     onOpen: (Int) -> Unit,
+    onSelect: (Set<Uri>?) -> Unit,
+    onDeleteSelected: () -> Unit,
+    onShareSelected: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val selecting = selected != null
+    val sel = selected.orEmpty()
     Row(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxHeight()) {
             if (loaded && items.isEmpty()) {
@@ -259,30 +289,65 @@ private fun GridPage(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                itemsIndexed(items, key = { _, it -> it.uri.toString() }) { i, item -> Thumb(item) { onOpen(i) } }
+                itemsIndexed(items, key = { _, it -> it.uri.toString() }) { i, item ->
+                    Thumb(
+                        item, checked = if (selecting) item.uri in sel else null,
+                        onClick = { if (selecting) onSelect(if (item.uri in sel) sel - item.uri else sel + item.uri) else onOpen(i) },
+                        // 長押しで選び始める
+                        onLongClick = { onSelect(sel + item.uri) },
+                    )
+                }
             }
         }
         SideColumn {
-            SideButton("閉じる", onClick = onClose)
-            Label("写真・動画 ${items.size}件")
-            Filter.entries.forEach { f -> SideButton(f.label, active = f == filter) { onFilter(f) } }
+            if (!selecting) {
+                SideButton("閉じる", onClick = onClose)
+                Label("写真・動画 ${items.size}件")
+                Filter.entries.forEach { f -> SideButton(f.label, active = f == filter) { onFilter(f) } }
+                SideButton("選択", enabled = items.isNotEmpty()) { onSelect(emptySet()) }
+            } else {
+                SideButton("選択をやめる") { onSelect(null) }
+                Label("${sel.size}件を選択中")
+                val all = items.isNotEmpty() && sel.size >= items.size
+                SideButton(if (all) "選択を解除" else "すべて選択") { onSelect(if (all) emptySet() else items.map { it.uri }.toSet()) }
+                SideButton("共有", enabled = sel.isNotEmpty(), onClick = onShareSelected)
+                SideButton("削除", enabled = sel.isNotEmpty(), danger = true, onClick = onDeleteSelected)
+                Label("削除の前に確認が出ます")
+            }
         }
     }
 }
 
 @Composable
-private fun Thumb(item: MediaItem, onClick: () -> Unit) {
+private fun Thumb(item: MediaItem, checked: Boolean?, onClick: () -> Unit, onLongClick: () -> Unit) {
     val context = LocalContext.current
     val bmp by produceState<Bitmap?>(null, item.uri) { value = MediaLibrary.thumbnail(context, item, 256) }
+    // 選択の状態が変わっても、押したときは最新の処理を呼ぶ
+    val tap by rememberUpdatedState(onClick)
+    val longTap by rememberUpdatedState(onLongClick)
     Box(
-        Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(4.dp)).background(Color(0xFF1E1E1E)).clickable(onClick = onClick),
+        Modifier.fillMaxWidth().aspectRatio(4f / 3f).clip(RoundedCornerShape(4.dp)).background(Color(0xFF1E1E1E))
+            .then(if (checked == true) Modifier.border(3.dp, Accent, RoundedCornerShape(4.dp)) else Modifier)
+            .pointerInput(item.uri) { detectTapGestures(onTap = { tap() }, onLongPress = { longTap() }) },
     ) {
-        bmp?.let { Image(it.asImageBitmap(), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+        bmp?.let {
+            Image(
+                it.asImageBitmap(), null, contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (checked == false) 0.55f else 1f },
+            )
+        }
         if (item.video) {
             Text(
                 "▶ ${timeLabel(item.durationMs).substringBefore('.')}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp).background(Color(0x99000000), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp),
             )
+        }
+        if (checked != null) {
+            Box(
+                Modifier.align(Alignment.TopEnd).padding(5.dp).width(22.dp).height(22.dp).clip(RoundedCornerShape(11.dp))
+                    .background(if (checked) Accent else Color(0x99000000)).border(2.dp, Color.White, RoundedCornerShape(11.dp)),
+                contentAlignment = Alignment.Center,
+            ) { if (checked) Text("✓", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold) }
         }
     }
 }
@@ -323,7 +388,7 @@ private fun ViewPage(
                 Box(Modifier.weight(1f)) { SideButton("▶", enabled = hasNext, onClick = onNext) }
             }
             if (item.video) SideButton(if (player.playing) "一時停止" else "再生", active = player.playing) { player.toggle() }
-            SideButton(if (item.video) "切り出す" else "編集", onClick = onEdit)
+            SideButton(if (item.video) "トリミング" else "編集", onClick = onEdit)
             SideButton("共有", onClick = onShare)
             SideButton("削除", danger = true, onClick = onDelete)
             Label(item.name)
@@ -533,17 +598,23 @@ private fun TrimPage(item: MediaItem, onCancel: () -> Unit, onSave: (Long, Long)
     val dur = (if (player.durationMs > 0) player.durationMs else item.durationMs).coerceAtLeast(1L).toFloat()
     // 長さは再生の準備ができた時点で正確な値に変わる。そのとき範囲を全体に戻す
     var range by remember(item.uri, dur) { mutableStateOf(0f..dur) }
+    // 映像のキーフレームの時刻 [ms]。開始は再圧縮しないためキーフレームからになるので、その位置を見せる
+    val context = LocalContext.current
+    val keys by produceState(LongArray(0), item.uri) { value = VideoTrimmer.keyFramesMs(context, item.uri) }
+    fun snapStart(ms: Float): Long = keys.lastOrNull { it <= ms + 1 }?.coerceAtLeast(0L) ?: ms.toLong()
+    val realStart = snapStart(range.start)
     Row(Modifier.fillMaxSize()) {
         Column(Modifier.weight(1f).fillMaxHeight()) {
             VideoPane(item, player, Modifier.weight(1f).fillMaxWidth(), controls = false)
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(timeLabel(range.start.toLong()), color = Accent, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+                Text(timeLabel(realStart), color = Accent, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
                 var last by remember { mutableFloatStateOf(0f) }
                 RangeSlider(
                     value = range,
                     onValueChange = { r ->
                         // 動かした方の端を映す
-                        val moved = if (r.start != range.start) r.start else r.endInclusive
+                        val startMoved = r.start != range.start
+                        val moved = if (startMoved) snapStart(r.start).toFloat() else r.endInclusive
                         if (moved != last) { last = moved; player.pause(); player.seekTo(moved.toLong()) }
                         range = r
                     },
@@ -556,12 +627,14 @@ private fun TrimPage(item: MediaItem, onCancel: () -> Unit, onSave: (Long, Long)
         SideColumn {
             SideButton("取消", onClick = onCancel)
             SideButton(if (player.playing) "一時停止" else "再生", active = player.playing) {
-                if (!player.playing && (player.positionMs < range.start || player.positionMs >= range.endInclusive)) player.seekTo(range.start.toLong())
+                if (!player.playing && (player.positionMs < realStart || player.positionMs >= range.endInclusive)) player.seekTo(realStart)
                 player.toggle()
             }
-            SideButton("書き出す", active = true) { onSave((range.start * 1000).toLong(), (range.endInclusive * 1000).toLong()) }
-            Label("長さ ${timeLabel((range.endInclusive - range.start).toLong())}")
-            Label("再圧縮せずに切り出すので画質は落ちません。開始は手前のキーフレームからになります")
+            SideButton("書き出す", active = true, enabled = range.endInclusive - realStart >= 300f) {
+                onSave(realStart * 1000, (range.endInclusive * 1000).toLong())
+            }
+            Label("長さ ${timeLabel((range.endInclusive - realStart).toLong())}")
+            Label("再圧縮しないので画質は落ちません。開始はキーフレーム（約1秒ごと）に合わせます（左の時刻が実際の開始）")
             Label("元の動画は残します")
         }
     }

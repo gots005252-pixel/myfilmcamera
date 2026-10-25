@@ -23,6 +23,33 @@ import java.nio.ByteBuffer
 object VideoTrimmer {
     private const val FOLDER = "Movies/MyFilmCamera"
 
+    /** 映像のキーフレームの時刻 [ms]（切り出しの開始に使える位置） */
+    suspend fun keyFramesMs(context: Context, uri: Uri): LongArray = withContext(Dispatchers.IO) {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(context, uri, null)
+            val v = (0 until ex.trackCount).firstOrNull { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
+                ?: return@withContext LongArray(0)
+            ex.selectTrack(v)
+            val out = ArrayList<Long>()
+            var last = -1L
+            // キーフレームからキーフレームへ跳ぶ（全コマを読まない）
+            ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            while (true) {
+                val t = ex.sampleTime
+                if (t < 0) break
+                if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0 && t != last) { out += t / 1000; last = t }
+                ex.seekTo(t + 1, MediaExtractor.SEEK_TO_NEXT_SYNC)
+                if (ex.sampleTime <= t) break
+            }
+            out.toLongArray()
+        } catch (e: Exception) {
+            LongArray(0)
+        } finally {
+            ex.release()
+        }
+    }
+
     suspend fun trim(context: Context, item: MediaItem, startUs: Long, endUs: Long): Uri = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val base = item.name.substringBeforeLast('.')

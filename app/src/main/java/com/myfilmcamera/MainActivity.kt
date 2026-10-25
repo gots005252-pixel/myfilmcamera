@@ -440,7 +440,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (galleryOpen) {
-                        GalleryScreen(version, requestDelete = { uri, cb -> requestDelete(uri, cb) }) { closeGallery() }
+                        GalleryScreen(version, requestDelete = { uris, cb -> requestDelete(uris, cb) }) { closeGallery() }
                     }
                 }
             }
@@ -895,9 +895,10 @@ class MainActivity : ComponentActivity() {
         maybeOpenCamera()
     }
 
-    private fun requestDelete(uri: Uri, cb: (Boolean) -> Unit) {
+    /** 削除（まとめて1回の確認で消す） */
+    private fun requestDelete(uris: List<Uri>, cb: (Boolean) -> Unit) {
         runCatching {
-            val pi = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+            val pi = MediaStore.createDeleteRequest(contentResolver, uris)
             deleteCallback = cb
             deleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
         }.onFailure { cb(false) }
