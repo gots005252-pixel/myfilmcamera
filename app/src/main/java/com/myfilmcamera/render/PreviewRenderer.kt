@@ -311,8 +311,6 @@ class PreviewRenderer(
     @Volatile var tintGain: Float = 1f
         private set
 
-    /** レンズの歪みの補正（CameraController.previewLens）。null = なし */
-    @Volatile var lens: com.myfilmcamera.lens.LensMapping? = null
     /** 片寄りの推定値（ln G − (ln R + ln B)/2、なめらかにした値）。表示用 */
     private var tintEst = 0f
     /** 緑〜マゼンタの片寄りの推定値（記録用） */
@@ -523,7 +521,6 @@ class PreviewRenderer(
         val (tw, th) = textureSize
         GLES30.glUniform2f(u(program, loc, "uTexel"), 1f / tw, 1f / th)
         bindNr(nrOn)
-        bindLens()
         draw(program)
         encoder?.let {
             if (encoderFirstFrameMs == 0L) {
@@ -1155,16 +1152,6 @@ class PreviewRenderer(
         val streamAspect = 1f / textureAspect
         GLES30.glUniform2f(u(program, loc, "uShadeScale"), 1f / c, streamAspect / com.myfilmcamera.process.ShadingMap.SENSOR_ASPECT / c)
         GLES30.glUniform2f(u(program, loc, "uShadeGrid"), m.cols.toFloat(), m.rows.toFloat())
-    }
-
-    private fun bindLens() {
-        val m = lens
-        GLES30.glUniform1i(u(program, loc, "uLens"), if (m != null) 1 else 0)
-        if (m == null) return
-        GLES30.glUniform4f(u(program, loc, "uLensAB"), m.ax.toFloat(), m.ay.toFloat(), m.bx.toFloat(), m.by.toFloat())
-        GLES30.glUniform4f(u(program, loc, "uLensCD"), m.cx.toFloat(), m.cy.toFloat(), m.dx.toFloat(), m.dy.toFloat())
-        GLES30.glUniform3f(u(program, loc, "uLensK"), m.k1.toFloat(), m.k2.toFloat(), m.k3.toFloat())
-        GLES30.glUniform2f(u(program, loc, "uLensP"), m.p1.toFloat(), m.p2.toFloat())
     }
 
     private fun draw(p: Int) {

@@ -32,9 +32,7 @@ data class ShotMeta(
     val metering: String,
     /** かけたノイズリダクション（ノイズの標準偏差 0〜1、強さ込み。0 = なし） */
     val noiseSigma: Float = 0f,
-    /** 校正用の写真なら、ファイル名に入れる印（カメラ・倍率）。null = 普通の写真 */
-    val calib: String? = null,
-    /** 歪みの補正（"app"：アプリの校正値、"isp"：本体任せ、"off"：なし） */
+    /** 歪みの補正（"isp"：本体の補正、"off"：なし） */
     val lens: String = "",
 )
 
@@ -47,7 +45,7 @@ object PhotoSaver {
         val resolver = context.contentResolver
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(meta.takenAtMillis))
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, if (meta.calib != null) "MFC_CAL_${meta.calib}_$stamp.jpg" else "MFC_$stamp.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, "MFC_$stamp.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, FOLDER)
             put(MediaStore.Images.Media.DATE_TAKEN, meta.takenAtMillis)
@@ -115,7 +113,6 @@ object PhotoSaver {
             append(" mfc:ClipFraction=\"${f(t.clip)}\"")
             append(" mfc:NoiseSigma=\"${f(m.noiseSigma * 255f)}\"")
             if (m.lens.isNotEmpty()) append(" mfc:Lens=\"${m.lens}\"")
-            m.calib?.let { append(" mfc:Calib=\"$it\"") }
             append(" mfc:UserEv=\"${f(m.userEv)}\"")
             append(" mfc:IspEv=\"${f(m.ispEv)}\"")
             append(" mfc:DigitalGain=\"${f(m.digitalGain)}\"")

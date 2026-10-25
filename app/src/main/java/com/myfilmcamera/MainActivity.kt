@@ -120,28 +120,9 @@ class MainActivity : ComponentActivity() {
             renderer.tintEstimate, renderer.tintGain, profile, renderer.blackLevel, renderer.darkDesat,
         )
     }
-    /** ノイズの測定記録（プレビュー中に貯め、MENU から共有する） */
-    private val noiseLog by lazy { com.myfilmcamera.record.NoiseLog(this, version) }
-    private val noiseLogSentAction by lazy { "$packageName.NOISE_LOG_SENT" }
-    private val noiseLogSentReceiver = object : android.content.BroadcastReceiver() {
-        override fun onReceive(c: android.content.Context, i: android.content.Intent) {
-            noiseLog.confirmSent()
-            runOnUiThread { showMessage("ノイズ記録を渡しました（アプリ内の記録は削除）"); menuTick++ }
-        }
-    }
-    /** レンズの校正値（QR で受け取る） */
-    private val lensStore by lazy { com.myfilmcamera.lens.LensStore(this) }
-    /** 校正の撮影中（保存しない一時的な状態） */
-    private var calibrating by mutableStateOf(false)
-    private var lastLensCode: String? = null
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
         runOnUiThread {
             if (!scanOn || scanResult != null) return@runOnUiThread
-            // 校正値の QR：カードは出さずに登録する
-            if (com.myfilmcamera.lens.LensProfile.isLensCode(r.text)) {
-                if (r.text != lastLensCode) { lastLensCode = r.text; registerLens(r.text) }
-                return@runOnUiThread
-            }
             scanResult = r
             renderer.scanner = null   // 表示している間は読まない
             window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
@@ -292,7 +273,6 @@ class MainActivity : ComponentActivity() {
         }
 
         controller = CameraController(this)
-        controller.lensProfiles = lensStore.profiles
         ble = BleTimecodeSync(this)
         // 外部マイクの抜き差しで MENU の表示を更新する
         getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(object : android.media.AudioDeviceCallback() {
@@ -338,12 +318,9 @@ class MainActivity : ComponentActivity() {
             override fun onOrientationChanged(orientation: Int) { deviceOrientation = orientation }
         }
         // 動画モードのタイムコード表示と、録画中の音の大きさ
-        androidx.core.content.ContextCompat.registerReceiver(
-            this, noiseLogSentReceiver, android.content.IntentFilter(noiseLogSentAction),
-            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
-        )
+        // 以前の版のノイズ記録（廃止）が残っていれば消す
+        java.io.File(filesDir, "noiselog").let { d -> if (d.exists()) lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) { d.deleteRecursively() } }
         renderer.onNoiseSample = { n ->
-            noiseLog.append(noiseLine(n))
             nrMeta?.let { m -> nrMetaRow('M', n.profile, n.strength, n.iso)?.let(m::add) }
         }
         // 覚えたノイズ（カメラ・ISO・ISP の NR ごと）を読み込み、更新されたら保存する
@@ -365,15 +342,11 @@ class MainActivity : ComponentActivity() {
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
                 renderer.ispNr = controller.ispNoiseReductionOn
-                renderer.lens = controller.previewLens
                 renderer.extraGainEv = controller.residualEv
                 renderer.shading = controller.shadingMap
                 nrInfo = renderer.nrDebug + (if (controller.ispNoiseReductionOn) " ISP-NR" else "") +
                     String.format(java.util.Locale.US, " ／描画 %.0fms・間隔 %.0fms", renderer.frameMs, renderer.frameIntervalMs) +
-                    (if (developing > 0) " ／現像中 $developing" else "") +
-                    (if (calibrating) " ／校正撮影 カメラ${controller.live.value.physicalId ?: "-"}・" +
-                        String.format(java.util.Locale.US, "%.2f倍", controller.live.value.zoomRatio ?: zoom) + "・本体の歪み補正 " +
-                        when (controller.lastDistortionMode) { null -> "不明"; android.hardware.camera2.CameraMetadata.DISTORTION_CORRECTION_MODE_OFF -> "切"; else -> "入（切れていない）" } else if (controller.previewLens != null) " ／歪み:校正値" else "")
+                    (if (developing > 0) " ／現像中 $developing" else "")
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 // 録画中：使っている値を 1/4 秒ごとに記録
                 nrMeta?.let { m ->
@@ -550,86 +523,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 記録の1行（列は NoiseLog.COLUMNS） */
-    private fun noiseLine(n: com.myfilmcamera.render.PreviewRenderer.NoiseSample): String {
-        val l = controller.live.value
-        val p = n.profile
-        fun f(v: Float) = if (v.isNaN()) "" else String.format(java.util.Locale.US, "%.3f", v)
-        fun lsb(a: FloatArray?, k: Int) = a?.getOrNull(k)?.let { f(it * 255f) } ?: ""
-        return buildList {
-            add(System.currentTimeMillis().toString()); add(n.cam.ifEmpty { "-" })
-            add(f(l.zoomRatio ?: zoom)); add(f(n.scale)); add(n.iso.toString()); add((l.exposureTimeNs ?: 0L).toString())
-            add(f(n.gainEv)); add(f(n.meanEv)); add(f(n.strength)); add(f(n.tint)); add(f(p.radial))
-            for (k in 0 until 6) add(lsb(p.rawLuma ?: p.luma, k))
-            for (k in 0 until 6) add(lsb(p.chroma, k))
-            for (k in 0 until 4) add(lsb(p.binSigma, k))
-            for (k in 0 until 4) add((p.binCount?.getOrNull(k) ?: 0).toString())
-            add(n.width.toString()); add(n.height.toString()); add(if (controller.ispNoiseReductionOn) "1" else "0")
-        }.joinToString(",")
-    }
-
-    /** ノイズの記録を共有する。共有先が選ばれたら、送った分を消す */
-    private var dualTesting by mutableStateOf(false)
-
-    /** 2眼テスト：いつものカメラを閉じて超広角・標準を同時に流し、結果を共有する */
-    private fun runDualProbe() {
-        if (recording || dualTesting) return
-        dualTesting = true
-        menuTick++
-        showMessage("2眼テスト中（数秒、プレビューが止まります）")
-        openJob?.cancel()
-        lifecycleScope.launch {
-            controller.close()
-            val r = runCatching {
-                withContext(kotlinx.coroutines.Dispatchers.Default) { com.myfilmcamera.camera.DualProbe(this@MainActivity, controller.cameraId).run() }
-            }
-            dualTesting = false
-            menuTick++
-            maybeOpenCamera()
-            r.onFailure { showMessage("2眼テストに失敗：${it.message}") }
-            r.onSuccess { res ->
-                showMessage(res.summary)
-                val uris = ArrayList(res.files.map { androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", it) })
-                val send = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
-                    type = "*/*"
-                    putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, uris)
-                    putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version の2眼テスト（${res.summary}）")
-                    clipData = android.content.ClipData.newRawUri("dual", uris.first()).also { c -> uris.drop(1).forEach { c.addItem(android.content.ClipData.Item(it)) } }
-                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                runCatching { startActivity(android.content.Intent.createChooser(send, "2眼テストの結果を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
-                    .onFailure { showMessage("共有できません") }
-            }
-        }
-    }
-
-    private fun shareNoiseLog() {
-        lifecycleScope.launch {
-            val file = withContext(kotlinx.coroutines.Dispatchers.IO) { noiseLog.prepareShare() }
-            if (file == null) { showMessage("ノイズの記録がまだありません"); return@launch }
-            val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", file)
-            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                type = "text/csv"
-                putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                putExtra(android.content.Intent.EXTRA_SUBJECT, file.name)
-                putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version のノイズ測定記録（${file.name}）")
-                // 共有先に読む許可を確実に渡す（ClipData にも載せる）
-                clipData = android.content.ClipData.newRawUri(file.name, uri)
-                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val sent = android.app.PendingIntent.getBroadcast(
-                this@MainActivity, 0, android.content.Intent(noiseLogSentAction).setPackage(packageName),
-                android.app.PendingIntent.FLAG_MUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            val chooser = android.content.Intent.createChooser(send, "ノイズの記録を送る", sent.intentSender)
-                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            runCatching { startActivity(chooser) }
-                .onFailure { showMessage("共有できません") }
-        }
-    }
-
     override fun onDestroy() {
-        runCatching { unregisterReceiver(noiseLogSentReceiver) }
         scanner.close()
         ble.stop()
         controller.release()
@@ -667,7 +561,6 @@ class MainActivity : ComponentActivity() {
         settings = s
         val e = s.effective()
         controller.settings = e
-        controller.lensFix = e.lensFix
         controller.appNr = e.appNr
         renderer.nrEnabled = e.appNr
         renderer.tone = e.toneApplied
@@ -902,35 +795,17 @@ class MainActivity : ComponentActivity() {
                 enabled = hr != null,
             ))
             add(MenuEntry.Divider)
-            // レンズの歪み：実測の校正値で直すか、本体の補正のままか。校正の撮影
-            val nLens = lensStore.profiles.size
-            add(MenuEntry.Choice(Picto.LENS, "歪み補正", item(listOf("校正値", "本体"), if (s.lensFix && nLens > 0) 0 else 1) { i ->
-                set { it.copy(lensFix = i == 0) }
-            }, enabled = nLens > 0))
-            add(MenuEntry.Choice(Picto.LENS, "校正撮影", item(onOff, if (calibrating) 0 else 1) { i ->
-                toggleCalibration(i == 0)
-            }, enabled = !recording))
-            add(MenuEntry.Buttons(Picto.SHARE, "校正写真", listOf("送る（${calibPhotoCount()}枚）" to { shareCalibPhotos() }),
-                enabled = !recording))
-            add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nLens}台）" to {
-                lensStore.clear(); controller.lensProfiles = emptyMap(); menuTick++; showMessage("レンズの校正値を消しました")
-            }), enabled = nLens > 0))
-            add(MenuEntry.Buttons(Picto.LENS, "2眼テスト", listOf((if (dualTesting) "実行中" else "実行して送る") to { runDualProbe() }),
-                enabled = !recording && !dualTesting))
             add(MenuEntry.Divider)
-            // ノイズの測定記録：プレビュー中に貯めたものを共有（送ったら消す）
+            // ノイズ処理：アプリの処理を切って本体の処理だけと比べられる
             add(MenuEntry.Choice(Picto.QUALITY, "NR", item(listOf("アプリ＋本体", "本体のみ"), if (s.appNr) 0 else 1) { i ->
                 applySettings(settings.copy(appNr = i == 0))
             }))
-            add(MenuEntry.Buttons(Picto.SHARE, "ノイズ記録", listOf("送る（${noiseLog.count}件）" to { shareNoiseLog() })))
             add(MenuEntry.Buttons(Picto.SHARE, "停止の記録", listOf((if (crashFile.exists()) "送る（あり）" else "なし") to { shareCrashLog() }),
                 enabled = crashFile.exists()))
         }
 
         // 状態（右端の列に出す）
         val status = listOf(
-            "レンズ校正" to (lensStore.profiles.values.sortedBy { it.cam }.joinToString("、") { "カメラ${it.cam}（${it.summary()}）" }
-                .ifEmpty { "なし（本体の補正）" } + if (calibrating) "・校正撮影中" else ""),
             "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
             "BT同期" to (if (!ble.available) "非対応" else bleStatus.text.ifEmpty { "オフ" }),
             "時刻のずれ" to (if (synced == 0L) "未同期" else
@@ -938,96 +813,6 @@ class MainActivity : ComponentActivity() {
                     java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date(synced)) + "）"),
         )
         return MenuLayout(left, right, status, controller.sensorInfo)
-    }
-
-    /** 校正写真（MFC_CAL_…）の元のファイルを探す */
-    private fun calibPhotos(): List<Pair<String, android.net.Uri>> {
-        val out = mutableListOf<Pair<String, android.net.Uri>>()
-        val col = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        runCatching {
-            contentResolver.query(col, arrayOf(android.provider.MediaStore.Images.Media._ID, android.provider.MediaStore.Images.Media.DISPLAY_NAME),
-                "${android.provider.MediaStore.Images.Media.DISPLAY_NAME} LIKE ?", arrayOf("MFC_CAL_%"), null)?.use { c ->
-                while (c.moveToNext()) out += c.getString(1) to android.content.ContentUris.withAppendedId(col, c.getLong(0))
-            }
-        }
-        return out.sortedBy { it.first }
-    }
-
-    private fun calibPhotoCount(): Int = calibPhotos().size
-
-    /** 校正写真を名前・元の画素のまま zip にまとめて共有する（写真として送ると縮小され、名前も消えるため） */
-    private fun shareCalibPhotos() {
-        lifecycleScope.launch {
-            val zip = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val list = calibPhotos()
-                if (list.isEmpty()) return@withContext null
-                val dir = java.io.File(cacheDir, "share").apply { mkdirs() }
-                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
-                val f = java.io.File(dir, "mfc_calib_${android.os.Build.MODEL.replace(' ', '-')}_$stamp.zip")
-                java.util.zip.ZipOutputStream(f.outputStream().buffered()).use { z ->
-                    z.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
-                    for ((name, uri) in list) {
-                        contentResolver.openInputStream(uri)?.use { input ->
-                            z.putNextEntry(java.util.zip.ZipEntry(name)); input.copyTo(z); z.closeEntry()
-                        }
-                    }
-                    z.putNextEntry(java.util.zip.ZipEntry("info.txt"))
-                    z.write(("app=$version device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\n" +
-                        controller.sensorInfo.joinToString("\n") { "${it.first}: ${it.second}" } + "\n").toByteArray())
-                    z.closeEntry()
-                }
-                f
-            }
-            if (zip == null) { showMessage("校正写真がありません（校正撮影で撮った写真が対象）"); return@launch }
-            val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", zip)
-            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                type = "application/zip"
-                putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version の校正写真（${zip.name}）")
-                clipData = android.content.ClipData.newRawUri(zip.name, uri)
-                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            runCatching { startActivity(android.content.Intent.createChooser(send, "校正写真を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
-                .onFailure { showMessage("共有できません") }
-        }
-    }
-
-    /** 校正の撮影の入り切り。本体の歪み補正・手ぶれ補正を切り、写真はセンサーの向き・4:3 の全面で保存する */
-    private fun toggleCalibration(on: Boolean) {
-        calibrating = on
-        controller.calibration = on
-        if (on) applyZoom(zoom)   // 最も広角か 1.0倍 に合わせる
-        menuTick++
-        showMessage(if (on) "校正撮影：倍率は最も広角と1.0倍だけ。ズームせず近づいて、角度を変えて各15枚ほど"
-            else "校正撮影を終えました")
-    }
-
-    /** QR で読んだ校正値を登録する */
-    private fun registerLens(text: String) {
-        val p = com.myfilmcamera.lens.LensProfile.parse(text)
-        when {
-            p == null -> showMessage("校正値を読めません（形が違います）")
-            !lensStore.put(p) -> showMessage("別の機種（${p.device}）の校正値です")
-            else -> {
-                controller.lensProfiles = lensStore.profiles
-                if (!settings.lensFix) applySettings(settings.copy(lensFix = true))
-                window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                showMessage("カメラ${p.cam} の校正値を登録しました（${p.summary()}）")
-                menuTick++
-            }
-        }
-    }
-
-    private fun syncTimecode() {
-        if (tcSyncing) return
-        tcSyncing = true
-        lifecycleScope.launch {
-            runCatching { Timecode.syncWithNetwork(this@MainActivity) }
-                .onSuccess { showMessage(String.format(java.util.Locale.US, "同期しました（ずれ %+.3f 秒）", it / 1000.0)) }
-                .onFailure { showMessage("同期できません：ネットワークを確認してください") }
-            tcSyncing = false
-            menuTick++
-        }
     }
 
     /** いまのタイムコード [フレーム] */
@@ -1081,8 +866,7 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------ ズーム
 
     private fun applyZoom(z: Float) {
-        // 校正撮影では、各レンズの全面が写る倍率（最も広角・1.0倍）だけにする（倍率が混ざると校正できない）
-        controller.zoomRatio = if (calibrating) (if (z < 0.95f) controller.zoomRange.lower else 1f) else z
+        controller.zoomRatio = z
         zoom = controller.zoomRatio
     }
 

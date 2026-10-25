@@ -81,8 +81,6 @@ data class CameraSettings(
     val container: VideoContainer = VideoContainer.MP4,
     /** 録画中のジャイロを記録する（Gyroflow 用の .gcsv） */
     val gyro: Boolean = true,
-    /** レンズの歪みを実測の校正値で直す（校正値のあるカメラだけ。オフ = 本体の補正のまま） */
-    val lensFix: Boolean = true,
     /** アプリのノイズ処理（オフにすると本体の処理だけ。比べる用） */
     val appNr: Boolean = true,
 ) {
@@ -131,7 +129,6 @@ data class CameraSettings(
             .putBoolean("highRes", highRes)
             .putString("container", container.name)
             .putBoolean("gyro", gyro)
-            .putBoolean("lensFix", lensFix)
             .putBoolean("appNr", appNr)
             .putInt("ver", VERSION)
             .apply()
@@ -180,7 +177,6 @@ data class CameraSettings(
                 highRes = p.getBoolean("highRes", d.highRes),
                 container = pick(VideoContainer.entries.toTypedArray(), "container", d.container),
                 gyro = p.getBoolean("gyro", d.gyro),
-                lensFix = p.getBoolean("lensFix", d.lensFix),
                 appNr = p.getBoolean("appNr", d.appNr),
             )
         }

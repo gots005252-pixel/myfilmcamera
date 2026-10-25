@@ -301,13 +301,6 @@ uniform float uGrain;
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
 uniform float uAspect;      // 映像の横÷縦（中心からの距離を測る）
-// レンズの歪み（lens/LensProfile.kt の LensMapping と同じ式）。出力の点 → 元の映像のどこを引くか
-uniform int uLens;
-uniform mat4 uTexMatrix;
-uniform vec4 uLensAB;       // n = q·AB.xy + AB.zw（理想の正規化座標）
-uniform vec4 uLensCD;       // q' = d·CD.xy + CD.zw（元の映像）
-uniform vec3 uLensK;        // k1, k2, k3
-uniform vec2 uLensP;        // p1, p2
 
 const float DESAT_START = 0.9;
 const float DESAT_MIN = 0.8;
@@ -362,19 +355,6 @@ float shapeAt(float e) {
     return mix(uShape.z, uShape.w, x - 2.0);
 }
 
-// uv は変換前の座標（下が 0）。q は画像の左上を原点にした座標
-vec2 lensUv(vec2 uv) {
-    vec2 q = vec2(uv.x, 1.0 - uv.y);
-    vec2 n = q * uLensAB.xy + uLensAB.zw;
-    float r2 = dot(n, n);
-    float rad = 1.0 + r2 * (uLensK.x + r2 * (uLensK.y + r2 * uLensK.z));
-    vec2 d = n * rad + vec2(
-        2.0 * uLensP.x * n.x * n.y + uLensP.y * (r2 + 2.0 * n.x * n.x),
-        uLensP.x * (r2 + 2.0 * n.y * n.y) + 2.0 * uLensP.y * n.x * n.y);
-    vec2 s = d * uLensCD.xy + uLensCD.zw;
-    return clamp(vec2(s.x, 1.0 - s.y), 0.0, 1.0);
-}
-
 vec3 nrColor(vec2 uv) {
     vec4 s[7];
     s[0] = texture(uS0, uv);
@@ -417,10 +397,6 @@ float rand(vec2 p) {
 void main() {
     vec2 uv0 = vUv0;
     vec2 uvT = vUv;
-    if (uLens == 1) {
-        uv0 = lensUv(vUv0);
-        uvT = (uTexMatrix * vec4(uv0, 0.0, 1.0)).xy;
-    }
     vec3 enc = uNr == 1 ? nrColor(uv0) : texture(uTex, uvT).rgb;
     vec3 blk = uBlack;
     if (uShadeOn == 1) {
