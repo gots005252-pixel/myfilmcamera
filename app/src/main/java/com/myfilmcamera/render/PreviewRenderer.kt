@@ -179,6 +179,9 @@ class PreviewRenderer(
     private val blackLuma = FloatArray(64 * 48)
     private val blackOff = FloatArray(3)
     private var blackTick = 0
+    /** 露出が端に張り付いて合わせきれない分 [EV]（CameraController.residualEv）。ゲインに足す */
+    @Volatile var extraGainEv: Float = 0f
+    private var appliedExtraEv = 0f
     /** 描画の時間（1コマの処理）と、実際のコマの間隔 [ms]。重さの確認用 */
     @Volatile var frameMs: Float = 0f
         private set
@@ -523,11 +526,14 @@ class PreviewRenderer(
         // 明るい部分は白点を同じだけ広げて肩で受け止める（ハイライト優先）。暗い色が黒に沈まないようにするため
         val headroom = CameraController.HEADROOM_EV
         if (!gainLocked) {
-            val deficit = if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
+            // 露出が端に張り付いた分をゲインで補っている間は、白飛び防止の持ち上げは重ねない
+            val deficit = if (abs(extraGainEv) > 0.05f) 0f
+                else if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
                 ((userEv - headroom) - meanEv).coerceIn(0f, CameraController.MAX_PROTECT_EV) else 0f
             protectGainEv += (deficit - protectGainEv) * SMOOTHING
         }
-        meteredGainEv = headroom + protectGainEv
+        if (!gainLocked) appliedExtraEv = extraGainEv
+        meteredGainEv = headroom + protectGainEv + appliedExtraEv
 
         // 白点・黒点（AEロック中は止める）。白点はハイライト優先の分だけ広げる。
         // ネガ・モノクロは、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める

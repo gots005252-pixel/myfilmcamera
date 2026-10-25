@@ -365,6 +365,7 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.lens = controller.previewLens
+                renderer.extraGainEv = controller.residualEv
                 nrInfo = renderer.nrDebug + (if (controller.ispNoiseReductionOn) " ISP-NR" else "") +
                     String.format(java.util.Locale.US, " ／描画 %.0fms・間隔 %.0fms", renderer.frameMs, renderer.frameIntervalMs) +
                     (if (developing > 0) " ／現像中 $developing" else "") +

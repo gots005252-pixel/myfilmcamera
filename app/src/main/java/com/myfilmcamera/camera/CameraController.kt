@@ -164,13 +164,13 @@ class CameraController(private val context: Context) {
     val supportsDistortionOff: Boolean get() = CameraMetadata.DISTORTION_CORRECTION_MODE_OFF in distModes
     /** 実測の校正値（物理カメラごと）。あるカメラでは本体の補正を切ってアプリで直す */
     @Volatile var lensProfiles: Map<String, LensProfile> = emptyMap()
-        set(value) { field = value; handler.post { updateRepeating() } }
+        set(value) { if (value != field) { field = value; handler.post { updateRepeating() } } }
     /** 校正値で直すか（MENU） */
     @Volatile var lensFix: Boolean = true
-        set(value) { field = value; handler.post { updateRepeating() } }
+        set(value) { if (value != field) { field = value; handler.post { updateRepeating() } } }
     /** 校正の撮影：本体の歪み補正と手ぶれ補正を切り、回転・切り出しをせずに保存する */
     @Volatile var calibration: Boolean = false
-        set(value) { field = value; handler.post { updateRepeating() } }
+        set(value) { if (value != field) { field = value; handler.post { updateRepeating() } } }
     /** プレビュー（と録画）に掛ける補正。null = なし */
     @Volatile var previewLens: LensMapping? = null
         private set
@@ -220,6 +220,9 @@ class CameraController(private val context: Context) {
     /** アプリ側AEが決めている現在の露出（マニュアル系のモードで使う） */
     @Volatile private var autoExposureNs: Long = 1_000_000_000L / 60
     @Volatile private var autoIso: Int = 200
+    /** 露出が端に張り付いて合わせきれない分 [EV]。レンダラーがゲインで補う（+ で明るく） */
+    @Volatile var residualEv: Float = 0f
+        private set
 
     /** ISPのAEのずれを打ち消すための露出補正 [EV]（P・ISOオートのとき、測光から少しずつ決める） */
     @Volatile private var aeBiasEv = 0f
@@ -465,6 +468,7 @@ class CameraController(private val context: Context) {
             if (aeLocked || aeLockUser) return@post
             val err = exposureError(s.userEv - HEADROOM_EV, meanRawEv, hiRawEv)
             if (!s.manualSensor) {
+                residualEv = 0f
                 // P・ISOオート（ISPのAE）：AEが暗め・明るめに決めた分を露出補正で戻し、
                 // アプリ側のゲインがヘッドルーム分（1EV）だけになるようにする。
                 // 8bitのデータを後から大きく持ち上げると、なだらかな明暗に段（バンディング）が出るため
@@ -483,7 +487,18 @@ class CameraController(private val context: Context) {
             if (!supportsManual) return@post
             val shutterFixed = s.mode != ExposureMode.P
             val isoFixed = s.iso != null
-            if (shutterFixed && isoFixed) return@post
+            if (shutterFixed && isoFixed) { residualEv = 0f; return@post }
+
+            // 動かせる側（シャッター速度か ISO）が端に張り付いて、それ以上合わせられない分は、
+            // アプリのゲインで補う（露出補正が効かない・明るさが追従しないのを防ぐ）
+            val maxT = minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS, if (s.video) s.frameNs else Long.MAX_VALUE)
+            val atLimit = if (isoFixed) {
+                (err < 0f && autoExposureNs <= exposureRange.lower) || (err > 0f && autoExposureNs >= maxT)
+            } else {
+                (err < 0f && autoIso <= isoRange.lower) || (err > 0f && autoIso >= isoRange.upper)
+            }
+            residualEv = if (atLimit) residualEv + (err.coerceIn(RESIDUAL_MIN_EV, RESIDUAL_MAX_EV) - residualEv) * 0.4f
+                else residualEv * 0.7f
 
             val delta = err.coerceIn(-2f, 2f)
             if (abs(delta) < 0.1f) return@post
@@ -495,7 +510,6 @@ class CameraController(private val context: Context) {
             if (!isoFixed) {
                 autoIso = (e / t0).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
             } else {
-                val maxT = minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS, if (s.video) s.frameNs else Long.MAX_VALUE)
                 autoExposureNs = (e / iso0).toLong().coerceIn(exposureRange.lower, maxT)
             }
             updateRepeating()
@@ -607,10 +621,13 @@ class CameraController(private val context: Context) {
     private fun previewRequest(): CaptureRequest.Builder? {
         val dev = device ?: return null
         val surface = previewSurface ?: return null
-        return dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            addTarget(surface)
-            applyCommon(this)
-        }
+        // カメラを開き直している途中（閉じた直後）に、先に予約した更新が走ることがある。そのときは何もしない
+        return runCatching {
+            dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surface)
+                applyCommon(this)
+            }
+        }.getOrNull()
     }
 
     fun updateRepeating() {
@@ -905,6 +922,9 @@ class CameraController(private val context: Context) {
         const val HI_LIMIT_EV = 2.0f
         /** 白飛びを防ぐために暗くする上限 [EV] */
         const val MAX_PROTECT_EV = 1.5f
+        /** 張り付いた分をゲインで補う範囲 [EV]（明るくする側はノイズが増えるので控えめ） */
+        private const val RESIDUAL_MIN_EV = -4f
+        private const val RESIDUAL_MAX_EV = 2f
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
 
