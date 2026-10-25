@@ -327,7 +327,9 @@ class MainActivity : ComponentActivity() {
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.lens = controller.previewLens
                 nrInfo = renderer.nrDebug + if (controller.ispNoiseReductionOn) " ISP-NR" else "" +
-                    (if (calibrating) " ／校正撮影（本体の歪み補正 切）" else if (controller.previewLens != null) " ／歪み:校正値" else "")
+                    (if (calibrating) " ／校正撮影 カメラ${controller.live.value.physicalId ?: "-"}・" +
+                        String.format(java.util.Locale.US, "%.2f倍", controller.live.value.zoomRatio ?: zoom) + "・本体の歪み補正 " +
+                        when (controller.lastDistortionMode) { null -> "不明"; android.hardware.camera2.CameraMetadata.DISTORTION_CORRECTION_MODE_OFF -> "切"; else -> "入（切れていない）" } else if (controller.previewLens != null) " ／歪み:校正値" else "")
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
                 // 録画中：使っている値を 1/4 秒ごとに記録
                 nrMeta?.let { m ->
@@ -858,12 +860,14 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Divider)
             // レンズの歪み：実測の校正値で直すか、本体の補正のままか。校正の撮影
             val nLens = lensStore.profiles.size
-            add(MenuEntry.Choice(Picto.LENS, "歪み補正", item(listOf("校正値", "本体"), if (s.lensFix) 0 else 1) { i ->
+            add(MenuEntry.Choice(Picto.LENS, "歪み補正", item(listOf("校正値", "本体"), if (s.lensFix && nLens > 0) 0 else 1) { i ->
                 set { it.copy(lensFix = i == 0) }
             }, enabled = nLens > 0))
             add(MenuEntry.Choice(Picto.LENS, "校正撮影", item(onOff, if (calibrating) 0 else 1) { i ->
                 toggleCalibration(i == 0)
             }, enabled = !recording))
+            add(MenuEntry.Buttons(Picto.SHARE, "校正写真", listOf("送る（${calibPhotoCount()}枚）" to { shareCalibPhotos() }),
+                enabled = !recording))
             add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nLens}台）" to {
                 lensStore.clear(); controller.lensProfiles = emptyMap(); menuTick++; showMessage("レンズの校正値を消しました")
             }), enabled = nLens > 0))
@@ -887,12 +891,65 @@ class MainActivity : ComponentActivity() {
         return MenuLayout(left, right, status, controller.sensorInfo)
     }
 
+    /** 校正写真（MFC_CAL_…）の元のファイルを探す */
+    private fun calibPhotos(): List<Pair<String, android.net.Uri>> {
+        val out = mutableListOf<Pair<String, android.net.Uri>>()
+        val col = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        runCatching {
+            contentResolver.query(col, arrayOf(android.provider.MediaStore.Images.Media._ID, android.provider.MediaStore.Images.Media.DISPLAY_NAME),
+                "${android.provider.MediaStore.Images.Media.DISPLAY_NAME} LIKE ?", arrayOf("MFC_CAL_%"), null)?.use { c ->
+                while (c.moveToNext()) out += c.getString(1) to android.content.ContentUris.withAppendedId(col, c.getLong(0))
+            }
+        }
+        return out.sortedBy { it.first }
+    }
+
+    private fun calibPhotoCount(): Int = calibPhotos().size
+
+    /** 校正写真を名前・元の画素のまま zip にまとめて共有する（写真として送ると縮小され、名前も消えるため） */
+    private fun shareCalibPhotos() {
+        lifecycleScope.launch {
+            val zip = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val list = calibPhotos()
+                if (list.isEmpty()) return@withContext null
+                val dir = java.io.File(cacheDir, "share").apply { mkdirs() }
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val f = java.io.File(dir, "mfc_calib_${android.os.Build.MODEL.replace(' ', '-')}_$stamp.zip")
+                java.util.zip.ZipOutputStream(f.outputStream().buffered()).use { z ->
+                    z.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
+                    for ((name, uri) in list) {
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            z.putNextEntry(java.util.zip.ZipEntry(name)); input.copyTo(z); z.closeEntry()
+                        }
+                    }
+                    z.putNextEntry(java.util.zip.ZipEntry("info.txt"))
+                    z.write(("app=$version device=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\n" +
+                        controller.sensorInfo.joinToString("\n") { "${it.first}: ${it.second}" } + "\n").toByteArray())
+                    z.closeEntry()
+                }
+                f
+            }
+            if (zip == null) { showMessage("校正写真がありません（校正撮影で撮った写真が対象）"); return@launch }
+            val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", zip)
+            val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = "application/zip"
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version の校正写真（${zip.name}）")
+                clipData = android.content.ClipData.newRawUri(zip.name, uri)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching { startActivity(android.content.Intent.createChooser(send, "校正写真を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                .onFailure { showMessage("共有できません") }
+        }
+    }
+
     /** 校正の撮影の入り切り。本体の歪み補正・手ぶれ補正を切り、写真はセンサーの向き・4:3 の全面で保存する */
     private fun toggleCalibration(on: Boolean) {
         calibrating = on
         controller.calibration = on
+        if (on) applyZoom(zoom)   // 最も広角か 1.0倍 に合わせる
         menuTick++
-        showMessage(if (on) "校正撮影：本体の歪み補正を切っています。超広角は最も広角、標準は1.0倍で、格子を画面いっぱいに角度を変えて15枚ほど"
+        showMessage(if (on) "校正撮影：倍率は最も広角と1.0倍だけ。ズームせず近づいて、角度を変えて各15枚ほど"
             else "校正撮影を終えました")
     }
 
@@ -975,7 +1032,8 @@ class MainActivity : ComponentActivity() {
     // ------------------------------------------------------------ ズーム
 
     private fun applyZoom(z: Float) {
-        controller.zoomRatio = z
+        // 校正撮影では、各レンズの全面が写る倍率（最も広角・1.0倍）だけにする（倍率が混ざると校正できない）
+        controller.zoomRatio = if (calibrating) (if (z < 0.95f) controller.zoomRange.lower else 1f) else z
         zoom = controller.zoomRatio
     }
 

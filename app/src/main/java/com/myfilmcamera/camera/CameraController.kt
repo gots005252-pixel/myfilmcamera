@@ -167,6 +167,9 @@ class CameraController(private val context: Context) {
     @Volatile var previewLens: LensMapping? = null
         private set
     @Volatile private var activeCam = "-"
+    /** いまのコマに本体がかけた歪み補正（null = 返ってこない） */
+    @Volatile var lastDistortionMode: Int? = null
+        private set
     @Volatile private var distOffRequested = false
     private var previewLensKey: Any? = null
 
@@ -571,6 +574,7 @@ class CameraController(private val context: Context) {
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { rollingShutterNs = it }
             // 歪み：カメラが切り替わったら本体の補正の入り切りを合わせ、プレビューの写像を作り直す
             activeCam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: "-"
+            lastDistortionMode = result.get(CaptureResult.DISTORTION_CORRECTION_MODE)
             if (wantDistortionOff() != distOffRequested) handler.post { updateRepeating() }
             val aspect = previewSize.height.toDouble() / previewSize.width
             val key = listOf(activeCam, result.get(CaptureResult.CONTROL_ZOOM_RATIO), result.get(CaptureResult.DISTORTION_CORRECTION_MODE),
