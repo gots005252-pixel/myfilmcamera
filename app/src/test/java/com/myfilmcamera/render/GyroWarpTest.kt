@@ -16,7 +16,7 @@ class GyroWarpTest {
         // ブリージング：前のコマの像が 1% 大きい → 中央はそのまま、端は外へ 1%
         val hs = GyroWarp.homography(floatArrayOf(0f, 0f, 0f), 0.7f, 4f / 3, 1.01f)
         GyroWarp.apply(hs, 0.5f, 0.5f, p); assertEquals(0.5f, p[0], 1e-6f)
-        GyroWarp.apply(hs, 1.0f, 0.5f, p); assertEquals(0.505f, p[0], 1e-5f)
+        GyroWarp.apply(hs, 1.0f, 0.5f, p); assertEquals(1.005f, p[0], 1e-5f)
     }
 
     /** 既知の対応で動かした画像の組から、その対応を選ぶ */
