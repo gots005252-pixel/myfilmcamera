@@ -572,6 +572,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var rawTesting by mutableStateOf(false)
+
+    /** RAWテスト：いつものカメラを閉じて RAW を約1秒受け取り、結果（zip）を共有する */
+    private fun runRawProbe() {
+        if (recording || rawTesting) return
+        rawTesting = true
+        menuTick++
+        showMessage("RAWテスト中（数秒、プレビューが止まります。カメラを向けたまま手持ちで）")
+        openJob?.cancel()
+        val z = zoom
+        lifecycleScope.launch {
+            controller.close()
+            val r = runCatching {
+                withContext(kotlinx.coroutines.Dispatchers.Default) { com.myfilmcamera.camera.RawProbe(this@MainActivity, controller.cameraId, z).run() }
+            }
+            rawTesting = false
+            menuTick++
+            maybeOpenCamera()
+            r.onFailure { showMessage("RAWテストに失敗：${it.message}") }
+            r.onSuccess { res ->
+                showMessage(res.summary)
+                val zip = res.zip ?: return@onSuccess
+                val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", zip)
+                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version のRAWテスト（${res.summary}）")
+                    clipData = android.content.ClipData.newRawUri(zip.name, uri)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching { startActivity(android.content.Intent.createChooser(send, "RAWテストの結果を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                    .onFailure { showMessage("共有できません") }
+            }
+        }
+    }
+
     override fun onDestroy() {
         gyroWarp?.release()
         scanner.close()
@@ -860,6 +896,8 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nSharp}件）" to {
                 sharpPrefs.edit().clear().apply(); loadSharpBase(); menuTick++; showMessage("シャープの適正値を消しました（測る前の値に戻ります）")
             }), enabled = nSharp > 0))
+            add(MenuEntry.Buttons(Picto.SHARE, "RAWテスト", listOf((if (rawTesting) "実行中" else "実行して送る") to { runRawProbe() }),
+                enabled = !recording && !rawTesting))
             add(MenuEntry.Choice(Picto.QUALITY, "NR", item(listOf("アプリ＋本体", "本体のみ"), if (s.appNr) 0 else 1) { i ->
                 applySettings(settings.copy(appNr = i == 0))
             }))
