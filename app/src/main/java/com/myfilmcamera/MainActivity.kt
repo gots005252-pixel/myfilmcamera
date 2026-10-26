@@ -117,7 +117,7 @@ class MainActivity : ComponentActivity() {
         controller.sharpBase = all.filter { it.first.startsWith("s|") }.associate { it.first.drop(2) to it.second }
     }
 
-    private fun setSharpCalib(on: Boolean) {
+    private fun toggleSharpCalib(on: Boolean) {
         sharpCalib = on
         renderer.sharpCalib = on
         controller.sharpCalib = on
@@ -841,7 +841,7 @@ class MainActivity : ComponentActivity() {
             }))
             // 適正値（「中」の強さ）を、斜めの白黒の境目から測る
             add(MenuEntry.Choice(Picto.QUALITY, "シャープ校正", item(onOff, if (sharpCalib) 0 else 1) { i ->
-                setSharpCalib(i == 0)
+                toggleSharpCalib(i == 0)
             }, enabled = !recording))
             val nSharp = sharpPrefs.all.size
             add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nSharp}件）" to {
