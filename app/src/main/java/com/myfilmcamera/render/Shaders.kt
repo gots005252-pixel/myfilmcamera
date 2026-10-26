@@ -135,6 +135,33 @@ uniform float uSig;         // 1画素のノイズ（輝度、エンコード後
 uniform float uMinA;
 uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カメラの切り替え直後など）
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（仕上げの shapeAt と同じ）
+uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ジャイロ。render/GyroWarp）
+uniform int uWarpOn;
+
+// 前のコマまでの平均を、ずらした位置から読む。ずらすたびに線形補間でぼけが積み重ならないよう、
+// Catmull-Rom（線形補間 5 回で読む形）で読む
+vec4 sampleSharp(sampler2D t, vec2 uv) {
+    vec2 ts = 1.0 / uTexel;
+    vec2 pos = uv * ts;
+    vec2 c = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / w12;
+    vec2 p0 = (c - 1.0) * uTexel;
+    vec2 p3 = (c + 2.0) * uTexel;
+    vec2 p12 = (c + o12) * uTexel;
+    vec4 r = texture(t, vec2(p12.x, p0.y)) * w12.x * w0.y
+           + texture(t, vec2(p0.x, p12.y)) * w0.x * w12.y
+           + texture(t, p12) * w12.x * w12.y
+           + texture(t, vec2(p3.x, p12.y)) * w3.x * w12.y
+           + texture(t, vec2(p12.x, p3.y)) * w12.x * w3.y;
+    float ws = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return r / ws;
+}
 
 float shapeAt(float e) {
     float x = clamp(e * 4.0 - 0.5, 0.0, 3.0);
@@ -147,7 +174,18 @@ float shapeAt(float e) {
 void main() {
     vec2 uv = gl_FragCoord.xy * uTexel;
     vec4 c = texture(uCur, uv);
-    vec4 p = texture(uPrev, uv);
+    // 手ぶれの分だけずらした位置の、前のコマまでの平均
+    vec2 uvp = uv;
+    if (uWarpOn == 1) {
+        vec3 q = uWarp * vec3(uv, 1.0);
+        uvp = q.xy / q.z;
+        // 前のコマに写っていない所（画面の外から入ってきた所）は今のコマだけ
+        if (any(lessThan(uvp, 1.5 * uTexel)) || any(greaterThan(uvp, 1.0 - 1.5 * uTexel))) {
+            fragColor = vec4(c.rgb, 1.0);
+            return;
+        }
+    }
+    vec4 p = uWarpOn == 1 ? vec4(sampleSharp(uPrev, uvp).rgb, texture(uPrev, uvp).a) : texture(uPrev, uv);
     // やり直し・前のコマが不正（確保した直後の不定値など）なら、今のコマだけ。
     // mix で前のコマに 0 を掛けても、NaN は NaN のまま残って広がるので、選ぶ形にする
     bool bad = any(isnan(p)) || any(isinf(p)) || p.a <= 0.0 || p.a > 1.0;
@@ -160,8 +198,8 @@ void main() {
     vec2 h = 0.5 * uTexel;
     vec3 mc = 0.25 * (texture(uCur, uv + vec2(-h.x, -h.y)).rgb + texture(uCur, uv + vec2(h.x, -h.y)).rgb
                     + texture(uCur, uv + vec2(-h.x, h.y)).rgb + texture(uCur, uv + h).rgb);
-    vec3 mp = 0.25 * (texture(uPrev, uv + vec2(-h.x, -h.y)).rgb + texture(uPrev, uv + vec2(h.x, -h.y)).rgb
-                    + texture(uPrev, uv + vec2(-h.x, h.y)).rgb + texture(uPrev, uv + h).rgb);
+    vec3 mp = 0.25 * (texture(uPrev, uvp + vec2(-h.x, -h.y)).rgb + texture(uPrev, uvp + vec2(h.x, -h.y)).rgb
+                    + texture(uPrev, uvp + vec2(-h.x, h.y)).rgb + texture(uPrev, uvp + h).rgb);
     float dy = abs(mc.r - mp.r);
     vec2 dc = abs(mc.gb - mp.gb);
     float d = max(dy, 0.7 * max(dc.x, dc.y));

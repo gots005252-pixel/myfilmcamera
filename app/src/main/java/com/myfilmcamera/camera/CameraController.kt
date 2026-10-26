@@ -214,6 +214,22 @@ class CameraController(private val context: Context) {
     @Volatile var appNr: Boolean = true
     /** シャープネスの設定（静止画。プレビュー・動画はレンダラー） */
     @Volatile var sharpness: Int = 2
+    /** 物理カメラごとの「焦点距離 ÷ センサーの横幅」（ジャイロで手ぶれを打ち消すのに使う） */
+    private val focalRatios = HashMap<String, Float>()
+
+    /** いま映しているカメラの「焦点距離 ÷ センサーの横幅」。分からなければ 0 */
+    fun focalRatio(physicalId: String?): Float {
+        val id = physicalId ?: "-"
+        return focalRatios.getOrPut(id) {
+            runCatching {
+                val ch = if (id == "-") characteristics else context.getSystemService(android.hardware.camera2.CameraManager::class.java).getCameraCharacteristics(id)
+                val f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
+                val w = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+                if (f > 0f && w > 0f) f / w else 0f
+            }.getOrDefault(0f)
+        }
+    }
+
     /** 静止画の適正値（Sharpen.key ごと） */
     @Volatile var sharpBase: Map<String, Float> = emptyMap()
     /** シャープネスの校正中：静止画はシャープネスを切り、中央の斜めの境目から適正値を測って onStillCalib に返す */

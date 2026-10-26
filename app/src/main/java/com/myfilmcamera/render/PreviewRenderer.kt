@@ -313,6 +313,32 @@ class PreviewRenderer(
     private val temporalLoc = HashMap<String, Int>()
     /** 次のコマで時間方向の平均をやり直す（ズーム・カメラの切り替え、作り直し、NR を止めていた後） */
     private var temporalReset = true
+
+    /*
+     * ジャイロで手ぶれを打ち消して、前のコマと重ねる（GyroWarp）。
+     * 軸の対応は測光の小さな画像で自動に決め、決まるまでは使わない（従来どおり同じ位置で比べる）
+     */
+    @Volatile var gyro: GyroWarp? = null
+    /** 焦点距離（映像の幅を 1 とした値。ズームの切り出し込み）。0 = 分からない（使わない） */
+    @Volatile var gyroFu: Float = 0f
+    /** 使ってよいか（本体の手ぶれ補正で映像がすでに動かされているときは使わない） */
+    @Volatile var gyroAllowed: Boolean = true
+    val axisSolver = GyroWarp.AxisSolver(METER_W, METER_H)
+    /** 軸の対応が決まったとき（保存用） */
+    @Volatile var onAxisSolved: ((Int) -> Unit)? = null
+    private var lastFrameTs = 0L
+    private var curFrameTs = 0L
+    private val warpMat = FloatArray(9)
+    /** ジャイロで重ねたコマの割合（確認用） */
+    @Volatile var warpRate: Float = 0f
+        private set
+
+    /** カメラの時刻をジャイロと同じ時計（起動からの時間）に */
+    private fun toBoot(ts: Long): Long {
+        val boot = android.os.SystemClock.elapsedRealtimeNanos()
+        val now = System.nanoTime()
+        return if (abs(ts - boot) < abs(ts - now)) ts else ts + (boot - now)
+    }
     private var nrW = 0
     private var nrH = 0
     private val identity = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
@@ -493,6 +519,8 @@ class PreviewRenderer(
         }
         st.getTransformMatrix(texMatrix)
         updateExposureComp(st.timestamp)
+        lastFrameTs = curFrameTs
+        curFrameTs = toBoot(st.timestamp)
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
@@ -642,6 +670,17 @@ class PreviewRenderer(
         }
         val meanEv = sum / wsum
         lastMeterEv = meanEv
+        // ジャイロの軸の対応を決める（NR の座標の向きにそろえる：画面の回転 180° なら上下左右を戻す）
+        gyro?.let { g ->
+            if (axisSolver.map < 0 && gyroAllowed && gyroFu > 0f) {
+                val n = METER_W * METER_H
+                val flip = ((rotationDegrees % 360) + 360) % 360 == 180
+                val img = FloatArray(n) { rawEvs[if (flip) n - 1 - it else it] }
+                if (axisSolver.feed(img, curFrameTs, g::rotation, gyroFu, textureSize.first.toFloat() / textureSize.second)) {
+                    onAxisSolved?.invoke(axisSolver.map)
+                }
+            }
+        }
         if (!gainLocked) { updateTint(); measureBlack() }
         // 明るい側の色成分（上位 2%）。評価測光のときだけ、白飛びを防ぐのに使う
         val hiEv = if (evaluative) SceneWindow.percentiles(maxEvs, HI_FRACTION).second else Float.NaN
@@ -1081,6 +1120,24 @@ class PreviewRenderer(
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
+        // 手ぶれの分だけ前のコマをずらして重ねる
+        var warpOn = false
+        val g = gyro
+        val map = axisSolver.map
+        if (!temporalReset && g != null && map >= 0 && gyroAllowed && gyroFu > 0f && lastFrameTs > 0) {
+            val rot = g.rotation(lastFrameTs, curFrameTs)
+            if (rot != null) {
+                val r = GyroWarp.toCamera(rot, map)
+                val mag = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
+                if (mag < MAX_WARP_RAD) {
+                    GyroWarp.homography(r, gyroFu, tw.toFloat() / th).copyInto(warpMat)
+                    warpOn = true
+                }
+            }
+        }
+        warpRate += ((if (warpOn) 1f else 0f) - warpRate) * 0.02f
+        GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uWarpOn"), if (warpOn) 1 else 0)
+        if (warpOn) GLES30.glUniformMatrix3fv(u(temporalProgram, temporalLoc, "uWarp"), 1, false, warpMat, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, nrTex[RAW_SLOT])
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
@@ -1288,6 +1345,8 @@ class PreviewRenderer(
         private const val TEMPORAL_MIN_A = 0.25f
         /** 測光で決めた値に毎コマ近づける割合（約 0.4 秒で 63%。以前の 6コマごと 0.25 とほぼ同じ速さ） */
         private const val EASE_PER_FRAME = 0.08f
+        /** これより大きく向きが変わったコマ（振り回し）は重ねない [rad]（約4°） */
+        private const val MAX_WARP_RAD = 0.07f
         private const val EXP_RING = 16
         /** コマの時刻と撮影結果の時刻がこれより近ければ同じコマ */
         private const val EXP_MATCH_NS = 2_000_000L

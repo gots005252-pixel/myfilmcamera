@@ -244,6 +244,7 @@ class MainActivity : ComponentActivity() {
         }
 
     /** アプリが落ちたときの記録（次に起動したとき知らせ、MENU から送れる） */
+    private var gyroWarp: com.myfilmcamera.render.GyroWarp? = null
     private val crashFile by lazy { java.io.File(filesDir, "last_crash.txt") }
 
     private fun installCrashLog() {
@@ -326,6 +327,12 @@ class MainActivity : ComponentActivity() {
         }
         renderer.onMeter = { mean, hi -> controller.onMeter(mean, hi) }
         loadSharpBase()
+        // ジャイロで手ぶれを打ち消して時間方向のノイズリダクションを効かせる（軸の対応は自動で決めて覚える）
+        val gyroPrefs = getSharedPreferences("gyro_warp", MODE_PRIVATE)
+        gyroWarp = com.myfilmcamera.render.GyroWarp(this).takeIf { it.available }
+        renderer.gyro = gyroWarp
+        gyroPrefs.getInt("map", -1).takeIf { it >= 0 }?.let { renderer.axisSolver.preset(it) }
+        renderer.onAxisSolved = { m -> gyroPrefs.edit().putInt("map", m).apply() }
         controller.onSensorResult = { ts, t, iso, boost -> renderer.onSensorResult(ts, t, iso, boost) }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
@@ -380,6 +387,8 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
+                renderer.gyroFu = controller.focalRatio(controller.live.value.physicalId) * renderer.noiseScale
+                renderer.gyroAllowed = !(settings.video && settings.eis && controller.supportsEis)
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.extraGainEv = controller.residualEv
                 renderer.shading = controller.shadingMap
@@ -491,6 +500,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        gyroWarp?.start()
         resumed = true
         glView.onResume()
         orientationListener.enable()
@@ -509,6 +519,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        gyroWarp?.stop()
         stopRecordingNow()
         resumed = false
         openJob?.cancel()
@@ -561,6 +572,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        gyroWarp?.release()
         scanner.close()
         ble.stop()
         controller.release()
