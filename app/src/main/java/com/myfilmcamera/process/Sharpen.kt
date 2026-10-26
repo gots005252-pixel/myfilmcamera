@@ -32,8 +32,17 @@ object Sharpen {
     const val OVERSHOOT = 0.15f
     const val OVERSHOOT_MIN = 1.5f / 255f
 
-    /** 設定（0 = 切、1 = 弱、2 = 中、3 = 強）→ 全体の強さ */
-    fun gain(level: Int): Float = when (level) { 1 -> 0.5f; 2 -> 1.0f; 3 -> 1.6f; else -> 0f }
+    /**
+     * 設定（0 = 切、1 = 弱、2 = 中、3 = 強）→ 全体の強さ。
+     * 「中」は適正値（斜めの境目で測った MTF から決めた base。EdgeMtf.fitGain）、弱・強はその 0.5・1.5 倍
+     */
+    fun gain(level: Int, base: Float = DEFAULT_BASE): Float = base * when (level) { 1 -> 0.5f; 2 -> 1.0f; 3 -> 1.5f; else -> 0f }
+
+    /** 測っていないときの「中」の強さ */
+    const val DEFAULT_BASE = 1.0f
+
+    /** 適正値を覚える単位：カメラとズームの段 */
+    fun key(cam: String, scale: Float): String = "${cam.ifEmpty { "-" }}|z${kotlin.math.log2(scale.coerceAtLeast(1f)).let { kotlin.math.round(it).toInt() }}"
 
     /** ノイズの多さ（いちばん細かい帯域の輝度ノイズ、8bit の値）で全体の強さを下げる */
     fun noiseFactor(sigmaLsb: Float): Float = 1f / (1f + (sigmaLsb / 4f) * (sigmaLsb / 4f))

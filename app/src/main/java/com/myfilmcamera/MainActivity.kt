@@ -105,6 +105,26 @@ class MainActivity : ComponentActivity() {
     private var scanOn by mutableStateOf(false)
     private var scanResult by mutableStateOf<com.myfilmcamera.scan.ScanResult?>(null)
     private var scanInfo by mutableStateOf("")
+    /** シャープネスの校正中か・その表示 */
+    private var sharpCalib by mutableStateOf(false)
+    private var calibInfo by mutableStateOf("")
+    /** 測ったシャープネスの適正値（"p|キー" = プレビュー・動画、"s|キー" = 静止画） */
+    private val sharpPrefs by lazy { getSharedPreferences("sharp_calib_v1", MODE_PRIVATE) }
+
+    private fun loadSharpBase() {
+        val all = sharpPrefs.all.mapNotNull { (k, v) -> (v as? Float)?.let { k to it } }
+        renderer.sharpBase = all.filter { it.first.startsWith("p|") }.associate { it.first.drop(2) to it.second }
+        controller.sharpBase = all.filter { it.first.startsWith("s|") }.associate { it.first.drop(2) to it.second }
+    }
+
+    private fun setSharpCalib(on: Boolean) {
+        sharpCalib = on
+        renderer.sharpCalib = on
+        controller.sharpCalib = on
+        calibInfo = ""
+        menuTick++
+        if (on) showMessage("シャープ校正：白黒の境目（A4に黒い四角を印刷したもの等）を、枠の中で少し傾けて写し、シャッター")
+    }
     /** 録画中のノイズリダクションの記録（止めたら動画に埋め込む） */
     @Volatile private var nrMeta: com.myfilmcamera.record.NrMetaLog? = null
     private var nrMetaLastMs = 0L
@@ -280,6 +300,17 @@ class MainActivity : ComponentActivity() {
         }
 
         controller = CameraController(this)
+        controller.onStillCalib = { key, g, info ->
+            runOnUiThread {
+                if (g != null) {
+                    sharpPrefs.edit().putFloat("s|$key", g).apply()
+                    loadSharpBase()
+                    val p = renderer.sharpBase[key]
+                    showMessage("シャープの適正値を登録（$key）：動画 ${p?.let { String.format(java.util.Locale.US, "%.2f", it) } ?: "未"}・写真 ${String.format(java.util.Locale.US, "%.2f", g)}")
+                    menuTick++
+                } else showMessage("写真では測れませんでした：$info")
+            }
+        }
         ble = BleTimecodeSync(this)
         // 外部マイクの抜き差しで MENU の表示を更新する
         getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(object : android.media.AudioDeviceCallback() {
@@ -294,6 +325,7 @@ class MainActivity : ComponentActivity() {
             maybeOpenCamera()
         }
         renderer.onMeter = { mean, hi -> controller.onMeter(mean, hi) }
+        loadSharpBase()
         controller.onSensorResult = { ts, t, iso, boost -> renderer.onSensorResult(ts, t, iso, boost) }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
@@ -352,6 +384,7 @@ class MainActivity : ComponentActivity() {
                 renderer.extraGainEv = controller.residualEv
                 renderer.shading = controller.shadingMap
                 if (scanOn) scanInfo = "${scanner.engine}・${scanner.attempts}"
+                if (sharpCalib) calibInfo = renderer.calibInfo
                 // 録画中：使っている値を 1/4 秒ごとに記録
                 nrMeta?.let { m ->
                     val now = System.currentTimeMillis()
@@ -441,6 +474,7 @@ class MainActivity : ComponentActivity() {
                         scanInfo = scanInfo,
                         onScan = { setScan(!scanOn) },
                         onScanAction = { onScanAction(it) },
+                        calibInfo = if (sharpCalib) calibInfo else null,
                     )
                     if (menuOpen) {
                         key(menuTick) {
@@ -805,6 +839,14 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Choice(Picto.QUALITY, "シャープ", item(listOf("切", "弱", "中", "強"), s.sharpness.coerceIn(0, 3)) { i ->
                 applySettings(settings.copy(sharpness = i))
             }))
+            // 適正値（「中」の強さ）を、斜めの白黒の境目から測る
+            add(MenuEntry.Choice(Picto.QUALITY, "シャープ校正", item(onOff, if (sharpCalib) 0 else 1) { i ->
+                setSharpCalib(i == 0)
+            }, enabled = !recording))
+            val nSharp = sharpPrefs.all.size
+            add(MenuEntry.Buttons(Picto.RESET, "校正値", listOf("消す（${nSharp}件）" to {
+                sharpPrefs.edit().clear().apply(); loadSharpBase(); menuTick++; showMessage("シャープの適正値を消しました（測る前の値に戻ります）")
+            }), enabled = nSharp > 0))
             add(MenuEntry.Choice(Picto.QUALITY, "NR", item(listOf("アプリ＋本体", "本体のみ"), if (s.appNr) 0 else 1) { i ->
                 applySettings(settings.copy(appNr = i == 0))
             }))
@@ -814,6 +856,9 @@ class MainActivity : ComponentActivity() {
 
         // 状態（右端の列に出す）
         val status = listOf(
+            "シャープ適正値" to (sharpPrefs.all.entries.sortedBy { it.key }.joinToString("、") { (k, v) ->
+                (if (k.startsWith("p|")) "動画" else "写真") + " カメラ" + k.drop(2) + " " + String.format(java.util.Locale.US, "%.2f", v as? Float ?: 0f)
+            }.ifEmpty { "未測定（${com.myfilmcamera.process.Sharpen.DEFAULT_BASE}）" }),
             "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
             "BT同期" to (if (!ble.available) "非対応" else bleStatus.text.ifEmpty { "オフ" }),
             "時刻のずれ" to (if (synced == 0L) "未同期" else
@@ -959,6 +1004,14 @@ class MainActivity : ComponentActivity() {
                 // 現像中の写真が多いときは待つ（メモリを使いすぎないように）
                 developSlots.acquire()
                 val t0 = System.currentTimeMillis()
+                // シャープ校正：プレビュー（動画）の適正値をこの時点の測定で登録する（静止画は現像のときに測る）
+                if (sharpCalib) {
+                    val g = renderer.calibGain
+                    if (g != null) {
+                        sharpPrefs.edit().putFloat("p|${renderer.sharpKey}", g).apply()
+                        loadSharpBase()
+                    } else showMessage("プレビューの測定がまだできていません（表示が「測定中」でなくなってから）")
+                }
                 val shot = runCatching { controller.capture(deviceOrientation, renderer.meteredGainEv, renderer.curve, renderer.tintGain,
                     renderer.blackLevel, renderer.darkDesat, renderer.shading) }
                 shot.onFailure {

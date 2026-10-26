@@ -214,6 +214,11 @@ class CameraController(private val context: Context) {
     @Volatile var appNr: Boolean = true
     /** シャープネスの設定（静止画。プレビュー・動画はレンダラー） */
     @Volatile var sharpness: Int = 2
+    /** 静止画の適正値（Sharpen.key ごと） */
+    @Volatile var sharpBase: Map<String, Float> = emptyMap()
+    /** シャープネスの校正中：静止画はシャープネスを切り、中央の斜めの境目から適正値を測って onStillCalib に返す */
+    @Volatile var sharpCalib: Boolean = false
+    @Volatile var onStillCalib: ((key: String, gain: Float?, info: String) -> Unit)? = null
 
     /** ISPのAEのずれを打ち消すための露出補正 [EV]（P・ISOオートのとき、測光から少しずつ決める） */
     @Volatile private var aeBiasEv = 0f
@@ -805,6 +810,7 @@ class CameraController(private val context: Context) {
             val captureTiming = "AF ${tAf - t0}・撮影 ${tShot - tAf}"
             val zoomNow = zoomRatio
             val sharpNow = sharpness
+            val calibNow = sharpCalib
             Shot(captureTiming) {
             val td0 = System.currentTimeMillis()
             // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
@@ -814,7 +820,11 @@ class CameraController(private val context: Context) {
             var tNr = td0
             val toned = withContext(Dispatchers.Default) {
                 val scale = NoiseReduction.noiseScale(zoomNow, zoomRange.lower)
-                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale, nrOn = appNr, sharpness = sharpNow)
+                val cam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: ""
+                val key = com.myfilmcamera.process.Sharpen.key(cam, scale)
+                if (calibNow) runCatching { measureStillEdge(frame, scale, key) }
+                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale, nrOn = appNr,
+                    sharpness = if (calibNow) 0 else sharpNow, sharpBase = sharpBase[key] ?: com.myfilmcamera.process.Sharpen.DEFAULT_BASE)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
                 tNr = System.currentTimeMillis()
                 YuvToneProcessor(curve, isp.transfer, gain, tintG, black, darkDesat, shading).process(src, (takenAt and 0x7FFFFFFF).toInt())
@@ -862,6 +872,25 @@ class CameraController(private val context: Context) {
                 aeLocked = false
                 cancelAf()
                 updateRepeating()
+            }
+        }
+    }
+
+    /** 校正：写真の中央（ズームの倍率の間隔で間引く。プレビューの測り方と同じ）から適正値を測る */
+    private fun measureStillEdge(f: YuvToneProcessor.YuvFrame, scale: Float, key: String) {
+        val b = kotlin.math.round(scale).toInt().coerceAtLeast(1)
+        val n = minOf(192, minOf(f.width, f.height) / b / 2)
+        val cx = f.width / 2; val cy = f.height / 2
+        val img = FloatArray(n * n) {
+            val x = (cx + (it % n - n / 2) * b).coerceIn(0, f.width - 1)
+            val y = (cy + (it / n - n / 2) * b).coerceIn(0, f.height - 1)
+            (f.y[y * f.yRowStride + x * f.yPixelStride].toInt() and 0xFF).toFloat()
+        }
+        when (val r = com.myfilmcamera.process.EdgeMtf.analyze(img, n, n)) {
+            is com.myfilmcamera.process.EdgeMtf.Failure -> onStillCalib?.invoke(key, null, r.reason)
+            is com.myfilmcamera.process.EdgeMtf.Result -> {
+                val g = com.myfilmcamera.process.EdgeMtf.fitGain(r)
+                onStillCalib?.invoke(key, g, String.format(java.util.Locale.US, "MTF50 %.2f・適正 %.2f", r.mtf50, g))
             }
         }
     }

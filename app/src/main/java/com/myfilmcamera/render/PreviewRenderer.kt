@@ -257,6 +257,19 @@ class PreviewRenderer(
     @Volatile var nrEnabled: Boolean = true
     /** シャープネスの設定（0 = 切、1 = 弱、2 = 中、3 = 強。process/Sharpen） */
     @Volatile var sharpness: Int = 2
+    /** 測った適正値（プレビュー・動画）。キーは Sharpen.key */
+    @Volatile var sharpBase: Map<String, Float> = emptyMap()
+    /** シャープネスの校正中：シャープネスを切って、中央の斜めの境目から MTF を測る */
+    @Volatile var sharpCalib: Boolean = false
+    /** 校正の表示（画面に出す） */
+    @Volatile var calibInfo: String = ""
+        private set
+    /** 最近の測定から決めた適正値（校正中だけ）。null = まだ測れていない */
+    @Volatile var calibGain: Float? = null
+        private set
+    private val calibHistory = ArrayDeque<Float>()
+    /** いまの映像の Sharpen.key */
+    val sharpKey: String get() = com.myfilmcamera.process.Sharpen.key(lastSource, lastScale)
     private val sigN = FloatArray(3)
     /** 露出が端に張り付いて合わせきれない分 [EV]（CameraController.residualEv）。ゲインに足す */
     @Volatile var extraGainEv: Float = 0f
@@ -497,7 +510,7 @@ class PreviewRenderer(
         }
         if (frame % NOISE_EVERY == 0) measureNoise()
         // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
-        val nrOn = (noiseStrength > 0f || sharpness > 0) && noiseProfile != null && buildPyramid()
+        val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && noiseProfile != null && buildPyramid()
         if (!nrOn) temporalReset = true
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
@@ -800,7 +813,9 @@ class PreviewRenderer(
         val dq = history.getOrPut(key) { ArrayDeque() }
         // 測れなかった回（白飛びで一面が飽和して差が 0、など）は貯めない。0 が 4 分の 1 を超えると NR が切れてしまう
         val valid = m.luma[0] > MIN_VALID_SIGMA && lastMeterEv < MAX_VALID_MEAN_EV
-        if (valid) {
+        if (sharpCalib) measureEdge(yc)
+        // 校正中（白黒の境目を写している）は、ノイズの学習に使わない
+        if (valid && !sharpCalib) {
             dq.addLast(m)
             if (dq.size > HISTORY_MAX) dq.removeFirst()
         }
@@ -1005,6 +1020,26 @@ class PreviewRenderer(
         return t * t * (3f - 2f * t)
     }
 
+    /** 校正：中央の切り出し（センサーの画素の間隔で間引いたもの）から MTF を測り、適正値を出す */
+    private fun measureEdge(yc: NoiseReduction.Plane) {
+        // 中央の 3/4 だけ使う（枠の端の物を拾わない）
+        val n = yc.w * 3 / 4
+        val o = (yc.w - n) / 2
+        val img = FloatArray(n * n) { yc.v[(o + it / n) * yc.w + o + it % n] * 255f }
+        when (val r = com.myfilmcamera.process.EdgeMtf.analyze(img, n, n)) {
+            is com.myfilmcamera.process.EdgeMtf.Failure -> { calibInfo = r.reason; calibGain = null; calibHistory.clear() }
+            is com.myfilmcamera.process.EdgeMtf.Result -> {
+                val g = com.myfilmcamera.process.EdgeMtf.fitGain(r)
+                calibHistory.addLast(g)
+                if (calibHistory.size > 5) calibHistory.removeFirst()
+                val med = calibHistory.sorted()[calibHistory.size / 2]
+                calibGain = if (calibHistory.size >= 3) med else null
+                calibInfo = String.format(java.util.Locale.US, "MTF50 %.2f・0.25で%.0f%%・傾き%.1f°・適正 %.2f（%s）%s",
+                    r.mtf50, r.at(0.25f) * 100, r.angleDeg, med, sharpKey, if (calibHistory.size < 3) "・測定中" else "")
+            }
+        }
+    }
+
     /** 映像を Y・色差に分け、à trous で NR_LEVELS 段ならした画像を作る */
     private fun buildPyramid(): Boolean {
         val (tw, th) = textureSize
@@ -1128,8 +1163,9 @@ class PreviewRenderer(
         // シャープネス：測ったノイズ（強さを掛ける前）と、全体の強さ（設定 × ノイズの多さ）
         for (i in 0 until 3) sigN[i] = p.luma.getOrElse(i) { 0f }
         GLES30.glUniform1fv(u(program, loc, "uSigN"), 3, sigN, 0)
+        val base = sharpBase[sharpKey] ?: com.myfilmcamera.process.Sharpen.DEFAULT_BASE
         GLES30.glUniform1f(u(program, loc, "uSharp"),
-            com.myfilmcamera.process.Sharpen.gain(sharpness) * com.myfilmcamera.process.Sharpen.noiseFactor(p.luma[0] * 255f))
+            if (sharpCalib) 0f else com.myfilmcamera.process.Sharpen.gain(sharpness, base) * com.myfilmcamera.process.Sharpen.noiseFactor(p.luma[0] * 255f))
         GLES30.glUniform1f(u(program, loc, "uMotion"), if (k > 0f) 1f else 0f)
     }
 

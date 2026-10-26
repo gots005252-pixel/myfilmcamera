@@ -504,7 +504,8 @@ object NoiseReduction {
      * @param nrOn ノイズリダクションをかけるか（MENU の NR）
      * @param sharpness シャープネスの設定（0 = 切 … 3 = 強）
      */
-    fun reduce(f: YuvToneProcessor.YuvFrame, isoStrength: Float, scale: Float = 1f, nrOn: Boolean = true, sharpness: Int = 0): Pair<YuvToneProcessor.YuvFrame, Profile?> {
+    fun reduce(f: YuvToneProcessor.YuvFrame, isoStrength: Float, scale: Float = 1f, nrOn: Boolean = true, sharpness: Int = 0,
+               sharpBase: Float = Sharpen.DEFAULT_BASE): Pair<YuvToneProcessor.YuvFrame, Profile?> {
         val w = f.width
         val h = f.height
         val cw = (w + 1) / 2
@@ -527,7 +528,7 @@ object NoiseReduction {
         }
         val measured = measure(crop(w, h, yAt, 512), crop(cw, ch, uAt, 256), crop(cw, ch, vAt, 256), ly, lc, 255f)
         val strength = if (!nrOn) 0f else max(isoStrength, strengthFromNoise(measured.luma[0]))
-        val sharpGain = Sharpen.gain(sharpness) * Sharpen.noiseFactor(measured.luma[0])
+        val sharpGain = Sharpen.gain(sharpness, sharpBase) * Sharpen.noiseFactor(measured.luma[0])
         if (strength <= 0f && sharpGain <= 0f) return f to null
         val o = CORNER_OFFSET
         // 四隅の切り出しが画面からはみ出さない大きさ（中心から 0.35 の位置なので、端まで 0.15）。中央も同じ大きさで比べる

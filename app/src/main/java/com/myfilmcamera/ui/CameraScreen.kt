@@ -164,6 +164,7 @@ fun CameraScreen(
     scanInfo: String = "",
     onScan: () -> Unit = {},
     onScanAction: (ScanAction) -> Unit = {},
+    calibInfo: String? = null,
 ) {
     Row(Modifier.fillMaxSize().background(Color.Black)) {
         // 映像は操作部に寄せて置く（余った幅は左端に回す）
@@ -180,6 +181,7 @@ fun CameraScreen(
                 onFuncItem = onFuncItem, onTapPreview = onTapPreview, onLongPressPreview = onLongPressPreview,
                 zoom = zoom, onPinch = onPinch, texAspect = texAspect, levelDeg = levelDeg,
                 scanOn = scanOn, scanResult = scanResult, scanInfo = scanInfo, onScan = onScan, onScanAction = onScanAction,
+                calibInfo = calibInfo,
             )
         }
         Panel(
@@ -238,8 +240,20 @@ private fun LcdArea(
     scanInfo: String,
     onScan: () -> Unit,
     onScanAction: (ScanAction) -> Unit,
+    calibInfo: String? = null,
 ) {
     BoxWithConstraints(modifier.clipToBounds()) {
+        // シャープネスの校正：中央の枠（測る範囲）と結果
+        if (calibInfo != null) {
+            val side = minOf(maxWidth, maxHeight) * 0.42f
+            Box(Modifier.align(Alignment.Center).size(side).border(2.dp, Accent))
+            Text(
+                "シャープ校正：枠に白黒の境目を1本、3〜10°傾けて\n" + calibInfo.ifEmpty { "測定中…" } + "\nシャッターで登録",
+                color = Ink, fontSize = 12.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 40.dp)
+                    .background(Shade, RoundedCornerShape(4.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
         // プレビューは 4:3（動画の電子手ぶれ補正では 16:9）。写る範囲（縦横比）だけを見せるよう、はみ出す分は切り落とす
         val aspect = settings.frameAspect
         val ratio = aspect.long.toFloat() / aspect.short
