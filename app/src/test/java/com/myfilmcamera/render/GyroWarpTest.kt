@@ -13,6 +13,10 @@ class GyroWarpTest {
         // 左右の振り（光軸に直交する Y 軸まわり）0.01 rad → 中央は横に fu·0.01 ずれる
         GyroWarp.apply(GyroWarp.homography(floatArrayOf(0f, 0.01f, 0f), 0.7f, 4f / 3), 0.5f, 0.5f, p)
         assertEquals(0.5f + 0.7f * 0.01f, p[0], 2e-4f); assertEquals(0.5f, p[1], 1e-5f)
+        // ブリージング：前のコマの像が 1% 大きい → 中央はそのまま、端は外へ 1%
+        val hs = GyroWarp.homography(floatArrayOf(0f, 0f, 0f), 0.7f, 4f / 3, 1.01f)
+        GyroWarp.apply(hs, 0.5f, 0.5f, p); assertEquals(0.5f, p[0], 1e-6f)
+        GyroWarp.apply(hs, 1.0f, 0.5f, p); assertEquals(0.505f, p[0], 1e-5f)
     }
 
     /** 既知の対応で動かした画像の組から、その対応を選ぶ */

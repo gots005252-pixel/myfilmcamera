@@ -333,7 +333,7 @@ class MainActivity : ComponentActivity() {
         renderer.gyro = gyroWarp
         gyroPrefs.getInt("map", -1).takeIf { it >= 0 }?.let { renderer.axisSolver.preset(it) }
         renderer.onAxisSolved = { m -> gyroPrefs.edit().putInt("map", m).apply() }
-        controller.onSensorResult = { ts, t, iso, boost -> renderer.onSensorResult(ts, t, iso, boost) }
+        controller.onSensorResult = { ts, t, iso, boost, focus -> renderer.onSensorResult(ts, t, iso, boost, focus) }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
         glView.setEGLConfigChooser { egl, display ->
@@ -388,6 +388,7 @@ class MainActivity : ComponentActivity() {
                     controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = controller.live.value.physicalId ?: ""
                 renderer.gyroFu = controller.focalRatio(controller.live.value.physicalId) * renderer.noiseScale
+                renderer.focalM = controller.focalLengthM(controller.live.value.physicalId)
                 renderer.gyroAllowed = !(settings.video && settings.eis && controller.supportsEis)
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.extraGainEv = controller.residualEv

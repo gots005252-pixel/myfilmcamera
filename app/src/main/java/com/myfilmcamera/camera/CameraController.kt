@@ -217,6 +217,13 @@ class CameraController(private val context: Context) {
     /** 物理カメラごとの「焦点距離 ÷ センサーの横幅」（ジャイロで手ぶれを打ち消すのに使う） */
     private val focalRatios = HashMap<String, Float>()
 
+    /** いま映しているカメラの焦点距離 [m]（ブリージングの見積もり用）。分からなければ 0 */
+    fun focalLengthM(physicalId: String?): Float = runCatching {
+        val id = physicalId ?: "-"
+        val ch = if (id == "-") characteristics else context.getSystemService(android.hardware.camera2.CameraManager::class.java).getCameraCharacteristics(id)
+        (ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f) / 1000f
+    }.getOrDefault(0f)
+
     /** いま映しているカメラの「焦点距離 ÷ センサーの横幅」。分からなければ 0 */
     fun focalRatio(physicalId: String?): Float {
         val id = physicalId ?: "-"
@@ -487,7 +494,7 @@ class CameraController(private val context: Context) {
      * マニュアル系のモードで、固定されていない方（ISO か シャッター速度）を動かす。
      */
     /** プレビューの撮影結果ごと（コマの時刻・露出時間・ISO・本体のデジタルゲイン）。露出の段を描画で打ち消すのに使う */
-    @Volatile var onSensorResult: ((Long, Long, Int, Int) -> Unit)? = null
+    @Volatile var onSensorResult: ((Long, Long, Int, Int, Float) -> Unit)? = null
 
     fun onMeter(meanRawEv: Float, hiRawEv: Float = Float.NaN) {
         handler.post {
@@ -623,7 +630,8 @@ class CameraController(private val context: Context) {
                 val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
                 val t = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                 val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
-                if (ts != null && t != null && iso != null) cb(ts, t, iso, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
+                if (ts != null && t != null && iso != null) cb(ts, t, iso, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100,
+                    result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
             }
             result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
                 lastIso = iso

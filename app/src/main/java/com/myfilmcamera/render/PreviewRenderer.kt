@@ -189,6 +189,28 @@ class PreviewRenderer(
      */
     private val expTs = LongArray(EXP_RING)
     private val expLog = FloatArray(EXP_RING)
+    /** コマごとのピントの位置 [ディオプター = 1/m]（ブリージングの見積もり） */
+    private val expFocus = FloatArray(EXP_RING)
+
+    /** そのコマのピントの位置。分からなければ NaN */
+    private fun focusFor(ts: Long): Float {
+        synchronized(expLock) {
+            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) return expFocus[i]
+        }
+        return Float.NaN
+    }
+
+    /** 焦点距離 [m]（映しているカメラ） */
+    @Volatile var focalM: Float = 0f
+    private var lastFocus = Float.NaN
+    private var curFocus = Float.NaN
+
+    /** ピントの位置での像の大きさ（無限遠を 1）：薄いレンズの式 1/(1 − f·D) */
+    private fun magnification(d: Float): Float {
+        val f = focalM
+        if (d.isNaN() || f <= 0f) return 1f
+        return 1f / (1f - f * d.coerceIn(0f, 20f))
+    }
     private var expHead = 0
     private val expLock = Any()
     private var expRef = Float.NaN
@@ -200,12 +222,13 @@ class PreviewRenderer(
         private set
 
     /** 撮影結果ごとに呼ぶ（カメラのスレッドから） */
-    fun onSensorResult(timestampNs: Long, exposureNs: Long, iso: Int, boost: Int) {
+    fun onSensorResult(timestampNs: Long, exposureNs: Long, iso: Int, boost: Int, focusDiopters: Float = 0f) {
         if (exposureNs <= 0 || iso <= 0) return
         val l = kotlin.math.log2(exposureNs.toDouble() * iso * (boost.coerceAtLeast(100) / 100.0)).toFloat()
         synchronized(expLock) {
             expTs[expHead] = timestampNs
             expLog[expHead] = l
+            expFocus[expHead] = focusDiopters
             expHead = (expHead + 1) % EXP_RING
         }
     }
@@ -521,6 +544,8 @@ class PreviewRenderer(
         updateExposureComp(st.timestamp)
         lastFrameTs = curFrameTs
         curFrameTs = toBoot(st.timestamp)
+        lastFocus = curFocus
+        curFocus = focusFor(st.timestamp)
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
@@ -1126,13 +1151,16 @@ class PreviewRenderer(
         var warpOn = false
         val g = gyro
         val map = axisSolver.map
-        if (!temporalReset && g != null && map >= 0 && gyroAllowed && gyroFu > 0f && lastFrameTs > 0) {
-            val rot = g.rotation(lastFrameTs, curFrameTs)
-            if (rot != null) {
-                val r = GyroWarp.toCamera(rot, map)
+        // ピントが動くと像の大きさが変わる（ブリージング）。周辺ほど大きくずれるので、その分も合わせる（ジャイロの軸が未定でも）
+        val scale = if (lastFocus.isNaN() || curFocus.isNaN()) 1f else magnification(lastFocus) / magnification(curFocus)
+        if (!temporalReset && gyroAllowed && gyroFu > 0f && lastFrameTs > 0) {
+            var r: FloatArray? = floatArrayOf(0f, 0f, 0f)
+            if (g != null && map >= 0) r = g.rotation(lastFrameTs, curFrameTs)?.let { GyroWarp.toCamera(it, map) }
+            if (r != null) {
                 val mag = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
-                if (mag < MAX_WARP_RAD) {
-                    GyroWarp.homography(r, gyroFu, tw.toFloat() / th).copyInto(warpMat)
+                val moved = mag > 1e-5f || abs(scale - 1f) > 1e-5f
+                if (moved && mag < MAX_WARP_RAD && abs(scale - 1f) < 0.05f) {
+                    GyroWarp.homography(r, gyroFu, tw.toFloat() / th, scale).copyInto(warpMat)
                     warpOn = true
                 }
             }

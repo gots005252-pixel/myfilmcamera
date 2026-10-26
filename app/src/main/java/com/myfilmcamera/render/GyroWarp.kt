@@ -101,8 +101,9 @@ class GyroWarp(context: Context) : SensorEventListener {
          * @param r 映像の回転（上下・左右・光軸まわり）[rad]
          * @param fu 焦点距離（映像の幅を 1 とした値）
          * @param aspect 映像の幅 ÷ 高さ
+         * @param prevScale 前のコマの像の大きさ ÷ 今のコマの像の大きさ（ピントの移動で像の大きさが変わる「ブリージング」の分）
          */
-        fun homography(r: FloatArray, fu: Float, aspect: Float): FloatArray {
+        fun homography(r: FloatArray, fu: Float, aspect: Float, prevScale: Float = 1f): FloatArray {
             val fv = fu * aspect
             // ロドリゲスの回転行列
             val th = sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
@@ -118,7 +119,12 @@ class GyroWarp(context: Context) : SensorEventListener {
             val K = floatArrayOf(fu, 0f, 0.5f, 0f, fv, 0.5f, 0f, 0f, 1f)
             val Ki = floatArrayOf(1 / fu, 0f, -0.5f / fu, 0f, 1 / fv, -0.5f / fv, 0f, 0f, 1f)
             val KR = mul(K, R)
-            val H = mul(KR, Ki)
+            var H = mul(KR, Ki)
+            // 前のコマの像は prevScale 倍の大きさ：中心まわりに拡大する
+            if (prevScale != 1f) {
+                val s = prevScale
+                H = mul(floatArrayOf(s, 0f, 0.5f * (1 - s), 0f, s, 0.5f * (1 - s), 0f, 0f, 1f), H)
+            }
             // 行優先 → 列優先
             return floatArrayOf(H[0], H[3], H[6], H[1], H[4], H[7], H[2], H[5], H[8])
         }
