@@ -135,6 +135,8 @@ uniform float uSig;         // 1画素のノイズ（輝度、エンコード後
 uniform float uMinA;
 uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カメラの切り替え直後など）
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（仕上げの shapeAt と同じ）
+uniform float uRadial;      // 四隅のノイズが中央の何倍か（周辺減光の補正で持ち上がる。仕上げの nrColor と同じ）
+uniform float uAspect;      // 映像の横÷縦
 uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ジャイロ。render/GyroWarp）
 uniform int uWarpOn;
 
@@ -207,6 +209,14 @@ void main() {
     // コマごとに「混ぜる・混ぜない」が入れ替わって白っぽい所がチラつく。明るさ別の倍率を掛けて判定する。
     // 白に近い所（本体の輪郭強調・圧縮の揺らぎが大きい）はさらに余裕を持たせる
     float sig = uSig * max(shapeAt(mc.r), 1.0) * (1.0 + 1.5 * smoothstep(0.7, 0.95, mc.r));
+    // 周辺は本体の周辺減光の補正でノイズが持ち上がっている（四隅で中央の数倍）。中央の値のままだと
+    // 周辺のノイズを「動き」と取り違え、前のコマと混ぜられずにノイズが残る。場所ごとの倍率を掛ける
+    if (uRadial > 1.001) {
+        vec2 dd = uv - 0.5;
+        float a2 = uAspect * uAspect;
+        float r2 = (dd.x * dd.x * a2 + dd.y * dd.y) / (0.25 * a2 + 0.25);
+        sig *= clamp(1.0 + (uRadial - 1.0) * r2 / 0.49, 1.0, uRadial * 1.3);
+    }
     // しばらく止まっていた所（A が小さい）は、動きとみなす差を少し大きくする（判定が行ったり来たりしない）
     sig *= mix(1.0, 1.4, smoothstep(0.6, 0.25, p.a));
     float a = mix(uMinA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));

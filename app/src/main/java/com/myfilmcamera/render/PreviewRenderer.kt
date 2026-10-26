@@ -1119,6 +1119,8 @@ class PreviewRenderer(
         val sh = noiseProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uRadial"), noiseProfile?.radial ?: 1f)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uAspect"), tw.toFloat() / th)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
         // 手ぶれの分だけ前のコマをずらして重ねる
         var warpOn = false
