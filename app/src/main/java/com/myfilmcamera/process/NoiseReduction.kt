@@ -90,6 +90,22 @@ object NoiseReduction {
         return out
     }
     const val MAX_LEVELS = 6
+    /** 区画ごとの測定の下から 25% は、区画内の数のばらつきで本当の値より少し小さく出るので、その分の余裕 */
+    const val BLOCK_MARGIN = 1.1f
+
+    /**
+     * 感度から見て大きすぎる測定（模様を拾った）を抑える（プレビュー・動画、値は 0〜1）。
+     * ISO 125 でいちばん細かい帯域の輝度ノイズは 1 前後（8bit）。それの 1.3 倍 × √(ISO/125) を上限にする。
+     * 高感度で本体の NR が細かいノイズを消すと測定は小さく出るので、上限はほとんど効かない
+     */
+    fun capForIso(p: Profile, iso: Int): Profile {
+        val capLsb = 1.3f * 0.9f * kotlin.math.sqrt(maxOf(iso, 50) / 125f)
+        val y0 = p.luma.firstOrNull() ?: return p
+        if (y0 * 255f <= capLsb || y0 <= 0f) return p
+        val f = capLsb / (y0 * 255f)
+        return Profile(FloatArray(p.luma.size) { p.luma[it] * f }, FloatArray(p.chroma.size) { p.chroma[it] * f }, p.shape, p.radial,
+            p.rawLuma, p.binSigma, p.binCount)
+    }
     /** 粗い帯域のノイズは、最も細かい帯域の輝度ノイズのこの倍までとみなす（模様をノイズと誤って測った時の歯止め） */
     const val COARSE_CAP = 2.0f
     /** 輝度ノイズが帯域ごとに減る割合の範囲（粗い帯域の上限の見積もりに使う） */
@@ -359,6 +375,45 @@ object NoiseReduction {
                 for (yy in mc until a.h - mc) for (xx in mc until a.w - mc) bigBuf[n++] = a.v[yy * a.w + xx] - b.v[yy * a.w + xx]
             }
             medianAbs(bigBuf, n) / 0.6745f
+        }
+        // 細かい模様（草・葉・布目）が画面を占めると、帯域の中央値は模様を拾って何倍にも大きく出る（NR がかかりすぎて
+        // 細部が溶け、色もにじむ）。16 画素四方の区画ごとに測り、下から 25% の区画（平らな所）の値を上限にする。
+        // 平らな場面では区画の値はそろうので、ほぼ元のまま
+        run {
+            fun blockLow(p: Array<Plane>, pw: Int, ph: Int, mm: Int): Float? {
+                val a = p[0]; val b = p[1]
+                val list = ArrayList<Float>()
+                val bs = 16
+                val tmp = FloatArray(bs * bs)
+                var by = mm
+                while (by + bs <= ph - mm) {
+                    var bx = mm
+                    while (bx + bs <= pw - mm) {
+                        var n = 0
+                        for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = a.v[yy * pw + xx] - b.v[yy * pw + xx]
+                        list += medianAbs(tmp, n) / 0.6745f
+                        bx += bs
+                    }
+                    by += bs
+                }
+                if (list.size < 12) return null
+                list.sort()
+                return list[list.size / 4] * BLOCK_MARGIN
+            }
+            blockLow(sy, y.w, y.h, m)?.let { low ->
+                if (lumaSig[0] > low && lumaSig[0] > 0f) {
+                    val f = low / lumaSig[0]
+                    for (k in lumaSig.indices) lumaSig[k] *= f
+                }
+            }
+            val lc = listOfNotNull(blockLow(sc, cb.w, cb.h, mc), blockLow(sr, cr.w, cr.h, mc))
+            if (lc.isNotEmpty()) {
+                val low = lc.max()
+                if (chromaSig[0] > low && chromaSig[0] > 0f) {
+                    val f = low / chromaSig[0]
+                    for (k in chromaSig.indices) chromaSig[k] *= f
+                }
+            }
         }
         // 明るさ別：いちばん粗い輝度で分け、いちばん細かい帯域のノイズを比べる
         val coarse = sy[lumaLevels]

@@ -339,6 +339,8 @@ uniform float uKY[6];
 uniform float uKC[6];
 uniform float uTintG;       // 緑〜マゼンタの片寄りの補正（G に掛ける。1 = なし）
 uniform vec3 uBlack;        // 黒の底の色ずれ（線形）。ISP の出力から差し引く
+uniform vec3 uBlackR;       // 周辺で増える黒のずれ（四隅 r² = 1 での値）
+uniform float uExpComp;     // 露出の段の打ち消し [EV]（uGain に含まれている）。白飛びしかけた所では外す
 uniform float uDarkDesat;   // 黒の近くで彩度を落とす強さ（高感度ほど強い）
 // 本体が場所ごとに掛けている周辺減光の補正の倍率（process/ShadingMap.kt と同じ写像）。黒のずれは uBlack × この倍率
 uniform sampler2D uShade;
@@ -483,13 +485,18 @@ void main() {
     vec2 uv0 = vUv0;
     vec2 uvT = vUv;
     vec3 enc = uNr == 1 ? nrColor(uv0) : texture(uTex, uvT).rgb;
-    vec3 blk = uBlack;
+    vec2 dq = vUv0 - 0.5;
+    float ba2 = uAspect * uAspect;
+    float br2 = (dq.x * dq.x * ba2 + dq.y * dq.y) / (0.25 * ba2 + 0.25);
+    vec3 blk = uBlack + uBlackR * br2;
     if (uShadeOn == 1) {
         vec2 q = vec2(uv0.x, 1.0 - uv0.y);
         vec2 a = clamp(0.5 + (q - 0.5) * uShadeScale, 0.0, 1.0);
         blk *= texture(uShade, (a * (uShadeGrid - 1.0) + 0.5) / uShadeGrid).rgb;
     }
-    vec3 lin = max(vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) - blk, 0.0) * vec3(1.0, uTintG, 1.0) * uGain;
+    float encMax = max(enc.r, max(enc.g, enc.b));
+    float gain = uGain * exp2(-uExpComp * smoothstep(0.85, 0.98, encMax));
+    vec3 lin = max(vec3(decodeIn(enc.r), decodeIn(enc.g), decodeIn(enc.b)) - blk, 0.0) * vec3(1.0, uTintG, 1.0) * gain;
     float yIn = dot(lin, uLuma);
 
     float ev = log2(max(yIn, 1e-7) / 0.18);

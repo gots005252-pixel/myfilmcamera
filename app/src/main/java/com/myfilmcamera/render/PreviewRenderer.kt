@@ -267,7 +267,8 @@ class PreviewRenderer(
     private var blackTex = 0
     private val blackPixels: ByteBuffer = ByteBuffer.allocateDirect(64 * 48 * 4).order(ByteOrder.nativeOrder())
     private val blackLuma = FloatArray(64 * 48)
-    private val blackOff = FloatArray(3)
+    /** 黒のずれ：0〜2 = 中央（本体の倍率を掛ける前）、3〜5 = 周辺で増える分（r² = 1 の四隅での値） */
+    private val blackOff = FloatArray(6)
     private var blackTick = 0
     private var darkDesatTarget = 0f
     /** 本体の周辺減光の補正の倍率（CameraController.shadingMap）。黒のずれを場所ごとに引くのに使う */
@@ -304,7 +305,7 @@ class PreviewRenderer(
         private set
     private var lastFrameStartNs = 0L
     /** 黒の底の色ずれ（線形 R・G・B）。写真の処理にも同じ値を渡す */
-    @Volatile var blackLevel: FloatArray = FloatArray(3)
+    @Volatile var blackLevel: FloatArray = FloatArray(6)
         private set
     /** 黒の近くで彩度を落とす強さ（0〜1） */
     @Volatile var darkDesat: Float = 0f
@@ -522,7 +523,7 @@ class PreviewRenderer(
         meteredGainEv += (targetGainEv - meteredGainEv) * k
         noiseStrength = if (strengthTarget <= 0f) 0f else noiseStrength + (strengthTarget - noiseStrength) * k
         tintGain += (tintTarget - tintGain) * k
-        for (j in 0..2) shownBlack[j] += (blackOff[j] - shownBlack[j]) * k
+        for (j in 0..5) shownBlack[j] += (blackOff[j] - shownBlack[j]) * k
         blackLevel = shownBlack.copyOf()
         darkDesat += (darkDesatTarget - darkDesat) * k
         if (abs(windowH - shownH) > 0.0005f || abs(windowS - shownS) > 0.0005f) {
@@ -551,13 +552,13 @@ class PreviewRenderer(
         val sc = noiseScale
         if (abs(sc - lastScale) > 0.005f) {
             lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true
-            robustFor(noiseKey())?.let { noiseProfile = it }   // ズームの段が変わったら、その段で覚えた値に
+            robustFor(noiseKey())?.let { noiseProfile = NoiseReduction.capForIso(it, sensorIso) }   // ズームの段が変わったら、その段で覚えた値に
         }
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
-            robustFor(noiseKey())?.let { noiseProfile = it }
+            robustFor(noiseKey())?.let { noiseProfile = NoiseReduction.capForIso(it, sensorIso) }
             scaleChangedAt = System.nanoTime()
             temporalReset = true
         }
@@ -576,7 +577,13 @@ class PreviewRenderer(
         val c = curve.uniforms()
         GLES30.glUniform1f(u(program, loc, "uGain"), 2f.pow(meteredGainEv + expCompEv))
         GLES30.glUniform1f(u(program, loc, "uTintG"), tintGain)
-        blackLevel.let { GLES30.glUniform3f(u(program, loc, "uBlack"), it[0], it[1], it[2]) }
+        blackLevel.let {
+            GLES30.glUniform3f(u(program, loc, "uBlack"), it[0], it[1], it[2])
+            GLES30.glUniform3f(u(program, loc, "uBlackR"), it.getOrElse(3) { 0f }, it.getOrElse(4) { 0f }, it.getOrElse(5) { 0f })
+        }
+        GLES30.glUniform1f(u(program, loc, "uAspect"), textureAspect)
+        // 露出の段の打ち消し（白飛びしかけた所には掛けない：飽和した空を暗くして色を濁らせない）
+        GLES30.glUniform1f(u(program, loc, "uExpComp"), expCompEv)
         bindShading()
         GLES30.glUniform1f(u(program, loc, "uDarkDesat"), darkDesat)
         GLES30.glUniform1f(u(program, loc, "uH"), c[0])
@@ -697,7 +704,7 @@ class PreviewRenderer(
         lastMeterEv = meanEv
         // ジャイロの軸の対応を決める（NR の座標の向きにそろえる：画面の回転 180° なら上下左右を戻す）
         gyro?.let { g ->
-            if (axisSolver.map < 0 && gyroAllowed && gyroFu > 0f) {
+            if (GYRO_ROTATION && axisSolver.map < 0 && gyroAllowed && gyroFu > 0f) {
                 val n = METER_W * METER_H
                 val flip = ((rotationDegrees % 360) + 360) % 360 == 180
                 val img = FloatArray(n) { rawEvs[if (flip) n - 1 - it else it] }
@@ -884,7 +891,7 @@ class PreviewRenderer(
             if (dq.size > HISTORY_MAX) dq.removeFirst()
         }
         lastKey = key
-        robustFor(key)?.let { noiseProfile = it }
+        robustFor(key)?.let { noiseProfile = NoiseReduction.capForIso(it, sensorIso) }
         if (valid) nLearn++
         if (valid && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
             noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }
@@ -1009,7 +1016,10 @@ class PreviewRenderer(
         if (n < METER_W * METER_H * 0.03f) return
         val t = (acc / n).toFloat()
         tintEst += (t - tintEst) * 0.1f
-        tintTarget = exp(-(tintEst * TINT_STRENGTH).coerceIn(-TINT_MAX, TINT_MAX))
+        // 緑〜マゼンタの片寄りの補正は、高感度で本体の処理が片寄るのを戻すためのもの。低感度では場面の色（草・空）を
+        // 片寄りと取り違えて色を変えてしまう（空の青が緑っぽくなる）ので、感度に応じて弱める
+        val isoW = smooth(BLACK_ISO_START, BLACK_ISO_FULL, sensorIso.toFloat())
+        tintTarget = exp(-(tintEst * TINT_STRENGTH * isoW).coerceIn(-TINT_MAX, TINT_MAX))
     }
 
     /**
@@ -1017,10 +1027,18 @@ class PreviewRenderer(
      * 黒が赤紫などに持ち上がる。画面で最も暗い 3% のマスの平均色から、いちばん低い成分との差を「ずれ」とみなす。
      * 暗い所が本当に黒に近く（ずれが目立つ所）、感度が高いときだけ使う（暗い色の物を灰色にしないため）
      */
+    /** マス i の中心の、画面の中心からの距離の2乗（四隅 = 1。シェーダの r2 と同じ） */
+    private fun r2Cell(i: Int): Float {
+        val dx = (i % METER_W + 0.5f) / METER_W - 0.5f
+        val dy = (i / METER_W + 0.5f) / METER_H - 0.5f
+        val a2 = textureAspect * textureAspect
+        return (dx * dx * a2 + dy * dy) / (0.25f * a2 + 0.25f)
+    }
+
     private fun measureBlack() {
         // 低感度では使わない（読み戻しも省く）。使っていた分はなめらかに戻す
         if (sensorIso < BLACK_ISO_START) {
-            for (j in 0..2) blackOff[j] *= 1f - SMOOTHING
+            for (j in 0..5) blackOff[j] *= 1f - SMOOTHING
             darkDesatTarget = 0f
             return
         }
@@ -1075,6 +1093,40 @@ class PreviewRenderer(
         for (j in 0..2) {
             val t = (target[j] * w).coerceIn(0f, BLACK_MAX)
             blackOff[j] += (t - blackOff[j]) * BLACK_SMOOTHING   // 高感度で揺れる測定をゆっくり追う
+        }
+        // 周辺：本体の倍率で割っても周辺ほどずれが大きく残る（報告される倍率より実際の補正が強い）と、
+        // 暗い周辺が赤紫になる。中央と周辺の環（r² で分ける）それぞれの最も暗いマスから、周辺で増える分を求める
+        fun ring(lo: Float, hi: Float): FloatArray? {
+            val idx = ArrayList<Int>()
+            for (i in 0 until n) { val q = r2Cell(i); if (q >= lo && q < hi) idx += i }
+            if (idx.size < 40) return null
+            val kk = maxOf(6, (idx.size * 0.06f).toInt())
+            val sorted = idx.sortedBy { blackLuma[it] }.take(kk)
+            val acc = DoubleArray(4)
+            for (i in sorted) {
+                var gr = 1f; var gg = 1f; var gb = 1f
+                if (sm != null) {
+                    sm.at((i % METER_W + 0.5f) / METER_W, 1f - (i / METER_W + 0.5f) / METER_H, streamAspect, shadeBuf)
+                    gr = shadeBuf[0].coerceAtLeast(0.5f); gg = shadeBuf[1].coerceAtLeast(0.5f); gb = shadeBuf[2].coerceAtLeast(0.5f)
+                }
+                acc[0] += tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f) / gr
+                acc[1] += tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f) / gg
+                acc[2] += tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f) / gb
+                acc[3] += r2Cell(i)
+            }
+            return FloatArray(4) { (acc[it] / sorted.size).toFloat() }
+        }
+        val ce = ring(0f, 0.3f)
+        val ed = ring(0.6f, 2f)
+        for (j in 0..2) {
+            var t = 0f
+            if (ce != null && ed != null && ed[3] > 0.3f) {
+                val mC = minOf(ce[0], minOf(ce[1], ce[2])); val mE = minOf(ed[0], minOf(ed[1], ed[2]))
+                val yE = 0.2126f * ed[0] + 0.7152f * ed[1] + 0.0722f * ed[2]
+                val wE = isoF * (1f - smooth(BLACK_Y_FULL, BLACK_Y_MAX, yE))
+                t = (((ed[j] - mE) - (ce[j] - mC)) / ed[3] * wE).coerceIn(0f, BLACK_MAX)
+            }
+            blackOff[3 + j] += (t - blackOff[3 + j]) * BLACK_SMOOTHING
         }
         darkDesatTarget = isoF * DARK_DESAT_MAX
     }
@@ -1155,7 +1207,9 @@ class PreviewRenderer(
         val scale = if (lastFocus.isNaN() || curFocus.isNaN()) 1f else magnification(lastFocus) / magnification(curFocus)
         if (!temporalReset && gyroAllowed && gyroFu > 0f && lastFrameTs > 0) {
             var r: FloatArray? = floatArrayOf(0f, 0f, 0f)
-            if (g != null && map >= 0) r = g.rotation(lastFrameTs, curFrameTs)?.let { GyroWarp.toCamera(it, map) }
+            // 回転は使わない：本体の光学式手ぶれ補正（OIS）がレンズを動かして揺れを打ち消すので、ジャイロの回転は映像のずれにならない
+            // （RAWテストで確認）。ずれの大きさだけ（ピントによる像の伸び縮み）を合わせる
+            if (GYRO_ROTATION && g != null && map >= 0) r = g.rotation(lastFrameTs, curFrameTs)?.let { GyroWarp.toCamera(it, map) }
             if (r != null) {
                 val mag = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
                 val moved = mag > 1e-5f || abs(scale - 1f) > 1e-5f
@@ -1377,6 +1431,8 @@ class PreviewRenderer(
         private const val EASE_PER_FRAME = 0.08f
         /** これより大きく向きが変わったコマ（振り回し）は重ねない [rad]（約4°） */
         private const val MAX_WARP_RAD = 0.07f
+        /** ジャイロの回転で前のコマをずらすか（OIS のある端末では使わない） */
+        private const val GYRO_ROTATION = false
         private const val EXP_RING = 16
         /** コマの時刻と撮影結果の時刻がこれより近ければ同じコマ */
         private const val EXP_MATCH_NS = 2_000_000L

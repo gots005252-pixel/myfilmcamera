@@ -288,3 +288,33 @@ class NoiseReductionTest {
         assertTrue(abs(NoiseReduction.shrink(0.5f, 1f)) < 0.11f)
     }
 }
+
+class TextureRobustMeasureTest {
+    /** 細かい模様が画面の大半を占めても、ノイズを模様の大きさに見積もらない */
+    @org.junit.Test
+    fun textureDoesNotInflateNoise() {
+        val w = 256; val h = 256
+        val rnd = java.util.Random(5)
+        val sig = 0.01f
+        val y = FloatArray(w * h) { i ->
+            val x = i % w
+            val tex = if (x < w * 7 / 10) 0.15f * kotlin.math.sin(x * 2.1f + (i / w) * 0.7f) else 0f
+            0.4f + tex + (rnd.nextGaussian() * sig).toFloat()
+        }
+        val c = FloatArray(w * h) { 0.5f + (rnd.nextGaussian() * sig).toFloat() }
+        val p = NoiseReduction.measure(NoiseReduction.Plane(w, h, y), NoiseReduction.Plane(w, h, c), NoiseReduction.Plane(w, h, c.copyOf()), 4, 4, 1f)
+        // いちばん細かい帯域の、白色ノイズの値（[1,2,1] の差の倍率）に対して 2 倍以内
+        org.junit.Assert.assertTrue("luma0 ${p.luma[0]}", p.luma[0] < sig * 1.3f)
+    }
+
+    @org.junit.Test
+    fun isoCapLimitsInflatedProfile() {
+        val p = NoiseReduction.Profile(floatArrayOf(10f / 255, 6f / 255), floatArrayOf(3f / 255), floatArrayOf(1f, 1f, 1f, 1f))
+        val c = NoiseReduction.capForIso(p, 125)
+        org.junit.Assert.assertTrue(c.luma[0] * 255 < 1.3f)
+        org.junit.Assert.assertEquals(c.luma[1] / c.luma[0], 0.6f, 1e-4f)
+        // 高感度では上限は大きく、ふつうの値はそのまま
+        val q = NoiseReduction.Profile(floatArrayOf(2f / 255), floatArrayOf(1f / 255), floatArrayOf(1f, 1f, 1f, 1f))
+        org.junit.Assert.assertEquals(q.luma[0], NoiseReduction.capForIso(q, 3200).luma[0], 0f)
+    }
+}

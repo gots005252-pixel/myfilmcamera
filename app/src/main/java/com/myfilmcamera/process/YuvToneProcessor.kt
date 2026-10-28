@@ -152,6 +152,13 @@ class YuvToneProcessor(
     private fun mapPixel(rEnc: Float, gEnc: Float, bEnc: Float, x: Int, y: Int, seed: Int): Int {
         // 2–3. 線形化＋ゲイン
         var br = black[0]; var bg = black[1]; var bb = black[2]
+        // 周辺で増える分（プレビューの uBlackR と同じ）
+        if (black.size >= 6 && (black[3] > 0f || black[4] > 0f || black[5] > 0f)) {
+            val dx = (x + 0.5f) / imgW - 0.5f; val dy = (y + 0.5f) / imgH - 0.5f
+            val a2 = (imgW.toFloat() / imgH).let { it * it }
+            val r2 = (dx * dx * a2 + dy * dy) / (0.25f * a2 + 0.25f)
+            br += black[3] * r2; bg += black[4] * r2; bb += black[5] * r2
+        }
         val sm = shading
         if (sm != null && (br > 0f || bg > 0f || bb > 0f)) {
             val s = shadeBuf.get()!!

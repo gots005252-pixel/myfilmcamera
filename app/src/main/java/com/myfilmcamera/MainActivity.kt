@@ -370,7 +370,7 @@ class MainActivity : ComponentActivity() {
             nrMeta?.let { m -> nrMetaRow('M', n.profile, n.strength, n.iso)?.let(m::add) }
         }
         // 覚えたノイズ（カメラ・ISO・ISP の NR ごと）を読み込み、更新されたら保存する
-        val learnedPrefs = getSharedPreferences("noise_learned_v2", MODE_PRIVATE)   // v2：粗い帯域を縮めて分ける方式の値
+        val learnedPrefs = getSharedPreferences("noise_learned_v3", MODE_PRIVATE)   // v2：粗い帯域を縮めて分ける方式の値
         renderer.seedLearned(learnedPrefs.all.mapNotNull { (k, v) ->
             (v as? String)?.let { com.myfilmcamera.process.NoiseReduction.decode(it) }?.let { k to it }
         }.toMap())
