@@ -38,6 +38,20 @@ jobs:
             echo "::error::$line"
           done
 
+      # 失敗したテストのメッセージを注釈に出す（ログを開かなくても読めるように）
+      - name: Report test failures
+        if: failure()
+        run: |
+          for f in app/build/test-results/testDebugUnitTest/*.xml; do
+            python3 - "$f" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):
+              for fl in tc.findall('failure'):
+                  msg = (fl.get('message') or '')[:600].replace('\n', ' ')
+                  print(f"::error::{tc.get('classname')}.{tc.get('name')}: {msg}")
+          PY
+          done
+
       # タイムコードを書き足したテスト用MP4を ffprobe で読み、結果を注釈に出す
       - name: Check timecode with ffprobe
         if: always()
