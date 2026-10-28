@@ -409,7 +409,9 @@ object NoiseReduction {
             val lc = listOfNotNull(blockLow(sc, cb.w, cb.h, mc), blockLow(sr, cr.w, cr.h, mc))
             if (lc.isNotEmpty()) {
                 val low = lc.max()
-                if (chromaSig[0] > low && chromaSig[0] > 0f) {
+                // 色差のノイズは粗いまだらで、区画ごとの値のばらつきが大きい（ノイズだけでも下側の区画は小さく出る）。
+                // 模様で大きく膨らんだとき（下側の区画が全体の 6 割未満）だけ抑える
+                if (chromaSig[0] > 0f && low < chromaSig[0] * 0.6f) {
                     val f = low / chromaSig[0]
                     for (k in chromaSig.indices) chromaSig[k] *= f
                 }
