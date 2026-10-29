@@ -421,6 +421,7 @@ uniform int uShadeOn;
 uniform vec2 uShadeScale;   // 映像の点 → センサー全面の点（中心から 1/切り出し）
 uniform vec2 uShadeGrid;    // 格子の数（列・行）
 uniform float uGrain;
+uniform float uFreshBoost;  // 時間方向の平均がまだ効いていない所（物が去った直後など）で、粗い帯域の空間 NR を強める倍率（1 以上）
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（0〜1 を4分割した中心）
 uniform float uRadial;      // 四隅（中心から 0.35）のノイズが中央の何倍か（周辺減光の補正で持ち上がる分）
 uniform float uAspect;      // 映像の横÷縦（中心からの距離を測る）
@@ -506,10 +507,15 @@ vec3 nrColor(vec2 uv) {
     float extra = 0.0;
     // 明るさ・動きによる重み（黒・白の近く、動いている所は控える）
     float lw = smoothstep(0.04, 0.15, s[6].r) * (1.0 - smoothstep(0.88, 0.98, s[6].r));
-    float sw = uSharp * lw * mix(1.0, 0.75, smoothstep(0.5, 1.0, s[0].a) * uMotion);
+    // 時間方向の平均がまだ効いていない所（A が 1 に近い：物が去った直後・動いている所）は、周りの止まった所より
+    // ノイズがずっと多く、物の形のざらついた跡に見える。粗い帯域の空間 NR を、2コマの差で測った揺れに合わせて強め、
+    // シャープはかけない（ノイズの粒を強めて白い点の縁取りになっていた）
+    float fresh = smoothstep(0.4, 0.9, s[0].a) * uMotion;
+    float boost = mix(1.0, uFreshBoost, fresh);
+    float sw = uSharp * lw * (1.0 - smoothstep(0.5, 1.0, s[0].a) * uMotion);
     for (int k = 0; k < 6; k++) {
         vec4 d = s[k] - s[k + 1];
-        float g = shrinkNr(d.r, uKY[k] * uSigY[k] * sh);
+        float g = shrinkNr(d.r, uKY[k] * uSigY[k] * sh * (k >= 1 ? boost : 1.0));
         if (k == 0) g += (d.r - g) * uGrain;
         y += g;
         if (k < 3 && sw > 0.0) {

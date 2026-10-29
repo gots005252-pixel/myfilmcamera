@@ -1481,6 +1481,10 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uSharp"),
             if (sharpCalib) 0f else com.myfilmcamera.process.Sharpen.gain(sharpness, base) * com.myfilmcamera.process.Sharpen.noiseFactor(p.luma[0] * 255f))
         GLES30.glUniform1f(u(program, loc, "uMotion"), if (k > 0f) 1f else 0f)
+        // 2コマの差で測った揺れが、帯域で測ったノイズ（1画素）の何倍か。平均の効いていない所の空間 NR をこの分強める（1〜3 倍）
+        val bandPix = p.luma[0] * PIXEL_SIGMA_FROM_BAND
+        val fresh = if (motionSigma.isNaN() || bandPix <= 0f) 1f else (motionSigma / bandPix).coerceIn(1f, FRESH_BOOST_MAX)
+        GLES30.glUniform1f(u(program, loc, "uFreshBoost"), fresh)
     }
 
     /** 周辺減光の補正の倍率を小さなテクスチャ（8番）にして渡す。変わったときだけ送り直す */
@@ -1606,6 +1610,8 @@ class PreviewRenderer(
         private const val EXP_STEP_MIN_EV = 0.01f
         /** 1コマだけの暗い点を前の平均に寄せる感度（黒の補正と同じく、これより下では使わない） */
         private const val IMPULSE_ISO = 800
+        /** 平均の効いていない所で空間 NR を強める倍率の上限 */
+        private const val FRESH_BOOST_MAX = 3f
         /** 描画に使うノイズのプロファイルを測定値へ近づける割合（1コマあたり。約 0.7 秒で 63%） */
         private const val PROFILE_EASE = 0.05f
         /** これより大きい段（カメラの切り替えなど）は打ち消さない [EV] */
