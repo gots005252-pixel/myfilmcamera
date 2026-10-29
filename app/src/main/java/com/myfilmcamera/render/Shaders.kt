@@ -141,6 +141,7 @@ uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ジ�
 uniform int uWarpOn;
 uniform float uExpRatio;    // 今のコマの露出量 ÷ 平均の露出量（1 = 同じ。露出が段で変わったコマだけ 1 以外）
 uniform int uTransfer;      // ISP の出力の伝達関数（0: sRGB, 1: ガンマ2.2）
+uniform float uSigCoarse;   // 粗く見た（coarseAt、20 画素の平均の）1コマのノイズ。0 = 粗い判定をしない
 uniform vec2 uImpulseR;     // 点ノイズの判定で周りを見る距離（テクスチャ座標。センサーの 2 画素分）。0 = 判定しない
 
 float decTr(float v) {
@@ -153,6 +154,15 @@ float encTr(float v) {
     v = clamp(v, 0.0, 1.0);   // 明るくした分が飽和を越えたら、センサーと同じく白で頭打ち
     if (uTransfer == 1) return pow(v, 1.0 / 2.2);
     return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+// 粗く見た値：中央と斜め 3 画素先の 4 か所の 2×2 の平均（半画素ずらして線形補間で読むので 5 回の読み込み）。
+// process/NoiseReduction.coarseDiffSigma と同じ形
+vec3 coarseAt(sampler2D t, vec2 uv) {
+    vec2 h = 0.5 * uTexel;
+    vec2 o = 3.0 * uTexel;
+    return 0.2 * (texture(t, uv + h).rgb + texture(t, uv + o + h).rgb + texture(t, uv - o + h).rgb
+                + texture(t, uv + vec2(o.x, -o.y) + h).rgb + texture(t, uv + vec2(-o.x, o.y) + h).rgb);
 }
 
 // 前のコマまでの平均（Y・B−Y+0.5・R−Y+0.5、エンコード後）を、今のコマの露出にそろえる。
@@ -266,6 +276,17 @@ void main() {
     float tex = smoothstep(4.0 * sig, 12.0 * sig, max(gx, gy));
     float minA = mix(uMinA, 1.0, tex);
     float a = mix(minA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));
+    // 粗く見ても差がある所は、物が動いた（高感度でノイズが大きいと、3×3 の差では大きな物の動きもノイズの範囲に入り、
+    // 物の半透明の跡が何枚も残っていた）。粗く見るとノイズは小さく、物の明るさの差はそのまま残る
+    if (uSigCoarse > 0.0) {
+        vec3 cc = coarseAt(uCur, uv);
+        vec3 cp = coarseAt(uPrev, uvp);
+        if (abs(uExpRatio - 1.0) > 0.001) cp = matchExposure(cp);
+        // 明るさ・周辺・止まっていた時間による余裕は、3×3 の判定と同じ割合でかける
+        float sc = uSigCoarse * sig / max(uSig, 1e-6);
+        float dco = max(abs(cc.r - cp.r), 0.7 * max(abs(cc.g - cp.g), abs(cc.b - cp.b)));
+        a = max(a, smoothstep(3.0 * sc, 6.0 * sc, dco));
+    }
     // 1コマだけ暗く飛び出た点（高感度のノイズは暗い側に裾が重い）：差が大きいので上の判定では「動いた」になり、
     // 今のコマがそのまま出て点が瞬く。周り（センサーの 2 画素離れた 4 点）が前のコマと合っていて、
     // その画素だけが周りより暗く外れているなら、動きではなく点のノイズとみなし、前の平均に寄せる。

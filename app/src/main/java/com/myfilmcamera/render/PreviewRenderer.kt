@@ -558,7 +558,7 @@ class PreviewRenderer(
         val sc = noiseScale
         if (abs(sc - lastScale) > 0.005f) {
             lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN
-            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0
+            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0; coarseHistory.clear(); coarseSigma = Float.NaN
             measureGen++
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }   // ズームの段が変わったら、その段で覚えた値に
             shownProfile = noiseProfile   // 時間方向の平均もやり直すので、ここは追従させずに切り替える
@@ -567,7 +567,7 @@ class PreviewRenderer(
         if (src != lastSource) {
             lastSource = src
             measureGen++
-            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0
+            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0; coarseHistory.clear(); coarseSigma = Float.NaN
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }
             shownProfile = noiseProfile   // カメラが替わるとノイズも別物。平均もやり直すので、追従させずに切り替える
@@ -858,6 +858,10 @@ class PreviewRenderer(
      */
     @Volatile var motionSigma: Float = Float.NaN
         private set
+    private val coarseHistory = ArrayDeque<Float>()
+    /** 粗く見た（20 画素の平均の）1コマのノイズ。大きな物の動きはこの物差しで見分ける。NaN = まだ */
+    @Volatile var coarseSigma: Float = Float.NaN
+        private set
     /*
      * ノイズの測定の計算（多重解像度で帯域ごとに測る・2コマの差・四隅の比）は重いので、GL スレッドでは読み戻しだけ行い、
      * 計算は裏のスレッドで行う。GL スレッドで計算すると、約1秒ごとに描画が 2〜4 コマ止まり、録画にコマ落ちが出ていた。
@@ -957,15 +961,21 @@ class PreviewRenderer(
         val b = readCenterBytes(n, 1f)
         val gen = measureGen
         MEASURE_EXEC.execute {
-            val d = runCatching { NoiseReduction.smoothedDiffSigma(plane(a, n, 0), plane(b, n, 0)) }.getOrNull() ?: return@execute
+            val pa = plane(a, n, 0); val pb = plane(b, n, 0)
+            val d = runCatching { NoiseReduction.smoothedDiffSigma(pa, pb) }.getOrNull() ?: return@execute
+            val coarse = runCatching { NoiseReduction.coarseDiffSigma(pa, pb) }.getOrNull()
             val pix = d * NoiseReduction.PIXEL_SIGMA_FROM_SMOOTHED_DIFF
             measureResults.add {
                 if (gen != measureGen) return@add
-                motionHistory.addLast(pix)
-                if (motionHistory.size > 5) motionHistory.removeFirst()
                 // 揺れ・ピントの動きで大きく出る回があるので、小さい方から2番目（1回だけの外れも避ける）
-                val sorted = motionHistory.sorted()
-                motionSigma = sorted[minOf(1, sorted.size - 1)]
+                fun push(q: ArrayDeque<Float>, v: Float): Float {
+                    q.addLast(v)
+                    if (q.size > 5) q.removeFirst()
+                    val sorted = q.sorted()
+                    return sorted[minOf(1, sorted.size - 1)]
+                }
+                motionSigma = push(motionHistory, pix)
+                if (coarse != null && coarse > 0f) coarseSigma = push(coarseHistory, coarse)
             }
         }
     }
@@ -1353,6 +1363,8 @@ class PreviewRenderer(
             .coerceAtMost(NoiseReduction.isoCapLsb(sensorIso) * PIXEL_SIGMA_FROM_BAND / 255f)
         temporalSig = maxOf(sigPix, sigFloor, sigMotion)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), temporalSig)
+        // 粗い物差しの動きの判定（測れていなければ 0 = しない）
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSigCoarse"), coarseSigma.takeIf { !it.isNaN() } ?: 0f)
         // ノイズリダクションを使わない（シャープネスだけの）ときは、前のコマと混ぜない
         // 前のコマまでの平均をどれだけ使うかは、感度・ノイズ・画面の動き・シャッター速度で変える（TemporalWeight）
         val dtNs = (curFrameTs - lastFrameTs).takeIf { lastFrameTs > 0 && it in 1..200_000_000 } ?: 33_333_333L

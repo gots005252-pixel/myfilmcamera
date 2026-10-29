@@ -363,6 +363,19 @@ class TextureRobustMeasureTest {
         org.junit.Assert.assertTrue("fine $fine smoothed $smoothed", smoothed > 2f * fine)
     }
 
+    /** 粗い物差し：白いノイズなら 20 画素の平均の揺れ（σ/√20）。模様と全体の明るさの差は数えない */
+    @org.junit.Test
+    fun coarseDiffSigmaIsAveragedNoise() {
+        val w = 192; val h = 192
+        val rnd = java.util.Random(7)
+        val sig = 0.02f
+        fun frame(off: Float) = NoiseReduction.Plane(w, h, FloatArray(w * h) { i ->
+            0.4f + off + 0.2f * kotlin.math.sin((i % w) * 0.13f) + (rnd.nextGaussian() * sig).toFloat()
+        })
+        val c = NoiseReduction.coarseDiffSigma(frame(0f), frame(0.03f))!!
+        org.junit.Assert.assertEquals(sig / kotlin.math.sqrt(20f), c, sig / kotlin.math.sqrt(20f) * 0.2f)
+    }
+
     @org.junit.Test
     fun isoCapLimitsInflatedProfile() {
         val p = NoiseReduction.Profile(floatArrayOf(10f / 255, 6f / 255), floatArrayOf(3f / 255), floatArrayOf(1f, 1f, 1f, 1f))

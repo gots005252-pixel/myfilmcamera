@@ -133,14 +133,14 @@ class MainActivity : ComponentActivity() {
     /** 記録の1行を作る（S = 使っている値、M = 測った値） */
     private fun nrMetaRow(kind: Char, profile: com.myfilmcamera.process.NoiseReduction.Profile?, strength: Float, iso: Int,
         used: com.myfilmcamera.process.NoiseReduction.Profile? = null, flicker: PreviewRenderer.Snapshot? = null,
-        temporalSig: Float = Float.NaN, motionSigma: Float = Float.NaN): com.myfilmcamera.record.NrMetaLog.Row? {
+        temporalSig: Float = Float.NaN, motionSigma: Float = Float.NaN, coarseSigma: Float = Float.NaN): com.myfilmcamera.record.NrMetaLog.Row? {
         val first = renderer.encoderFirstFrameMs.takeIf { it > 0 } ?: return null
         val l = controller.live.value
         return com.myfilmcamera.record.NrMetaLog.Row(
             kind, (System.currentTimeMillis() - first) / 1000.0, l.physicalId ?: "", l.zoomRatio ?: zoom, renderer.noiseScale,
             iso, l.exposureTimeNs ?: 0L, renderer.meteredGainEv + renderer.expCompEv, strength, controller.ispNoiseReductionOn,
             renderer.tintEstimate, renderer.tintGain, profile, renderer.blackLevel, renderer.darkDesat, used, flicker,
-            temporalSig, motionSigma,
+            temporalSig, motionSigma, coarseSigma,
         )
     }
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
@@ -399,7 +399,7 @@ class MainActivity : ComponentActivity() {
                     if (now - nrMetaLastMs >= 250) {
                         nrMetaLastMs = now
                         nrMetaRow('S', renderer.noiseProfile, renderer.noiseStrength, live.iso ?: 0,
-                            renderer.shownProfile, renderer.flicker.take(), renderer.temporalSig, renderer.motionSigma)?.let(m::add)
+                            renderer.shownProfile, renderer.flicker.take(), renderer.temporalSig, renderer.motionSigma, renderer.coarseSigma)?.let(m::add)
                     }
                 }
                 delay(40)

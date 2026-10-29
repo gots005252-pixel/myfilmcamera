@@ -164,6 +164,41 @@ object NoiseReduction {
     }
 
     /**
+     * 粗い物差しのノイズ：続けて撮った2コマを、それぞれ「中央と斜め 3 画素先の 4 か所の 2×2 の平均」（20 画素の平均。
+     * シェーダの coarseAt と同じ）にしてから差をとり、1コマあたりの揺れの大きさを返す（差の揺れ ÷ √2）。
+     * 高感度でノイズが大きいと、3×3 の差では大きな物の動きもノイズと区別できない。粗く見るとノイズは小さくなり、
+     * 物の明るさの差はそのまま残るので、動きをこちらで見分ける
+     */
+    fun coarseDiffSigma(a: Plane, b: Plane): Float? {
+        if (a.w != b.w || a.h != b.h) return null
+        val w = a.w; val h = a.h
+        fun at(p: Plane, x: Int, y: Int) = p.v[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)]
+        fun box(p: Plane, x: Int, y: Int) = (at(p, x, y) + at(p, x + 1, y) + at(p, x, y + 1) + at(p, x + 1, y + 1)) * 0.25f
+        fun coarse(p: Plane, x: Int, y: Int) =
+            (box(p, x, y) + box(p, x + 3, y + 3) + box(p, x - 3, y - 3) + box(p, x + 3, y - 3) + box(p, x - 3, y + 3)) * 0.2f
+        val d = FloatArray(w * h) { coarse(a, it % w, it / w) - coarse(b, it % w, it / w) }
+        val off = d.copyOf().also { it.sort() }[d.size / 2]
+        val bs = 16
+        val m = 6
+        val tmp = FloatArray(bs * bs)
+        val list = ArrayList<Float>()
+        var by = m
+        while (by + bs <= h - m) {
+            var bx = m
+            while (bx + bs <= w - m) {
+                var n = 0
+                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = d[yy * w + xx] - off
+                list += medianAbs(tmp, n) / 0.6745f / 1.4142f
+                bx += bs
+            }
+            by += bs
+        }
+        if (list.size < 12) return null
+        list.sort()
+        return list[list.size / 4] * BLOCK_MARGIN
+    }
+
+    /**
      * smoothedDiffSigma を、時間方向の判定が使う「1画素のノイズ」に直す倍率。判定は [1,2,1]² でならした値
      * （1画素のノイズの 0.375 倍）の差で比べ、差は2コマ分で √2 倍になる。1 / (0.375 × √2)
      */
