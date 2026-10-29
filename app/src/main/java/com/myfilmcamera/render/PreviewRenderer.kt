@@ -1267,12 +1267,12 @@ class PreviewRenderer(
             gw.rotation(lastFrameTs, curFrameTs)?.let { r ->
                 // 光軸まわりの回転は画面の端で効く分を半分ほどとみなす。OIS で打ち消される分も見込む
                 val rad = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + 0.25f * r[2] * r[2])
-                mpx = rad * gyroFu * tw * TemporalWeight.OIS_RESIDUAL
+                mpx = rad * gyroFu * tw * com.myfilmcamera.process.TemporalWeight.OIS_RESIDUAL
             }
         }
         motionPx += (mpx - motionPx) * 0.5f
         val expFrac = if (curExposureNs > 0) curExposureNs.toFloat() / dtNs else 0.5f
-        temporalA = TemporalWeight.minA(noiseStrength, sensorIso, motionPx, expFrac)
+        temporalA = com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso, motionPx, expFrac)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), temporalA)
         val sh = noiseProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
