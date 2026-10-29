@@ -629,7 +629,9 @@ class CameraController(private val context: Context) {
                     result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
             }
             if (iso != null) {
-                // ISO 1600 以上で ISP のノイズリダクションを入れ、1100 以下で切る（境目で行ったり来たりしないように）
+                // ISO 400 以上で ISP のノイズリダクションを入れ、280 以下で切る（境目で行ったり来たりしないように）。
+                // 切っている間は、高めの感度で黒の基準のずれが残り暗部がマゼンタに寄る（ISO 450〜1600 で目立った）。
+                // そのうえ入れた瞬間に 2〜3 コマで色が段になって変わったので、切る範囲を低感度だけにした（v0.46.1）
                 val want = if (ispNrOn) iso > ISP_NR_OFF_ISO else iso >= ISP_NR_ON_ISO
                 if (want != ispNrOn) { ispNrOn = want; handler.post { updateRepeating() } }
             }
@@ -942,8 +944,8 @@ class CameraController(private val context: Context) {
          * NR の強さを決める。プレビュー・動画（PreviewRenderer）と静止画で同じ定義
          */
         fun effectiveIso(iso: Int, appGainEv: Float): Float = iso * 2f.pow(appGainEv - HEADROOM_EV)
-        private const val ISP_NR_ON_ISO = 1600
-        private const val ISP_NR_OFF_ISO = 1100
+        private const val ISP_NR_ON_ISO = 400
+        private const val ISP_NR_OFF_ISO = 280
         /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */
         private const val AE_DEADBAND_EV = 0.3f
         private const val AE_FEEDBACK = 0.15f   // ゆっくり（約1.5秒）。速い変化はISPのAEに任せる
