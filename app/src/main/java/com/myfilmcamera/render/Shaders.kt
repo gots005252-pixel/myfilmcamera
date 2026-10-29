@@ -252,8 +252,17 @@ void main() {
     sig *= mix(1.0, 1.4, smoothstep(0.6, 0.25, p.a));
     // 細かい模様（草・葉）の所は、前のコマと混ぜない側に寄せる：模様がわずかに動くだけで混ぜた絵が揺らいで見え、
     // 一方でノイズは模様に紛れて目立たない（マスキング）。平らな所（空・壁）は従来どおり混ぜる
-    float gx = abs(texture(uCur, uv + vec2(uTexel.x, 0.0)).r - texture(uCur, uv - vec2(uTexel.x, 0.0)).r);
-    float gy = abs(texture(uCur, uv + vec2(0.0, uTexel.y)).r - texture(uCur, uv - vec2(0.0, uTexel.y)).r);
+    // 今のコマの周り 8 画素（模様の判定と、前の平均を抑える範囲に使う）
+    vec3 nE = texture(uCur, uv + vec2(uTexel.x, 0.0)).rgb;
+    vec3 nW = texture(uCur, uv - vec2(uTexel.x, 0.0)).rgb;
+    vec3 nN = texture(uCur, uv + vec2(0.0, uTexel.y)).rgb;
+    vec3 nS = texture(uCur, uv - vec2(0.0, uTexel.y)).rgb;
+    vec3 nNE = texture(uCur, uv + uTexel).rgb;
+    vec3 nSW = texture(uCur, uv - uTexel).rgb;
+    vec3 nNW = texture(uCur, uv + vec2(-uTexel.x, uTexel.y)).rgb;
+    vec3 nSE = texture(uCur, uv + vec2(uTexel.x, -uTexel.y)).rgb;
+    float gx = abs(nE.r - nW.r);
+    float gy = abs(nN.r - nS.r);
     float tex = smoothstep(4.0 * sig, 12.0 * sig, max(gx, gy));
     float minA = mix(uMinA, 1.0, tex);
     float a = mix(minA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));
@@ -278,7 +287,14 @@ void main() {
         }
     }
     float f = a * a + (1.0 - a) * (1.0 - a) * p.a;
-    fragColor = vec4(mix(p.rgb, cur, a), f);
+    // 前の平均を、今のコマのその場所の周り 3×3 の範囲（＋ノイズの半分の余裕）に収める。止まっている所では平均はたいてい
+    // この範囲の中にあるので何も変わらない。動いた物の跡（縁だけ差が小さく「ノイズ」と判定されて残る輪郭）や、
+    // 動いた縁のにじみは範囲の外になるので、今のコマの範囲まで寄せて残像にしない
+    vec3 lo = min(min(min(cur, nE), min(nW, nN)), min(min(nS, nNE), min(nSW, min(nNW, nSE))));
+    vec3 hi = max(max(max(cur, nE), max(nW, nN)), max(max(nS, nNE), max(nSW, max(nNW, nSE))));
+    float mg = 0.5 * sig;
+    vec3 pc = clamp(p.rgb, lo - vec3(mg), hi + vec3(mg));
+    fragColor = vec4(mix(pc, cur, a), f);
 }
 """
 
