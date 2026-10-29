@@ -75,7 +75,7 @@ class PreviewRenderer(
     private var shownS = windowS
     private var targetGainEv = CameraController.HEADROOM_EV
     private var tintTarget = 1f
-    private val shownBlack = FloatArray(3)
+    private val shownBlack = FloatArray(6)
     @Volatile var transfer: Transfer = Transfer.SRGB
     @Volatile var rotationDegrees: Int = 0
     /** ユーザーの露出補正 [EV]。測光の目標に足す */
