@@ -208,10 +208,6 @@ class CameraController(private val context: Context) {
     /** 露出が端に張り付いて合わせきれない分 [EV]。レンダラーがゲインで補う（+ で明るく） */
     @Volatile var residualEv: Float = 0f
         private set
-    /** アプリのノイズ処理（静止画）。MENU で切れる */
-    @Volatile var appNr: Boolean = true
-    /** シャープネスの設定（静止画。プレビュー・動画はレンダラー） */
-    @Volatile var sharpness: Int = 2
     /**
      * 物理カメラ（null = 論理カメラ）の特性。プレビュー中に何度も引くので覚えておく
      * （getCameraCharacteristics は毎回システムに問い合わせる）
@@ -228,13 +224,6 @@ class CameraController(private val context: Context) {
 
     /** いま映しているカメラの焦点距離 [m]（ブリージングの見積もり用）。分からなければ 0 */
     fun focalLengthM(physicalId: String?): Float = focalMm(physicalId) / 1000f
-
-    /** いま映しているカメラの「焦点距離 ÷ センサーの横幅」（ジャイロで手ぶれを打ち消すのに使う）。分からなければ 0 */
-    fun focalRatio(physicalId: String?): Float {
-        val f = focalMm(physicalId)
-        val w = charsOf(physicalId)?.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
-        return if (f > 0f && w > 0f) f / w else 0f
-    }
 
     /** 静止画の適正値（Sharpen.key ごと） */
     @Volatile var sharpBase: Map<String, Float> = emptyMap()
@@ -830,13 +819,12 @@ class CameraController(private val context: Context) {
 
             val captureTiming = "AF ${tAf - t0}・撮影 ${tShot - tAf}"
             val zoomNow = zoomRatio
-            val sharpNow = sharpness
             val calibNow = sharpCalib
             Shot(captureTiming) {
             // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
             val takenAt = System.currentTimeMillis()
             val td0 = takenAt
-            val isoEff = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0) * 2f.pow(appGainEv - HEADROOM_EV)
+            val isoEff = effectiveIso(result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, appGainEv)
             var nrSigma = 0f
             var tNr = td0
             val toned = withContext(Dispatchers.Default) {
@@ -844,8 +832,8 @@ class CameraController(private val context: Context) {
                 val cam = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: ""
                 val key = com.myfilmcamera.process.Sharpen.key(cam, scale)
                 if (calibNow) runCatching { measureStillEdge(frame, scale, key) }
-                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale, nrOn = appNr,
-                    sharpness = if (calibNow) 0 else sharpNow, sharpBase = sharpBase[key] ?: com.myfilmcamera.process.Sharpen.DEFAULT_BASE)
+                val (src, prof) = NoiseReduction.reduce(frame, NoiseReduction.strength(isoEff), scale, nrOn = set.appNr,
+                    sharpness = if (calibNow) 0 else set.sharpness, sharpBase = sharpBase[key] ?: com.myfilmcamera.process.Sharpen.DEFAULT_BASE)
                 nrSigma = (prof?.luma?.firstOrNull() ?: 0f) / 255f
                 tNr = System.currentTimeMillis()
                 YuvToneProcessor(curve, isp.transfer, gain, tintG, black, darkDesat, shading).process(src, (takenAt and 0x7FFFFFFF).toInt())
@@ -948,6 +936,12 @@ class CameraController(private val context: Context) {
     companion object {
         /** ISPで暗めに撮ってアプリで戻す量 [EV]。8bitでも白点Hまでの情報を残すため */
         const val HEADROOM_EV = 1f
+
+        /**
+         * 実効 ISO：センサーの ISO × アプリのゲインのうちヘッドルームを超えた分（ハイライト優先の持ち上げ・張り付いた分の補い）。
+         * NR の強さを決める。プレビュー・動画（PreviewRenderer）と静止画で同じ定義
+         */
+        fun effectiveIso(iso: Int, appGainEv: Float): Float = iso * 2f.pow(appGainEv - HEADROOM_EV)
         private const val ISP_NR_ON_ISO = 1600
         private const val ISP_NR_OFF_ISO = 1100
         /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */

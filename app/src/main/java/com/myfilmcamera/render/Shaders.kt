@@ -137,7 +137,7 @@ uniform float uReset;       // 1 = 前のコマを使わない（ズーム・カ
 uniform vec4 uShape;        // 明るさ別のノイズの倍率（仕上げの shapeAt と同じ）
 uniform float uRadial;      // 四隅のノイズが中央の何倍か（周辺減光の補正で持ち上がる。仕上げの nrColor と同じ）
 uniform float uAspect;      // 映像の横÷縦
-uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ジャイロ。render/GyroWarp）
+uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ピントでの像の大きさの変化。render/FrameWarp）
 uniform int uWarpOn;
 uniform float uExpRatio;    // 今のコマの露出量 ÷ 平均の露出量（1 = 同じ。露出が段で変わったコマだけ 1 以外）
 uniform int uTransfer;      // ISP の出力の伝達関数（0: sRGB, 1: ガンマ2.2）

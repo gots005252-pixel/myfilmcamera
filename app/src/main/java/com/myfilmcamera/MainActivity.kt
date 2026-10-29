@@ -248,8 +248,6 @@ class MainActivity : ComponentActivity() {
             showMessage(if (granted) "録画ボタンをもう一度押すと録画します" else "マイクの権限がないため音なしで録ります。もう一度押してください")
         }
 
-    /** ジャイロで前のコマとの手ぶれを見積もる（時間方向の NR 用） */
-    private var gyroWarp: com.myfilmcamera.render.GyroWarp? = null
     /** アプリが落ちたときの記録（次に起動したとき知らせ、MENU から送れる） */
     private val crashFile by lazy { java.io.File(filesDir, "last_crash.txt") }
 
@@ -325,12 +323,6 @@ class MainActivity : ComponentActivity() {
         renderer.onMeter = { mean, hi -> controller.onMeter(mean, hi) }
         renderer.transfer = controller.isp.transfer   // ISP のトーンは端末で決まる（設定では変わらない）
         loadSharpBase()
-        // ジャイロで手ぶれを打ち消して時間方向のノイズリダクションを効かせる（軸の対応は自動で決めて覚える）
-        val gyroPrefs = getSharedPreferences("gyro_warp", MODE_PRIVATE)
-        gyroWarp = com.myfilmcamera.render.GyroWarp(this).takeIf { it.available }
-        renderer.gyro = gyroWarp
-        gyroPrefs.getInt("map", -1).takeIf { it >= 0 }?.let { renderer.axisSolver.preset(it) }
-        renderer.onAxisSolved = { m -> gyroPrefs.edit().putInt("map", m).apply() }
         controller.onSensorResult = { ts, t, iso, boost, focus -> renderer.onSensorResult(ts, t, iso, boost, focus) }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
@@ -363,6 +355,8 @@ class MainActivity : ComponentActivity() {
         }
         // 以前の版のノイズ記録（廃止）が残っていれば消す
         java.io.File(filesDir, "noiselog").let { d -> if (d.exists()) lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) { d.deleteRecursively() } }
+        // ジャイロでの重ね合わせ（廃止）の軸の判定の保存も消す
+        deleteSharedPreferences("gyro_warp")
         renderer.onNoiseSample = { n ->
             nrMeta?.let { m -> nrMetaRow('M', n.profile, n.strength, n.iso)?.let(m::add) }
         }
@@ -386,9 +380,7 @@ class MainActivity : ComponentActivity() {
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
                     live.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
                 renderer.noiseSource = live.physicalId ?: ""
-                renderer.gyroFu = controller.focalRatio(live.physicalId) * renderer.noiseScale
                 renderer.focalM = controller.focalLengthM(live.physicalId)
-                renderer.gyroAllowed = !(s.video && s.eis && controller.supportsEis)
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.extraGainEv = controller.residualEv
                 renderer.shading = controller.shadingMap
@@ -501,7 +493,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (renderer.usesGyro) gyroWarp?.start()
         resumed = true
         glView.onResume()
         orientationListener.enable()
@@ -520,7 +511,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        gyroWarp?.stop()
         stopRecordingNow()
         resumed = false
         openJob?.cancel()
@@ -595,7 +585,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        gyroWarp?.release()
         scanner.close()
         ble.stop()
         controller.release()
@@ -631,10 +620,8 @@ class MainActivity : ComponentActivity() {
 
     private fun applySettings(s: CameraSettings) {
         settings = s
-        controller.settings = s
-        controller.appNr = s.appNr
+        controller.settings = s   // 静止画の NR・シャープネスも、ここから撮影のときに読む
         renderer.nrEnabled = s.appNr
-        controller.sharpness = s.sharpness
         renderer.sharpness = s.sharpness
         renderer.tone = s.toneApplied
         renderer.userEv = s.userEv

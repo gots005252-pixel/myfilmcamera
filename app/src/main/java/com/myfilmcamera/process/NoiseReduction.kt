@@ -31,7 +31,6 @@ object NoiseReduction {
     const val ISO_FULL = 400f
     /** 輝度：帯域ごとの係数（細かい順） */
     val K_LUMA = floatArrayOf(1.0f, 1.2f, 1.0f, 0.6f, 0.4f, 0.3f)
-    const val K_CHROMA = 4.0f
     /**
      * 色差の帯域ごとの係数（細かい順）。高感度の色むらは 8〜32 画素の大きな斑になるので、
      * 色差は輝度より2段粗い帯域（32 画素おき）まで扱う。粗い帯域は本物の色の変化も含むので少し控える
@@ -66,10 +65,6 @@ object NoiseReduction {
     const val SPECK_MIN = 6f
 
     /**
-     * 点状のノイズを消す（シェーダの despeckle と同じ）。2 画素離れた周りの 8 点のどれよりも t 以上暗い・明るい点を、
-     * 周りの平均に置き換える。輝度だけ（静止画の色差は縦横 1/2 で、色のむらは色差のノイズ処理で消える）
-     */
-    /**
      * 孤立した点を周りの平均にする（プレビューの Shaders.NOISE_FRAGMENT の despeckle と同じ考え方）。
      * 暗い点は消す。明るい点は本物の光の点のことが多いので、luma のときは明るい所（153 超）では残し、
      * それ以外でも t の 3 倍（下限 25.5）を超えて飛び出た点は残す
@@ -93,12 +88,38 @@ object NoiseReduction {
     const val MAX_LEVELS = 6
     /** 区画ごとの測定の下から 25% は、区画内の数のばらつきで本当の値より少し小さく出るので、その分の余裕 */
     const val BLOCK_MARGIN = 1.1f
+    /** いちばん細かい帯域のノイズから 1画素のノイズへの換算（帯域は粗い成分を除いた分だけ小さい）。プレビュー・静止画で共通 */
+    const val PIXEL_SIGMA_FROM_BAND = 1.6f
 
     /**
-     * 感度から見て大きすぎる測定（模様を拾った）を抑える（プレビュー・動画、値は 0〜1）。
-     * ISO 125 でいちばん細かい帯域の輝度ノイズは 1 前後（8bit）。それの 1.3 倍 × √(ISO/125) を上限にする。
-     * 高感度で本体の NR が細かいノイズを消すと測定は小さく出るので、上限はほとんど効かない
+     * 差の面 d（w×h、行ごと）を 16 画素四方の区画に分け、区画ごとの揺れ（中央値 / 0.6745 × scale）を小さい順に返す。
+     * 端から margin 画素は除く。区画が 12 未満なら null。2コマの差・帯域の測定で共通
      */
+    private fun blockSigmas(w: Int, h: Int, margin: Int, scale: Float, d: (Int) -> Float): FloatArray? {
+        val bs = 16
+        val tmp = FloatArray(bs * bs)
+        val list = ArrayList<Float>()
+        var by = margin
+        while (by + bs <= h - margin) {
+            var bx = margin
+            while (bx + bs <= w - margin) {
+                var n = 0
+                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = d(yy * w + xx)
+                list += medianAbs(tmp, n) / 0.6745f * scale
+                bx += bs
+            }
+            by += bs
+        }
+        if (list.size < 12) return null
+        return list.toFloatArray().also { it.sort() }
+    }
+
+    /** 区画の下から 25%（動いた所・模様の所を外す） */
+    private fun lowQuartile(list: FloatArray): Float = list[list.size / 4] * BLOCK_MARGIN
+
+    /** 差の全体の片寄り（明るさの差）＝中央値 */
+    private fun medianOf(d: FloatArray): Float = d.copyOf().also { it.sort() }[d.size / 2]
+
     /** いちばん細かい帯域（[1,2,1]² でならした差） */
     fun band0(p: Plane): Plane {
         val s = decompose(p, 1)
@@ -111,24 +132,7 @@ object NoiseReduction {
      */
     fun temporalSigma(a: Plane, b: Plane): Float? {
         if (a.w != b.w || a.h != b.h) return null
-        val bs = 16
-        val m = 4
-        val tmp = FloatArray(bs * bs)
-        val list = ArrayList<Float>()
-        var by = m
-        while (by + bs <= a.h - m) {
-            var bx = m
-            while (bx + bs <= a.w - m) {
-                var n = 0
-                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = a.v[yy * a.w + xx] - b.v[yy * a.w + xx]
-                list += medianAbs(tmp, n) / 0.6745f / 1.4142f
-                bx += bs
-            }
-            by += bs
-        }
-        if (list.size < 12) return null
-        list.sort()
-        return list[list.size / 4] * BLOCK_MARGIN
+        return blockSigmas(a.w, a.h, 4, 1f / SQRT2) { a.v[it] - b.v[it] }?.let(::lowQuartile)
     }
 
     /**
@@ -142,25 +146,8 @@ object NoiseReduction {
         val sa = decompose(a, 1)[1]
         val sb = decompose(b, 1)[1]
         val d = FloatArray(a.w * a.h) { sa.v[it] - sb.v[it] }
-        val off = d.copyOf().also { it.sort() }[d.size / 2]
-        val bs = 16
-        val m = 4
-        val tmp = FloatArray(bs * bs)
-        val list = ArrayList<Float>()
-        var by = m
-        while (by + bs <= a.h - m) {
-            var bx = m
-            while (bx + bs <= a.w - m) {
-                var n = 0
-                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = d[yy * a.w + xx] - off
-                list += medianAbs(tmp, n) / 0.6745f
-                bx += bs
-            }
-            by += bs
-        }
-        if (list.size < 12) return null
-        list.sort()
-        return list[list.size / 4] * BLOCK_MARGIN
+        val off = medianOf(d)
+        return blockSigmas(a.w, a.h, 4, 1f) { d[it] - off }?.let(::lowQuartile)
     }
 
     /**
@@ -170,8 +157,7 @@ object NoiseReduction {
      * 物の明るさの差はそのまま残るので、動きをこちらで見分ける
      */
     fun coarseDiffSigma(a: Plane, b: Plane): Float? {
-        val list = coarseDiffBlocks(a, b) ?: return null
-        return list[list.size / 4] * BLOCK_MARGIN
+        return coarseDiffBlocks(a, b)?.let(::lowQuartile)
     }
 
     /** 粗く見た2コマの差の、16 画素四方の区画ごとの1コマあたりの揺れ（小さい順）。全体の明るさの差は引いてある */
@@ -183,24 +169,8 @@ object NoiseReduction {
         fun coarse(p: Plane, x: Int, y: Int) =
             (box(p, x, y) + box(p, x + 3, y + 3) + box(p, x - 3, y - 3) + box(p, x + 3, y - 3) + box(p, x - 3, y + 3)) * 0.2f
         val d = FloatArray(w * h) { coarse(a, it % w, it / w) - coarse(b, it % w, it / w) }
-        val off = d.copyOf().also { it.sort() }[d.size / 2]
-        val bs = 16
-        val m = 6
-        val tmp = FloatArray(bs * bs)
-        val list = ArrayList<Float>()
-        var by = m
-        while (by + bs <= h - m) {
-            var bx = m
-            while (bx + bs <= w - m) {
-                var n = 0
-                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = d[yy * w + xx] - off
-                list += medianAbs(tmp, n) / 0.6745f / 1.4142f
-                bx += bs
-            }
-            by += bs
-        }
-        if (list.size < 12) return null
-        return list.toFloatArray().also { it.sort() }
+        val off = medianOf(d)
+        return blockSigmas(w, h, 6, 1f / SQRT2) { d[it] - off }
     }
 
     /**
@@ -226,6 +196,7 @@ object NoiseReduction {
     const val MOVING_QUIET_K = 2.5f
     const val MOVING_BLOCK_K = 3f
     const val MOVING_FRACTION = 0.25f
+    private const val SQRT2 = 1.4142f
 
     /**
      * smoothedDiffSigma を、時間方向の判定が使う「1画素のノイズ」に直す倍率。判定は [1,2,1]² でならした値
@@ -253,6 +224,11 @@ object NoiseReduction {
     /** 感度から見込む、いちばん細かい帯域の輝度ノイズの上限（8bit の値） */
     fun isoCapLsb(iso: Int): Float = 1.3f * 0.9f * kotlin.math.sqrt(maxOf(iso, 50) / 125f)
 
+    /**
+     * 感度から見て大きすぎる測定（模様を拾った）を抑える（プレビュー・動画、値は 0〜1）。
+     * ISO 125 でいちばん細かい帯域の輝度ノイズは 1 前後（8bit）。それの 1.3 倍 × √(ISO/125) を上限にする。
+     * 高感度で本体の NR が細かいノイズを消すと測定は小さく出るので、上限はほとんど効かない
+     */
     fun capForIso(p: Profile, iso: Int): Profile {
         val capLsb = isoCapLsb(iso)
         val y0 = p.luma.firstOrNull() ?: return p
@@ -274,8 +250,8 @@ object NoiseReduction {
     /** 何画素の幅を「いちばん粗い帯域の間隔 1」とみなすか。プレビュー 1440 幅で間隔 8（4帯域） */
     private const val WIDTH_PER_COARSE_STEP = 180f
 
-    /** 帯域ごとのノイズの大きさ（帯域の係数の標準偏差、0〜1 または 0〜255 の値の単位）と明るさ別の倍率 */
     /**
+     * 帯域ごとのノイズの大きさ（帯域の係数の標準偏差、0〜1 または 0〜255 の値の単位）と明るさ別の倍率。
      * @param radial 四隅（中心から CORNER_OFFSET の位置）のノイズが中央の何倍か。
      *   周辺減光の補正（特に超広角）で四隅ほど持ち上げられ、ノイズも大きくなる。中心からの距離の2乗で増えるとみなす
      */
@@ -369,16 +345,10 @@ object NoiseReduction {
     }.getOrNull()
 
     /** 測ったノイズ（いちばん細かい帯域の輝度、8bit の値）→ 強さ（0〜1） */
-    fun strengthFromNoise(lsb: Float): Float {
-        val u = ((lsb - NOISE_LSB_START) / (NOISE_LSB_FULL - NOISE_LSB_START)).coerceIn(0f, 1f)
-        return u * u * (3f - 2f * u)
-    }
+    fun strengthFromNoise(lsb: Float): Float = smoothstep(NOISE_LSB_START, NOISE_LSB_FULL, lsb)
 
     /** 実効 ISO → 強さ（0〜1） */
-    fun strength(isoEff: Float): Float {
-        val u = ((isoEff - ISO_START) / (ISO_FULL - ISO_START)).coerceIn(0f, 1f)
-        return u * u * (3f - 2f * u)
-    }
+    fun strength(isoEff: Float): Float = smoothstep(ISO_START, ISO_FULL, isoEff)
 
     /** 画像の幅に応じた帯域の数（同じ大きさの「むら」を、プレビューでも高解像度の静止画でも扱えるように） */
     fun levelsFor(width: Int): Int = (log2(width / WIDTH_PER_COARSE_STEP).roundToInt() + 1).coerceIn(3, MAX_LEVELS)
@@ -535,26 +505,8 @@ object NoiseReduction {
         // 細部が溶け、色もにじむ）。16 画素四方の区画ごとに測り、下から 25% の区画（平らな所）の値を上限にする。
         // 平らな場面では区画の値はそろうので、ほぼ元のまま
         run {
-            fun blockLow(p: Array<Plane>, pw: Int, ph: Int, mm: Int): Float? {
-                val a = p[0]; val b = p[1]
-                val list = ArrayList<Float>()
-                val bs = 16
-                val tmp = FloatArray(bs * bs)
-                var by = mm
-                while (by + bs <= ph - mm) {
-                    var bx = mm
-                    while (bx + bs <= pw - mm) {
-                        var n = 0
-                        for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = a.v[yy * pw + xx] - b.v[yy * pw + xx]
-                        list += medianAbs(tmp, n) / 0.6745f
-                        bx += bs
-                    }
-                    by += bs
-                }
-                if (list.size < 12) return null
-                list.sort()
-                return list[list.size / 4] * BLOCK_MARGIN
-            }
+            fun blockLow(p: Array<Plane>, pw: Int, ph: Int, mm: Int): Float? =
+                blockSigmas(pw, ph, mm, 1f) { p[0].v[it] - p[1].v[it] }?.let(::lowQuartile)
             blockLow(sy, y.w, y.h, m)?.let { low ->
                 if (lumaSig[0] > low && lumaSig[0] > 0f) {
                     val f = low / lumaSig[0]
@@ -701,23 +653,19 @@ object NoiseReduction {
         workers.forEach { it.join() }
     }
 
-    /**
-     * 静止画の YUV（4:2:0）にかけ、詰めた配列で返す。ノイズはこの写真から測る。
-     * @return 処理後のフレームと、使ったプロファイル（強さ込み）。強さ 0 なら元のまま
-     */
-    /** @param scale ズームでノイズが引き伸ばされた倍率（noiseScale） */
-    /**
-     * @param isoStrength ISO から決めた強さ。測ったノイズからの強さと大きい方を使う
-     */
     /** シャープネスの指定（静止画）。noise は帯域ごとの測ったノイズ（強さを掛ける前、平面の値の単位）、cb・cr は輝度の座標での色差（−128〜127） */
     class SharpParams(val gain: Float, val noise: FloatArray, val cb: (Int, Int) -> Float, val cr: (Int, Int) -> Float)
 
     /**
+     * 静止画の YUV（4:2:0）にかけ、詰めた配列で返す。ノイズはこの写真から測る。
+     * @param isoStrength ISO から決めた強さ。測ったノイズからの強さと大きい方を使う
+     * @param scale ズームでノイズが引き伸ばされた倍率（noiseScale）
      * @param nrOn ノイズリダクションをかけるか（MENU の NR）
      * @param sharpness シャープネスの設定（0 = 切 … 3 = 強）
      */
     fun reduce(f: YuvToneProcessor.YuvFrame, isoStrength: Float, scale: Float = 1f, nrOn: Boolean = true, sharpness: Int = 0,
                sharpBase: Float = Sharpen.DEFAULT_BASE): Pair<YuvToneProcessor.YuvFrame, Profile?> {
+        // 戻り値：処理後のフレームと、使ったプロファイル（強さ込み）。かけるものがなければ元のまま
         val w = f.width
         val h = f.height
         val cw = (w + 1) / 2
@@ -755,7 +703,7 @@ object NoiseReduction {
         )
         val threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 8)
         // 点状のノイズを先に消す（プレビューと同じ）。以後の輝度はこの結果から読む
-        val sigPix = measured.luma[0] * 1.6f
+        val sigPix = measured.luma[0] * PIXEL_SIGMA_FROM_BAND
         val yClean = if (strength <= 0f) ByteArray(w * h).also { o -> for (yy in 0 until h) for (x in 0 until w) o[yy * w + x] = f.y[yy * f.yRowStride + x * f.yPixelStride] }
             else despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN), luma = true, step = b)
         val yAtC: (Int, Int) -> Float = { x, yy -> (yClean[yy * w + x].toInt() and 0xFF).toFloat() }
@@ -781,7 +729,7 @@ object NoiseReduction {
         val lumaGuide: (Int, Int) -> Float = { x, yy -> yAtC(min(2 * x, w - 1), min(2 * yy, h - 1)) / 255f }
         val kc = K_CHROMA_LEVELS
         // 色の点：色差の平面ごとに、周りのどれとも違う孤立した点を周りの平均にする（プレビューの despeckle と同じ考え）
-        val tC = max(measured.chroma[0] * 1.6f * SPECK_K, SPECK_MIN)
+        val tC = max(measured.chroma[0] * PIXEL_SIGMA_FROM_BAND * SPECK_K, SPECK_MIN)
         // 色差は縦横 1/2 なので、周りを見る距離も半分（プレビューと同じく映像の 2×step 画素離れた所）
         val uClean = despeckle(f.u, cw, ch, f.uvRowStride, f.uvPixelStride, tC, step = (b + 1) / 2)
         val vClean = despeckle(f.v, cw, ch, f.uvRowStride, f.uvPixelStride, tC, step = (b + 1) / 2)

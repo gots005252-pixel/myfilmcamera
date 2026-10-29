@@ -239,15 +239,10 @@ class PreviewRenderer(
     private val expLog = FloatArray(EXP_RING)
     /** コマごとのピントの位置 [ディオプター = 1/m]（ブリージングの見積もり） */
     private val expFocus = FloatArray(EXP_RING)
-    private val expTime = LongArray(EXP_RING)
 
-    private var curExposureNs = 0L
     /** 時間方向の判定に実際に使った1画素のノイズ（0〜1。記録用） */
     @Volatile var temporalSig: Float = 0f
         private set
-    /** 時間方向の平均：いまの「今のコマの割合」の下限 */
-    private var temporalA: Float = 1f
-
     /** 焦点距離 [m]（映しているカメラ） */
     @Volatile var focalM: Float = 0f
     private var lastFocus = Float.NaN
@@ -297,14 +292,13 @@ class PreviewRenderer(
             expTs[expHead] = timestampNs
             expLog[expHead] = l
             expFocus[expHead] = focusDiopters
-            expTime[expHead] = exposureNs
             expHead = (expHead + 1) % EXP_RING
         }
     }
 
     /**
-     * いま描くコマ（ts）の撮影結果を記録から探し、ピントの位置・露出時間と露出の段の打ち消しを決める（1コマに1回）。
-     * 見つからないコマは、ピントは不明、露出時間は前のまま
+     * いま描くコマ（ts）の撮影結果を記録から探し、ピントの位置と露出の段の打ち消しを決める（1コマに1回）。
+     * 見つからないコマは、ピントは不明
      */
     private fun applySensorResult(ts: Long) {
         var l = Float.NaN
@@ -318,7 +312,6 @@ class PreviewRenderer(
                 histExpRatio = if (!histExpLog.isNaN() && abs(d) > EXP_STEP_MIN_EV && abs(d) <= EXP_RESET_EV) 2f.pow(d) else 1f
                 histExpLog = l
                 curFocus = expFocus[i]
-                if (expTime[i] > 0) curExposureNs = expTime[i]
                 break
             }
             if (!exact) { curFocus = Float.NaN; histExpRatio = 1f }
@@ -415,38 +408,16 @@ class PreviewRenderer(
     /** 次のコマで時間方向の平均をやり直す（ズーム・カメラの切り替え、作り直し、NR を止めていた後） */
     private var temporalReset = true
 
-    /*
-     * ジャイロで手ぶれを打ち消して、前のコマと重ねる（GyroWarp）。
-     * 軸の対応は測光の小さな画像で自動に決め、決まるまでは使わない（従来どおり同じ位置で比べる）
-     */
-    @Volatile var gyro: GyroWarp? = null
-    /** ジャイロを使うか（回転での位置合わせを使うときだけ。いまは使わないので、センサーも止めておく） */
-    val usesGyro: Boolean get() = GYRO_ROTATION
-    /** 焦点距離（映像の幅を 1 とした値。ズームの切り出し込み）。0 = 分からない（使わない） */
-    @Volatile var gyroFu: Float = 0f
-    /** 使ってよいか（本体の手ぶれ補正で映像がすでに動かされているときは使わない） */
-    @Volatile var gyroAllowed: Boolean = true
-    val axisSolver = GyroWarp.AxisSolver(METER_W, METER_H)
-    /** 軸の対応が決まったとき（保存用） */
-    @Volatile var onAxisSolved: ((Int) -> Unit)? = null
-    private var lastFrameTs = 0L
-    private var curFrameTs = 0L
     private val warpMat = FloatArray(9)
 
     /**
-     * カメラの時刻を、起動からの時間（スリープ込み。toBoot = true：ジャイロと同じ）か、
-     * System.nanoTime（スリープを含まない。false：MediaRecorder の音声と同じ）の時計にそろえる。
-     * カメラの時刻がどちらの時計かは端末によるので、近い方とみなす
+     * カメラの時刻を System.nanoTime（スリープを含まない。MediaRecorder の音声と同じ）の時計にそろえる。
+     * カメラの時刻が「起動からの時間（スリープ込み）」か System.nanoTime かは端末によるので、近い方とみなす
      */
-    private fun cameraTime(ts: Long, toBoot: Boolean): Long {
+    private fun toNanoTime(ts: Long): Long {
         val boot = android.os.SystemClock.elapsedRealtimeNanos()
         val now = System.nanoTime()
-        val isBoot = abs(ts - boot) < abs(ts - now)
-        return when {
-            isBoot == toBoot -> ts
-            toBoot -> ts + (boot - now)
-            else -> ts - (boot - now)
-        }
+        return if (abs(ts - boot) < abs(ts - now)) ts - (boot - now) else ts
     }
     private var nrW = 0
     private var nrH = 0
@@ -535,7 +506,6 @@ class PreviewRenderer(
         shownProfile = null
         shownNorm = null
         pendingNoise = null
-        tempPending = false
         history.clear()
         measureGen++
         makeTarget(NOISE_N, NOISE_N).let { (t, f) -> cornerTex = t; cornerFbo = f }
@@ -592,6 +562,23 @@ class PreviewRenderer(
         shownProfile = scaleIso(shownNorm!!, 100f, iso)
     }
 
+    /**
+     * ズーム・カメラが替わった：ノイズの粒の大きさ・性質が変わるので、2コマの差で測った値を捨て、時間方向の平均もやり直す。
+     * プロファイルはその条件で覚えた値へ、追従させずに切り替える。止まってしばらくは測らない（古い条件のコマを測らない）。
+     * 以前はカメラの切り替えだけ 2コマの差で測った値（temporalSigma）が残り、前のカメラの値で新しいカメラのノイズを縮めていた
+     */
+    private fun restartNoiseTracking() {
+        scaleChangedAt = System.nanoTime()
+        temporalReset = true
+        measureGen++
+        pendingNoise = null
+        tempHistory.clear(); temporalSigma = Float.NaN
+        motionHistory.clear(); motionSigma = Float.NaN
+        coarseHistory.clear(); coarseSigma = Float.NaN
+        profileNow()?.let { noiseProfile = it }
+        snapShownProfile()
+    }
+
     /** 描画用のプロファイルを、なめらかに追わずにいまの noiseProfile へ切り替える（ズーム・カメラ・本体の NR の切り替え） */
     private fun snapShownProfile() {
         shownNorm = null
@@ -621,33 +608,19 @@ class PreviewRenderer(
             return // SurfaceTexture がすでに破棄されている
         }
         st.getTransformMatrix(texMatrix)
-        lastFrameTs = curFrameTs
-        curFrameTs = cameraTime(st.timestamp, toBoot = true)
         lastFocus = curFocus
         applySensorResult(st.timestamp)
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
-        if (abs(sc - lastScale) > 0.005f) {
-            lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN
-            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0; coarseHistory.clear(); coarseSigma = Float.NaN
-            measureGen++
-            profileNow()?.let { noiseProfile = it }   // ズームの段が変わったら、その段で覚えた値に
-            snapShownProfile()   // 時間方向の平均もやり直すので、ここは追従させずに切り替える
-        }
+        if (abs(sc - lastScale) > 0.005f) { lastScale = sc; restartNoiseTracking() }
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
-            measureGen++
-            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0; coarseHistory.clear(); coarseSigma = Float.NaN
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
-            profileNow()?.let { noiseProfile = it }
-            snapShownProfile()   // カメラが替わるとノイズも別物。平均もやり直すので、追従させずに切り替える
-            scaleChangedAt = System.nanoTime()
-            temporalReset = true
+            restartNoiseTracking()
         }
-        if (tempPending) measureTemporal()
-        if (motionPhase > 0) measureMotionNoise()
+        if (pendingNoise != null) measureSecondFrame()
         // 感度・ISP の NR が変わったら、測るのを待たずにその条件のプロファイルへ（先回り）。
         // ISP の NR の切り替えはノイズの性質ごと変わるので、すぐ測り直す
         // 本体の NR の切り替えはノイズの粒の性質ごと変わるので、描画用も追従させずに切り替える
@@ -720,7 +693,7 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(program, loc, "uScale"), 1f, 1f)
         // カメラの時刻は「起動からの時間（スリープ込み）」、MediaRecorder の音声は「スリープを含まない時計」。
         // そのまま渡すと映像だけが何日も後ろにずれるので、映像の時刻を音声と同じ時計に直す
-        val pts = cameraTime(timestampNs, toBoot = false)
+        val pts = toNanoTime(timestampNs)
         if (encoderFirstPtsNs == 0L) encoderFirstPtsNs = pts
         EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, pts)
         EGL14.eglSwapBuffers(dpy, enc.surface)
@@ -746,9 +719,6 @@ class PreviewRenderer(
                 val cfg = configs[0] ?: error("EGLの設定が見つかりません")
                 val es = EGL14.eglCreateWindowSurface(dpy, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0)
                 if (es == null || es == EGL14.EGL_NO_SURFACE) error("録画用サーフェスを作れません（${EGL14.eglGetError()}）")
-                encoderFirstFrameMs = 0L
-                encoderFirstFrameTs = 0L
-                encoderFirstPtsNs = 0L
                 encoder = Encoder(es, width, height)
             }.onFailure { Log.e(TAG, "attachEncoder", it) }.isSuccess
             onResult(ok)
@@ -796,17 +766,6 @@ class PreviewRenderer(
         }
         val meanEv = sum / wsum
         lastMeterEv = meanEv
-        // ジャイロの軸の対応を決める（NR の座標の向きにそろえる：画面の回転 180° なら上下左右を戻す）
-        gyro?.let { g ->
-            if (GYRO_ROTATION && axisSolver.map < 0 && gyroAllowed && gyroFu > 0f) {
-                val n = METER_W * METER_H
-                val flip = ((rotationDegrees % 360) + 360) % 360 == 180
-                val img = FloatArray(n) { rawEvs[if (flip) n - 1 - it else it] }
-                if (axisSolver.feed(img, curFrameTs, g::rotation, gyroFu, textureSize.first.toFloat() / textureSize.second)) {
-                    onAxisSolved?.invoke(axisSolver.map)
-                }
-            }
-        }
         if (!gainLocked) { updateTint(); measureBlack() }
         // 明るい側の色成分（上位 2%）。評価測光のときだけ、白飛びを防ぐのに使う
         val hiEv = if (evaluative) SceneWindow.percentiles(maxEvs, HI_FRACTION).second else Float.NaN
@@ -920,19 +879,15 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(p, cache, "uUvOffset"), 0f, 0f)
     }
 
-    /**
-     * ノイズを測り、かける強さを決める（約1秒ごと）。強さは実効 ISO（センサーの ISO × ハイライト優先のゲイン）で決める。
-     * ノイズは映像の中央 NOISE_N 四方を等倍・最近傍で写し取り（補間でノイズが薄まらないように）、
-     * 静止画と同じ多重解像度の方法で、帯域ごと・明るさごとに測る。
-     */
     /*
-     * 2コマの差によるノイズの測定：模様（草・葉）を拾わずにノイズだけを測る。measureNoise の次のコマで、同じ切り出しをもう一度読む
+     * ノイズの測定は2コマで1回（約1秒ごと）。measureNoise で1コマ目、次のコマの measureSecondFrame で2コマ目を読み、
+     * 計算はまとめて裏のスレッドで行う（GL スレッドで計算すると約1秒ごとに描画が 2〜4 コマ止まり、録画にコマ落ちが出ていた）。
+     * 結果は measureResults に入れ、次に描くコマで GL スレッドが反映する（history・noiseProfile は GL スレッドだけが触る）。
+     * 2コマから求めるもの（以前は別々の2組のコマで測り、動いているかの判定も一部だけだった）：
+     *  - 場面が動いていたか（NoiseReduction.isMoving）。動いていた回は、模様の動きを拾って大きく出るので、どの値も貯めない
+     *  - 2コマの差によるノイズ（模様を拾わない上限）・ならした差の揺れ（時間方向の判定の物差し）・粗い差の揺れ（動きの判定）
+     *  - 1コマで測る帯域ごとのノイズ・四隅の比
      */
-    private var tempPending = false
-    /** 時間方向の判定の物差しのノイズを測る2コマの読み戻し（1 = 1枚目を読む、2 = 2枚目を読んで計算へ） */
-    private var motionPhase = 0
-    private var motionA: ByteArray? = null
-    private var motionN = 0
     private val motionHistory = ArrayDeque<Float>()
     /**
      * 時間方向の判定に使う1画素のノイズ（ならした2コマの差から。エンコード後の 0〜1）。NaN = まだ。
@@ -944,20 +899,18 @@ class PreviewRenderer(
     /** 粗く見た（20 画素の平均の）1コマのノイズ。大きな物の動きはこの物差しで見分ける。NaN = まだ */
     @Volatile var coarseSigma: Float = Float.NaN
         private set
-    /*
-     * ノイズの測定の計算（多重解像度で帯域ごとに測る・2コマの差・四隅の比）は重いので、GL スレッドでは読み戻しだけ行い、
-     * 計算は裏のスレッドで行う。GL スレッドで計算すると、約1秒ごとに描画が 2〜4 コマ止まり、録画にコマ落ちが出ていた。
-     * 結果は measureResults に入れ、次に描くコマで GL スレッドが反映する（history・noiseProfile は GL スレッドだけが触る）
-     */
     private val measureResults = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
     @Volatile private var measureBusy = false
     /** ズーム・カメラの切り替え、作り直しで増やす。古い条件で測った結果は反映しない */
     @Volatile private var measureGen = 0
-    /** 測定で読んだコマ（次のコマと合わせて裏で計算する）。GL スレッドだけが触る */
+    /**
+     * 測定の1コマ目（次のコマと合わせて裏で計算する）と、測った時の条件（反映するときには変わっていることがある）。GL スレッドだけが触る。
+     * motion：時間方向の判定の物差しを測る、映像の画素のまま（間引かず）の中央。中央の切り出しと同じなら null（読み直さない）
+     */
     private class PendingNoise(
-        val center: ByteArray, val corners: ByteArray, val cn: Int, val z: Float, val gen: Int, val key: String,
-        val meterEv: Float, val calib: Boolean, val prevRadial: Float, val source: String, val scale: Float, val iso: Int,
-        val gainEv: Float, val tint: Float, val tw: Int, val th: Int,
+        val center: ByteArray, val corners: ByteArray, val cn: Int, val z: Float, val motion: ByteArray?, val mn: Int,
+        val gen: Int, val key: String, val meterEv: Float, val calib: Boolean, val prevRadial: Float, val source: String,
+        val scale: Float, val iso: Int, val gainEv: Float, val tint: Float, val tw: Int, val th: Int,
     )
     private var pendingNoise: PendingNoise? = null
     private val tempHistory = ArrayDeque<Float>()
@@ -1007,18 +960,12 @@ class PreviewRenderer(
         return ByteArray(cn * cn * 4).also { noisePixels.position(0); noisePixels.get(it) }
     }
 
-    /**
-     * 測定の次のコマで同じ所を読み、2コマを合わせて裏で計算する：
-     *  - 場面が動いていたか（NoiseReduction.isMoving）。動いていた回の測定は、模様の動きを拾って大きく出るので、
-     *    覚えない・使わない（振りながら ISO が上がる所で、ノイズの見積もりが感度の上限に張り付き、ならしすぎていた）
-     *  - 2コマの差によるノイズ（模様を拾わない上限）
-     *  - 1コマで測る帯域ごとのノイズ・四隅の比
-     */
-    private fun measureTemporal() {
-        tempPending = false
+    /** 測定の2コマ目を読み、2コマを合わせて裏で計算する */
+    private fun measureSecondFrame() {
         val pn = pendingNoise ?: return
         pendingNoise = null
         val cur = readCenterBytes(pn.cn, pn.z)
+        val curMotion = if (pn.motion != null) readCenterBytes(pn.mn, 1f) else cur
         measureBusy = true
         MEASURE_EXEC.execute {
             try {
@@ -1026,10 +973,16 @@ class PreviewRenderer(
                 val hn = NOISE_N / 2
                 val yc = plane(pn.center, cn, 0)
                 val yn = plane(cur, cn, 0)
+                // 動いているかは、センサーの画素の間隔で間引いた切り出しで見る（感度から見込む上限と同じ単位）
                 val moving = NoiseReduction.isMoving(yc, yn, NoiseReduction.isoCapLsb(pn.iso) * PIXEL_SIGMA_FROM_BAND / 255f)
                 val t = if (moving) null else runCatching {
                     NoiseReduction.temporalSigma(NoiseReduction.band0(yn), NoiseReduction.band0(yc))
                 }.getOrNull()
+                val ma = if (pn.motion != null) plane(pn.motion, pn.mn, 0) else yc
+                val mb = if (pn.motion != null) plane(curMotion, pn.mn, 0) else yn
+                val motionPix = if (moving) null else runCatching { NoiseReduction.smoothedDiffSigma(ma, mb) }.getOrNull()
+                    ?.let { it * NoiseReduction.PIXEL_SIGMA_FROM_SMOOTHED_DIFF }
+                val coarse = if (moving) null else runCatching { NoiseReduction.coarseDiffSigma(ma, mb) }.getOrNull()
                 val corners = (0 until 4).map { q -> plane(pn.corners, NOISE_N, 0, NOISE_N, (q % 2) * hn, (q / 2) * hn, hn) }
                 val cy = (cn - hn) / 2
                 val center by lazy { NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { yc.v[(cy + it / hn) * cn + cy + it % hn] }) }
@@ -1042,12 +995,12 @@ class PreviewRenderer(
                 // 測れなかった回（白飛びで一面が飽和して差が 0、など）と、場面が動いていた回は貯めない
                 val valid = m.luma[0] > MIN_VALID_SIGMA && pn.meterEv < MAX_VALID_MEAN_EV && !moving
                 measureResults.add {
-                    if (t != null && pn.gen == measureGen) {
-                        tempHistory.addLast(t)
-                        if (tempHistory.size > 5) tempHistory.removeFirst()
+                    if (pn.gen == measureGen) {
                         // 揺れで差が大きく出る回があるので、最近の小さい方
-                        temporalSigma = tempHistory.sorted()[0]
-                        noiseProfile?.let { noiseProfile = NoiseReduction.capByTemporal(it, temporalSigma, sensorIso) }
+                        if (t != null) temporalSigma = push(tempHistory, t, 0)
+                        // 揺れ・ピントの動きで大きく出る回があるので、小さい方から2番目（1回だけの外れも避ける）
+                        if (motionPix != null) motionSigma = push(motionHistory, motionPix, 1)
+                        if (coarse != null && coarse > 0f) coarseSigma = push(coarseHistory, coarse, 1)
                     }
                     if (moving) movingCount++
                     applyMeasurement(pn.gen, pn.key, m, valid && !pn.calib, pn.source, pn.scale, pn.iso, pn.gainEv, pn.meterEv, pn.tint, pn.tw, pn.th)
@@ -1060,59 +1013,37 @@ class PreviewRenderer(
         }
     }
 
+    /** 最近 5 回の測定に v を足し、小さい方から rank 番目を返す */
+    private fun push(q: ArrayDeque<Float>, v: Float, rank: Int): Float {
+        q.addLast(v)
+        if (q.size > 5) q.removeFirst()
+        val sorted = q.sorted()
+        return sorted[minOf(rank, sorted.size - 1)]
+    }
+
     /** 場面が動いていて使わなかった測定の数（記録用。取り出すと 0 に戻す） */
     @Volatile private var movingCount = 0
     fun takeMovingCount(): Int = movingCount.also { movingCount = 0 }
-
-    /**
-     * 続けて2コマ、中央を映像の画素のまま（間引かず）読み、ならした差の揺れを裏で測る。
-     * 時間方向の判定（Shaders.TEMPORAL_FRAGMENT）と同じく、映像の画素で [1,2,1]² にならした値の差で測る
-     */
-    private fun measureMotionNoise() {
-        if (motionPhase == 1) {
-            val (tw, th) = textureSize
-            motionN = minOf(NOISE_N, tw, th)
-            motionA = readCenterBytes(motionN, 1f)
-            motionPhase = 2
-            return
-        }
-        motionPhase = 0
-        val a = motionA ?: return
-        motionA = null
-        val n = motionN
-        val b = readCenterBytes(n, 1f)
-        val gen = measureGen
-        MEASURE_EXEC.execute {
-            val pa = plane(a, n, 0); val pb = plane(b, n, 0)
-            val d = runCatching { NoiseReduction.smoothedDiffSigma(pa, pb) }.getOrNull() ?: return@execute
-            val coarse = runCatching { NoiseReduction.coarseDiffSigma(pa, pb) }.getOrNull()
-            val pix = d * NoiseReduction.PIXEL_SIGMA_FROM_SMOOTHED_DIFF
-            measureResults.add {
-                if (gen != measureGen) return@add
-                // 揺れ・ピントの動きで大きく出る回があるので、小さい方から2番目（1回だけの外れも避ける）
-                fun push(q: ArrayDeque<Float>, v: Float): Float {
-                    q.addLast(v)
-                    if (q.size > 5) q.removeFirst()
-                    val sorted = q.sorted()
-                    return sorted[minOf(1, sorted.size - 1)]
-                }
-                motionSigma = push(motionHistory, pix)
-                if (coarse != null && coarse > 0f) coarseSigma = push(coarseHistory, coarse)
-            }
-        }
-    }
 
     /** 読み戻した RGBA の1チャンネルを 0〜1 の面にする */
     private fun plane(px: ByteArray, n: Int, ch: Int, stride: Int = n, x0: Int = 0, y0: Int = 0, w: Int = n): NoiseReduction.Plane =
         NoiseReduction.Plane(w, w, FloatArray(w * w) { (px[((y0 + it / w) * stride + x0 + it % w) * 4 + ch].toInt() and 0xFF) / 255f })
 
-    /** 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける */
+    /**
+     * 強さ：実効 ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける。
+     * 実効 ISO は静止画と同じ定義（CameraController.effectiveIso：アプリのゲインのうちヘッドルームを超えた分を掛ける）。
+     * 以前はハイライト優先の目標値だけを掛け、露出が端に張り付いて足しているゲインを数えていなかった
+     */
     private fun updateStrength() {
-        val kIso = NoiseReduction.strength(sensorIso * 2f.pow(protectGainEv))
+        val kIso = NoiseReduction.strength(CameraController.effectiveIso(sensorIso, meteredGainEv))
         val p = noiseProfile
         strengthTarget = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
     }
 
+    /**
+     * ノイズを測る1コマ目（約1秒ごと）。映像の中央 cn 四方を z 画素おきに最近傍で写し取り（補間でノイズが薄まらないように）、
+     * 四隅も写す。計算は2コマ目と合わせて裏で行い、静止画と同じ多重解像度の方法で、帯域ごと・明るさごとに測る
+     */
     private fun measureNoise() {
         // ズームを動かしている間と止まって間もない間、前の計算が終わっていない間は測らず、それまでのプロファイルを使う
         if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS || measureBusy || pendingNoise != null) return
@@ -1144,10 +1075,11 @@ class PreviewRenderer(
             cornerPixels.position(0); cornerPixels.get(cornerBytes)
             c
         }
-        tempPending = true
-        motionPhase = 1
-        // 測った時の条件（反映するときには変わっていることがある）。計算は次のコマを読んでから（measureTemporal）
-        pendingNoise = PendingNoise(centerBytes, cornerBytes, cn, z, measureGen, noiseKey(), lastMeterEv, sharpCalib,
+        // 時間方向の判定の物差しは映像の画素のまま測る。中央の切り出しと同じ（ズームしていない）なら読み直さない
+        val mn = minOf(NOISE_N, tw, th)
+        val motion = if (cn == mn && z == 1f) null else readCenterBytes(mn, 1f)
+        // 計算は次のコマを読んでから（measureSecondFrame）
+        pendingNoise = PendingNoise(centerBytes, cornerBytes, cn, z, motion, mn, measureGen, noiseKey(), lastMeterEv, sharpCalib,
             noiseProfile?.radial ?: 1f, lastSource, lastScale, sensorIso, protectGainEv, tintEst, tw, th)
     }
 
@@ -1185,7 +1117,6 @@ class PreviewRenderer(
                 robustFor(key)?.let { learned[key] = it; onLearned?.invoke(key, it) }
             }
         }
-        updateStrength()
         onNoiseSample?.invoke(NoiseSample(source, scale, iso, gainEv, meterEv, noiseStrength, tint, m, tw, th))
     }
 
@@ -1439,9 +1370,9 @@ class PreviewRenderer(
         // 周りを見る距離はセンサーの画素に合わせる（ズームで引き伸ばされた点は 1 画素より大きく、映像の画素で見ると孤立して見えない）
         val step = sensorStep()
         GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uPix"), step / tw, step / th)
-        val sigPix0 = (shownProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        val sigPix = (shownProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"),
-            if (noiseStrength > 0f) maxOf(sigPix0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
+            if (noiseStrength > 0f) maxOf(sigPix * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
         val sigC0 = (shownProfile?.chroma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckC"),
             if (noiseStrength > 0f) maxOf(sigC0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
@@ -1452,7 +1383,6 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uTexel"), 1f / tw, 1f / th)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uCur"), 1)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uPrev"), 2)
-        val sigPix = (shownProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         // 測ったノイズは本体のノイズ処理で細かい粒が消えた後の値で小さく出るので、感度に応じた下限を設ける
         // （下限がないと、残ったまだらの揺らぎを「動き」と判定して、前のコマと混ぜなくなる）
         val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
@@ -1465,13 +1395,10 @@ class PreviewRenderer(
         // 粗い物差しの動きの判定（測れていなければ 0 = しない）
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSigCoarse"), coarseSigma.takeIf { !it.isNaN() } ?: 0f)
         // ノイズリダクションを使わない（シャープネスだけの）ときは、前のコマと混ぜない
-        // 前のコマまでの平均をどれだけ使うかは、感度・ノイズ・画面の動き・シャッター速度で変える（TemporalWeight）
-        val dtNs = (curFrameTs - lastFrameTs).takeIf { lastFrameTs > 0 && it in 1..200_000_000 } ?: 33_333_333L
-        // 動きは画素ごとに、3×3 と粗い物差しの2つで見分ける（シェーダ）。以前はジャイロの大きさで画面全体の平均の割合を
-        // 下げていたが、OIS で像が止まっていても手の揺れで平均が減り（0.39.0 の不具合）、画素ごとの判定とも二重だった
-        val expFrac = if (curExposureNs > 0) curExposureNs.toFloat() / dtNs else 0.5f
-        temporalA = com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso, 0f, expFrac)
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), temporalA)
+        // 前のコマまでの平均をどれだけ使うかは、感度とノイズで変える（TemporalWeight）。動いた所は画素ごとに、3×3 と粗い物差しの
+        // 2つで見分ける（シェーダ）。以前はジャイロの大きさで画面全体の平均の割合も下げていたが、OIS で像が止まっていても
+        // 手の揺れで平均が減り（0.39.0 の不具合）、画素ごとの判定とも二重だった
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso))
         val sh = shownProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)
@@ -1485,26 +1412,10 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uImpulseR"),
             if (impulse) 2f * step / tw else 0f, if (impulse) 2f * step / th else 0f)
         flicker.frame(reset = temporalReset, expStepEv = if (temporalReset || histExpRatio == 1f) 0f else abs(kotlin.math.log2(histExpRatio)))
-        // 手ぶれの分だけ前のコマをずらして重ねる
-        var warpOn = false
-        val g = gyro
-        val map = axisSolver.map
-        // ピントが動くと像の大きさが変わる（ブリージング）。周辺ほど大きくずれるので、その分も合わせる（ジャイロの軸が未定でも）
+        // ピントが動くと像の大きさが変わる（ブリージング）。周辺ほど大きくずれるので、前のコマをその分拡大・縮小して重ねる
         val scale = if (lastFocus.isNaN() || curFocus.isNaN()) 1f else magnification(lastFocus) / magnification(curFocus)
-        if (!temporalReset && gyroAllowed && gyroFu > 0f && lastFrameTs > 0) {
-            var r: FloatArray? = floatArrayOf(0f, 0f, 0f)
-            // 回転は使わない：本体の光学式手ぶれ補正（OIS）がレンズを動かして揺れを打ち消すので、ジャイロの回転は映像のずれにならない
-            // （RAWテストで確認）。ずれの大きさだけ（ピントによる像の伸び縮み）を合わせる
-            if (GYRO_ROTATION && g != null && map >= 0) r = g.rotation(lastFrameTs, curFrameTs)?.let { GyroWarp.toCamera(it, map) }
-            if (r != null) {
-                val mag = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
-                val moved = mag > 1e-5f || abs(scale - 1f) > 1e-5f
-                if (moved && mag < MAX_WARP_RAD && abs(scale - 1f) < 0.05f) {
-                    GyroWarp.homography(r, gyroFu, tw.toFloat() / th, scale).copyInto(warpMat)
-                    warpOn = true
-                }
-            }
-        }
+        val warpOn = !temporalReset && abs(scale - 1f) in 1e-5f..0.05f
+        if (warpOn) FrameWarp.scale(scale).copyInto(warpMat)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uWarpOn"), if (warpOn) 1 else 0)
         if (warpOn) GLES30.glUniformMatrix3fv(u(temporalProgram, temporalLoc, "uWarp"), 1, false, warpMat, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -1707,10 +1618,6 @@ class PreviewRenderer(
         private const val WINDOW_SMOOTHING = 0.1f
         /** プロファイルを感度に合わせて作り直す、感度の変化（段＝1/3 EV の単位。0.25 段 ≒ 1/12 EV） */
         private const val ISO_REFRESH_STEP = 0.25f
-        /** これより大きく向きが変わったコマ（振り回し）は重ねない [rad]（約4°） */
-        private const val MAX_WARP_RAD = 0.07f
-        /** ジャイロの回転で前のコマをずらすか（OIS のある端末では使わない） */
-        private const val GYRO_ROTATION = false
         private const val EXP_RING = 16
         /** コマの時刻と撮影結果の時刻がこれより近ければ同じコマ */
         private const val EXP_MATCH_NS = 2_000_000L
@@ -1740,8 +1647,7 @@ class PreviewRenderer(
         private const val BLACK_MAX = 0.03f
         /** 黒の近くの彩度を落とす最大の強さ */
         private const val DARK_DESAT_MAX = 0.7f
-        /** いちばん細かい帯域のノイズから 1画素のノイズへの換算（帯域は粗い成分を除いた分だけ小さい） */
-        private const val PIXEL_SIGMA_FROM_BAND = 1.6f
+        private const val PIXEL_SIGMA_FROM_BAND = NoiseReduction.PIXEL_SIGMA_FROM_BAND
         private const val LUMA_LEVELS = 4
         /** この ISO 以上では輝度を 1 段多く（16 画素まで）かける */
         private const val HIGH_ISO_LUMA = 3200
