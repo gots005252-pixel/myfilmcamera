@@ -478,6 +478,7 @@ class PreviewRenderer(
         noiseProfile = null
         shownProfile = null
         history.clear()
+        measureGen++
         makeTarget(NOISE_N, NOISE_N).let { (t, f) -> cornerTex = t; cornerFbo = f }
 
         encoder = null   // コンテキストが作り直されたので、以前の録画先は使えない
@@ -534,6 +535,7 @@ class PreviewRenderer(
     }
 
     private fun drawFrame() {
+        while (true) { (measureResults.poll() ?: break).invoke() }
         easeParams()
         val st = surfaceTexture ?: return
         try {
@@ -550,13 +552,15 @@ class PreviewRenderer(
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
         if (abs(sc - lastScale) > 0.005f) {
-            lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN; tempPrev = null
+            lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN
+            measureGen++
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }   // ズームの段が変わったら、その段で覚えた値に
             shownProfile = noiseProfile   // 時間方向の平均もやり直すので、ここは追従させずに切り替える
         }
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
+            measureGen++
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }
             shownProfile = noiseProfile   // カメラが替わるとノイズも別物。平均もやり直すので、追従させずに切り替える
@@ -640,6 +644,10 @@ class PreviewRenderer(
 
     /** 録画を始める：surface（MediaRecorder の入力）を録画先にする。結果は GL スレッドから返す */
     fun attachEncoder(surface: Surface, width: Int, height: Int, onResult: (Boolean) -> Unit) {
+        // 前の録画の値を、録画先を付ける前に消しておく（記録の最初の行が前の録画の時刻で数えられていた）
+        encoderFirstFrameMs = 0L
+        encoderFirstFrameTs = 0L
+        encoderFirstPtsNs = 0L
         view.queueEvent {
             val ok = runCatching {
                 val dpy = EGL14.eglGetCurrentDisplay()
@@ -828,10 +836,21 @@ class PreviewRenderer(
     /*
      * 2コマの差によるノイズの測定：模様（草・葉）を拾わずにノイズだけを測る。measureNoise の次のコマで、同じ切り出しをもう一度読む
      */
-    private var tempPrev: NoiseReduction.Plane? = null
     private var tempCn = 0
     private var tempZ = 0f
     private var tempPending = false
+    /*
+     * ノイズの測定の計算（多重解像度で帯域ごとに測る・2コマの差・四隅の比）は重いので、GL スレッドでは読み戻しだけ行い、
+     * 計算は裏のスレッドで行う。GL スレッドで計算すると、約1秒ごとに描画が 2〜4 コマ止まり、録画にコマ落ちが出ていた。
+     * 結果は measureResults に入れ、次に描くコマで GL スレッドが反映する（history・noiseProfile は GL スレッドだけが触る）
+     */
+    private val measureResults = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+    @Volatile private var measureBusy = false
+    /** ズーム・カメラの切り替え、作り直しで増やす。古い条件で測った結果は反映しない */
+    @Volatile private var measureGen = 0
+    /** 2コマの差の基準（前の測定の、いちばん細かい帯域）。裏のスレッドだけが触る */
+    private var bgPrevBand0: NoiseReduction.Plane? = null
+    private var bgPrevGen = -1
     private val tempHistory = ArrayDeque<Float>()
     /** 2コマの差で測った、いちばん細かい帯域の輝度ノイズ（0〜1）。NaN = まだ */
     @Volatile var temporalSigma: Float = Float.NaN
@@ -873,33 +892,47 @@ class PreviewRenderer(
         GLES30.glReadPixels(0, 0, cn, cn, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
     }
 
-    private fun readCenterY(cn: Int, z: Float): NoiseReduction.Plane {
+    /** 中央を読み戻して、画素の値（RGBA）をそのまま写し取る（計算は裏のスレッドで） */
+    private fun readCenterBytes(cn: Int, z: Float): ByteArray {
         sampleNearest { readCenter(cn, z) }
-        return NoiseReduction.Plane(cn, cn, FloatArray(cn * cn) { (noisePixels.get(it * 4).toInt() and 0xFF) / 255f })
+        return ByteArray(cn * cn * 4).also { noisePixels.position(0); noisePixels.get(it) }
     }
 
     private fun measureTemporal() {
         tempPending = false
-        val prev = tempPrev ?: return
-        val cur = NoiseReduction.band0(readCenterY(tempCn, tempZ))
-        val t = NoiseReduction.temporalSigma(cur, prev) ?: return
-        tempHistory.addLast(t)
-        if (tempHistory.size > 5) tempHistory.removeFirst()
-        // 揺れで差が大きく出る回があるので、最近の小さい方
-        temporalSigma = tempHistory.sorted()[0]
-        noiseProfile?.let { noiseProfile = NoiseReduction.capByTemporal(it, temporalSigma, sensorIso) }
+        val cn = tempCn
+        val cur = readCenterBytes(cn, tempZ)
+        val gen = measureGen
+        MEASURE_EXEC.execute {
+            val prev = bgPrevBand0?.takeIf { bgPrevGen == gen } ?: return@execute
+            val t = runCatching {
+                NoiseReduction.temporalSigma(NoiseReduction.band0(plane(cur, cn, 0)), prev)
+            }.getOrNull() ?: return@execute
+            measureResults.add {
+                if (gen != measureGen) return@add
+                tempHistory.addLast(t)
+                if (tempHistory.size > 5) tempHistory.removeFirst()
+                // 揺れで差が大きく出る回があるので、最近の小さい方
+                temporalSigma = tempHistory.sorted()[0]
+                noiseProfile?.let { noiseProfile = NoiseReduction.capByTemporal(it, temporalSigma, sensorIso) }
+            }
+        }
+    }
+
+    /** 読み戻した RGBA の1チャンネルを 0〜1 の面にする */
+    private fun plane(px: ByteArray, n: Int, ch: Int, stride: Int = n, x0: Int = 0, y0: Int = 0, w: Int = n): NoiseReduction.Plane =
+        NoiseReduction.Plane(w, w, FloatArray(w * w) { (px[((y0 + it / w) * stride + x0 + it % w) * 4 + ch].toInt() and 0xFF) / 255f })
+
+    /** 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける */
+    private fun updateStrength() {
+        val kIso = NoiseReduction.strength(sensorIso * 2f.pow(protectGainEv))
+        val p = noiseProfile
+        strengthTarget = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
     }
 
     private fun measureNoise() {
-        val isoEff = sensorIso * 2f.pow(protectGainEv)
-        val kIso = NoiseReduction.strength(isoEff)
-        // 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける
-        fun updateStrength() {
-            val p = noiseProfile
-            strengthTarget = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
-        }
-        // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
-        if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) { updateStrength(); return }
+        // ズームを動かしている間と止まって間もない間、前の計算が終わっていない間は測らず、それまでのプロファイルを使う
+        if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS || measureBusy) { updateStrength(); return }
         val (tw, th) = textureSize
         // ズーム中は z 画素おきに切り出す（引き伸ばされたノイズをセンサーの画素に戻して測る）
         // 大きくズームしているときは切り出しを小さくし、間引きの間隔をズームの倍率どおりに保つ
@@ -909,8 +942,10 @@ class PreviewRenderer(
         val z = lastScale.coerceAtMost(minDim / cn.toFloat())
         // 四隅：半分の大きさで4か所を1枚に並べて写す（周辺減光の補正で四隅ほどノイズが大きい）
         val hn = NOISE_N / 2
-        sampleNearest {
+        val cornerBytes = ByteArray(NOISE_N * NOISE_N * 4)
+        val centerBytes = sampleNearest {
             readCenter(cn, z)
+            val c = ByteArray(cn * cn * 4).also { noisePixels.position(0); noisePixels.get(it) }
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
             GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), hn * z / tw, hn * z / th)
             val o = NoiseReduction.CORNER_OFFSET
@@ -922,41 +957,62 @@ class PreviewRenderer(
             cornerPixels.clear()
             GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, cornerPixels)
             GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), 0f, 0f)
+            cornerPixels.position(0); cornerPixels.get(cornerBytes)
+            c
         }
-        val n = cn * cn
-        fun plane(ch: Int) = NoiseReduction.Plane(cn, cn, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
-        val yc = plane(0)
-        tempPrev = NoiseReduction.band0(yc); tempCn = cn; tempZ = z; tempPending = true
-        val corners = (0 until 4).map { q ->
-            val x0 = (q % 2) * hn
-            val y0 = (q / 2) * hn
-            NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { (cornerPixels.get(((y0 + it / hn) * NOISE_N + x0 + it % hn) * 4).toInt() and 0xFF) / 255f })
-        }
-        val cy = (cn - hn) / 2
-        val center by lazy { NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { yc.v[(cy + it / hn) * cn + cy + it % hn] }) }
-        val measured = NoiseReduction.measure(yc, plane(1), plane(2), NR_LEVELS, NR_LEVELS, 1f)
-        // 四隅の切り出しが映像からはみ出す（大きくズームしている）ときは、四隅の倍率を前のまま使う
-        val cornerFits = cn >= hn && hn * z / 2f <= 0.15f * minOf(tw, th)
-        val radial = if (cornerFits) NoiseReduction.radialRatio(center, corners) else (noiseProfile?.radial ?: 1f)
-        val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial, measured.rawLuma, measured.binSigma, measured.binCount)
-        // カメラ・ISO・ISP の NR ごとに測定を貯め、下側 25% をとる（場面の模様・陰影の影響を外す）
+        tempCn = cn; tempZ = z; tempPending = true
+        // 測った時の条件（反映するときには変わっていることがある）
+        val gen = measureGen
         val key = noiseKey()
-        val dq = history.getOrPut(key) { ArrayDeque() }
-        // 測れなかった回（白飛びで一面が飽和して差が 0、など）は貯めない。0 が 4 分の 1 を超えると NR が切れてしまう
-        val valid = m.luma[0] > MIN_VALID_SIGMA && lastMeterEv < MAX_VALID_MEAN_EV
-        if (sharpCalib) measureEdge(yc)
+        val meterEv = lastMeterEv
+        val calib = sharpCalib
+        val prevRadial = noiseProfile?.radial ?: 1f
+        val source = lastSource; val scale = lastScale; val iso = sensorIso; val gainEv = protectGainEv; val tint = tintEst
+        measureBusy = true
+        MEASURE_EXEC.execute {
+            try {
+                val yc = plane(centerBytes, cn, 0)
+                bgPrevBand0 = NoiseReduction.band0(yc); bgPrevGen = gen
+                val corners = (0 until 4).map { q -> plane(cornerBytes, NOISE_N, 0, NOISE_N, (q % 2) * hn, (q / 2) * hn, hn) }
+                val cy = (cn - hn) / 2
+                val center by lazy { NoiseReduction.Plane(hn, hn, FloatArray(hn * hn) { yc.v[(cy + it / hn) * cn + cy + it % hn] }) }
+                val measured = NoiseReduction.measure(yc, plane(centerBytes, cn, 1), plane(centerBytes, cn, 2), NR_LEVELS, NR_LEVELS, 1f)
+                // 四隅の切り出しが映像からはみ出す（大きくズームしている）ときは、四隅の倍率を前のまま使う
+                val cornerFits = cn >= hn && hn * z / 2f <= 0.15f * minOf(tw, th)
+                val radial = if (cornerFits) NoiseReduction.radialRatio(center, corners) else prevRadial
+                val m = NoiseReduction.Profile(measured.luma, measured.chroma, measured.shape, radial, measured.rawLuma, measured.binSigma, measured.binCount)
+                if (calib) measureEdge(yc)
+                // 測れなかった回（白飛びで一面が飽和して差が 0、など）は貯めない。0 が 4 分の 1 を超えると NR が切れてしまう
+                val valid = m.luma[0] > MIN_VALID_SIGMA && meterEv < MAX_VALID_MEAN_EV
+                measureResults.add { applyMeasurement(gen, key, m, valid && !calib, source, scale, iso, gainEv, meterEv, tint, tw, th) }
+            } catch (e: Exception) {
+                Log.w(TAG, "measureNoise", e)
+            } finally {
+                measureBusy = false
+            }
+        }
+    }
+
+    /** 裏で測った結果を反映する（GL スレッド） */
+    private fun applyMeasurement(gen: Int, key: String, m: NoiseReduction.Profile, learn: Boolean, source: String, scale: Float, iso: Int,
+        gainEv: Float, meterEv: Float, tint: Float, tw: Int, th: Int) {
+        // カメラ・ISO・ISP の NR ごとに測定を貯め、下側をとる（場面の模様・陰影の影響を外す）。
         // 校正中（白黒の境目を写している）は、ノイズの学習に使わない
-        if (valid && !sharpCalib) {
+        val dq = history.getOrPut(key) { ArrayDeque() }
+        if (learn) {
             dq.addLast(m)
             if (dq.size > HISTORY_MAX) dq.removeFirst()
+            nLearn++
         }
-        robustFor(key)?.let { noiseProfile = capped(it) }
-        if (valid) nLearn++
-        if (valid && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
-            noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }
+        // 測ってから条件が変わった（ズーム・カメラ・ISO の段・ISP の NR）ら、今のプロファイルは変えない
+        if (gen == measureGen && key == noiseKey()) {
+            robustFor(key)?.let { noiseProfile = capped(it) }
+            if (learn && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
+                noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }
+            }
         }
         updateStrength()
-        onNoiseSample?.invoke(NoiseSample(lastSource, lastScale, sensorIso, protectGainEv, lastMeterEv, noiseStrength, tintEst, m, tw, th))
+        onNoiseSample?.invoke(NoiseSample(source, scale, iso, gainEv, meterEv, noiseStrength, tint, m, tw, th))
     }
 
     /**
@@ -1426,6 +1482,10 @@ class PreviewRenderer(
 
     companion object {
         private const val TAG = "PreviewRenderer"
+        /** ノイズの測定の計算をするスレッド（画面の作り直しでレンダラーが替わっても1本） */
+        private val MEASURE_EXEC = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "NoiseMeasure").apply { isDaemon = true; priority = Thread.NORM_PRIORITY - 1 }
+        }
         private const val METER_W = 64
         private const val METER_H = 48
         private const val METER_EVERY = 6        // 30fps で毎秒5回
