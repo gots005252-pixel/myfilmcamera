@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.MediaStore
 import android.util.Size
+import com.myfilmcamera.save.MediaFiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -22,16 +23,12 @@ data class MediaItem(
 
 /** このアプリの保存先（DCIM/MyFilmCamera・Movies/MyFilmCamera）にある写真・動画 */
 object MediaLibrary {
-    private const val PHOTO_DIR = "DCIM/MyFilmCamera"
-    private const val VIDEO_DIR = "Movies/MyFilmCamera"
-
     suspend fun list(context: Context): List<MediaItem> = withContext(Dispatchers.IO) {
         (query(context, video = false) + query(context, video = true)).sortedByDescending { it.dateMs }
     }
 
     private fun query(context: Context, video: Boolean): List<MediaItem> {
-        val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val collection = MediaFiles.collection(video)
         val projection = buildList {
             add(MediaStore.MediaColumns._ID)
             add(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -46,7 +43,7 @@ object MediaLibrary {
             context.contentResolver.query(
                 collection, projection,
                 "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
-                arrayOf("${if (video) VIDEO_DIR else PHOTO_DIR}%"),
+                arrayOf("${if (video) MediaFiles.VIDEO_DIR else MediaFiles.PHOTO_DIR}%"),
                 null,
             )?.use { c ->
                 val id = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)

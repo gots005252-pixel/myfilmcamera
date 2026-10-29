@@ -17,9 +17,8 @@ import kotlin.math.roundToInt
 class IspConfig private constructor(
     val tonemapMode: Int,
     val tonemapCurve: TonemapCurve?,
+    /** ISP のトーン。分からない端末では sRGB とみなす（精度が落ちる） */
     val transfer: Transfer,
-    /** ISPのトーンが分からず sRGB とみなしている場合 true（精度が落ちる） */
-    val transferIsApproximate: Boolean,
     val noiseReductionMode: Int,
     /** 端末が対応しているノイズリダクションの種類 */
     private val nrModes: IntArray,
@@ -85,7 +84,6 @@ class IspConfig private constructor(
             var mode = CameraMetadata.TONEMAP_MODE_FAST
             var curve: TonemapCurve? = null
             var transfer = Transfer.SRGB
-            var approximate = false
             when {
                 CameraMetadata.TONEMAP_MODE_PRESET_CURVE in toneModes ->
                     mode = CameraMetadata.TONEMAP_MODE_PRESET_CURVE
@@ -97,7 +95,6 @@ class IspConfig private constructor(
                     mode = CameraMetadata.TONEMAP_MODE_GAMMA_VALUE
                     transfer = Transfer.GAMMA_22
                 }
-                else -> approximate = true
             }
 
             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
@@ -117,7 +114,6 @@ class IspConfig private constructor(
                 tonemapMode = mode,
                 tonemapCurve = curve,
                 transfer = transfer,
-                transferIsApproximate = approximate,
                 noiseReductionMode = nr,
                 nrModes = nrModes,
                 edgeMode = edge,

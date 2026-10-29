@@ -82,7 +82,7 @@ class GyroLogger(private val context: Context) : SensorEventListener {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "$base.gcsv")
             put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/MyFilmCamera")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, com.myfilmcamera.save.MediaFiles.DOC_DIR)
         }
         return try {
             val uri = resolver.insert(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values) ?: return null

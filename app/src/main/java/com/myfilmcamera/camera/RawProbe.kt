@@ -259,8 +259,7 @@ class RawProbe(private val context: Context, private val cameraId: String, priva
     private fun finish(frames: List<Pair<Long, ByteArray>>, gyro: List<Pair<Long, FloatArray>>, summary: String, cw: Int = 0, chh: Int = 0): Result {
         line("summary=$summary")
         val dir = File(context.cacheDir, "share").apply { mkdirs() }
-        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
-        val zip = File(dir, "mfc_rawtest_$stamp.zip")
+        val zip = File(dir, "mfc_rawtest_${com.myfilmcamera.save.MediaFiles.stamp()}.zip")
         ZipOutputStream(FileOutputStream(zip).buffered()).use { z ->
             z.putNextEntry(ZipEntry("report.txt")); z.write(sb.toString().toByteArray()); z.closeEntry()
             if (oisCsv.isNotEmpty()) { z.putNextEntry(ZipEntry("ois.csv")); z.write(oisCsv.toString().toByteArray()); z.closeEntry() }

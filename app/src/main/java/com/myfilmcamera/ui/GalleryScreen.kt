@@ -1,7 +1,6 @@
 package com.myfilmcamera.ui
 
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.media.MediaMetadataRetriever
@@ -75,7 +74,7 @@ import com.myfilmcamera.gallery.PhotoEditor
 import com.myfilmcamera.gallery.VideoTrimmer
 import com.myfilmcamera.record.Mp4Timecode
 import com.myfilmcamera.record.Timecode
-import com.myfilmcamera.record.VideoRecorder
+import com.myfilmcamera.save.MediaFiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -123,6 +122,8 @@ fun GalleryScreen(
         Filter.VIDEO -> items.filter { it.video }
     }
     val current = shown.getOrNull(index)
+    /** 新しいファイルとして保存したあと：一覧を読み直し、先頭（いちばん新しい＝保存したもの）を開く */
+    fun showSaved(msg: String) { note = msg; filter = Filter.ALL; index = 0; mode = Mode.VIEW; refresh++ }
 
     editing?.let { list ->
         EditorScreen(list, onClose = { editing = null }, onExported = { msg ->
@@ -155,7 +156,7 @@ fun GalleryScreen(
                         if (ok) { note = "${list.size}件を削除しました"; selected = null; index = 0; refresh++ }
                     }
                 },
-                onShareSelected = { shareAll(context, shown.filter { it.uri in selected.orEmpty() }) },
+                onShareSelected = { share(context, shown.filter { it.uri in selected.orEmpty() }) },
                 onEditSelected = {
                     val vids = shown.filter { it.video && it.uri in selected.orEmpty() }.sortedBy { it.dateMs }
                     if (vids.isNotEmpty()) editing = vids
@@ -169,7 +170,7 @@ fun GalleryScreen(
                 onBack = { mode = Mode.GRID },
                 onEdit = { mode = if (current.video) Mode.TRIM else Mode.EDIT_PHOTO },
                 onEditVideo = { editing = listOf(current) },
-                onShare = { share(context, current) },
+                onShare = { share(context, listOf(current)) },
                 onDelete = {
                     requestDelete(listOf(current.uri)) { ok ->
                         if (ok) {
@@ -188,7 +189,7 @@ fun GalleryScreen(
                     scope.launch {
                         note = "保存しています…"
                         runCatching { PhotoEditor.save(context, current, edit, version) }
-                            .onSuccess { note = "新しい写真として保存しました"; filter = Filter.ALL; index = 0; mode = Mode.VIEW; refresh++ }
+                            .onSuccess { showSaved("新しい写真として保存しました") }
                             .onFailure { note = "保存できません：${it.message}" }
                     }
                 },
@@ -200,41 +201,23 @@ fun GalleryScreen(
                     scope.launch {
                         note = "書き出しています…"
                         runCatching { VideoTrimmer.trim(context, current, s, e) }
-                            .onSuccess { note = "新しい動画として保存しました"; filter = Filter.ALL; index = 0; mode = Mode.VIEW; refresh++ }
+                            .onSuccess { showSaved("新しい動画として保存しました") }
                             .onFailure { note = "書き出せません：${it.message}" }
                     }
                 },
             )
         }
-        note?.let {
-            Text(
-                it, color = Ink, fontSize = 14.sp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
-                    .background(Color(0xCC000000), RoundedCornerShape(4.dp)).padding(horizontal = 12.dp, vertical = 6.dp),
-            )
-        }
+        note?.let { Note(it, Modifier.align(Alignment.TopCenter)) }
     }
 }
 
-/** まとめて共有（写真と動画が混ざっていてもよい） */
-private fun shareAll(context: Context, items: List<MediaItem>) {
+/** 共有（1件でもまとめてでも。写真と動画が混ざっていてもよい） */
+private fun share(context: Context, items: List<MediaItem>) {
     if (items.isEmpty()) return
-    if (items.size == 1) { share(context, items[0]); return }
-    val uris = ArrayList(items.map { it.uri })
-    val type = when { items.all { it.video } -> "video/*"; items.none { it.video } -> "image/*"; else -> "*/*" }
-    val send = Intent(Intent.ACTION_SEND_MULTIPLE).setType(type)
-        .putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    send.clipData = android.content.ClipData.newRawUri("", uris.first()).also { c -> uris.drop(1).forEach { c.addItem(android.content.ClipData.Item(it)) } }
-    context.startActivity(Intent.createChooser(send, "共有").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-}
-
-private fun share(context: Context, item: MediaItem) {
-    val send = Intent(Intent.ACTION_SEND)
-        .setType(if (item.video) "video/mp4" else "image/jpeg")
-        .putExtra(Intent.EXTRA_STREAM, item.uri)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    context.startActivity(Intent.createChooser(send, "共有").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    val type = when { items.all { it.video } -> if (items.size == 1) "video/mp4" else "video/*"
+        items.none { it.video } -> if (items.size == 1) "image/jpeg" else "image/*"
+        else -> "*/*" }
+    Share.send(context, items.map { it.uri }, type, "共有")
 }
 
 // ============================================================ 共通部品
@@ -249,21 +232,8 @@ private fun SideColumn(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SideButton(label: String, enabled: Boolean = true, active: Boolean = false, danger: Boolean = false, onClick: () -> Unit) {
-    Box(
-        Modifier.fillMaxWidth().height(44.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (active) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
-            .border(1.dp, if (active) Accent else Color(0xFF3E3E3E), RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label, fontSize = 15.sp, fontWeight = FontWeight.Bold,
-            color = when { !enabled -> Color(0xFF555555); danger -> Color(0xFFE5483B); else -> Ink },
-        )
-    }
-}
+private fun SideButton(label: String, enabled: Boolean = true, active: Boolean = false, danger: Boolean = false, onClick: () -> Unit) =
+    PanelButton(label, enabled, active, danger, onClick = onClick)
 
 @Composable
 private fun Label(text: String) = Text(text, color = Quiet, fontSize = 12.sp, textAlign = TextAlign.End, modifier = Modifier.fillMaxWidth())
@@ -388,9 +358,7 @@ private fun ViewPage(
     val tc by produceState<String?>(null, item.uri) {
         value = if (!item.video) null else withContext(Dispatchers.IO) {
             runCatching {
-                context.contentResolver.openFileDescriptor(item.uri, "r")?.use { pfd ->
-                    Mp4Timecode.read(VideoRecorder.FdIo(pfd.fileDescriptor))?.let { (s, fps) -> Timecode.format(s, fps) }
-                }
+                MediaFiles.withIo(context, item.uri) { io -> Mp4Timecode.read(io)?.let { (s, fps) -> Timecode.format(s, fps) } }
             }.getOrNull()
         }
     }

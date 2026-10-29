@@ -61,6 +61,7 @@ import com.myfilmcamera.ui.MenuEntry
 import com.myfilmcamera.ui.MenuLayout
 import com.myfilmcamera.ui.MenuScreen
 import com.myfilmcamera.ui.Picto
+import com.myfilmcamera.ui.Share
 import com.myfilmcamera.ui.DialTarget
 import com.myfilmcamera.ui.WheelDir
 import com.myfilmcamera.ui.FuncItem
@@ -243,8 +244,9 @@ class MainActivity : ComponentActivity() {
             showMessage(if (granted) "録画ボタンをもう一度押すと録画します" else "マイクの権限がないため音なしで録ります。もう一度押してください")
         }
 
-    /** アプリが落ちたときの記録（次に起動したとき知らせ、MENU から送れる） */
+    /** ジャイロで前のコマとの手ぶれを見積もる（時間方向の NR 用） */
     private var gyroWarp: com.myfilmcamera.render.GyroWarp? = null
+    /** アプリが落ちたときの記録（次に起動したとき知らせ、MENU から送れる） */
     private val crashFile by lazy { java.io.File(filesDir, "last_crash.txt") }
 
     private fun installCrashLog() {
@@ -269,16 +271,7 @@ class MainActivity : ComponentActivity() {
         // 送ったら消す（同じ記録を何度も知らせない。次に落ちたら新しく書く）
         crashFile.delete()
         menuTick++
-        val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.files", f)
-        val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(android.content.Intent.EXTRA_STREAM, uri)
-            putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version の停止の記録")
-            clipData = android.content.ClipData.newRawUri(f.name, uri)
-            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        runCatching { startActivity(android.content.Intent.createChooser(send, "停止の記録を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
-            .onFailure { showMessage("共有できません") }
+        if (!Share.file(this, f, "text/plain", "停止の記録を送る", "MyFilmCamera $version の停止の記録")) showMessage("共有できません")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -326,6 +319,7 @@ class MainActivity : ComponentActivity() {
             maybeOpenCamera()
         }
         renderer.onMeter = { mean, hi -> controller.onMeter(mean, hi) }
+        renderer.transfer = controller.isp.transfer   // ISP のトーンは端末で決まる（設定では変わらない）
         loadSharpBase()
         // ジャイロで手ぶれを打ち消して時間方向のノイズリダクションを効かせる（軸の対応は自動で決めて覚える）
         val gyroPrefs = getSharedPreferences("gyro_warp", MODE_PRIVATE)
@@ -356,14 +350,13 @@ class MainActivity : ComponentActivity() {
         var loaded = CameraSettings.load(this)
         if (!controller.supportsManual) loaded = loaded.copy(mode = ExposureMode.P, iso = null)
         applySettings(loaded)
-        dialTarget = defaultDialTarget(loaded.mode)
+        dialTarget = wheelTarget(loaded.mode)
         // 前回の Bluetooth 同期を続ける（権限があり、Bluetooth がオンのとき）
         if (loaded.bleRole != BleRole.OFF && blePermissions().all { hasPermission(it) } && ble.enabled) ble.start(loaded.bleRole)
 
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) { deviceOrientation = orientation }
         }
-        // 動画モードのタイムコード表示と、録画中の音の大きさ
         // 以前の版のノイズ記録（廃止）が残っていれば消す
         java.io.File(filesDir, "noiselog").let { d -> if (d.exists()) lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) { d.deleteRecursively() } }
         renderer.onNoiseSample = { n ->
@@ -375,21 +368,23 @@ class MainActivity : ComponentActivity() {
             (v as? String)?.let { com.myfilmcamera.process.NoiseReduction.decode(it) }?.let { k to it }
         }.toMap())
         renderer.onLearned = { k, p -> learnedPrefs.edit().putString(k, com.myfilmcamera.process.NoiseReduction.encode(p)).apply() }
+        // 約 25 回/秒：タイムコードの表示、録画中の音の大きさ、撮影結果をレンダラーへ渡す
         lifecycleScope.launch {
             while (true) {
                 val s = settings
+                val live = controller.live.value
                 tcText = if (s.tcMode != TcMode.OFF && !galleryOpen) Timecode.format(tcNow(s), s.videoFps) else null
                 recLevel = recorder?.level()?.let { maxOf(it, recLevel * 0.85f) } ?: 0f
                 // タッチAFの位置で測光する（AF枠と連動）
-                renderer.meterPoint = controller.live.value.afPoint
-                renderer.sensorIso = controller.live.value.iso ?: 0
+                renderer.meterPoint = live.afPoint
+                renderer.sensorIso = live.iso ?: 0
                 // ノイズリダクションの間隔は、要求した倍率ではなく映像に実際にかかっている倍率に合わせる
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
-                    controller.live.value.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
-                renderer.noiseSource = controller.live.value.physicalId ?: ""
-                renderer.gyroFu = controller.focalRatio(controller.live.value.physicalId) * renderer.noiseScale
-                renderer.focalM = controller.focalLengthM(controller.live.value.physicalId)
-                renderer.gyroAllowed = !(settings.video && settings.eis && controller.supportsEis)
+                    live.zoomRatio ?: controller.zoomRatio, controller.zoomRange.lower)
+                renderer.noiseSource = live.physicalId ?: ""
+                renderer.gyroFu = controller.focalRatio(live.physicalId) * renderer.noiseScale
+                renderer.focalM = controller.focalLengthM(live.physicalId)
+                renderer.gyroAllowed = !(s.video && s.eis && controller.supportsEis)
                 renderer.ispNr = controller.ispNoiseReductionOn
                 renderer.extraGainEv = controller.residualEv
                 renderer.shading = controller.shadingMap
@@ -425,13 +420,13 @@ class MainActivity : ComponentActivity() {
                         glView = glView,
                         live = live,
                         meter = meter,
-                        settings = settings.effective(),
+                        settings = settings,
                         aperture = aperture,
                         funcItems = items,
                         funcOpen = funcOpen,
                         funcIndex = funcIndex,
                         dialTarget = volumeTarget(),
-                        wheelTarget = wheelTarget(settings),
+                        wheelTarget = wheelTarget(settings.mode),
                         aeLockOn = aeLockOn,
                         busy = busy,
                         recording = recording,
@@ -465,7 +460,7 @@ class MainActivity : ComponentActivity() {
                             showMessage(if (settings.mono) "モノクロ：オン" else "モノクロ：オフ")
                         },
                         onZoomSet = { z -> applyZoom(z) },
-                        onEvSet = { ev -> if (!recording || settings.video) applySettings(settings.copy(userEv = ev)) },
+                        onEvSet = { ev -> applySettings(settings.copy(userEv = ev)) },
                         onDialTarget = { t -> selectDialTarget(t) },
                         onWheelStep = { d -> wheel(d) },
                         onWheelDir = { dir -> wheelDir(dir) },
@@ -557,13 +552,7 @@ class MainActivity : ComponentActivity() {
                     ?.setPrimaryClip(android.content.ClipData.newPlainText(r.label, r.text))
                 showMessage("コピーしました")
             }
-            com.myfilmcamera.ui.ScanAction.SHARE -> runCatching {
-                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(android.content.Intent.EXTRA_TEXT, r.text)
-                }
-                startActivity(android.content.Intent.createChooser(send, null))
-            }
+            com.myfilmcamera.ui.ScanAction.SHARE -> Share.text(this, r.text)
             com.myfilmcamera.ui.ScanAction.CLOSE -> {
                 // 次のコードを読めるようにする
                 scanResult = null
@@ -594,16 +583,8 @@ class MainActivity : ComponentActivity() {
             r.onSuccess { res ->
                 showMessage(res.summary)
                 val zip = res.zip ?: return@onSuccess
-                val uri = androidx.core.content.FileProvider.getUriForFile(this@MainActivity, "$packageName.files", zip)
-                val send = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                    type = "application/zip"
-                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                    putExtra(android.content.Intent.EXTRA_TEXT, "MyFilmCamera $version のRAWテスト（${res.summary}）")
-                    clipData = android.content.ClipData.newRawUri(zip.name, uri)
-                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                runCatching { startActivity(android.content.Intent.createChooser(send, "RAWテストの結果を送る").addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
-                    .onFailure { showMessage("共有できません") }
+                if (!Share.file(this@MainActivity, zip, "application/zip", "RAWテストの結果を送る", "MyFilmCamera $version のRAWテスト（${res.summary}）"))
+                    showMessage("共有できません")
             }
         }
     }
@@ -645,18 +626,16 @@ class MainActivity : ComponentActivity() {
 
     private fun applySettings(s: CameraSettings) {
         settings = s
-        val e = s.effective()
-        controller.settings = e
-        controller.appNr = e.appNr
-        renderer.nrEnabled = e.appNr
-        controller.sharpness = e.sharpness
-        renderer.sharpness = e.sharpness
-        renderer.tone = e.toneApplied
-        renderer.transfer = controller.isp.transfer
-        renderer.userEv = e.userEv
-        renderer.metering = e.metering
+        controller.settings = s
+        controller.appNr = s.appNr
+        renderer.nrEnabled = s.appNr
+        controller.sharpness = s.sharpness
+        renderer.sharpness = s.sharpness
+        renderer.tone = s.toneApplied
+        renderer.userEv = s.userEv
+        renderer.metering = s.metering
         // 電子手ぶれ補正・高画素は流れのサイズが変わるので、カメラを開き直す
-        if (!recording && controller.needsReopen(e)) maybeOpenCamera()
+        if (!recording && controller.needsReopen(s)) maybeOpenCamera()
         glView.requestRender()
     }
 
@@ -667,26 +646,20 @@ class MainActivity : ComponentActivity() {
             return
         }
         var s = settings.copy(mode = m, video = false)
-        // Tv / M のシャッター速度を、選べる値に合わせる
+        // Tv のシャッター速度を、選べる値に合わせる
         if (m != ExposureMode.P) s = s.copy(shutterNs = nearest(controller.shutterChoices, s.shutterNs))
         applySettings(s)
-        dialTarget = defaultDialTarget(m)
+        dialTarget = wheelTarget(m)
         showAssignment()
     }
 
     /**
-     * 音量キーの初期の割り当て（右上の露出表示をタップすると変えられる）。
-     * ダイヤルはモードの主な設定（wheelTarget）を受け持つので、音量キーはもう一方を受け持つ。
+     * ダイヤル（コントロールホイール）の割り当て：P＝露出補正、Tv＝シャッター速度。
+     * 音量キーも初めはこれと同じ（Tv では下の帯の項目をタップすると変えられる。露出補正はゲージのタッチで）
      */
-    private fun defaultDialTarget(m: ExposureMode) = when (m) {
+    private fun wheelTarget(m: ExposureMode): DialTarget = when (m) {
         ExposureMode.P -> DialTarget.EV
-        ExposureMode.TV -> DialTarget.SHUTTER   // Tv はダイヤルも音量キーもシャッター速度（露出補正はゲージのタッチで）
-    }
-
-    /** ダイヤル（コントロールホイール）の割り当て：P＝露出補正、Tv・M＝シャッター速度、動画＝露出補正 */
-    private fun wheelTarget(s: CameraSettings): DialTarget = when {
-        s.mode == ExposureMode.P -> DialTarget.EV
-        else -> DialTarget.SHUTTER
+        ExposureMode.TV -> DialTarget.SHUTTER
     }
 
     private fun targetLabel(t: DialTarget) = when (t) {
@@ -695,29 +668,27 @@ class MainActivity : ComponentActivity() {
         DialTarget.ISO -> "ISO"
     }
 
-    /** 音量キーで動かす項目：P と動画は露出補正に固定、Tv・M は露出表示で選んだ項目 */
+    /** 音量キーで動かす項目：P は露出補正に固定、Tv は露出表示で選んだ項目 */
     private fun volumeTarget(): DialTarget =
         if (settings.mode == ExposureMode.P) DialTarget.EV else dialTarget
 
     /** いまの割り当てを知らせる */
     private fun showAssignment() {
         val vol = volumeTarget()
-        showMessage("ダイヤル：${targetLabel(wheelTarget(settings))}　音量キー：${targetLabel(vol)}")
+        showMessage("ダイヤル：${targetLabel(wheelTarget(settings.mode))}　音量キー：${targetLabel(vol)}")
     }
 
     /** ダイヤルを回した：FUNC中は値、それ以外はモードの主な設定 */
     private fun wheel(d: Int) {
         if (menuOpen) return
         if (funcOpen) { dial(d, haptic = false); return }
-        adjust(wheelTarget(settings), d)
+        adjust(wheelTarget(settings.mode), d)
     }
 
     private fun selectDialTarget(t: DialTarget) {
         when {
-            settings.mode == ExposureMode.P && t != DialTarget.EV ->
-                showMessage("P はダイヤル・音量キーとも露出補正です（ISOは FUNC で）")
-            t == DialTarget.SHUTTER && settings.mode == ExposureMode.P ->
-                showMessage("シャッター速度は Tv で設定します")
+            // P では Tv の項目は押せない（下の帯で無効）ので、ここに来るのは ISO
+            settings.mode == ExposureMode.P && t != DialTarget.EV -> showMessage("P はダイヤル・音量キーとも露出補正です（ISOは FUNC で）")
             else -> { dialTarget = t; showMessage("音量キー：${targetLabel(t)}") }
         }
     }
@@ -746,7 +717,7 @@ class MainActivity : ComponentActivity() {
             funcOpen = true
         }
         when (dir) {
-            WheelDir.UP -> { dialTarget = DialTarget.EV; showMessage("音量キー：露出補正") }
+            WheelDir.UP -> selectDialTarget(DialTarget.EV)
             WheelDir.RIGHT -> openAt("ホワイトバランス")
             WheelDir.DOWN -> if (!settings.video) openAt("セルフタイマー")
             WheelDir.LEFT -> openAt("測光")
@@ -777,27 +748,28 @@ class MainActivity : ComponentActivity() {
                 applySettings(settings.copy(shutterNs = list[(i - d).coerceIn(0, list.size - 1)]))
             }
             DialTarget.ISO -> {
-                val options = listOf<Int?>(null) + controller.isoChoices
-                val i = options.indexOf(settings.iso).coerceAtLeast(0)
-                val next = options[(i + d).coerceIn(0, options.size - 1)]
-                if (next != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
-                else applySettings(settings.copy(iso = next))
+                val i = isoOptions.indexOf(settings.iso).coerceAtLeast(0)
+                setIso(isoOptions[(i + d).coerceIn(0, isoOptions.size - 1)])
             }
         }
     }
 
+    /** ISO の選択肢（null = AUTO） */
+    private val isoOptions: List<Int?> by lazy { listOf<Int?>(null) + controller.isoChoices }
+
+    private fun setIso(iso: Int?) {
+        if (iso != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
+        else applySettings(settings.copy(iso = iso))
+    }
+
     private fun funcItems(s: CameraSettings): List<FuncItem> {
-        val isoOptions = listOf<Int?>(null) + controller.isoChoices
         return listOfNotNull(
             FuncItem("スタイル", "", s.tone.name, ToneParams.PRESETS.map { it.name },
-                ToneParams.PRESETS.indexOf(s.tone), icon = Picto.STYLE, optionIcons = ToneParams.PRESETS.map { styleIcon(it) }) { i ->
+                ToneParams.PRESETS.indexOf(s.tone), icon = Picto.STYLE, optionIcons = ToneParams.PRESETS.map { com.myfilmcamera.ui.styleIconOf(it.id) }) { i ->
                 applySettings(s.copy(tone = ToneParams.PRESETS[i]))
             },
             FuncItem("ISO感度", "ISO", s.iso?.toString() ?: "AUTO", isoOptions.map { it?.toString() ?: "AUTO" },
-                isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i ->
-                if (isoOptions[i] != null && !controller.supportsManual) showMessage("この端末はISO固定に対応していません")
-                else applySettings(s.copy(iso = isoOptions[i]))
-            },
+                isoOptions.indexOf(s.iso).coerceAtLeast(0)) { i -> setIso(isoOptions[i]) },
             FuncItem("ホワイトバランス", "WB", s.wb.label, WhiteBalance.entries.map { it.label }, s.wb.ordinal) { i ->
                 applySettings(s.copy(wb = WhiteBalance.entries[i]))
             },
@@ -884,7 +856,7 @@ class MainActivity : ComponentActivity() {
             ))
             add(MenuEntry.Divider)
             add(MenuEntry.Divider)
-            // ノイズ処理：アプリの処理を切って本体の処理だけと比べられる
+            // 絵作りの確認：シャープネス（強さ・校正）、RAW テスト、ノイズ処理の比べ、停止の記録
             add(MenuEntry.Choice(Picto.QUALITY, "シャープ", item(listOf("切", "弱", "中", "強"), s.sharpness.coerceIn(0, 3)) { i ->
                 applySettings(settings.copy(sharpness = i))
             }))
@@ -898,6 +870,7 @@ class MainActivity : ComponentActivity() {
             }), enabled = nSharp > 0))
             add(MenuEntry.Buttons(Picto.SHARE, "RAWテスト", listOf((if (rawTesting) "実行中" else "実行して送る") to { runRawProbe() }),
                 enabled = !recording && !rawTesting))
+            // ノイズ処理：アプリの処理を切って本体の処理だけと比べられる
             add(MenuEntry.Choice(Picto.QUALITY, "NR", item(listOf("アプリ＋本体", "本体のみ"), if (s.appNr) 0 else 1) { i ->
                 applySettings(settings.copy(appNr = i == 0))
             }))
@@ -945,9 +918,6 @@ class MainActivity : ComponentActivity() {
         if (!s.audio || s.mic == MicInput.BUILTIN) return null
         return if (VideoRecorder.externalMics(this).isNotEmpty()) "外部マイク" else if (s.mic == MicInput.EXTERNAL) "外部マイクなし" else null
     }
-
-    /** スタイルのピクトグラム */
-    private fun styleIcon(t: ToneParams): Picto = com.myfilmcamera.ui.styleIconOf(t.id)
 
     // ------------------------------------------------------------ Bluetooth同期
 
@@ -1035,7 +1005,6 @@ class MainActivity : ComponentActivity() {
 
     /** 裏で現像中の写真（同時に2枚まで） */
     private val developSlots = kotlinx.coroutines.sync.Semaphore(2)
-    private var developing by mutableStateOf(0)
 
     private fun fullPress() {
         if (menuOpen || galleryOpen) return
@@ -1067,11 +1036,10 @@ class MainActivity : ComponentActivity() {
                     renderer.blackLevel, renderer.darkDesat, renderer.shading) }
                 shot.onFailure {
                     developSlots.release()
-                    showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "撮影エラー：${it.message}")
+                    showMessage(if (it is OutOfMemoryError) OOM_MESSAGE else "撮影エラー：${it.message}")
                 }
                 // 撮れたらすぐ次を撮れるようにし、現像（ノイズリダクション・トーン・保存）は裏で行う
                 shot.onSuccess { sh ->
-                    developing++
                     lifecycleScope.launch {
                         try {
                             runCatching { sh.develop() }
@@ -1080,10 +1048,9 @@ class MainActivity : ComponentActivity() {
                                     showMessage("保存しました（${if (r.portrait) "縦" else "横"}位置・$ms ms：${r.timing}）")
                                 }
                                 .onFailure {
-                                    showMessage(if (it is OutOfMemoryError) "メモリが足りません。MENUで記録画素数を標準にしてください" else "保存エラー：${it.message}")
+                                    showMessage(if (it is OutOfMemoryError) OOM_MESSAGE else "保存エラー：${it.message}")
                                 }
                         } finally {
-                            developing--
                             developSlots.release()
                         }
                     }
@@ -1101,7 +1068,7 @@ class MainActivity : ComponentActivity() {
 
     /**
      * 録画ボタン：押すたびに開始・停止。動画は撮影モードではなく、いつでも撮れる。
-     * 録画の間だけ動画の設定（P・ISOオート、16:9、電子手ぶれ補正、コマ数）に切り替え、終わったら戻す。
+     * 録画の間だけ動画の設定（16:9、電子手ぶれ補正、コマ数）に切り替え、終わったら戻す。露出のモード（P・Tv・ISO）はそのまま効く
      */
     private fun toggleRec() {
         if (menuOpen || galleryOpen) return
@@ -1129,7 +1096,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRecording() {
-        if (recording || busy) return
+        if (recording) return
         val s = settings
         val audio = s.audio && hasPermission(Manifest.permission.RECORD_AUDIO)
         val rec = VideoRecorder(this)
@@ -1168,13 +1135,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun stopRecording() {
-        val rec = recorder ?: return
+    /** 録画の状態を終わりにして、録画先への描画をやめる（止めて保存するのは呼び出し側） */
+    private fun endRecording(): Pair<VideoRecorder, java.util.concurrent.CountDownLatch>? {
+        val rec = recorder ?: return null
         recorder = null
         recording = false
         recTimer?.cancel()
+        return rec to renderer.detachEncoder()
+    }
+
+    private fun stopRecording() {
+        val (rec, latch) = endRecording() ?: return
         controller.playRecordSound(false)
-        val latch = renderer.detachEncoder()
         val s = settings
         lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -1211,21 +1183,18 @@ class MainActivity : ComponentActivity() {
 
     /** 一時停止のとき：その場で止めて保存する（GLのコンテキストが消える前に描画をやめる） */
     private fun stopRecordingNow() {
-        val rec = recorder ?: return
-        recorder = null
-        recording = false
-        recTimer?.cancel()
-        renderer.detachEncoder().await(1, TimeUnit.SECONDS)
+        val (rec, latch) = endRecording() ?: return
+        latch.await(1, TimeUnit.SECONDS)
         finishRecording(rec, settings)
+        // カメラはこのあと閉じるので、開き直さずに写真の設定へ戻す
         settings = settings.copy(video = false)
-        controller.settings = settings.effective()
+        controller.settings = settings
     }
 
     /** 再生時に回す角度。画面の向きに描いた絵を、撮影時の端末の向きに合わせる */
     private fun videoOrientationHint(): Int {
         if (deviceOrientation == OrientationEventListener.ORIENTATION_UNKNOWN) return 0
-        val dev = ((deviceOrientation + 45) / 90 * 90) % 360
-        return (dev + displayDeg) % 360
+        return (CameraController.snapOrientation(deviceOrientation) + displayDeg) % 360
     }
 
     // ------------------------------------------------------------ その他
@@ -1275,6 +1244,7 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val EGL_OPENGL_ES3_BIT = 0x40
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        private const val OOM_MESSAGE = "メモリが足りません。MENUで記録画素数を標準にしてください"
 
         private fun nearest(list: List<Long>, v: Long): Long =
             list.minByOrNull { kotlin.math.abs(kotlin.math.ln(it.toDouble() / v)) } ?: v

@@ -6,7 +6,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import com.myfilmcamera.record.Mp4Timecode
-import com.myfilmcamera.record.VideoRecorder
+import com.myfilmcamera.save.MediaFiles
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -57,8 +57,7 @@ object EditAudio {
     }
 
     private fun copyLpcm(context: Context, uri: Uri, startUs: Long, frames: Long, os: BufferedOutputStream): Long {
-        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            val io = VideoRecorder.FdIo(pfd.fileDescriptor)
+        return MediaFiles.withIo(context, uri) { io ->
             val l = Mp4Timecode.readLpcm(io) ?: return 0L
             if (l.rate != RATE) return 0L
             val read = Mp4Timecode.lpcmReader(io, l)
@@ -79,9 +78,8 @@ object EditAudio {
                 }
                 done += k
             }
-            return n
-        }
-        return 0L
+            n
+        } ?: 0L
     }
 
     /** AAC などをデコードして startUs から frames 分を書く。書けたフレーム数を返す */

@@ -1,6 +1,5 @@
 package com.myfilmcamera.gallery
 
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -11,9 +10,9 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
 import android.net.Uri
-import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import com.myfilmcamera.camera.Aspect
+import com.myfilmcamera.save.MediaFiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.pow
@@ -34,8 +33,6 @@ data class PhotoEdit(
 }
 
 object PhotoEditor {
-    private const val FOLDER = "DCIM/MyFilmCamera"
-
     /**
      * 色の行列（4×5、オフセットは 0〜255）。端末側の ColorMatrix と Compose の ColorMatrix の両方に使う。
      * 彩度 → コントラスト（中間 128 を中心に）→ 明るさ（エンコード後の値を 2^(EV/2.2) 倍）の順。
@@ -116,19 +113,9 @@ object PhotoEditor {
     }
 
     private fun writeJpeg(context: Context, item: MediaItem, bitmap: Bitmap, version: String): Uri {
-        val resolver = context.contentResolver
         val base = item.name.substringBeforeLast('.')
-        val now = System.currentTimeMillis()
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "${base}_edit_${now % 100000}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, FOLDER)
-            put(MediaStore.Images.Media.DATE_TAKEN, item.dateMs)
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
-            ?: error("MediaStoreへの登録に失敗")
-        try {
+        return MediaFiles.write(context, video = false, "${base}_edit_${System.currentTimeMillis() % 100000}.jpg", "image/jpeg", item.dateMs) { uri ->
+            val resolver = context.contentResolver
             resolver.openOutputStream(uri)?.use { os ->
                 check(bitmap.compress(Bitmap.CompressFormat.JPEG, 95, os)) { "JPEGの書き出しに失敗" }
             } ?: error("出力先を開けません")
@@ -143,11 +130,6 @@ object PhotoEditor {
                 exif.setAttribute(ExifInterface.TAG_SOFTWARE, "MyFilmCamera $version (edit)")
                 exif.saveAttributes()
             }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
-            return uri
-        } catch (ex: Exception) {
-            resolver.delete(uri, null, null)
-            throw ex
         }
     }
 

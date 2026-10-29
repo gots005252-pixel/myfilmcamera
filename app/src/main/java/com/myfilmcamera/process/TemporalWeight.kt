@@ -32,16 +32,12 @@ object TemporalWeight {
         if (iso < 400) base = max(base, LOW_ISO_MIN_A)
         val blur = 1f - 0.5f * exposureFrac.coerceIn(0f, 1f)
         // 高感度ではノイズの害の方が大きいので、揺れていても平均をやめきらない（動いた所は画素ごとの判定で今のコマだけになる）
-        val keep = 1f - HIGH_ISO_KEEP * smooth(800f, 3200f, iso.toFloat())
-        val m = smooth(0.3f, 1.5f, motionPx * blur) * keep
+        val keep = 1f - HIGH_ISO_KEEP * smoothstep(800f, 3200f, iso.toFloat())
+        val m = smoothstep(0.3f, 1.5f, motionPx * blur) * keep
         return (base + (1f - base) * m).coerceIn(MIN_A, 1f)
     }
 
     /** 平均に使っているコマ数の目安 */
     fun frames(a: Float): Float = (2f - a) / a.coerceAtLeast(0.05f)
 
-    private fun smooth(a: Float, b: Float, x: Float): Float {
-        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
-        return t * t * (3 - 2 * t)
-    }
 }

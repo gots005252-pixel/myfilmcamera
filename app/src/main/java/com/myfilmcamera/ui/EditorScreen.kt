@@ -249,7 +249,7 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
                     color = Quiet, fontSize = 11.sp,
                 )
                 errorLog?.let { log ->
-                    EdButton("エラーの記録を送る", danger = true) { shareText(context, "MyFilmCamera 書き出しのエラー", log) }
+                    EdButton("エラーの記録を送る", danger = true) { Share.text(context, log, title = "MyFilmCamera 書き出しのエラー", subject = "MyFilmCamera 書き出しのエラー") }
                 }
             }
         }
@@ -263,13 +263,7 @@ fun EditorScreen(items: List<MediaItem>, onClose: () -> Unit, onExported: (Strin
                 controlsPane(Modifier.width(236.dp).fillMaxHeight())
             }
         }
-        note?.let {
-            Text(
-                it, color = Ink, fontSize = 14.sp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp)
-                    .background(Color(0xCC000000), RoundedCornerShape(4.dp)).padding(horizontal = 12.dp, vertical = 6.dp),
-            )
-        }
+        note?.let { Note(it, Modifier.align(Alignment.TopCenter)) }
     }
 }
 
@@ -400,27 +394,10 @@ private fun TitlePanel(edit: EditState, playhead: Long, onEdit: (EditState) -> U
 
 // ============================================================ 部品
 
-private fun shareText(context: Context, subject: String, text: String) {
-    val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
-        .putExtra(android.content.Intent.EXTRA_SUBJECT, subject).putExtra(android.content.Intent.EXTRA_TEXT, text)
-    context.startActivity(android.content.Intent.createChooser(send, subject).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
-}
-
 @Composable
-private fun EdButton(label: String, enabled: Boolean = true, active: Boolean = false, danger: Boolean = false, small: Boolean = false, onClick: () -> Unit) {
-    Box(
-        Modifier.fillMaxWidth().height(if (small) 34.dp else 40.dp).clip(RoundedCornerShape(7.dp))
-            .background(if (active) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
-            .border(1.dp, if (active) Accent else Color(0xFF3E3E3E), RoundedCornerShape(7.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label, fontSize = if (small) 12.sp else 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
-            color = when { !enabled -> Color(0xFF555555); danger -> Color(0xFFE5483B); else -> Ink },
-        )
-    }
-}
+private fun EdButton(label: String, enabled: Boolean = true, active: Boolean = false, danger: Boolean = false, small: Boolean = false, onClick: () -> Unit) =
+    PanelButton(label, enabled, active, danger, height = if (small) 34.dp else 40.dp, fontSize = if (small) 12.sp else 14.sp,
+        corner = 7.dp, maxLines = 1, onClick = onClick)
 
 @Composable
 private fun Label2(text: String) = Text(text, color = Quiet, fontSize = 11.sp, modifier = Modifier.fillMaxWidth())

@@ -1,19 +1,15 @@
 package com.myfilmcamera.record
 
-import android.content.ContentValues
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.provider.MediaStore
 import android.system.Os
 import android.view.Surface
+import com.myfilmcamera.save.MediaFiles
 import java.io.FileDescriptor
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /** 動画の圧縮方式 */
 enum class VideoCodec(val label: String, val encoder: Int) {
@@ -57,7 +53,7 @@ data class VideoResult(val uri: Uri, val name: String, val durationFrames: Long?
 
 /**
  * 動画の書き出し。映像は GL で仕上げた絵をサーフェス経由で受け取り（PreviewRenderer が描く）、
- * MP4 として Movies/MyFilmCamera に保存する。止めたあとでタイムコードトラックを書き足す。
+ * MP4・MOV として Movies/MyFilmCamera に保存する。止めたあとでタイムコードトラックを書き足す。
  */
 class VideoRecorder(private val context: Context) {
 
@@ -67,9 +63,6 @@ class VideoRecorder(private val context: Context) {
     private var config: VideoConfig? = null
     /** MOV の無圧縮の録音（null = AAC を MediaRecorder で録る） */
     private var pcm: PcmCapture? = null
-    /** いまの録音の形式（表示用） */
-    var audioLabel: String = ""
-        private set
     /** 保存するファイル名（拡張子つき） */
     var fileName: String = ""
         private set
@@ -77,21 +70,11 @@ class VideoRecorder(private val context: Context) {
     /** 録画を始め、映像の入力サーフェスを返す */
     fun start(c: VideoConfig): Surface {
         config = c
-        val resolver = context.contentResolver
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        fileName = "MFC_$stamp.${c.container.ext}"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Video.Media.MIME_TYPE, c.container.mime)
-            put(MediaStore.Video.Media.RELATIVE_PATH, FOLDER)
-            put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
-            put(MediaStore.Video.Media.IS_PENDING, 1)
-        }
-        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val u = resolver.insert(collection, values) ?: error("MediaStoreへの登録に失敗")
+        fileName = "MFC_${MediaFiles.stamp()}.${c.container.ext}"
+        val u = MediaFiles.create(context, video = true, fileName, c.container.mime)
         uri = u
         try {
-            val fd = resolver.openFileDescriptor(u, "rw") ?: error("出力先を開けません")
+            val fd = context.contentResolver.openFileDescriptor(u, "rw") ?: error("出力先を開けません")
             pfd = fd
             val r = MediaRecorder(context)
             recorder = r
@@ -101,11 +84,6 @@ class VideoRecorder(private val context: Context) {
             val cap = if (c.audio && c.container == VideoContainer.MOV) PcmCapture.create(context, source, micDevice(context, c.mic)) else null
             pcm = cap
             val aac = c.audio && cap == null
-            audioLabel = when {
-                !c.audio -> ""
-                cap != null -> "無圧縮 ${cap.rate / 1000}kHz・24bit（受け：${cap.sourceFormat}）"
-                else -> "AAC 48kHz・${AAC_BITRATE / 1000}kbps"
-            }
             if (aac) r.setAudioSource(source)
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -206,14 +184,7 @@ class VideoRecorder(private val context: Context) {
         pfd = null
         val u = uri ?: return null
         uri = null
-        val resolver = context.contentResolver
-        return if (keep) {
-            resolver.update(u, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-            u
-        } else {
-            runCatching { resolver.delete(u, null, null) }
-            null
-        }
+        return if (keep) u.also { MediaFiles.publish(context, it) } else { MediaFiles.discard(context, u); null }
     }
 
     /** FileDescriptor を位置指定で読み書きする */
@@ -241,7 +212,6 @@ class VideoRecorder(private val context: Context) {
     }
 
     companion object {
-        private const val FOLDER = "Movies/MyFilmCamera"
         private const val AAC_BITRATE = 256_000
         const val WIDTH = 1920
         const val HEIGHT = 1080

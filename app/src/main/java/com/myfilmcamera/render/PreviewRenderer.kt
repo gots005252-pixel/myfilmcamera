@@ -12,6 +12,7 @@ import android.view.Surface
 import com.myfilmcamera.camera.CameraController
 import com.myfilmcamera.camera.Metering
 import com.myfilmcamera.process.NoiseReduction
+import com.myfilmcamera.process.smoothstep
 import com.myfilmcamera.tone.SceneWindow
 import com.myfilmcamera.tone.ToneCurve
 import com.myfilmcamera.tone.ToneParams
@@ -102,11 +103,6 @@ class PreviewRenderer(
     /** ノイズを測るたびに呼ぶ（GLスレッドから） */
     @Volatile var onNoiseSample: ((NoiseSample) -> Unit)? = null
 
-    /** ノイズリダクションの状態（詳細表示で画面に出す。実機での確認用） */
-    @Volatile var nrDebug: String = "NR 測定待ち"
-        private set
-    /** measureNoise を呼んだ回数（表示用。増えなければ測定が動いていない） */
-    private var nrCalls = 0
     /** ノイズリダクションの強さ（0〜1、実効 ISO と測ったノイズから） */
     @Volatile var noiseStrength: Float = 0f
         private set
@@ -132,7 +128,6 @@ class PreviewRenderer(
     private val learned = java.util.concurrent.ConcurrentHashMap<String, NoiseReduction.Profile>()
     /** 覚えたプロファイルが更新されたら呼ぶ（保存用、GLスレッドから） */
     @Volatile var onLearned: ((String, NoiseReduction.Profile) -> Unit)? = null
-    private var lastKey = ""
     private var nLearn = 0
 
     /** 保存してあった覚えたプロファイルを読み込む */
@@ -177,10 +172,7 @@ class PreviewRenderer(
     @Volatile var meteredGainEv: Float = CameraController.HEADROOM_EV
         private set
     /** 直近の測光値（素の輝度の対数平均）[EV] */
-    @Volatile var lastMeterEv: Float = Float.NaN
-        private set
-
-    val digitalGain: Float get() = 2f.pow(meteredGainEv)
+    private var lastMeterEv: Float = Float.NaN
 
     /*
      * 露出の段の打ち消し。アプリが露出（シャッター速度・ISO）を変えると、センサーの明るさは1コマで段になって変わる。
@@ -193,27 +185,10 @@ class PreviewRenderer(
     private val expFocus = FloatArray(EXP_RING)
     private val expTime = LongArray(EXP_RING)
 
-    /** そのコマの露出時間 [ns]。分からなければ 0 */
-    private fun exposureTimeFor(ts: Long): Long {
-        synchronized(expLock) {
-            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) return expTime[i]
-        }
-        return 0L
-    }
     private var curExposureNs = 0L
-    /** 時間方向の平均：いまの「今のコマの割合」と、1コマの間の画面の動きの見積もり（確認用） */
-    @Volatile var temporalA: Float = 1f
-        private set
-    @Volatile var motionPx: Float = 0f
-        private set
-
-    /** そのコマのピントの位置。分からなければ NaN */
-    private fun focusFor(ts: Long): Float {
-        synchronized(expLock) {
-            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) return expFocus[i]
-        }
-        return Float.NaN
-    }
+    /** 時間方向の平均：いまの「今のコマの割合」と、1コマの間の画面の動きの見積もり [画素] */
+    private var temporalA: Float = 1f
+    private var motionPx: Float = 0f
 
     /** 焦点距離 [m]（映しているカメラ） */
     @Volatile var focalM: Float = 0f
@@ -232,9 +207,8 @@ class PreviewRenderer(
     /** 打ち消しのゲイン [EV]（表示・記録用） */
     @Volatile var expCompEv: Float = 0f
         private set
-    /** 照らし合わせができたコマの割合（確認用） */
-    @Volatile var expMatchRate: Float = 0f
-        private set
+    /** 照らし合わせができたコマの割合（低ければ、いちばん新しい結果で代える） */
+    private var expMatchRate: Float = 0f
 
     /** 撮影結果ごとに呼ぶ（カメラのスレッドから） */
     fun onSensorResult(timestampNs: Long, exposureNs: Long, iso: Int, boost: Int, focusDiopters: Float = 0f) {
@@ -249,22 +223,29 @@ class PreviewRenderer(
         }
     }
 
-    private fun exposureFor(ts: Long): Float {
+    /**
+     * いま描くコマ（ts）の撮影結果を記録から探し、ピントの位置・露出時間と露出の段の打ち消しを決める（1コマに1回）。
+     * 見つからないコマは、ピントは不明、露出時間は前のまま
+     */
+    private fun applySensorResult(ts: Long) {
+        var l = Float.NaN
+        var exact = false
         synchronized(expLock) {
-            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) return expLog[i]
+            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) {
+                exact = true
+                l = expLog[i]
+                curFocus = expFocus[i]
+                if (expTime[i] > 0) curExposureNs = expTime[i]
+                break
+            }
+            if (!exact) curFocus = Float.NaN
+            expMatchRate += ((if (exact) 1f else 0f) - expMatchRate) * 0.02f
             // 照らし合わせがほとんどできない端末（時刻の基準が違う・結果が遅い）では、いちばん新しい結果で代える
-            if (expMatchRate < 0.3f) {
+            if (!exact && expMatchRate < 0.3f) {
                 val last = (expHead + EXP_RING - 1) % EXP_RING
-                if (expTs[last] != 0L) return expLog[last]
+                if (expTs[last] != 0L) l = expLog[last]
             }
         }
-        return Float.NaN
-    }
-
-    private fun updateExposureComp(ts: Long) {
-        val exact = synchronized(expLock) { (0 until EXP_RING).any { expTs[it] != 0L && abs(expTs[it] - ts) < EXP_MATCH_NS } }
-        expMatchRate += ((if (exact) 1f else 0f) - expMatchRate) * 0.02f
-        val l = exposureFor(ts)
         // 結果がまだ届いていないコマは、前のコマの打ち消しのまま
         if (l.isNaN()) return
         if (expRef.isNaN() || abs(l - expRef) > EXP_RESET_EV) expRef = l
@@ -283,6 +264,8 @@ class PreviewRenderer(
     private var blackTex = 0
     private val blackPixels: ByteBuffer = ByteBuffer.allocateDirect(64 * 48 * 4).order(ByteOrder.nativeOrder())
     private val blackLuma = FloatArray(64 * 48)
+    /** マスごとの黒の色（線形、本体の倍率で割った値） */
+    private val blackRgb = FloatArray(64 * 48 * 3)
     /** 黒のずれ：0〜2 = 中央（本体の倍率を掛ける前）、3〜5 = 周辺で増える分（r² = 1 の四隅での値） */
     private val blackOff = FloatArray(6)
     private var blackTick = 0
@@ -314,12 +297,6 @@ class PreviewRenderer(
     /** 露出が端に張り付いて合わせきれない分 [EV]（CameraController.residualEv）。ゲインに足す */
     @Volatile var extraGainEv: Float = 0f
     private var appliedExtraEv = 0f
-    /** 描画の時間（1コマの処理）と、実際のコマの間隔 [ms]。重さの確認用 */
-    @Volatile var frameMs: Float = 0f
-        private set
-    @Volatile var frameIntervalMs: Float = 0f
-        private set
-    private var lastFrameStartNs = 0L
     /** 黒の底の色ずれ（線形 R・G・B）。写真の処理にも同じ値を渡す */
     @Volatile var blackLevel: FloatArray = FloatArray(6)
         private set
@@ -340,8 +317,7 @@ class PreviewRenderer(
     private var scanPixels: ByteBuffer? = null
     private var atrousProgram = 0
     private val atrousLoc = HashMap<String, Int>()
-    /** 多重解像度の中間画像（s0 = Y・色差に分けた元、s4 = いちばん粗い）と、その FBO */
-    /** 0〜NR_LEVELS：多重解像度（0 は時間方向で平均した元）、RAW_SLOT：今のコマ、SPARE_SLOT：次の平均の書き込み先 */
+    /** 中間画像と FBO。0〜NR_LEVELS：多重解像度（0 は時間方向で平均した元）、RAW_SLOT：今のコマ、SPARE_SLOT：次の平均の書き込み先 */
     private val nrTex = IntArray(NR_LEVELS + 3)
     private val nrFbo = IntArray(NR_LEVELS + 3)
     private var downProgram = 0
@@ -369,15 +345,21 @@ class PreviewRenderer(
     private var lastFrameTs = 0L
     private var curFrameTs = 0L
     private val warpMat = FloatArray(9)
-    /** ジャイロで重ねたコマの割合（確認用） */
-    @Volatile var warpRate: Float = 0f
-        private set
 
-    /** カメラの時刻をジャイロと同じ時計（起動からの時間）に */
-    private fun toBoot(ts: Long): Long {
+    /**
+     * カメラの時刻を、起動からの時間（スリープ込み。toBoot = true：ジャイロと同じ）か、
+     * System.nanoTime（スリープを含まない。false：MediaRecorder の音声と同じ）の時計にそろえる。
+     * カメラの時刻がどちらの時計かは端末によるので、近い方とみなす
+     */
+    private fun cameraTime(ts: Long, toBoot: Boolean): Long {
         val boot = android.os.SystemClock.elapsedRealtimeNanos()
         val now = System.nanoTime()
-        return if (abs(ts - boot) < abs(ts - now)) ts else ts + (boot - now)
+        val isBoot = abs(ts - boot) < abs(ts - now)
+        return when {
+            isBoot == toBoot -> ts
+            toBoot -> ts + (boot - now)
+            else -> ts - (boot - now)
+        }
     }
     private var nrW = 0
     private var nrH = 0
@@ -427,16 +409,16 @@ class PreviewRenderer(
         .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        program = buildProgram(Shaders.VERTEX, Shaders.FRAGMENT)
-        meterProgram = buildProgram(Shaders.VERTEX, Shaders.METER_FRAGMENT)
-        blackProgram = buildProgram(Shaders.VERTEX, Shaders.BLACK_FRAGMENT)
+        program = Gl.program(Shaders.VERTEX, Shaders.FRAGMENT)
+        meterProgram = Gl.program(Shaders.VERTEX, Shaders.METER_FRAGMENT)
+        blackProgram = Gl.program(Shaders.VERTEX, Shaders.BLACK_FRAGMENT)
         blackLoc.clear()
-        noiseProgram = buildProgram(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
-        atrousProgram = buildProgram(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
+        noiseProgram = Gl.program(Shaders.VERTEX, Shaders.NOISE_FRAGMENT)
+        atrousProgram = Gl.program(Shaders.VERTEX, Shaders.ATROUS_FRAGMENT)
         atrousLoc.clear()
-        downProgram = buildProgram(Shaders.VERTEX, Shaders.DOWN_FRAGMENT)
+        downProgram = Gl.program(Shaders.VERTEX, Shaders.DOWN_FRAGMENT)
         downLoc.clear()
-        temporalProgram = buildProgram(Shaders.VERTEX, Shaders.TEMPORAL_FRAGMENT)
+        temporalProgram = Gl.program(Shaders.VERTEX, Shaders.TEMPORAL_FRAGMENT)
         temporalLoc.clear()
         temporalReset = true
         nrW = 0; nrH = 0   // コンテキストが変わったので中間画像を作り直す
@@ -455,60 +437,16 @@ class PreviewRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
         // 測光用の小さなFBO
-        GLES30.glGenTextures(1, ids, 0)
-        meterTex = ids[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, meterTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, METER_W, METER_H, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glGenFramebuffers(1, ids, 0)
-        meterFbo = ids[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, meterFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, meterTex, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        makeTarget(METER_W, METER_H).let { (t, f) -> meterTex = t; meterFbo = f }
 
         // 黒の底を測るFBO（測光と同じ大きさ）
-        GLES30.glGenTextures(1, ids, 0)
-        blackTex = ids[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, blackTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, METER_W, METER_H, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glGenFramebuffers(1, ids, 0)
-        blackFbo = ids[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, blackFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, blackTex, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        makeTarget(METER_W, METER_H).let { (t, f) -> blackTex = t; blackFbo = f }
 
         // ノイズ測定用のFBO（中央を等倍で写す）
-        GLES30.glGenTextures(1, ids, 0)
-        noiseTex = ids[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, noiseTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, NOISE_N, NOISE_N, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glGenFramebuffers(1, ids, 0)
-        noiseFbo = ids[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, noiseTex, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        makeTarget(NOISE_N, NOISE_N).let { (t, f) -> noiseTex = t; noiseFbo = f }
         noiseProfile = null
         history.clear()
-        GLES30.glGenTextures(1, ids, 0)
-        cornerTex = ids[0]
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, cornerTex)
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, NOISE_N, NOISE_N, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glGenFramebuffers(1, ids, 0)
-        cornerFbo = ids[0]
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, cornerTex, 0)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        makeTarget(NOISE_N, NOISE_N).let { (t, f) -> cornerTex = t; cornerFbo = f }
 
         encoder = null   // コンテキストが作り直されたので、以前の録画先は使えない
 
@@ -525,13 +463,7 @@ class PreviewRenderer(
         GLES30.glViewport(0, 0, width, height)
     }
 
-    override fun onDrawFrame(gl: GL10?) {
-        val start = System.nanoTime()
-        if (lastFrameStartNs != 0L) frameIntervalMs += ((start - lastFrameStartNs) / 1e6f - frameIntervalMs) * 0.1f
-        lastFrameStartNs = start
-        drawFrame()
-        frameMs += ((System.nanoTime() - start) / 1e6f - frameMs) * 0.1f
-    }
+    override fun onDrawFrame(gl: GL10?) = drawFrame()
 
     /** 測光で決めた目標へ、毎コマ少しずつ近づける（段差でチラつかないように） */
     private fun easeParams() {
@@ -558,12 +490,10 @@ class PreviewRenderer(
             return // SurfaceTexture がすでに破棄されている
         }
         st.getTransformMatrix(texMatrix)
-        updateExposureComp(st.timestamp)
         lastFrameTs = curFrameTs
-        curFrameTs = toBoot(st.timestamp)
+        curFrameTs = cameraTime(st.timestamp, toBoot = true)
         lastFocus = curFocus
-        curFocus = focusFor(st.timestamp)
-        exposureTimeFor(st.timestamp).takeIf { it > 0 }?.let { curExposureNs = it }
+        applySensorResult(st.timestamp)
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
@@ -646,9 +576,7 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(program, loc, "uScale"), 1f, 1f)
         // カメラの時刻は「起動からの時間（スリープ込み）」、MediaRecorder の音声は「スリープを含まない時計」。
         // そのまま渡すと映像だけが何日も後ろにずれるので、映像の時刻を音声と同じ時計に直す
-        val now = System.nanoTime()
-        val boot = android.os.SystemClock.elapsedRealtimeNanos()
-        val pts = if (abs(timestampNs - boot) < abs(timestampNs - now)) timestampNs - (boot - now) else timestampNs
+        val pts = cameraTime(timestampNs, toBoot = false)
         if (encoderFirstPtsNs == 0L) encoderFirstPtsNs = pts
         EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, pts)
         EGL14.eglSwapBuffers(dpy, enc.surface)
@@ -739,20 +667,18 @@ class PreviewRenderer(
         // 白飛びを防ぐためにセンサーの露出を下げている分（評価測光）は、ゲインで中間〜暗部の明るさを戻し、
         // 明るい部分は白点を同じだけ広げて肩で受け止める（ハイライト優先）。暗い色が黒に沈まないようにするため
         val headroom = CameraController.HEADROOM_EV
+        // AEロック中は、ゲイン（ハイライト優先・張り付いた分）と白点・黒点を止める
         if (!gainLocked) {
             // 露出が端に張り付いた分をゲインで補っている間は、白飛び防止の持ち上げは重ねない
             val deficit = if (abs(extraGainEv) > 0.05f) 0f
                 else if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
                 ((userEv - headroom) - meanEv).coerceIn(0f, CameraController.MAX_PROTECT_EV) else 0f
             protectGainEv += (deficit - protectGainEv) * SMOOTHING
-        }
-        if (!gainLocked) appliedExtraEv = extraGainEv
-        targetGainEv = headroom + protectGainEv + appliedExtraEv
+            appliedExtraEv = extraGainEv
 
-        // 白点・黒点（AEロック中は止める）。白点はハイライト優先の分だけ広げる。
-        // ネガ（黒側だけ）・モノクロ（両側）は、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める
-        val base = tone
-        if (!gainLocked) {
+            // 白点・黒点。白点はハイライト優先の分だけ広げる。
+            // ネガ（黒側だけ）・モノクロ（両側）は、画面の輝度の分布から許す割合だけがはみ出す位置まで狭める
+            val base = tone
             val widened = if (protectGainEv > 0.01f) base.copy(highlightEv = base.highlightEv + protectGainEv) else base
             val (h, sh) = if (base.clip > 0f || base.clipWhite > 0f) {
                 val lo = if (base.clip > 0f) SceneWindow.percentiles(rawEvs, base.clip).first + meteredGainEv else Float.NaN
@@ -762,14 +688,14 @@ class PreviewRenderer(
             windowH += (h - windowH) * SMOOTHING
             windowS += (sh - windowS) * SMOOTHING
         }
+        targetGainEv = headroom + protectGainEv + appliedExtraEv
 
         // ヒストグラム：仕上がり（トーンカーブ後）の輝度で数える
         val c = curve
         val bins = IntArray(HIST_BINS)
         val g = meteredGainEv
         for (i in 0 until METER_W * METER_H) {
-            val ev = (meterPixels.get(i * 4).toInt() and 0xFF) / 255f * 14f - 10f
-            val out = c.outputEncoded(0.18f * 2f.pow(ev + g))
+            val out = c.outputEncoded(0.18f * 2f.pow(rawEvs[i] + g))
             bins[(out * HIST_BINS).toInt().coerceIn(0, HIST_BINS - 1)]++
         }
         _meterInfo.value = MeterInfo(
@@ -815,6 +741,16 @@ class PreviewRenderer(
         return w
     }
 
+    /** 中間画像どうしの処理：p を使い、座標をそのまま（回転・拡大・ずらしなし）にする */
+    private fun usePlain(p: Int, cache: HashMap<String, Int>) {
+        GLES30.glUseProgram(p)
+        GLES30.glUniformMatrix4fv(u(p, cache, "uTexMatrix"), 1, false, identity, 0)
+        GLES30.glUniform1f(u(p, cache, "uRotation"), 0f)
+        GLES30.glUniform2f(u(p, cache, "uScale"), 1f, 1f)
+        GLES30.glUniform2f(u(p, cache, "uUvScale"), 1f, 1f)
+        GLES30.glUniform2f(u(p, cache, "uUvOffset"), 0f, 0f)
+    }
+
     private fun bindCommon(p: Int, cache: HashMap<String, Int>) {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
@@ -848,23 +784,40 @@ class PreviewRenderer(
     private fun capped(p: NoiseReduction.Profile): NoiseReduction.Profile =
         NoiseReduction.capByTemporal(NoiseReduction.capForIso(p, sensorIso), temporalSigma, sensorIso)
 
-    private fun readCenterY(cn: Int, z: Float): NoiseReduction.Plane {
+    /** 映像（外部テクスチャ）を最近傍で読む（補間でノイズが薄まらないように）。終わったら線形に戻す */
+    private inline fun <T> sampleNearest(block: () -> T): T {
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        try {
+            return block()
+        } finally {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
+            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        }
+    }
+
+    /** 映像の中央 cn 四方を z 画素おきに noisePixels へ読む（sampleNearest の中で呼ぶ。noiseProgram を使ったまま返る） */
+    private fun readCenter(cn: Int, z: Float) {
         val (tw, th) = textureSize
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
         GLES30.glViewport(0, 0, cn, cn)
         GLES30.glUseProgram(noiseProgram)
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
-        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"), 0f)
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"), 0f)   // 測るときは元のまま
         GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), cn * z / tw, cn * z / th)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         draw(noiseProgram)
         noisePixels.clear()
         GLES30.glReadPixels(0, 0, cn, cn, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+    }
+
+    private fun readCenterY(cn: Int, z: Float): NoiseReduction.Plane {
+        sampleNearest { readCenter(cn, z) }
         return NoiseReduction.Plane(cn, cn, FloatArray(cn * cn) { (noisePixels.get(it * 4).toInt() and 0xFF) / 255f })
     }
 
@@ -881,17 +834,12 @@ class PreviewRenderer(
     }
 
     private fun measureNoise() {
-        nrCalls++
         val isoEff = sensorIso * 2f.pow(protectGainEv)
         val kIso = NoiseReduction.strength(isoEff)
-        nrDebug = "NR #$nrCalls ISO$sensorIso ×" + "%.2f".format(noiseScale) + " cam${noiseSource.ifEmpty { "-" }} 測定中"
         // 強さ：ISO からと、測ったノイズ（センサーの画素の単位）からの大きい方。ISO が低く出るカメラでも見えるノイズにはかける
         fun updateStrength() {
             val p = noiseProfile
             strengthTarget = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
-            nrDebug = "NR #$nrCalls " + "%.2f".format(strengthTarget) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
-                " tA" + "%.2f".format(temporalA) + "/" + "%.1f".format(motionPx) + "px" + " exp" + "%+.2f".format(expCompEv) + "(" + (expMatchRate * 100).toInt() + "%)" + " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
-                " " + (p?.toString() ?: "未測定")
         }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
         if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS) { updateStrength(); return }
@@ -902,34 +850,22 @@ class PreviewRenderer(
         val minDim = minOf(tw, th)
         val cn = (minDim / lastScale).toInt().coerceIn(MIN_NOISE_N, NOISE_N)
         val z = lastScale.coerceAtMost(minDim / cn.toFloat())
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
-        GLES30.glViewport(0, 0, cn, cn)
-        GLES30.glUseProgram(noiseProgram)
-        bindCommon(noiseProgram, noiseLoc)
-        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
-        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"), 0f)   // 測るときは元のまま
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), cn * z / tw, cn * z / th)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        draw(noiseProgram)
-        noisePixels.clear()
-        GLES30.glReadPixels(0, 0, cn, cn, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
         // 四隅：半分の大きさで4か所を1枚に並べて写す（周辺減光の補正で四隅ほどノイズが大きい）
         val hn = NOISE_N / 2
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), hn * z / tw, hn * z / th)
-        val o = NoiseReduction.CORNER_OFFSET
-        for (q in 0 until 4) {
-            GLES30.glViewport((q % 2) * hn, (q / 2) * hn, hn, hn)
-            GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), if (q % 2 == 0) -o else o, if (q / 2 == 0) -o else o)
-            draw(noiseProgram)
+        sampleNearest {
+            readCenter(cn, z)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, cornerFbo)
+            GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), hn * z / tw, hn * z / th)
+            val o = NoiseReduction.CORNER_OFFSET
+            for (q in 0 until 4) {
+                GLES30.glViewport((q % 2) * hn, (q / 2) * hn, hn, hn)
+                GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), if (q % 2 == 0) -o else o, if (q / 2 == 0) -o else o)
+                draw(noiseProgram)
+            }
+            cornerPixels.clear()
+            GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, cornerPixels)
+            GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), 0f, 0f)
         }
-        cornerPixels.clear()
-        GLES30.glReadPixels(0, 0, NOISE_N, NOISE_N, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, cornerPixels)
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvOffset"), 0f, 0f)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         val n = cn * cn
         fun plane(ch: Int) = NoiseReduction.Plane(cn, cn, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
         val yc = plane(0)
@@ -957,7 +893,6 @@ class PreviewRenderer(
             dq.addLast(m)
             if (dq.size > HISTORY_MAX) dq.removeFirst()
         }
-        lastKey = key
         robustFor(key)?.let { noiseProfile = capped(it) }
         if (valid) nLearn++
         if (valid && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
@@ -977,18 +912,11 @@ class PreviewRenderer(
         val w = SCAN_LONG
         val h = (SCAN_LONG / aspect).toInt().coerceAtLeast(16)
         if (w != scanW || h != scanH) {
-            val ids = IntArray(1)
-            if (scanTex != 0) { ids[0] = scanTex; GLES30.glDeleteTextures(1, ids, 0); ids[0] = scanFbo; GLES30.glDeleteFramebuffers(1, ids, 0) }
-            GLES30.glGenTextures(1, ids, 0)
-            scanTex = ids[0]
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, scanTex)
-            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-            GLES30.glGenFramebuffers(1, ids, 0)
-            scanFbo = ids[0]
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, scanFbo)
-            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, scanTex, 0)
+            if (scanTex != 0) {
+                GLES30.glDeleteTextures(1, intArrayOf(scanTex), 0)
+                GLES30.glDeleteFramebuffers(1, intArrayOf(scanFbo), 0)
+            }
+            makeTarget(w, h).let { (t, f) -> scanTex = t; scanFbo = f }
             scanW = w; scanH = h
             scanPixels = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
         }
@@ -1085,7 +1013,7 @@ class PreviewRenderer(
         tintEst += (t - tintEst) * 0.1f
         // 緑〜マゼンタの片寄りの補正は、高感度で本体の処理が片寄るのを戻すためのもの。低感度では場面の色（草・空）を
         // 片寄りと取り違えて色を変えてしまう（空の青が緑っぽくなる）ので、感度に応じて弱める
-        val isoW = smooth(BLACK_ISO_START, BLACK_ISO_FULL, sensorIso.toFloat())
+        val isoW = smoothstep(BLACK_ISO_START, BLACK_ISO_FULL, sensorIso.toFloat())
         tintTarget = exp(-(tintEst * TINT_STRENGTH * isoW).coerceIn(-TINT_MAX, TINT_MAX))
     }
 
@@ -1123,38 +1051,36 @@ class PreviewRenderer(
 
         val n = METER_W * METER_H
         val tr = transfer
+        // マスごとの線形の RGB を、本体の倍率が分かればその場所の倍率で割って「倍率を掛ける前のずれ」にそろえる
+        // （周辺も中央も同じ物差し）。明るさ（暗いマスを選ぶ）は割る前の値で決める
+        val sm = shading
+        val streamAspect = 1f / textureAspect
         for (i in 0 until n) {
             val r = tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f)
             val g = tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f)
             val b = tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f)
             blackLuma[i] = 0.2126f * r + 0.7152f * g + 0.0722f * b
+            var gr = 1f; var gg = 1f; var gb = 1f
+            if (sm != null) {
+                sm.at((i % METER_W + 0.5f) / METER_W, 1f - (i / METER_W + 0.5f) / METER_H, streamAspect, shadeBuf)
+                gr = shadeBuf[0].coerceAtLeast(0.5f); gg = shadeBuf[1].coerceAtLeast(0.5f); gb = shadeBuf[2].coerceAtLeast(0.5f)
+            }
+            blackRgb[i * 3] = r / gr; blackRgb[i * 3 + 1] = g / gg; blackRgb[i * 3 + 2] = b / gb
         }
         val k = maxOf(8, (n * BLACK_FRACTION).toInt())
         val limit = blackLuma.copyOf().also { it.sort() }[k - 1]
-        // 本体の倍率が分かれば、その場所の倍率で割って「倍率を掛ける前のずれ」にそろえる（周辺も中央も同じ物差し）
-        val sm = shading
-        val streamAspect = 1f / textureAspect
         var sr = 0.0; var sg = 0.0; var sb = 0.0; var c = 0
         for (i in 0 until n) {
             if (blackLuma[i] > limit || c >= k) continue
-            var gr = 1f; var gg = 1f; var gb = 1f
-            if (sm != null) {
-                val qx = (i % METER_W + 0.5f) / METER_W
-                val qy = 1f - (i / METER_W + 0.5f) / METER_H
-                sm.at(qx, qy, streamAspect, shadeBuf)
-                gr = shadeBuf[0].coerceAtLeast(0.5f); gg = shadeBuf[1].coerceAtLeast(0.5f); gb = shadeBuf[2].coerceAtLeast(0.5f)
-            }
-            sr += tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f) / gr
-            sg += tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f) / gg
-            sb += tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f) / gb
+            sr += blackRgb[i * 3]; sg += blackRgb[i * 3 + 1]; sb += blackRgb[i * 3 + 2]
             c++
         }
         if (c == 0) return
         val r = (sr / c).toFloat(); val g = (sg / c).toFloat(); val b = (sb / c).toFloat()
         val m = minOf(r, minOf(g, b))
         val yd = 0.2126f * r + 0.7152f * g + 0.0722f * b
-        val isoF = smooth(BLACK_ISO_START, BLACK_ISO_FULL, sensorIso.toFloat())
-        val nearBlack = 1f - smooth(BLACK_Y_FULL, BLACK_Y_MAX, yd)
+        val isoF = smoothstep(BLACK_ISO_START, BLACK_ISO_FULL, sensorIso.toFloat())
+        val nearBlack = 1f - smoothstep(BLACK_Y_FULL, BLACK_Y_MAX, yd)
         val w = isoF * nearBlack
         val target = floatArrayOf(r - m, g - m, b - m)
         for (j in 0..2) {
@@ -1171,14 +1097,7 @@ class PreviewRenderer(
             val sorted = idx.sortedBy { blackLuma[it] }.take(kk)
             val acc = DoubleArray(4)
             for (i in sorted) {
-                var gr = 1f; var gg = 1f; var gb = 1f
-                if (sm != null) {
-                    sm.at((i % METER_W + 0.5f) / METER_W, 1f - (i / METER_W + 0.5f) / METER_H, streamAspect, shadeBuf)
-                    gr = shadeBuf[0].coerceAtLeast(0.5f); gg = shadeBuf[1].coerceAtLeast(0.5f); gb = shadeBuf[2].coerceAtLeast(0.5f)
-                }
-                acc[0] += tr.decode((blackPixels.get(i * 4).toInt() and 0xFF) / 255f) / gr
-                acc[1] += tr.decode((blackPixels.get(i * 4 + 1).toInt() and 0xFF) / 255f) / gg
-                acc[2] += tr.decode((blackPixels.get(i * 4 + 2).toInt() and 0xFF) / 255f) / gb
+                for (j in 0..2) acc[j] += blackRgb[i * 3 + j]
                 acc[3] += r2Cell(i)
             }
             return FloatArray(4) { (acc[it] / sorted.size).toFloat() }
@@ -1190,7 +1109,7 @@ class PreviewRenderer(
             if (ce != null && ed != null && ed[3] > 0.3f) {
                 val mC = minOf(ce[0], minOf(ce[1], ce[2])); val mE = minOf(ed[0], minOf(ed[1], ed[2]))
                 val yE = 0.2126f * ed[0] + 0.7152f * ed[1] + 0.0722f * ed[2]
-                val wE = isoF * (1f - smooth(BLACK_Y_FULL, BLACK_Y_MAX, yE))
+                val wE = isoF * (1f - smoothstep(BLACK_Y_FULL, BLACK_Y_MAX, yE))
                 t = (((ed[j] - mE) - (ce[j] - mC)) / ed[3] * wE).coerceIn(0f, BLACK_MAX)
             }
             blackOff[3 + j] += (t - blackOff[3 + j]) * BLACK_SMOOTHING
@@ -1198,10 +1117,6 @@ class PreviewRenderer(
         darkDesatTarget = isoF * DARK_DESAT_MAX
     }
 
-    private fun smooth(e0: Float, e1: Float, x: Float): Float {
-        val t = ((x - e0) / (e1 - e0)).coerceIn(0f, 1f)
-        return t * t * (3f - 2f * t)
-    }
 
     /** 校正：中央の切り出し（センサーの画素の間隔で間引いたもの）から MTF を測り、適正値を出す */
     private fun measureEdge(yc: NoiseReduction.Plane) {
@@ -1244,12 +1159,7 @@ class PreviewRenderer(
         draw(noiseProgram)
         // 2. 時間方向：前のコマまでの平均（0）と混ぜて予備に書き、0 と入れ替える
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nrFbo[SPARE_SLOT])
-        GLES30.glUseProgram(temporalProgram)
-        GLES30.glUniformMatrix4fv(u(temporalProgram, temporalLoc, "uTexMatrix"), 1, false, identity, 0)
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uRotation"), 0f)
-        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uScale"), 1f, 1f)
-        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uUvScale"), 1f, 1f)
-        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uUvOffset"), 0f, 0f)
+        usePlain(temporalProgram, temporalLoc)
         GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uTexel"), 1f / tw, 1f / th)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uCur"), 1)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uPrev"), 2)
@@ -1300,7 +1210,6 @@ class PreviewRenderer(
                 }
             }
         }
-        warpRate += ((if (warpOn) 1f else 0f) - warpRate) * 0.02f
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uWarpOn"), if (warpOn) 1 else 0)
         if (warpOn) GLES30.glUniformMatrix3fv(u(temporalProgram, temporalLoc, "uWarp"), 1, false, warpMat, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -1312,11 +1221,7 @@ class PreviewRenderer(
         nrTex[0] = nrTex[SPARE_SLOT].also { nrTex[SPARE_SLOT] = nrTex[0] }
         nrFbo[0] = nrFbo[SPARE_SLOT].also { nrFbo[SPARE_SLOT] = nrFbo[0] }
         // 3. 多重解像度
-        GLES30.glUseProgram(atrousProgram)
-        GLES30.glUniformMatrix4fv(u(atrousProgram, atrousLoc, "uTexMatrix"), 1, false, identity, 0)
-        GLES30.glUniform1f(u(atrousProgram, atrousLoc, "uRotation"), 0f)
-        GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uScale"), 1f, 1f)
-        GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uUvScale"), 1f, 1f)
+        usePlain(atrousProgram, atrousLoc)
         GLES30.glUniform2f(u(atrousProgram, atrousLoc, "uTexel"), 1f / tw, 1f / th)
         GLES30.glUniform1i(u(atrousProgram, atrousLoc, "uSrc"), 1)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
@@ -1329,12 +1234,7 @@ class PreviewRenderer(
         }
         // 粗い段：縦横 1/2 ずつ縮めながら（間隔はその段の画素で lastScale・2^FULL_LEVELS）
         if (full < NR_LEVELS) {
-            GLES30.glUseProgram(downProgram)
-            GLES30.glUniformMatrix4fv(u(downProgram, downLoc, "uTexMatrix"), 1, false, identity, 0)
-            GLES30.glUniform1f(u(downProgram, downLoc, "uRotation"), 0f)
-            GLES30.glUniform2f(u(downProgram, downLoc, "uScale"), 1f, 1f)
-            GLES30.glUniform2f(u(downProgram, downLoc, "uUvScale"), 1f, 1f)
-            GLES30.glUniform2f(u(downProgram, downLoc, "uUvOffset"), 0f, 0f)
+            usePlain(downProgram, downLoc)
             GLES30.glUniform1i(u(downProgram, downLoc, "uSrc"), 1)
             GLES30.glUniform1f(u(downProgram, downLoc, "uStep"), lastScale * (1 shl NoiseReduction.FULL_LEVELS))
             for (k in full until NR_LEVELS) {
@@ -1430,6 +1330,23 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(program, loc, "uShadeGrid"), m.cols.toFloat(), m.rows.toFloat())
     }
 
+    /** 読み戻し用の描き先（RGBA8 のテクスチャと FBO、最近傍）を作る。(テクスチャ, FBO) */
+    private fun makeTarget(w: Int, h: Int): Pair<Int, Int> {
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        val tex = ids[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, w, h, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glGenFramebuffers(1, ids, 0)
+        val fbo = ids[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tex, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return tex to fbo
+    }
+
     private fun draw(p: Int) {
         val aPos = GLES30.glGetAttribLocation(p, "aPos")
         GLES30.glEnableVertexAttribArray(aPos)
@@ -1440,36 +1357,6 @@ class PreviewRenderer(
 
     private fun u(p: Int, cache: HashMap<String, Int>, name: String): Int =
         cache.getOrPut(name) { GLES30.glGetUniformLocation(p, name) }
-
-    private fun buildProgram(vs: String, fs: String): Int {
-        val v = compile(GLES30.GL_VERTEX_SHADER, vs)
-        val f = compile(GLES30.GL_FRAGMENT_SHADER, fs)
-        val p = GLES30.glCreateProgram()
-        GLES30.glAttachShader(p, v)
-        GLES30.glAttachShader(p, f)
-        GLES30.glLinkProgram(p)
-        val ok = IntArray(1)
-        GLES30.glGetProgramiv(p, GLES30.GL_LINK_STATUS, ok, 0)
-        if (ok[0] == 0) {
-            val log = GLES30.glGetProgramInfoLog(p)
-            throw IllegalStateException("シェーダのリンクに失敗: $log")
-        }
-        return p
-    }
-
-    private fun compile(type: Int, src: String): Int {
-        val s = GLES30.glCreateShader(type)
-        GLES30.glShaderSource(s, src)
-        GLES30.glCompileShader(s)
-        val ok = IntArray(1)
-        GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
-        if (ok[0] == 0) {
-            val log = GLES30.glGetShaderInfoLog(s)
-            Log.e(TAG, log)
-            throw IllegalStateException("シェーダのコンパイルに失敗: $log")
-        }
-        return s
-    }
 
     companion object {
         private const val TAG = "PreviewRenderer"
@@ -1501,13 +1388,10 @@ class PreviewRenderer(
         private const val MAX_VALID_MEAN_EV = 1.5f
         /** ズームが止まってから測り始めるまで（要求がコマに反映されるまでの遅れより十分長く） */
         private const val ZOOM_SETTLE_NS = 700_000_000L
-        /** プレビュー・動画の多重解像度の段数（1・2・4・8 画素おき） */
-        /** 輝度 4 段（1〜8 画素）＋色差だけ 2 段（16・32 画素。大きな色むら用。輝度はこの2段を縮めない） */
+        /** 多重解像度の段数：輝度 4 段（1〜8 画素）＋色差だけ 2 段（16・32 画素。大きな色むら用。輝度はこの2段を縮めない） */
         const val NR_LEVELS = 6
         private const val RAW_SLOT = NR_LEVELS + 1
         private const val SPARE_SLOT = NR_LEVELS + 2
-        /** 時間方向：止まっている所で今のコマを混ぜる割合（0.25 なら、ならした後のノイズは約 0.38 倍） */
-        private const val TEMPORAL_MIN_A = 0.25f
         /** 測光で決めた値に毎コマ近づける割合（約 0.4 秒で 63%。以前の 6コマごと 0.25 とほぼ同じ速さ） */
         private const val EASE_PER_FRAME = 0.08f
         /** これより大きく向きが変わったコマ（振り回し）は重ねない [rad]（約4°） */

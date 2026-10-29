@@ -82,10 +82,10 @@ data class LiveInfo(
  * Camera2の制御。背面カメラ1台、プレビュー（SurfaceTexture）＋YUV最大サイズの2出力。
  *
  * 露出の決め方：
- *  - P・ISOオート：ISPのAE（露出補正はヘッドルーム分を引いて渡す）
- *  - それ以外（Tv、M、ISO固定）：ISPのAEを止め、アプリ側の測光値（onMeter）で
- *    固定されていない方（ISOかシャッター速度）を決める。M・ISO固定は何も動かさない
- * どのモードでも、ISPの出力は「素の明るさが −ヘッドルーム」付近を狙い、仕上げの明るさはアプリ側のゲインで決める。
+ *  - P・ISOオート：ISPのAE（露出補正はヘッドルーム分を引いて渡す）に、測光から決めるゆっくりした補正を足す
+ *  - Tv：ISPのAEを止め、アプリ側の測光値（onMeter）で ISO を決める（固定した ISO は上限）
+ *  - P・ISO固定：同じくシャッター速度を決める
+ * どのモードでも、ISPの出力は「素の明るさが −ヘッドルーム」付近を狙い、アプリ側でヘッドルーム分のゲインを戻す。
  */
 class CameraController(private val context: Context) {
 
@@ -127,6 +127,7 @@ class CameraController(private val context: Context) {
     val isoChoices: List<Int>
     private val activeArray: Rect
     private val awbModes: IntArray
+    private val afModes: IntArray
     private val maxAfRegions: Int
     private val fpsRanges: Array<Range<Int>>
     /** ズーム倍率の範囲（広角側が 1 未満のこともある） */
@@ -152,8 +153,6 @@ class CameraController(private val context: Context) {
 
     @Volatile private var lastResult: TotalCaptureResult? = null
 
-    // ------------------------------------------------------------ レンズの歪み
-    /** 本体の歪み補正で選べる値 */
     // ------------------------------------------------------------ 周辺減光の補正の倍率（偽色の対策）
     private val supportsShadingMap: Boolean by lazy {
         CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON in
@@ -163,8 +162,7 @@ class CameraController(private val context: Context) {
     private val ultraWideId: String? by lazy {
         val ids = runCatching { characteristics.physicalCameraIds }.getOrNull().orEmpty()
         if (ids.size < 2) null else ids.minByOrNull { id ->
-            runCatching { manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() }
-                .getOrNull() ?: Float.MAX_VALUE
+            charsOf(id)?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: Float.MAX_VALUE
         }
     }
     /** 本体が場所ごとに掛けている倍率（約1秒ごとに更新）。null = 取れない */
@@ -214,27 +212,28 @@ class CameraController(private val context: Context) {
     @Volatile var appNr: Boolean = true
     /** シャープネスの設定（静止画。プレビュー・動画はレンダラー） */
     @Volatile var sharpness: Int = 2
-    /** 物理カメラごとの「焦点距離 ÷ センサーの横幅」（ジャイロで手ぶれを打ち消すのに使う） */
-    private val focalRatios = HashMap<String, Float>()
+    /**
+     * 物理カメラ（null = 論理カメラ）の特性。プレビュー中に何度も引くので覚えておく
+     * （getCameraCharacteristics は毎回システムに問い合わせる）
+     */
+    private val physicalChars = java.util.concurrent.ConcurrentHashMap<String, CameraCharacteristics>()
+
+    private fun charsOf(physicalId: String?): CameraCharacteristics? =
+        if (physicalId == null) characteristics
+        else physicalChars[physicalId] ?: runCatching { manager.getCameraCharacteristics(physicalId) }.getOrNull()?.also { physicalChars[physicalId] = it }
+
+    /** 焦点距離 [mm]。分からなければ 0 */
+    private fun focalMm(physicalId: String?): Float =
+        charsOf(physicalId)?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
 
     /** いま映しているカメラの焦点距離 [m]（ブリージングの見積もり用）。分からなければ 0 */
-    fun focalLengthM(physicalId: String?): Float = runCatching {
-        val id = physicalId ?: "-"
-        val ch = if (id == "-") characteristics else context.getSystemService(android.hardware.camera2.CameraManager::class.java).getCameraCharacteristics(id)
-        (ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f) / 1000f
-    }.getOrDefault(0f)
+    fun focalLengthM(physicalId: String?): Float = focalMm(physicalId) / 1000f
 
-    /** いま映しているカメラの「焦点距離 ÷ センサーの横幅」。分からなければ 0 */
+    /** いま映しているカメラの「焦点距離 ÷ センサーの横幅」（ジャイロで手ぶれを打ち消すのに使う）。分からなければ 0 */
     fun focalRatio(physicalId: String?): Float {
-        val id = physicalId ?: "-"
-        return focalRatios.getOrPut(id) {
-            runCatching {
-                val ch = if (id == "-") characteristics else context.getSystemService(android.hardware.camera2.CameraManager::class.java).getCameraCharacteristics(id)
-                val f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
-                val w = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
-                if (f > 0f && w > 0f) f / w else 0f
-            }.getOrDefault(0f)
-        }
+        val f = focalMm(physicalId)
+        val w = charsOf(physicalId)?.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 0f
+        return if (f > 0f && w > 0f) f / w else 0f
     }
 
     /** 静止画の適正値（Sharpen.key ごと） */
@@ -295,6 +294,7 @@ class CameraController(private val context: Context) {
         activeArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             ?: Rect(0, 0, captureSize.width, captureSize.height)
         awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
+        afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
         maxAfRegions = characteristics.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
         fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
         zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -312,17 +312,17 @@ class CameraController(private val context: Context) {
             "高画素出力" to (highResCaptureSize?.let { mp(it) } ?: "なし"),
             "光学手ぶれ補正" to (if (hasOis) "あり・常にオン" else "なし"),
             "電子手ぶれ補正" to (if (supportsEis) "動画のみ・画角が少し狭まる" else "なし"),
-        ) + physicalSensorInfo(manager) + capabilityInfo(manager, caps)
+        ) + physicalSensorInfo() + capabilityInfo(caps)
     }
 
     /**
      * 物理カメラ（標準・超広角）ごとのセンサーの情報。アプリに見えるのは論理カメラ（2台をまとめたもの）なので、
      * 全画素（ビニングしない最大の解像度）を公開しているかは物理カメラの側も調べる
      */
-    private fun physicalSensorInfo(manager: android.hardware.camera2.CameraManager): List<Pair<String, String>> {
+    private fun physicalSensorInfo(): List<Pair<String, String>> {
         val ids = runCatching { characteristics.physicalCameraIds }.getOrNull().orEmpty()
         return ids.sorted().mapNotNull { id ->
-            val ch = runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: return@mapNotNull null
+            val ch = charsOf(id) ?: return@mapNotNull null
             fun mp(sz: Size) = String.format(java.util.Locale.US, "%.1fMP", sz.width * sz.height / 1e6)
             val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
             val px = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
@@ -355,7 +355,7 @@ class CameraController(private val context: Context) {
     }
 
     /** 露出を変えた連写合成（HDR）や10bit・RAWに使える機能があるか（実機での確認用） */
-    private fun capabilityInfo(manager: android.hardware.camera2.CameraManager, caps: IntArray): List<Pair<String, String>> {
+    private fun capabilityInfo(caps: IntArray): List<Pair<String, String>> {
         fun yn(b: Boolean) = if (b) "あり" else "なし"
         val level = when (characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
             CameraMetadata.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
@@ -471,11 +471,11 @@ class CameraController(private val context: Context) {
 
     // ---------------------------------------------------------------- 露出
 
-    /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
     /** 自動で動かす ISO の上限（Tv で ISO を固定したときはその値） */
     private fun isoCap(s: CameraSettings): Int =
         if (s.mode == ExposureMode.TV && s.iso != null) s.iso.coerceIn(isoRange.lower, isoRange.upper) else isoRange.upper
 
+    /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
     private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
         if (!s.manualSensor || !supportsManual) return null
         var t = when (s.mode) {
@@ -489,13 +489,13 @@ class CameraController(private val context: Context) {
         return t.coerceIn(exposureRange.lower, exposureRange.upper) to iso.coerceIn(isoRange.lower, isoRange.upper)
     }
 
-    /**
-     * レンダラーの測光結果（素の輝度の対数平均 [EV]）。GLスレッドから呼ばれる。
-     * マニュアル系のモードで、固定されていない方（ISO か シャッター速度）を動かす。
-     */
-    /** プレビューの撮影結果ごと（コマの時刻・露出時間・ISO・本体のデジタルゲイン）。露出の段を描画で打ち消すのに使う */
+    /** プレビューの撮影結果ごと（コマの時刻・露出時間・ISO・本体のデジタルゲイン・ピント位置）。露出の段を描画で打ち消すのに使う */
     @Volatile var onSensorResult: ((Long, Long, Int, Int, Float) -> Unit)? = null
 
+    /**
+     * レンダラーの測光結果（素の輝度の対数平均 [EV]、明るい側の色成分 [EV]）。GLスレッドから呼ばれる。
+     * P・ISOオートは ISP の AE への補正を、それ以外は固定されていない方（ISO か シャッター速度）を動かす。
+     */
     fun onMeter(meanRawEv: Float, hiRawEv: Float = Float.NaN) {
         handler.post {
             val s = settings
@@ -567,8 +567,7 @@ class CameraController(private val context: Context) {
         return maxOf(minOf(byMean, byHighlight), byMean - MAX_PROTECT_EV)
     }
 
-    /** センサーの ISO（直近の撮影結果）と、ISP のノイズリダクションを使っているか（ヒステリシス付き） */
-    @Volatile private var lastIso = 0
+    /** ISP のノイズリダクションを使っているか（直近の撮影結果の ISO から、ヒステリシス付きで決める） */
     @Volatile private var ispNrOn = false
     /** ISP のノイズリダクションを使っているか（表示・記録用） */
     val ispNoiseReductionOn: Boolean get() = ispNrOn
@@ -596,7 +595,6 @@ class CameraController(private val context: Context) {
             if (s.wb.awbMode in awbModes) s.wb.awbMode else CameraMetadata.CONTROL_AWB_MODE_AUTO)
 
         val region = afRegion
-        val afModes = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
         if (region != null && maxAfRegions > 0) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
             b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
@@ -634,15 +632,14 @@ class CameraController(private val context: Context) {
     private val repeatingCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, result: TotalCaptureResult) {
             lastResult = result
+            val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             onSensorResult?.let { cb ->
                 val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
-                val t = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
-                if (ts != null && t != null && iso != null) cb(ts, t, iso, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100,
+                if (ts != null && exposure != null && iso != null) cb(ts, exposure, iso, result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100,
                     result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f)
             }
-            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { iso ->
-                lastIso = iso
+            if (iso != null) {
                 // ISO 1600 以上で ISP のノイズリダクションを入れ、1100 以下で切る（境目で行ったり来たりしないように）
                 val want = if (ispNrOn) iso > ISP_NR_OFF_ISO else iso >= ISP_NR_ON_ISO
                 if (want != ispNrOn) { ispNrOn = want; handler.post { updateRepeating() } }
@@ -651,8 +648,8 @@ class CameraController(private val context: Context) {
             updateShading(result)
             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
             _live.value = LiveInfo(
-                exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
-                iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
+                exposureTimeNs = exposure,
+                iso = iso,
                 afLocked = afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED,
                 aeLocked = aeLocked || aeLockUser,
                 afPoint = afPointView,
@@ -682,12 +679,18 @@ class CameraController(private val context: Context) {
 
     // ---------------------------------------------------------------- AF・ロック
 
-    private suspend fun triggerAfAndWait(): Boolean {
-        val s = session ?: return false
+    /** AF の開始・取り消しを1回だけ送る（いつものプレビューの要求に載せる） */
+    private fun sendAfTrigger(trigger: Int) {
+        val s = session ?: return
         previewRequest()?.let { b ->
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
             runCatching { s.capture(b.build(), repeatingCallback, handler) }
         }
+    }
+
+    private suspend fun triggerAfAndWait(): Boolean {
+        if (session == null) return false
+        sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START)
         val deadline = System.currentTimeMillis() + 1200
         while (System.currentTimeMillis() < deadline) {
             val st = lastResult?.get(CaptureResult.CONTROL_AF_STATE)
@@ -698,12 +701,14 @@ class CameraController(private val context: Context) {
         return false
     }
 
-    private fun cancelAf() {
-        val s = session ?: return
-        previewRequest()?.let { b ->
-            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-            runCatching { s.capture(b.build(), repeatingCallback, handler) }
-        }
+    private fun cancelAf() = sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+
+    /** 半押し・撮影で掛けた AF・AE のロックを解いて、プレビューの要求を戻す */
+    private fun unlockAfAe() {
+        afHeld = false
+        aeLocked = false
+        cancelAf()
+        updateRepeating()
     }
 
     /** シャッター半押し：AEをロックしてAFを合わせる。合焦したら true */
@@ -717,15 +722,8 @@ class CameraController(private val context: Context) {
 
     /** 半押しを離した（撮影せずに） */
     fun releaseHalfPress() {
-        if (!afHeld && !aeLocked) return
-        afHeld = false
-        aeLocked = false
-        cancelAf()
-        updateRepeating()
+        if (afHeld || aeLocked) unlockAfAe()
     }
-
-    /** AE/AFロックの状態（UIのロック表示とゲインの固定に使う） */
-    val isAeLocked: Boolean get() = aeLocked || aeLockUser
 
     /** AEロックボタン（✱）。もう一度押すまで露出を固定する */
     fun setAeLock(on: Boolean) {
@@ -745,15 +743,13 @@ class CameraController(private val context: Context) {
         val sensorAspect = activeArray.width().toFloat() / activeArray.height()
         val texAspect = previewSize.width.toFloat() / previewSize.height
         val vyS = 0.5f + (vy - 0.5f) * (sensorAspect / texAspect)
-        val (sx0, sy0) = when (rel) {
+        // CONTROL_ZOOM_RATIO を使うとき、3Aの領域はズーム後の画角に対する座標なので、そのまま使う
+        val (sx, sy) = when (rel) {
             90 -> vyS to 1f - vx
             180 -> 1f - vx to 1f - vyS
             270 -> 1f - vyS to vx
             else -> vx to vyS
         }
-        // CONTROL_ZOOM_RATIO を使うとき、3Aの領域はズーム後の画角に対する座標なので、そのまま使う
-        val sx = sx0
-        val sy = sy0
         val half = (activeArray.width() * 0.06f).toInt()
         val cx = activeArray.left + (sx * activeArray.width()).toInt()
         val cy = activeArray.top + (sy * activeArray.height()).toInt()
@@ -763,11 +759,7 @@ class CameraController(private val context: Context) {
         afPointView = vx to vy
         handler.post {
             updateRepeating()
-            val s = session ?: return@post
-            previewRequest()?.let { b ->
-                b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-                runCatching { s.capture(b.build(), repeatingCallback, handler) }
-            }
+            sendAfTrigger(CameraMetadata.CONTROL_AF_TRIGGER_START)
         }
     }
 
@@ -831,22 +823,19 @@ class CameraController(private val context: Context) {
 
             val tShot = System.currentTimeMillis()
 
-            // 4. AF・AEのロックを解いてプレビューへ戻す
-            afHeld = false
-            aeLocked = false
+            // 4. AF・AEのロックとタッチAFの位置を解いてプレビューへ戻す
             afRegion = null
             afPointView = null
-            cancelAf()
-            updateRepeating()
+            unlockAfAe()
 
             val captureTiming = "AF ${tAf - t0}・撮影 ${tShot - tAf}"
             val zoomNow = zoomRatio
             val sharpNow = sharpness
             val calibNow = sharpCalib
             Shot(captureTiming) {
-            val td0 = System.currentTimeMillis()
             // 5. ノイズリダクション → トーン処理（CPU）。強さは実効 ISO、量はこの写真から測る（プレビューと同じ指標）
             val takenAt = System.currentTimeMillis()
+            val td0 = takenAt
             val isoEff = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0) * 2f.pow(appGainEv - HEADROOM_EV)
             var nrSigma = 0f
             var tNr = td0
@@ -899,12 +888,7 @@ class CameraController(private val context: Context) {
                 timing = "$captureTiming・NR ${tNr - td0}・トーン ${tTone - tNr}・保存 ${tSave - tTone} ms")
             }
         } finally {
-            if (afHeld || aeLocked) {
-                afHeld = false
-                aeLocked = false
-                cancelAf()
-                updateRepeating()
-            }
+            if (afHeld || aeLocked) unlockAfAe()
         }
     }
 
@@ -957,8 +941,7 @@ class CameraController(private val context: Context) {
      * 背面カメラ：(センサー向き + 端末の向き) mod 360
      */
     private fun jpegRotation(deviceOrientation: Int): Int {
-        val dev = if (deviceOrientation == OrientationEventListener.ORIENTATION_UNKNOWN) 0
-        else ((deviceOrientation + 45) / 90 * 90) % 360
+        val dev = if (deviceOrientation == OrientationEventListener.ORIENTATION_UNKNOWN) 0 else snapOrientation(deviceOrientation)
         return (sensorOrientation + dev) % 360
     }
 
@@ -985,6 +968,9 @@ class CameraController(private val context: Context) {
         private const val RESIDUAL_MAX_EV = 2f
         /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
+
+        /** 端末の向き（OrientationEventListener の角度）を 0・90・180・270 に丸める */
+        fun snapOrientation(deg: Int): Int = ((deg + 45) / 90 * 90) % 360
 
         private fun is4by3(s: Size) = abs(s.width * 3 - s.height * 4) <= s.width / 100
         private fun is16by9(s: Size) = abs(s.width * 9 - s.height * 16) <= s.width / 100

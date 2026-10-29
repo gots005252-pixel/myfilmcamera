@@ -48,7 +48,7 @@ object Sharpen {
     fun noiseFactor(sigmaLsb: Float): Float = 1f / (1f + (sigmaLsb / 4f) * (sigmaLsb / 4f))
 
     /** 明るさ（0〜1、エンコード後）による重み */
-    fun lumaWeight(e: Float): Float = smooth(0.04f, 0.15f, e) * (1f - smooth(0.88f, 0.98f, e))
+    fun lumaWeight(e: Float): Float = smoothstep(0.04f, 0.15f, e) * (1f - smoothstep(0.88f, 0.98f, e))
 
     /** 1つの帯域の強め方：帯域の値 g（ノイズリダクション後）→ 足す量 */
     fun extra(g: Float, noise: Float, band: Int, gain: Float): Float {
@@ -75,8 +75,4 @@ object Sharpen {
     fun gamutLimit(dy: Float, minC: Float, maxC: Float): Float =
         if (dy > 0f) min(dy, max(1f - maxC, 0f)) else max(dy, -max(minC, 0f))
 
-    private fun smooth(a: Float, b: Float, x: Float): Float {
-        val t = ((x - a) / (b - a)).coerceIn(0f, 1f)
-        return t * t * (3 - 2 * t)
-    }
 }

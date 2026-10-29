@@ -1,6 +1,5 @@
 package com.myfilmcamera.editor
 
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -27,7 +26,6 @@ import android.opengl.GLES30
 import android.opengl.GLUtils
 import android.os.Handler
 import android.os.HandlerThread
-import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -35,13 +33,12 @@ import android.view.Surface
 import com.myfilmcamera.gallery.MediaItem
 import com.myfilmcamera.record.Mp4Timecode
 import com.myfilmcamera.record.VideoRecorder
+import com.myfilmcamera.render.Gl
+import com.myfilmcamera.save.MediaFiles
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 /**
  * 編集の書き出し。各片をデコードして GL で描き（テロップを重ね）、エンコードし直す（コマ単位で切れる）。
@@ -49,7 +46,6 @@ import java.util.Locale
  * タイムコードは最初の片の元のタイムコードを引き継ぐ。
  */
 object EditExporter {
-    private const val FOLDER = "Movies/MyFilmCamera"
     private const val TIMEOUT_US = 10_000L
 
     /** 素材を読み込む（長さ・コマ数・タイムコード・向き・音声の種類） */
@@ -82,10 +78,7 @@ object EditExporter {
         }
         ex.release()
         val (tc, lpcm) = runCatching {
-            context.contentResolver.openFileDescriptor(item.uri, "r")?.use { pfd ->
-                val io = VideoRecorder.FdIo(pfd.fileDescriptor)
-                Mp4Timecode.read(io) to (Mp4Timecode.readLpcm(io) != null)
-            }
+            MediaFiles.withIo(context, item.uri) { io -> Mp4Timecode.read(io) to (Mp4Timecode.readLpcm(io) != null) }
         }.getOrNull() ?: (null to false)
         EditSource(
             uri = item.uri.toString(), name = item.name, label = ('A' + i).toString(),
@@ -101,52 +94,37 @@ object EditExporter {
      */
     fun export(context: Context, e: EditState, progress: (String, Float) -> Unit, cancelled: () -> Boolean): Uri {
         require(e.segments.isNotEmpty()) { "片がありません" }
-        val first = e.sources[e.segments[0].src]
-        val mov = first.mov
-        val useLpcm = mov
+        val mov = e.sources[e.segments[0].src].mov
         val resolver = context.contentResolver
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val name = "MFC_EDIT_$stamp.${if (mov) "mov" else "mp4"}"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.MIME_TYPE, if (mov) "video/quicktime" else "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, FOLDER)
-            put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
-            put(MediaStore.Video.Media.IS_PENDING, 1)
-        }
-        val uri = resolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
-            ?: error("MediaStoreへの登録に失敗")
+        val name = "MFC_EDIT_${MediaFiles.stamp()}.${if (mov) "mov" else "mp4"}"
         val pcm = File(context.cacheDir, "edit_audio.pcm")
         try {
-            // 1. 音声をつなぐ
-            val hasAudio = e.segments.indices.any { e.sources[e.audioFor(it).first].hasAudio }
-            val audioFrames = if (hasAudio) EditAudio.render(context, e, pcm, { progress("音声", it) }, cancelled) else 0L
-            if (cancelled()) error("中止しました")
-
-            // 2. 映像（＋MP4 なら AAC）を書き出す
-            resolver.openFileDescriptor(uri, "rw")!!.use { out ->
-                VideoJob(context, e, out.fileDescriptor, if (hasAudio && !useLpcm) pcm else null, audioFrames, progress, cancelled).run()
+            return MediaFiles.write(context, video = true, name, if (mov) "video/quicktime" else "video/mp4") { uri ->
+                // 1. 音声をつなぐ
+                val hasAudio = e.segments.indices.any { e.sources[e.audioFor(it).first].hasAudio }
+                val audioFrames = if (hasAudio) EditAudio.render(context, e, pcm, { progress("音声", it) }, cancelled) else 0L
                 if (cancelled()) error("中止しました")
-                val io = VideoRecorder.FdIo(out.fileDescriptor)
-                // 3. MOV：無圧縮の音声を書き足す
-                if (hasAudio && useLpcm && audioFrames > 0) {
-                    progress("音声を書き込み中", 1f)
-                    RandomAccessFile(pcm, "r").use { raf ->
-                        Mp4Timecode.appendLpcm(io, EditAudio.RATE, EditAudio.CH, audioFrames) { from, n ->
-                            val b = ByteArray(n * EditAudio.BPF)
-                            raf.seek(from * EditAudio.BPF); raf.readFully(b); b
+
+                // 2. 映像（＋MP4 なら AAC）を書き出す。MOV の音声は無圧縮のまま後から書き足す
+                resolver.openFileDescriptor(uri, "rw")!!.use { out ->
+                    VideoJob(context, e, out.fileDescriptor, if (hasAudio && !mov) pcm else null, audioFrames, progress, cancelled).run()
+                    if (cancelled()) error("中止しました")
+                    val io = VideoRecorder.FdIo(out.fileDescriptor)
+                    // 3. MOV：無圧縮の音声を書き足す
+                    if (hasAudio && mov && audioFrames > 0) {
+                        progress("音声を書き込み中", 1f)
+                        RandomAccessFile(pcm, "r").use { raf ->
+                            Mp4Timecode.appendLpcm(io, EditAudio.RATE, EditAudio.CH, audioFrames) { from, n ->
+                                val b = ByteArray(n * EditAudio.BPF)
+                                raf.seek(from * EditAudio.BPF); raf.readFully(b); b
+                            }
                         }
                     }
+                    // 4. タイムコード（最初の片の元のタイムコード）
+                    e.outputTc()?.let { (f, fps) -> runCatching { Mp4Timecode.write(io, f, fps) } }
+                    if (mov) runCatching { Mp4Timecode.markQuickTime(io) }
                 }
-                // 4. タイムコード（最初の片の元のタイムコード）
-                e.outputTc()?.let { (f, fps) -> runCatching { Mp4Timecode.write(io, f, fps) } }
-                if (mov) runCatching { Mp4Timecode.markQuickTime(io) }
             }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }, null, null)
-            return uri
-        } catch (ex: Throwable) {
-            runCatching { resolver.delete(uri, null, null) }
-            throw ex
         } finally {
             pcm.delete()
         }
@@ -463,8 +441,8 @@ object EditExporter {
             ctx = EGL14.eglCreateContext(dpy, cfg, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
             surf = EGL14.eglCreateWindowSurface(dpy, cfg, input, intArrayOf(EGL14.EGL_NONE), 0)
             EGL14.eglMakeCurrent(dpy, surf, surf, ctx)
-            oesProg = program(VERT, OES_FRAG)
-            bmpProg = program(VERT, BMP_FRAG)
+            oesProg = Gl.program(VERT, OES_FRAG)
+            bmpProg = Gl.program(VERT, BMP_FRAG)
             val t = IntArray(2)
             GLES30.glGenTextures(2, t, 0)
             oesTex = t[0]; titleTex = t[1]
@@ -619,19 +597,4 @@ uniform sampler2D uTex;
 out vec4 o;
 void main() { o = texture(uTex, vUv); }
 """
-
-    private fun program(vs: String, fs: String): Int {
-        fun sh(type: Int, src: String): Int {
-            val s = GLES30.glCreateShader(type)
-            GLES30.glShaderSource(s, src); GLES30.glCompileShader(s)
-            val ok = IntArray(1); GLES30.glGetShaderiv(s, GLES30.GL_COMPILE_STATUS, ok, 0)
-            if (ok[0] == 0) error("シェーダ：" + GLES30.glGetShaderInfoLog(s))
-            return s
-        }
-        val p = GLES30.glCreateProgram()
-        GLES30.glAttachShader(p, sh(GLES30.GL_VERTEX_SHADER, vs))
-        GLES30.glAttachShader(p, sh(GLES30.GL_FRAGMENT_SHADER, fs))
-        GLES30.glLinkProgram(p)
-        return p
-    }
 }

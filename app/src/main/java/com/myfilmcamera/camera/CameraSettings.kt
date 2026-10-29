@@ -47,7 +47,7 @@ data class CameraSettings(
     val userEv: Float = 0f,
     /** null = ISO AUTO */
     val iso: Int? = null,
-    /** Tv / M のシャッター速度 [ns] */
+    /** Tv のシャッター速度 [ns]。動画では 1コマの長さを超えられない（CameraController で切り詰める） */
     val shutterNs: Long = 1_000_000_000L / 125,
     val wb: WhiteBalance = WhiteBalance.AUTO,
     val metering: Metering = Metering.EVALUATIVE,
@@ -59,7 +59,7 @@ data class CameraSettings(
     val nega: Boolean = false,
     /** モノクロにする（FUNC のボタン） */
     val mono: Boolean = false,
-    /** 録画中（露出は P・ISOオート、画角は 16:9）。撮影モードではない */
+    /** 録画中（画角は 16:9。露出のモードはそのまま効く）。撮影モードではなく、保存もしない */
     val video: Boolean = false,
     val videoFps: Int = 30,
     /** 動画に音を入れるか */
@@ -89,12 +89,6 @@ data class CameraSettings(
     /** ISPのAEを止めてアプリ側で露出を決めるか */
     val manualSensor: Boolean get() = mode != ExposureMode.P || iso != null
 
-    /**
-     * 実際に使う設定。動画でも Tv・ISO固定がそのまま効く（ノイズの測定など、露出を固定して撮るため）。
-     * シャッター速度は 1コマの長さを超えられない（CameraController で切り詰める）
-     */
-    fun effective(): CameraSettings = this
-
     /** 動画の1コマの長さ [ns] */
     val frameNs: Long get() = 1_000_000_000L / videoFps.coerceAtLeast(1)
 
@@ -118,7 +112,6 @@ data class CameraSettings(
             .putString("tone", tone.id)
             .putBoolean("nega", nega)
             .putBoolean("mono", mono)
-            .putBoolean("video", video)
             .putInt("videoFps", videoFps)
             .putBoolean("audio", audio)
             .putInt("videoMbps", videoMbps)

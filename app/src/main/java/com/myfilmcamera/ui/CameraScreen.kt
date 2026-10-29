@@ -8,8 +8,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -186,14 +184,11 @@ fun CameraScreen(
         }
         Panel(
             modifier = Modifier.width(PanelWidth).fillMaxHeight(),
-            live = live, meter = meter, settings = settings, aperture = aperture,
-            dialTarget = dialTarget, wheelTarget = wheelTarget, aeLockOn = aeLockOn, busy = busy,
-            recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
+            settings = settings, dialTarget = dialTarget, wheelTarget = wheelTarget, busy = busy, recording = recording,
             zoom = zoom, zoomMin = zoomMin, zoomMax = zoomMax,
             funcOpen = funcOpen,
-            onMode = onMode, onRec = onRec, onPlayback = onPlayback, onZoomSet = onZoomSet, onEvSet = onEvSet, onDialTarget = onDialTarget,
-            onFuncSet = onFuncSet, onDisp = onDisp, onAeLock = onAeLock,
-            onWheelStep = onWheelStep, onWheelDir = onWheelDir,
+            onMode = onMode, onRec = onRec, onPlayback = onPlayback, onZoomSet = onZoomSet, onEvSet = onEvSet,
+            onFuncSet = onFuncSet, onWheelStep = onWheelStep, onWheelDir = onWheelDir,
             onHalfPress = onHalfPress, onFullPress = onFullPress, onCancelPress = onCancelPress,
             onMenu = onMenu,
         )
@@ -358,8 +353,8 @@ private fun LcdArea(
             funcItems.getOrNull(funcIndex)?.let { item ->
                 val filters: (@Composable ColumnScope.() -> Unit)? = if (item.icon == Picto.STYLE) {
                     {
-                        FilterToggle(Picto.NEGA, null, settings.nega, Modifier.size(40.dp, 36.dp), onNega)
-                        FilterToggle(Picto.MONO, null, settings.mono, Modifier.size(40.dp, 36.dp), onMono)
+                        FilterToggle(Picto.NEGA, settings.nega, Modifier.size(40.dp, 36.dp), onNega)
+                        FilterToggle(Picto.MONO, settings.mono, Modifier.size(40.dp, 36.dp), onMono)
                     }
                 } else null
                 FuncOptions(item, Modifier.align(Alignment.CenterStart).padding(start = 8.dp, top = 26.dp, bottom = 30.dp), filters)
@@ -417,17 +412,9 @@ private fun FuncColumn(
 }
 
 @Composable
-private fun FilterToggle(kind: Picto, label: String?, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    Row(
-        modifier.height(36.dp).clip(RoundedCornerShape(6.dp))
-            .background(if (on) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
-            .border(1.dp, if (on) Accent else Color(0xFF3E3E3E), RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
-    ) {
+private fun FilterToggle(kind: Picto, on: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Box(modifier.height(36.dp).keyFrame(on, true, 6.dp, onClick), contentAlignment = Alignment.Center) {
         Pictogram(kind, if (on) Ink else Quiet, 22.dp)
-        if (label != null) Text(" $label", color = if (on) Ink else Quiet, fontSize = 12.sp, maxLines = 1)
     }
 }
 
@@ -489,27 +476,15 @@ private fun FuncOptions(item: FuncItem, modifier: Modifier, filters: (@Composabl
                             return Math.round(f * (n - 1))
                         }
                         var last = -1
-                        fun pick(y: Float) {
-                            val i = indexAt(y)
+                        trackPress { p, first ->
+                            if (first) last = -1
+                            val i = indexAt(p.y)
                             if (i != last) {
                                 last = i
                                 if (i != latest.selected) {
                                     latest.onSelect(i)
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
-                            }
-                        }
-                        awaitEachGesture {
-                            val down = awaitFirstDown()
-                            last = -1
-                            pick(down.position.y)
-                            down.consume()
-                            while (true) {
-                                val e = awaitPointerEvent()
-                                val c = e.changes.firstOrNull() ?: break
-                                if (!c.pressed) break
-                                pick(c.position.y)
-                                c.consume()
                             }
                         }
                     },
@@ -585,19 +560,11 @@ private val ZoomHeight = 64.dp
 @Composable
 private fun Panel(
     modifier: Modifier,
-    live: LiveInfo,
-    meter: MeterInfo,
     settings: CameraSettings,
-    aperture: Float?,
     dialTarget: DialTarget,
     wheelTarget: DialTarget,
-    aeLockOn: Boolean,
     busy: Boolean,
     recording: Boolean,
-    recSeconds: Int,
-    timecode: String?,
-    recLevel: Float,
-    micLabel: String?,
     zoom: Float,
     zoomMin: Float,
     zoomMax: Float,
@@ -607,10 +574,7 @@ private fun Panel(
     onPlayback: () -> Unit,
     onZoomSet: (Float) -> Unit,
     onEvSet: (Float) -> Unit,
-    onDialTarget: (DialTarget) -> Unit,
     onFuncSet: () -> Unit,
-    onDisp: () -> Unit,
-    onAeLock: () -> Unit,
     onWheelStep: (Int) -> Unit,
     onWheelDir: (WheelDir) -> Unit,
     onHalfPress: () -> Unit,
@@ -649,15 +613,8 @@ private fun Panel(
 
 /** ボタン（すべて同じ形・同じ文字の大きさ） */
 @Composable
-private fun Key(label: String, modifier: Modifier, selected: Boolean, enabled: Boolean = true, red: Boolean = false, onClick: () -> Unit) {
-    val on = if (red) Rec else Accent
-    Box(
-        modifier.clip(RoundedCornerShape(8.dp))
-            .background(if (selected) on.copy(alpha = if (red) 0.9f else 0.3f) else Color(0xFF242424))
-            .border(1.dp, if (selected) on else Color(0xFF3E3E3E), RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
+private fun Key(label: String, modifier: Modifier, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(modifier.keyFrame(selected, enabled, 8.dp, onClick), contentAlignment = Alignment.Center) {
         Text(label, color = if (enabled) Ink else Color(0xFF666666), fontSize = TKey, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
@@ -665,13 +622,7 @@ private fun Key(label: String, modifier: Modifier, selected: Boolean, enabled: B
 /** ピクトグラムのボタン（Key と同じ形） */
 @Composable
 private fun IconKey(kind: Picto, modifier: Modifier, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(
-        modifier.clip(RoundedCornerShape(8.dp))
-            .background(if (selected) Accent.copy(alpha = 0.3f) else Color(0xFF242424))
-            .border(1.dp, if (selected) Accent else Color(0xFF3E3E3E), RoundedCornerShape(8.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
+    Box(modifier.keyFrame(selected, enabled, 8.dp, onClick), contentAlignment = Alignment.Center) {
         Pictogram(kind, if (enabled) Ink else Color(0xFF666666), 22.dp)
     }
 }
@@ -757,22 +708,10 @@ private fun EvGauge(ev: Float, active: Boolean, dial: Boolean, onEvSet: (Float) 
                     return (Math.round((x - size.width / 2f) / unit * 3f).coerceIn(-9, 9)) / 3f
                 }
                 var last = Float.NaN
-                fun set(x: Float) {
-                    val v = evAt(x)
+                trackPress { p, first ->
+                    if (first) last = Float.NaN
+                    val v = evAt(p.x)
                     if (v != last) { last = v; latest(v); haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
-                }
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    last = Float.NaN
-                    set(down.position.x)
-                    down.consume()
-                    while (true) {
-                        val e = awaitPointerEvent()
-                        val c = e.changes.firstOrNull() ?: break
-                        if (!c.pressed) break
-                        set(c.position.x)
-                        c.consume()
-                    }
                 }
             },
     ) {
@@ -896,7 +835,7 @@ private fun InfoText(text: String, mono: Boolean = false) =
 @Composable
 private fun LevelMeter(level: Float) {
     val db = if (level <= 1e-4f) -60f else (20f * kotlin.math.log10(level)).coerceIn(-60f, 0f)
-    Canvas(Modifier.size(176.dp, 6.dp)) {
+    Canvas(Modifier.fillMaxWidth().height(6.dp)) {
         drawRect(Color(0xFF2A2A2A), size = size)
         val f = (db + 60f) / 60f
         val warn = (54f / 60f) * size.width
@@ -948,23 +887,15 @@ private fun ZoomGauge(zoom: Float, zoomMin: Float, zoomMax: Float, onSet: (Float
                     val f = ((x - edge) / (size.width - 2 * edge)).coerceIn(0f, 1f)
                     return kotlin.math.exp(lo + (hi - lo) * f)
                 }
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    latest(zoomAt(down.position.x))
-                    down.consume()
-                    var lastStep = -1
-                    while (true) {
-                        val e = awaitPointerEvent()
-                        val c = e.changes.firstOrNull() ?: break
-                        if (!c.pressed) break
-                        val z = zoomAt(c.position.x)
-                        latest(z)
-                        // 1倍・2倍・4倍…を越えるたびに触感
-                        val step = kotlin.math.floor(kotlin.math.ln(z) / kotlin.math.ln(2f)).toInt()
-                        if (lastStep != -1 && step != lastStep) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        lastStep = step
-                        c.consume()
-                    }
+                var lastStep = -1
+                trackPress { p, first ->
+                    val z = zoomAt(p.x)
+                    latest(z)
+                    if (first) { lastStep = -1; return@trackPress }
+                    // 1倍・2倍・4倍…を越えるたびに触感
+                    val step = kotlin.math.floor(kotlin.math.ln(z) / kotlin.math.ln(2f)).toInt()
+                    if (lastStep != -1 && step != lastStep) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    lastStep = step
                 }
             },
     ) {

@@ -1,11 +1,9 @@
 package com.myfilmcamera.save
 
-import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
-import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import com.myfilmcamera.tone.ToneParams
 import java.text.SimpleDateFormat
@@ -38,42 +36,20 @@ data class ShotMeta(
 
 object PhotoSaver {
 
-    private const val FOLDER = "DCIM/MyFilmCamera"
     private const val NS = "https://github.com/gots005252-pixel/myfilmcamera/ns/1.0/"
 
-    fun saveJpeg(context: Context, bitmap: Bitmap, meta: ShotMeta, quality: Int = 95): Uri {
-        val resolver = context.contentResolver
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(meta.takenAtMillis))
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "MFC_$stamp.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, FOLDER)
-            put(MediaStore.Images.Media.DATE_TAKEN, meta.takenAtMillis)
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val uri = resolver.insert(collection, values) ?: error("MediaStoreへの登録に失敗")
-
-        try {
+    fun saveJpeg(context: Context, bitmap: Bitmap, meta: ShotMeta, quality: Int = 95): Uri =
+        MediaFiles.write(context, video = false, "MFC_${MediaFiles.stamp(meta.takenAtMillis, millis = true)}.jpg", "image/jpeg", meta.takenAtMillis) { uri ->
+            val resolver = context.contentResolver
             resolver.openOutputStream(uri)?.use { os ->
                 check(bitmap.compress(Bitmap.CompressFormat.JPEG, quality, os)) { "JPEGの書き出しに失敗" }
             } ?: error("出力先を開けません")
-
             resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
                 writeExif(exif, meta, appVersion(context))
                 exif.saveAttributes()
             }
-
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
-            return uri
-        } catch (e: Exception) {
-            resolver.delete(uri, null, null)
-            throw e
         }
-    }
 
     private fun appVersion(context: Context): String =
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
