@@ -219,7 +219,13 @@ void main() {
     }
     // しばらく止まっていた所（A が小さい）は、動きとみなす差を少し大きくする（判定が行ったり来たりしない）
     sig *= mix(1.0, 1.4, smoothstep(0.6, 0.25, p.a));
-    float a = mix(uMinA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));
+    // 細かい模様（草・葉）の所は、前のコマと混ぜない側に寄せる：模様がわずかに動くだけで混ぜた絵が揺らいで見え、
+    // 一方でノイズは模様に紛れて目立たない（マスキング）。平らな所（空・壁）は従来どおり混ぜる
+    float gx = abs(texture(uCur, uv + vec2(uTexel.x, 0.0)).r - texture(uCur, uv - vec2(uTexel.x, 0.0)).r);
+    float gy = abs(texture(uCur, uv + vec2(0.0, uTexel.y)).r - texture(uCur, uv - vec2(0.0, uTexel.y)).r);
+    float tex = smoothstep(4.0 * sig, 12.0 * sig, max(gx, gy));
+    float minA = mix(uMinA, 1.0, tex);
+    float a = mix(minA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));
     float f = a * a + (1.0 - a) * (1.0 - a) * p.a;
     fragColor = vec4(mix(p.rgb, c.rgb, a), f);
 }

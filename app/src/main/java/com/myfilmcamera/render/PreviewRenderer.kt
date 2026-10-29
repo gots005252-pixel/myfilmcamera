@@ -551,17 +551,18 @@ class PreviewRenderer(
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
         if (abs(sc - lastScale) > 0.005f) {
-            lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true
-            robustFor(noiseKey())?.let { noiseProfile = NoiseReduction.capForIso(it, sensorIso) }   // ズームの段が変わったら、その段で覚えた値に
+            lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN; tempPrev = null
+            robustFor(noiseKey())?.let { noiseProfile = capped(it) }   // ズームの段が変わったら、その段で覚えた値に
         }
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
-            robustFor(noiseKey())?.let { noiseProfile = NoiseReduction.capForIso(it, sensorIso) }
+            robustFor(noiseKey())?.let { noiseProfile = capped(it) }
             scaleChangedAt = System.nanoTime()
             temporalReset = true
         }
+        if (tempPending) measureTemporal()
         if (frame % NOISE_EVERY == 0) measureNoise()
         // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
         val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && noiseProfile != null && buildPyramid()
@@ -814,6 +815,54 @@ class PreviewRenderer(
      * ノイズは映像の中央 NOISE_N 四方を等倍・最近傍で写し取り（補間でノイズが薄まらないように）、
      * 静止画と同じ多重解像度の方法で、帯域ごと・明るさごとに測る。
      */
+    /*
+     * 2コマの差によるノイズの測定：模様（草・葉）を拾わずにノイズだけを測る。measureNoise の次のコマで、同じ切り出しをもう一度読む
+     */
+    private var tempPrev: NoiseReduction.Plane? = null
+    private var tempCn = 0
+    private var tempZ = 0f
+    private var tempPending = false
+    private val tempHistory = ArrayDeque<Float>()
+    /** 2コマの差で測った、いちばん細かい帯域の輝度ノイズ（0〜1）。NaN = まだ */
+    @Volatile var temporalSigma: Float = Float.NaN
+        private set
+
+    /** 使うプロファイル：感度からの上限と、2コマの差で測ったノイズの上限をかける */
+    private fun capped(p: NoiseReduction.Profile): NoiseReduction.Profile =
+        NoiseReduction.capByTemporal(NoiseReduction.capForIso(p, sensorIso), temporalSigma)
+
+    private fun readCenterY(cn: Int, z: Float): NoiseReduction.Plane {
+        val (tw, th) = textureSize
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, noiseFbo)
+        GLES30.glViewport(0, 0, cn, cn)
+        GLES30.glUseProgram(noiseProgram)
+        bindCommon(noiseProgram, noiseLoc)
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
+        GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"), 0f)
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uUvScale"), cn * z / tw, cn * z / th)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        draw(noiseProgram)
+        noisePixels.clear()
+        GLES30.glReadPixels(0, 0, cn, cn, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, noisePixels)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        return NoiseReduction.Plane(cn, cn, FloatArray(cn * cn) { (noisePixels.get(it * 4).toInt() and 0xFF) / 255f })
+    }
+
+    private fun measureTemporal() {
+        tempPending = false
+        val prev = tempPrev ?: return
+        val cur = NoiseReduction.band0(readCenterY(tempCn, tempZ))
+        val t = NoiseReduction.temporalSigma(cur, prev) ?: return
+        tempHistory.addLast(t)
+        if (tempHistory.size > 5) tempHistory.removeFirst()
+        // 揺れで差が大きく出る回があるので、最近の小さい方
+        temporalSigma = tempHistory.sorted()[0]
+        noiseProfile?.let { noiseProfile = NoiseReduction.capByTemporal(it, temporalSigma) }
+    }
+
     private fun measureNoise() {
         nrCalls++
         val isoEff = sensorIso * 2f.pow(protectGainEv)
@@ -867,6 +916,7 @@ class PreviewRenderer(
         val n = cn * cn
         fun plane(ch: Int) = NoiseReduction.Plane(cn, cn, FloatArray(n) { (noisePixels.get(it * 4 + ch).toInt() and 0xFF) / 255f })
         val yc = plane(0)
+        tempPrev = NoiseReduction.band0(yc); tempCn = cn; tempZ = z; tempPending = true
         val corners = (0 until 4).map { q ->
             val x0 = (q % 2) * hn
             val y0 = (q / 2) * hn
@@ -891,7 +941,7 @@ class PreviewRenderer(
             if (dq.size > HISTORY_MAX) dq.removeFirst()
         }
         lastKey = key
-        robustFor(key)?.let { noiseProfile = NoiseReduction.capForIso(it, sensorIso) }
+        robustFor(key)?.let { noiseProfile = capped(it) }
         if (valid) nLearn++
         if (valid && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
             noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }

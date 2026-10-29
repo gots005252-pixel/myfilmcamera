@@ -98,6 +98,48 @@ object NoiseReduction {
      * ISO 125 でいちばん細かい帯域の輝度ノイズは 1 前後（8bit）。それの 1.3 倍 × √(ISO/125) を上限にする。
      * 高感度で本体の NR が細かいノイズを消すと測定は小さく出るので、上限はほとんど効かない
      */
+    /** いちばん細かい帯域（[1,2,1]² でならした差） */
+    fun band0(p: Plane): Plane {
+        val s = decompose(p, 1)
+        return Plane(p.w, p.h, FloatArray(p.w * p.h) { s[0].v[it] - s[1].v[it] })
+    }
+
+    /**
+     * 続けて撮った2コマの同じ切り出しの、いちばん細かい帯域の差からノイズを測る（模様は2コマで同じなので消え、ノイズだけが残る）。
+     * 動いた所は差が大きいので、16 画素四方の区画の下から 25% をとる。値はいちばん細かい帯域のノイズ（measure の luma[0] と同じ物差し）
+     */
+    fun temporalSigma(a: Plane, b: Plane): Float? {
+        if (a.w != b.w || a.h != b.h) return null
+        val bs = 16
+        val m = 4
+        val tmp = FloatArray(bs * bs)
+        val list = ArrayList<Float>()
+        var by = m
+        while (by + bs <= a.h - m) {
+            var bx = m
+            while (bx + bs <= a.w - m) {
+                var n = 0
+                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = a.v[yy * a.w + xx] - b.v[yy * a.w + xx]
+                list += medianAbs(tmp, n) / 0.6745f / 1.4142f
+                bx += bs
+            }
+            by += bs
+        }
+        if (list.size < 12) return null
+        list.sort()
+        return list[list.size / 4] * BLOCK_MARGIN
+    }
+
+    /** 2コマの差で測ったノイズ t より大きく見積もっていたら、その比で縮める（色差は大きく膨らんでいたときだけ） */
+    fun capByTemporal(p: Profile, t: Float): Profile {
+        val y0 = p.luma.firstOrNull() ?: return p
+        if (t.isNaN() || t <= 0f || y0 <= t) return p
+        val f = t / y0
+        val fc = if (f < 0.6f) f else 1f
+        return Profile(FloatArray(p.luma.size) { p.luma[it] * f }, FloatArray(p.chroma.size) { p.chroma[it] * fc }, p.shape, p.radial,
+            p.rawLuma, p.binSigma, p.binCount)
+    }
+
     fun capForIso(p: Profile, iso: Int): Profile {
         val capLsb = 1.3f * 0.9f * kotlin.math.sqrt(maxOf(iso, 50) / 125f)
         val y0 = p.luma.firstOrNull() ?: return p

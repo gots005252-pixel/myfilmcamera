@@ -307,6 +307,25 @@ class TextureRobustMeasureTest {
         org.junit.Assert.assertTrue("luma0 ${p.luma[0]}", p.luma[0] < sig * 1.3f)
     }
 
+    /** 2コマの差：全面が模様でも、ノイズだけを測る（1コマで測る値と同じ物差し） */
+    @org.junit.Test
+    fun temporalSigmaIgnoresTexture() {
+        val w = 160; val h = 160
+        val rnd = java.util.Random(9)
+        val sig = 0.008f
+        fun frame(): NoiseReduction.Plane = NoiseReduction.Plane(w, h, FloatArray(w * h) { i ->
+            0.4f + 0.2f * kotlin.math.sin((i % w) * 2.3f) * kotlin.math.cos((i / w) * 1.7f) + (rnd.nextGaussian() * sig).toFloat()
+        })
+        val a = NoiseReduction.band0(frame()); val b = NoiseReduction.band0(frame())
+        val t = NoiseReduction.temporalSigma(a, b)!!
+        // 平らな絵で1コマから測った値と比べる
+        val flat = NoiseReduction.Plane(w, h, FloatArray(w * h) { 0.4f + (rnd.nextGaussian() * sig).toFloat() })
+        val ref = NoiseReduction.measure(flat, flat, flat, 3, 3, 1f).luma[0]
+        org.junit.Assert.assertEquals(ref, t, ref * 0.25f)
+        // 1コマで模様ごと測ると大きく出る（比べるため）
+        org.junit.Assert.assertTrue(NoiseReduction.measure(frame(), flat, flat, 3, 3, 1f).luma[0] > t)
+    }
+
     @org.junit.Test
     fun isoCapLimitsInflatedProfile() {
         val p = NoiseReduction.Profile(floatArrayOf(10f / 255, 6f / 255), floatArrayOf(3f / 255), floatArrayOf(1f, 1f, 1f, 1f))
