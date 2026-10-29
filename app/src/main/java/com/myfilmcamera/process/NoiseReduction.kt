@@ -131,6 +131,44 @@ object NoiseReduction {
         return list[list.size / 4] * BLOCK_MARGIN
     }
 
+    /**
+     * 時間方向の判定と同じ物差しのノイズ：続けて撮った2コマを、それぞれ [1,2,1]² でならしてから差をとり、
+     * その揺れの大きさ（標準偏差相当）を返す。全体の明るさの差は先に引く。動いた所・模様の所は大きく出るので、
+     * 16 画素四方の区画の下から 25% をとる。高感度で端末の NR が細かい粒を消すと、いちばん細かい帯域（band0）の
+     * ノイズは小さく出るが、残る粗いむらはコマごとに揺れる。時間方向の判定はならした値で比べるので、こちらで測る
+     */
+    fun smoothedDiffSigma(a: Plane, b: Plane): Float? {
+        if (a.w != b.w || a.h != b.h) return null
+        val sa = decompose(a, 1)[1]
+        val sb = decompose(b, 1)[1]
+        val d = FloatArray(a.w * a.h) { sa.v[it] - sb.v[it] }
+        val off = d.copyOf().also { it.sort() }[d.size / 2]
+        val bs = 16
+        val m = 4
+        val tmp = FloatArray(bs * bs)
+        val list = ArrayList<Float>()
+        var by = m
+        while (by + bs <= a.h - m) {
+            var bx = m
+            while (bx + bs <= a.w - m) {
+                var n = 0
+                for (yy in by until by + bs) for (xx in bx until bx + bs) tmp[n++] = d[yy * a.w + xx] - off
+                list += medianAbs(tmp, n) / 0.6745f
+                bx += bs
+            }
+            by += bs
+        }
+        if (list.size < 12) return null
+        list.sort()
+        return list[list.size / 4] * BLOCK_MARGIN
+    }
+
+    /**
+     * smoothedDiffSigma を、時間方向の判定が使う「1画素のノイズ」に直す倍率。判定は [1,2,1]² でならした値
+     * （1画素のノイズの 0.375 倍）の差で比べ、差は2コマ分で √2 倍になる。1 / (0.375 × √2)
+     */
+    const val PIXEL_SIGMA_FROM_SMOOTHED_DIFF = 1.8856f
+
     /** 2コマの差で測ったノイズ t より大きく見積もっていたら、その比で縮める（色差は大きく膨らんでいたときだけ） */
     fun capByTemporal(p: Profile, t0: Float, iso: Int = 0): Profile {
         val y0 = p.luma.firstOrNull() ?: return p

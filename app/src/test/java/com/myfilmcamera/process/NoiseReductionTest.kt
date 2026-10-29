@@ -326,6 +326,43 @@ class TextureRobustMeasureTest {
         org.junit.Assert.assertTrue(NoiseReduction.measure(frame(), flat, flat, 3, 3, 1f).luma[0] > t)
     }
 
+    /** ならした2コマの差：白いノイズなら1画素のノイズに戻せる。模様と全体の明るさの差は数えない */
+    @org.junit.Test
+    fun smoothedDiffSigmaMatchesPixelNoise() {
+        val w = 192; val h = 192
+        val rnd = java.util.Random(5)
+        val sig = 0.01f
+        fun frame(off: Float) = NoiseReduction.Plane(w, h, FloatArray(w * h) { i ->
+            0.4f + off + 0.2f * kotlin.math.sin((i % w) * 0.9f) * kotlin.math.cos((i / w) * 0.7f) + (rnd.nextGaussian() * sig).toFloat()
+        })
+        val d = NoiseReduction.smoothedDiffSigma(frame(0f), frame(0.02f))!! * NoiseReduction.PIXEL_SIGMA_FROM_SMOOTHED_DIFF
+        org.junit.Assert.assertEquals(sig, d, sig * 0.2f)
+    }
+
+    /**
+     * 端末の NR の後のような「粗いむら」のノイズ：いちばん細かい帯域で測ると小さく出るが、
+     * ならした差（時間方向の判定の物差し）では大きく出る
+     */
+    @org.junit.Test
+    fun blotchyNoiseIsUnderestimatedByFinestBand() {
+        val w = 192; val h = 192
+        val rnd = java.util.Random(6)
+        fun blotchy(): NoiseReduction.Plane {
+            val white = FloatArray(w * h) { (rnd.nextGaussian() * 0.03).toFloat() }
+            // 5×5 の平均で粗くする
+            return NoiseReduction.Plane(w, h, FloatArray(w * h) { i ->
+                val x = i % w; val y = i / w; var s = 0f; var n = 0
+                for (dy in -2..2) for (dx in -2..2) { val xx = x + dx; val yy = y + dy
+                    if (xx in 0 until w && yy in 0 until h) { s += white[yy * w + xx]; n++ } }
+                0.4f + s / n
+            })
+        }
+        val a = blotchy(); val b = blotchy()
+        val fine = NoiseReduction.temporalSigma(NoiseReduction.band0(a), NoiseReduction.band0(b))!! * 1.6f
+        val smoothed = NoiseReduction.smoothedDiffSigma(a, b)!! * NoiseReduction.PIXEL_SIGMA_FROM_SMOOTHED_DIFF
+        org.junit.Assert.assertTrue("fine $fine smoothed $smoothed", smoothed > 2f * fine)
+    }
+
     @org.junit.Test
     fun isoCapLimitsInflatedProfile() {
         val p = NoiseReduction.Profile(floatArrayOf(10f / 255, 6f / 255), floatArrayOf(3f / 255), floatArrayOf(1f, 1f, 1f, 1f))

@@ -135,6 +135,8 @@ class PreviewRenderer(
     /** 覚えたプロファイルが更新されたら呼ぶ（保存用、GLスレッドから） */
     @Volatile var onLearned: ((String, NoiseReduction.Profile) -> Unit)? = null
     private var nLearn = 0
+    /** 覚えた値と測定が大きく違った回が続いた数（単位ごと、GL スレッドだけが触る） */
+    private val learnMismatch = HashMap<String, Int>()
 
     /** 保存してあった覚えたプロファイルを読み込む */
     fun seedLearned(map: Map<String, NoiseReduction.Profile>) { learned.putAll(map) }
@@ -192,6 +194,9 @@ class PreviewRenderer(
     private val expTime = LongArray(EXP_RING)
 
     private var curExposureNs = 0L
+    /** 時間方向の判定に実際に使った1画素のノイズ（0〜1。記録用） */
+    @Volatile var temporalSig: Float = 0f
+        private set
     /** 時間方向の平均：いまの「今のコマの割合」と、1コマの間の画面の動きの見積もり [画素] */
     private var temporalA: Float = 1f
     private var motionPx: Float = 0f
@@ -553,6 +558,7 @@ class PreviewRenderer(
         val sc = noiseScale
         if (abs(sc - lastScale) > 0.005f) {
             lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN
+            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0
             measureGen++
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }   // ズームの段が変わったら、その段で覚えた値に
             shownProfile = noiseProfile   // 時間方向の平均もやり直すので、ここは追従させずに切り替える
@@ -561,6 +567,7 @@ class PreviewRenderer(
         if (src != lastSource) {
             lastSource = src
             measureGen++
+            motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }
             shownProfile = noiseProfile   // カメラが替わるとノイズも別物。平均もやり直すので、追従させずに切り替える
@@ -568,6 +575,7 @@ class PreviewRenderer(
             temporalReset = true
         }
         if (tempPending) measureTemporal()
+        if (motionPhase > 0) measureMotionNoise()
         if (frame % NOISE_EVERY == 0) measureNoise()
         // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
         val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && shownProfile != null && buildPyramid()
@@ -839,6 +847,17 @@ class PreviewRenderer(
     private var tempCn = 0
     private var tempZ = 0f
     private var tempPending = false
+    /** 時間方向の判定の物差しのノイズを測る2コマの読み戻し（1 = 1枚目を読む、2 = 2枚目を読んで計算へ） */
+    private var motionPhase = 0
+    private var motionA: ByteArray? = null
+    private var motionN = 0
+    private val motionHistory = ArrayDeque<Float>()
+    /**
+     * 時間方向の判定に使う1画素のノイズ（ならした2コマの差から。エンコード後の 0〜1）。NaN = まだ。
+     * 帯域で測る σ は、高感度で端末の NR が細かい粒を消すと小さく出て、残る粗いむらの揺れを「動き」と取り違える
+     */
+    @Volatile var motionSigma: Float = Float.NaN
+        private set
     /*
      * ノイズの測定の計算（多重解像度で帯域ごとに測る・2コマの差・四隅の比）は重いので、GL スレッドでは読み戻しだけ行い、
      * 計算は裏のスレッドで行う。GL スレッドで計算すると、約1秒ごとに描画が 2〜4 コマ止まり、録画にコマ落ちが出ていた。
@@ -919,6 +938,38 @@ class PreviewRenderer(
         }
     }
 
+    /**
+     * 続けて2コマ、中央を映像の画素のまま（間引かず）読み、ならした差の揺れを裏で測る。
+     * 時間方向の判定（Shaders.TEMPORAL_FRAGMENT）と同じく、映像の画素で [1,2,1]² にならした値の差で測る
+     */
+    private fun measureMotionNoise() {
+        if (motionPhase == 1) {
+            val (tw, th) = textureSize
+            motionN = minOf(NOISE_N, tw, th)
+            motionA = readCenterBytes(motionN, 1f)
+            motionPhase = 2
+            return
+        }
+        motionPhase = 0
+        val a = motionA ?: return
+        motionA = null
+        val n = motionN
+        val b = readCenterBytes(n, 1f)
+        val gen = measureGen
+        MEASURE_EXEC.execute {
+            val d = runCatching { NoiseReduction.smoothedDiffSigma(plane(a, n, 0), plane(b, n, 0)) }.getOrNull() ?: return@execute
+            val pix = d * NoiseReduction.PIXEL_SIGMA_FROM_SMOOTHED_DIFF
+            measureResults.add {
+                if (gen != measureGen) return@add
+                motionHistory.addLast(pix)
+                if (motionHistory.size > 5) motionHistory.removeFirst()
+                // 揺れ・ピントの動きで大きく出る回があるので、小さい方から2番目（1回だけの外れも避ける）
+                val sorted = motionHistory.sorted()
+                motionSigma = sorted[minOf(1, sorted.size - 1)]
+            }
+        }
+    }
+
     /** 読み戻した RGBA の1チャンネルを 0〜1 の面にする */
     private fun plane(px: ByteArray, n: Int, ch: Int, stride: Int = n, x0: Int = 0, y0: Int = 0, w: Int = n): NoiseReduction.Plane =
         NoiseReduction.Plane(w, w, FloatArray(w * w) { (px[((y0 + it / w) * stride + x0 + it % w) * 4 + ch].toInt() and 0xFF) / 255f })
@@ -961,6 +1012,7 @@ class PreviewRenderer(
             c
         }
         tempCn = cn; tempZ = z; tempPending = true
+        motionPhase = 1
         // 測った時の条件（反映するときには変わっていることがある）
         val gen = measureGen
         val key = noiseKey()
@@ -1003,6 +1055,19 @@ class PreviewRenderer(
             dq.addLast(m)
             if (dq.size > HISTORY_MAX) dq.removeFirst()
             nLearn++
+            // 覚えた値（前の撮影）が、いまの測定と LEARN_MISMATCH 倍以上違う回が続いたら、覚えた値を捨てて測定から作り直す。
+            // 覚えた値は測定が貯まるまで重く使うので、古い値が実態の 1/3 だと、追いつくまで 10 秒近く NR が弱かった
+            val l = learned[key]
+            val now = capped(m).luma[0]
+            val off = l != null && now > 0f && l.luma[0] > 0f &&
+                maxOf(now / l.luma[0], l.luma[0] / now) > LEARN_MISMATCH
+            val c = if (off) (learnMismatch[key] ?: 0) + 1 else 0
+            learnMismatch[key] = c
+            if (c >= LEARN_MISMATCH_COUNT) {
+                learnMismatch[key] = 0
+                learned.remove(key)
+                robustFor(key)?.let { fresh -> capped(fresh).let { learned[key] = it; onLearned?.invoke(key, it) } }
+            }
         }
         // 測ってから条件が変わった（ズーム・カメラ・ISO の段・ISP の NR）ら、今のプロファイルは変えない
         if (gen == measureGen && key == noiseKey()) {
@@ -1282,7 +1347,12 @@ class PreviewRenderer(
         // 測ったノイズは本体のノイズ処理で細かい粒が消えた後の値で小さく出るので、感度に応じた下限を設ける
         // （下限がないと、残ったまだらの揺らぎを「動き」と判定して、前のコマと混ぜなくなる）
         val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(sigFloor))
+        // 判定と同じ物差し（ならした2コマの差）で測った値があれば、それを下回らないようにする
+        // 手持ちで画面全体が動いていると差が大きく出るので、感度から見込む上限で抑える（低感度で残像を出さない）
+        val sigMotion = (motionSigma.takeIf { !it.isNaN() } ?: 0f)
+            .coerceAtMost(NoiseReduction.isoCapLsb(sensorIso) * PIXEL_SIGMA_FROM_BAND / 255f)
+        temporalSig = maxOf(sigPix, sigFloor, sigMotion)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), temporalSig)
         // ノイズリダクションを使わない（シャープネスだけの）ときは、前のコマと混ぜない
         // 前のコマまでの平均をどれだけ使うかは、感度・ノイズ・画面の動き・シャッター速度で変える（TemporalWeight）
         val dtNs = (curFrameTs - lastFrameTs).takeIf { lastFrameTs > 0 && it in 1..200_000_000 } ?: 33_333_333L
@@ -1509,6 +1579,9 @@ class PreviewRenderer(
         private const val LEARN_SEED_WEIGHT = 10
         private const val LEARN_SAVE_EVERY = 10
         private const val LEARN_MIN_SAMPLES = 8
+        /** 覚えた値を捨てる、測定との食い違い（倍）と、それが続いた回数 */
+        private const val LEARN_MISMATCH = 1.5f
+        private const val LEARN_MISMATCH_COUNT = 2
         /** 有効な測定とみなす下限（8bit で 0.05）と、白飛びしすぎた場面の上限（平均の明るさ [EV]） */
         private const val MIN_VALID_SIGMA = 0.05f / 255f
         private const val MAX_VALID_MEAN_EV = 1.5f
