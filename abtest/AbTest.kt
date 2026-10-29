@@ -310,6 +310,9 @@ private class Lane(val egl: Egl, view: GLSurfaceView, nr: Boolean, prod: Produce
     }
 }
 
+/** JSON に入れられない値（NaN・無限大）は null にする */
+private fun jn(d: Double): Any = if (d.isNaN() || d.isInfinite()) JSONObject.NULL else d
+
 private class Acc { var n = 0L; var s = 0.0; fun add(v: Double) { s += v; n++ }; fun rms() = if (n > 0) sqrt(s / n) else Double.NaN }
 
 /** 積分画像（(W+1)×(H+1)） */
@@ -401,7 +404,7 @@ class AbTest {
             for (seed in 0 until seeds) {
                 val t0 = System.currentTimeMillis()
                 val res = runOne(egl, view!!, scene, frames, seed, ispOn, ispOff, outDir, ver)
-                res.put("ms_per_frame", (System.currentTimeMillis() - t0).toDouble() / frames)
+                res.put("ms_per_frame", jn((System.currentTimeMillis() - t0).toDouble() / frames))
                 all.put(res)
                 File(outDir, "results-$ver.json").writeText(JSONObject().put("ver", ver).put("ispOn", ispOn).put("ispOff", ispOff).put("runs", all).toString())
                 Log.i(TAG, "done $scene seed$seed ${res.toString().take(400)}")
@@ -438,10 +441,10 @@ class AbTest {
             prod.draw(ref.prodSurf, ts, f, false, isp, i, seed + 1)
             ref.render(ts, f.iso, isp)
             test.luma(y); ref.luma(rr)
-            sStr.put(test.r.noiseStrength.toDouble())
-            sY0.put(((test.r.shownProfile?.luma?.get(0) ?: 0f) * 255f).toDouble())
-            sTsig.put((test.r.temporalSig * 255f).toDouble())
-            sGain.put((test.r.meteredGainEv + test.r.expCompEv).toDouble())
+            sStr.put(jn(test.r.noiseStrength.toDouble()))
+            sY0.put(jn(((test.r.shownProfile?.luma?.get(0) ?: 0f) * 255f).toDouble()))
+            sTsig.put(jn((test.r.temporalSig * 255f).toDouble()))
+            sGain.put(jn((test.r.meteredGainEv + test.r.expCompEv).toDouble()))
             sIso.put(f.iso); sIsp.put(if (isp) 1 else 0)
             // 指標
             for (k in 0 until W * H) e[k] = y[k] - rr[k]
@@ -468,7 +471,7 @@ class AbTest {
                 }
                 if (abs(rv - rHist[2][k]) > 12) ghost.add((e[k] * e[k]).toDouble())
             }
-            sMeanY.put(my / nm); sMeanR.put(mr / nm); sFlat.put(if (fn > 0) sqrt(fm / fn) else Double.NaN)
+            sMeanY.put(jn(my / nm)); sMeanR.put(jn(mr / nm)); sFlat.put(jn(if (fn > 0) sqrt(fm / fn) else Double.NaN))
             if (i == snap && seed == 0) saveCrop(test, ref, File(outDir, "$ver-$scene.png"))
             System.arraycopy(y, 0, yp, 0, y.size); System.arraycopy(rr, 0, rp, 0, rr.size)
             val last = rHist[2]; rHist[2] = rHist[1]; rHist[1] = rHist[0]; rHist[0] = last
@@ -477,9 +480,9 @@ class AbTest {
         }
         val o = JSONObject()
         o.put("scene", scene).put("seed", seed).put("frames", frames)
-        o.put("noise_flat_mid", noiseMid.rms()).put("noise_flat_dark", noiseDark.rms()).put("err_texture", texErr.rms())
-        o.put("fluct_flat_mid", fluctMid.rms()).put("fluct_flat_dark", fluctDark.rms()).put("err_moving", ghost.rms())
-        o.put("detail_corr", sYR / sqrt(sRR * sYY)).put("detail_gain", sYR / sRR)
+        o.put("noise_flat_mid", jn(noiseMid.rms())).put("noise_flat_dark", jn(noiseDark.rms())).put("err_texture", jn(texErr.rms()))
+        o.put("fluct_flat_mid", jn(fluctMid.rms())).put("fluct_flat_dark", jn(fluctDark.rms())).put("err_moving", jn(ghost.rms()))
+        o.put("detail_corr", jn(sYR / sqrt(sRR * sYY))).put("detail_gain", jn(sYR / sRR))
         o.put("ts_mismatch", test.tsMismatch + ref.tsMismatch)
         o.put("s_meanY", sMeanY).put("s_meanR", sMeanR).put("s_strength", sStr).put("s_y0", sY0).put("s_tsig", sTsig)
         o.put("s_gain", sGain).put("s_iso", sIso).put("s_isp", sIsp).put("s_fluct", sFlat)
