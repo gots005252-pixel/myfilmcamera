@@ -30,6 +30,8 @@ class NrMetaLog(private val appVersion: String, private val fps: Int) {
         val temporalSig: Float = Float.NaN, val motionSigma: Float = Float.NaN,
         /** 粗く見た（20 画素の平均の）1コマのノイズ（S 行だけ、0〜1） */
         val coarseSigma: Float = Float.NaN,
+        /** 場面が動いていて使わなかったノイズの測定の数（前の S 行から） */
+        val movingSkipped: Int = -1,
     )
 
     fun add(r: Row) {
@@ -52,6 +54,7 @@ class NrMetaLog(private val appVersion: String, private val fps: Int) {
             append(',').append(fl?.frames?.toString() ?: "").append(',').append(fl?.resets?.toString() ?: "")
             append(',').append(fl?.expSteps?.toString() ?: "").append(',').append(fl?.let { f(it.expStepMax) } ?: "")
             append(',').append(f(r.temporalSig * 255f)).append(',').append(f(r.motionSigma * 255f)).append(',').append(f(r.coarseSigma * 255f))
+            append(',').append(if (r.movingSkipped >= 0) r.movingSkipped.toString() else "")
         }
         synchronized(lock) { sb.append(line).append('\n') }
     }
@@ -59,7 +62,7 @@ class NrMetaLog(private val appVersion: String, private val fps: Int) {
     /** 埋め込む CSV（行がなければ null） */
     fun csv(): String? = synchronized(lock) {
         if (sb.isEmpty()) null else buildString {
-            append("# MyFilmCamera NR meta v5; app=").append(appVersion).append("; device=")
+            append("# MyFilmCamera NR meta v6; app=").append(appVersion).append("; device=")
                 .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append("; fps=").append(fps).append('\n')
             append("# t = seconds from the first video frame; S = values in use (learned profile), M = raw measurement; ")
                 .append("sigma in 8-bit LSB of ISP output at sensor-pixel scale; m = luma boost; tint_g = gain on G\n")
@@ -71,6 +74,6 @@ class NrMetaLog(private val appVersion: String, private val fps: Int) {
     companion object {
         const val COLUMNS = "kind,t,cam,zoom,scale,iso,exp_ns,gain_ev,strength,isp_nr,tint,tint_g,m," +
             "y0,y1,y2,y3,y4,y5,c0,c1,c2,c3,c4,c5,shape0,shape1,shape2,shape3,radial,black_r,black_g,black_b,dark_desat," +
-            "y0_used,nr_frames,resets,exp_steps,exp_step_max,tsig_used,tsig_motion,tsig_coarse"
+            "y0_used,nr_frames,resets,exp_steps,exp_step_max,tsig_used,tsig_motion,tsig_coarse,noise_moving"
     }
 }

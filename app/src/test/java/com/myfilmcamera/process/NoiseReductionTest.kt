@@ -386,4 +386,20 @@ class TextureRobustMeasureTest {
         val q = NoiseReduction.Profile(floatArrayOf(2f / 255), floatArrayOf(1f / 255), floatArrayOf(1f, 1f, 1f, 1f))
         org.junit.Assert.assertEquals(q.luma[0], NoiseReduction.capForIso(q, 3200).luma[0], 0f)
     }
+
+    @org.junit.Test
+    fun isMovingSeesPanButNotNoiseOrBrightness() {
+        val w = 128; val h = 128
+        val rnd = java.util.Random(11)
+        val sig = 0.02f
+        fun frame(dx: Float, off: Float) = NoiseReduction.Plane(w, h, FloatArray(w * h) { i ->
+            val x = i % w + dx; val y = i / w
+            0.4f + off + 0.2f * kotlin.math.sin(x * 0.13f) + 0.15f * kotlin.math.sin(y * 0.11f + x * 0.05f) +
+                (rnd.nextGaussian() * sig).toFloat()
+        })
+        val cap = 0.03f
+        org.junit.Assert.assertFalse(NoiseReduction.isMoving(frame(0f, 0f), frame(0f, 0f), cap))
+        org.junit.Assert.assertFalse(NoiseReduction.isMoving(frame(0f, 0f), frame(0f, 0.05f), cap))
+        org.junit.Assert.assertTrue(NoiseReduction.isMoving(frame(0f, 0f), frame(3f, 0f), cap))
+    }
 }

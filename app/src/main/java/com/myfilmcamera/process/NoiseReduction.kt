@@ -170,6 +170,12 @@ object NoiseReduction {
      * 物の明るさの差はそのまま残るので、動きをこちらで見分ける
      */
     fun coarseDiffSigma(a: Plane, b: Plane): Float? {
+        val list = coarseDiffBlocks(a, b) ?: return null
+        return list[list.size / 4] * BLOCK_MARGIN
+    }
+
+    /** 粗く見た2コマの差の、16 画素四方の区画ごとの1コマあたりの揺れ（小さい順）。全体の明るさの差は引いてある */
+    private fun coarseDiffBlocks(a: Plane, b: Plane): FloatArray? {
         if (a.w != b.w || a.h != b.h) return null
         val w = a.w; val h = a.h
         fun at(p: Plane, x: Int, y: Int) = p.v[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)]
@@ -194,9 +200,32 @@ object NoiseReduction {
             by += bs
         }
         if (list.size < 12) return null
-        list.sort()
-        return list[list.size / 4] * BLOCK_MARGIN
+        return list.toFloatArray().also { it.sort() }
     }
+
+    /**
+     * 続けて撮った2コマ（同じ切り出し）で、場面が動いているか。動いている（振っている・物が横切る）間に1コマで測った
+     * ノイズは、模様の動きを拾って大きく出る（振りながら ISO が上がる所で、感度の上限に張り付いていた）。
+     * そういう測定は覚えない・使わないために見分ける。
+     * 粗く見た（20 画素の平均の）差で、(1) 静かな区画（下から 25%）でも、感度から見込むノイズの上限より大きい、
+     * (2) 静かな区画の 3 倍を超える区画が 4 分の 1 以上ある、のどちらかなら動いている。
+     * 平らな所だけが動いても差はノイズ程度なので、動いていないとみなす（そのときの測定は正しい）
+     * @param pixCap 感度から見込む、1画素のノイズの上限（値と同じ単位）
+     */
+    fun isMoving(a: Plane, b: Plane, pixCap: Float): Boolean {
+        val list = coarseDiffBlocks(a, b) ?: return false
+        val coarseCap = pixCap / kotlin.math.sqrt(20f)
+        val q = list[list.size / 4]
+        if (q > MOVING_QUIET_K * coarseCap) return true
+        val lim = MOVING_BLOCK_K * maxOf(q, 0.25f * coarseCap)
+        val busy = list.count { it > lim }
+        return busy >= list.size * MOVING_FRACTION
+    }
+
+    /** isMoving の目安：静かな区画が感度の上限の何倍を超えたら動きか、区画が静かな区画の何倍を超えたら動きか、その割合 */
+    const val MOVING_QUIET_K = 2.5f
+    const val MOVING_BLOCK_K = 3f
+    const val MOVING_FRACTION = 0.25f
 
     /**
      * smoothedDiffSigma を、時間方向の判定が使う「1画素のノイズ」に直す倍率。判定は [1,2,1]² でならした値
