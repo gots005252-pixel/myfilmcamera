@@ -74,11 +74,12 @@ object NoiseReduction {
      * 暗い点は消す。明るい点は本物の光の点のことが多いので、luma のときは明るい所（153 超）では残し、
      * それ以外でも t の 3 倍（下限 25.5）を超えて飛び出た点は残す
      */
-    fun despeckle(src: ByteArray, w: Int, h: Int, row: Int, pix: Int, t: Float, luma: Boolean = false): ByteArray {
+    fun despeckle(src: ByteArray, w: Int, h: Int, row: Int, pix: Int, t: Float, luma: Boolean = false, step: Int = 1): ByteArray {
         val lim = maxOf(t * 3f, 25.5f)
         val out = ByteArray(w * h)
-        val ox = intArrayOf(2, 2, 0, -2, -2, -2, 0, 2)
-        val oy = intArrayOf(0, 2, 2, 2, 0, -2, -2, -2)
+        // 周りの 8 点は 2 画素離れた所。ズームで引き伸ばされているときは、センサーの画素の間隔（step 倍）にする
+        val ox = intArrayOf(2, 2, 0, -2, -2, -2, 0, 2).map { it * step }.toIntArray()
+        val oy = intArrayOf(0, 2, 2, 2, 0, -2, -2, -2).map { it * step }.toIntArray()
         fun at(x: Int, y: Int) = (src[y.coerceIn(0, h - 1) * row + x.coerceIn(0, w - 1) * pix].toInt() and 0xFF)
         java.util.stream.IntStream.range(0, h).parallel().forEach { y -> for (x in 0 until w) {
             val c = at(x, y)
@@ -654,7 +655,7 @@ object NoiseReduction {
         // 点状のノイズを先に消す（プレビューと同じ）。以後の輝度はこの結果から読む
         val sigPix = measured.luma[0] * 1.6f
         val yClean = if (strength <= 0f) ByteArray(w * h).also { o -> for (yy in 0 until h) for (x in 0 until w) o[yy * w + x] = f.y[yy * f.yRowStride + x * f.yPixelStride] }
-            else despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN), luma = true)
+            else despeckle(f.y, w, h, f.yRowStride, f.yPixelStride, max(sigPix * SPECK_K, SPECK_MIN), luma = true, step = b)
         val yAtC: (Int, Int) -> Float = { x, yy -> (yClean[yy * w + x].toInt() and 0xFF).toFloat() }
         // ノイズの多さに応じて輝度を強める（静止画は画素が細かい分、目安をゆるめる）
         val m = boost(measured.luma[0], TARGET_LSB * kotlin.math.sqrt((w / b / PREVIEW_WIDTH).coerceAtLeast(1f)))
@@ -679,8 +680,9 @@ object NoiseReduction {
         val kc = K_CHROMA_LEVELS
         // 色の点：色差の平面ごとに、周りのどれとも違う孤立した点を周りの平均にする（プレビューの despeckle と同じ考え）
         val tC = max(measured.chroma[0] * 1.6f * SPECK_K, SPECK_MIN)
-        val uClean = despeckle(f.u, cw, ch, f.uvRowStride, f.uvPixelStride, tC)
-        val vClean = despeckle(f.v, cw, ch, f.uvRowStride, f.uvPixelStride, tC)
+        // 色差は縦横 1/2 なので、周りを見る距離も半分（プレビューと同じく映像の 2×step 画素離れた所）
+        val uClean = despeckle(f.u, cw, ch, f.uvRowStride, f.uvPixelStride, tC, step = (b + 1) / 2)
+        val vClean = despeckle(f.v, cw, ch, f.uvRowStride, f.uvPixelStride, tC, step = (b + 1) / 2)
         val uAtC: (Int, Int) -> Float = { x, yy -> (uClean[yy * cw + x].toInt() and 0xFF).toFloat() }
         val vAtC: (Int, Int) -> Float = { x, yy -> (vClean[yy * cw + x].toInt() and 0xFF).toFloat() }
         denoisePlane(cw, ch, uAtC, uOut, prof.chroma, kc, 0f, prof.shape, lumaGuide, 255f, threads, b, radial)

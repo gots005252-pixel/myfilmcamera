@@ -795,6 +795,9 @@ class PreviewRenderer(
         return w
     }
 
+    /** センサーの 1 画素が映像の何画素か（ズームの倍率を丸めた値、1 以上。静止画の NoiseReduction.reduce と同じ丸め） */
+    private fun sensorStep(): Float = lastScale.roundToInt().coerceAtLeast(1).toFloat()
+
     /** 中間画像どうしの処理：p を使い、座標をそのまま（回転・拡大・ずらしなし）にする */
     private fun usePlain(p: Int, cache: HashMap<String, Int>) {
         GLES30.glUseProgram(p)
@@ -1203,7 +1206,9 @@ class PreviewRenderer(
         bindCommon(noiseProgram, noiseLoc)
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
         // 点状のノイズ：1画素のノイズの SPECK_K 倍（下限あり）より飛び出た孤立点を消す
-        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uPix"), 1f / tw, 1f / th)
+        // 周りを見る距離はセンサーの画素に合わせる（ズームで引き伸ばされた点は 1 画素より大きく、映像の画素で見ると孤立して見えない）
+        val step = sensorStep()
+        GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uPix"), step / tw, step / th)
         val sigPix0 = (shownProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"),
             if (noiseStrength > 0f) maxOf(sigPix0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
@@ -1246,6 +1251,10 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uExpRatio"), if (temporalReset) 1f else histExpRatio)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uTransfer"), transfer.glslId)
+        // 1コマだけの暗い点の判定：NR を強くかける高感度だけ（低感度では小さな暗い被写体を消さないように）
+        val impulse = noiseStrength > 0f && sensorIso >= IMPULSE_ISO
+        GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uImpulseR"),
+            if (impulse) 2f * step / tw else 0f, if (impulse) 2f * step / th else 0f)
         flicker.frame(reset = temporalReset, expStepEv = if (temporalReset || histExpRatio == 1f) 0f else abs(kotlin.math.log2(histExpRatio)))
         // 手ぶれの分だけ前のコマをずらして重ねる
         var warpOn = false
@@ -1462,6 +1471,8 @@ class PreviewRenderer(
         private const val EXP_EASE = 0.08f
         /** 時間方向の平均を露出にそろえる最小の段 [EV]（これより小さい差は同じ露出とみなす） */
         private const val EXP_STEP_MIN_EV = 0.01f
+        /** 1コマだけの暗い点を前の平均に寄せる感度（黒の補正と同じく、これより下では使わない） */
+        private const val IMPULSE_ISO = 800
         /** 描画に使うノイズのプロファイルを測定値へ近づける割合（1コマあたり。約 0.7 秒で 63%） */
         private const val PROFILE_EASE = 0.05f
         /** これより大きい段（カメラの切り替えなど）は打ち消さない [EV] */

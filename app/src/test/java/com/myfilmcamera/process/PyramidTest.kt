@@ -56,6 +56,17 @@ class DespeckleTest {
         assertEquals(100, out[0].toInt() and 0xFF)
     }
 
+    /** ズームで引き伸ばされた点（5×5 画素の黒いかたまり）は、センサーの画素の間隔（step = 2）で見ると消せる */
+    @Test fun stretchedDotNeedsSensorStep() {
+        val w = 24; val h = 24
+        val src = ByteArray(w * h) { 100 }
+        for (y in 9..13) for (x in 9..13) src[y * w + x] = 20
+        val near = NoiseReduction.despeckle(src, w, h, w, 1, 10f, step = 1)
+        val far = NoiseReduction.despeckle(src, w, h, w, 1, 10f, step = 2)
+        assertEquals(20, near[11 * w + 11].toInt() and 0xFF)   // 2 画素先もまだかたまりの中なので孤立して見えない
+        assertEquals(100, far[11 * w + 11].toInt() and 0xFF)
+    }
+
     @Test
     fun brightPointsAreKept() {
         val w = 16; val h = 16

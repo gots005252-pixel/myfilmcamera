@@ -141,6 +141,7 @@ uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ジ�
 uniform int uWarpOn;
 uniform float uExpRatio;    // 今のコマの露出量 ÷ 平均の露出量（1 = 同じ。露出が段で変わったコマだけ 1 以外）
 uniform int uTransfer;      // ISP の出力の伝達関数（0: sRGB, 1: ガンマ2.2）
+uniform vec2 uImpulseR;     // 点ノイズの判定で周りを見る距離（テクスチャ座標。センサーの 2 画素分）。0 = 判定しない
 
 float decTr(float v) {
     v = clamp(v, 0.0, 1.0);
@@ -256,8 +257,28 @@ void main() {
     float tex = smoothstep(4.0 * sig, 12.0 * sig, max(gx, gy));
     float minA = mix(uMinA, 1.0, tex);
     float a = mix(minA, 1.0, smoothstep(2.0 * sig, 5.0 * sig, d));
+    // 1コマだけ暗く飛び出た点（高感度のノイズは暗い側に裾が重い）：差が大きいので上の判定では「動いた」になり、
+    // 今のコマがそのまま出て点が瞬く。周り（センサーの 2 画素離れた 4 点）が前のコマと合っていて、
+    // その画素だけが周りより暗く外れているなら、動きではなく点のノイズとみなし、前の平均に寄せる。
+    // 明るい点（照り返し・光の点）は本物のことが多いので扱わない
+    vec3 cur = c.rgb;
+    if (uImpulseR.x > 0.0) {
+        float dropC = p.r - c.r;
+        if (dropC > 3.0 * sig) {
+            vec3 rc = 0.25 * (texture(uCur, uv + vec2(uImpulseR.x, 0.0)).rgb + texture(uCur, uv - vec2(uImpulseR.x, 0.0)).rgb
+                            + texture(uCur, uv + vec2(0.0, uImpulseR.y)).rgb + texture(uCur, uv - vec2(0.0, uImpulseR.y)).rgb);
+            vec3 rp = 0.25 * (texture(uPrev, uvp + vec2(uImpulseR.x, 0.0)).rgb + texture(uPrev, uvp - vec2(uImpulseR.x, 0.0)).rgb
+                            + texture(uPrev, uvp + vec2(0.0, uImpulseR.y)).rgb + texture(uPrev, uvp - vec2(0.0, uImpulseR.y)).rgb);
+            if (abs(uExpRatio - 1.0) > 0.001) rp = matchExposure(rp);
+            float q = smoothstep(3.0 * sig, 4.0 * sig, dropC)
+                    * (1.0 - smoothstep(1.0 * sig, 2.0 * sig, abs(rc.r - rp.r)))
+                    * smoothstep(2.0 * sig, 3.0 * sig, rc.r - c.r);
+            cur = vec3(mix(c.r, max(c.r, p.r - 2.0 * sig), q), mix(c.gb, p.gb, q));
+            a = mix(a, minA, q);
+        }
+    }
     float f = a * a + (1.0 - a) * (1.0 - a) * p.a;
-    fragColor = vec4(mix(p.rgb, c.rgb, a), f);
+    fragColor = vec4(mix(p.rgb, cur, a), f);
 }
 """
 
