@@ -131,17 +131,27 @@ object NoiseReduction {
     }
 
     /** 2コマの差で測ったノイズ t より大きく見積もっていたら、その比で縮める（色差は大きく膨らんでいたときだけ） */
-    fun capByTemporal(p: Profile, t: Float): Profile {
+    fun capByTemporal(p: Profile, t0: Float, iso: Int = 0): Profile {
         val y0 = p.luma.firstOrNull() ?: return p
-        if (t.isNaN() || t <= 0f || y0 <= t) return p
+        if (t0.isNaN() || t0 <= 0f) return p
+        // 端末側の時間方向のノイズ処理で前後のコマのノイズが似てくると、2コマの差は小さく出る（高感度ほど）。
+        // 感度から見込むノイズの TEMPORAL_FLOOR 倍より下には縮めない（縮めすぎると高感度でノイズが残る）
+        val t = if (iso > 0) maxOf(t0, TEMPORAL_FLOOR * isoCapLsb(iso) / 255f) else t0
+        if (y0 <= t) return p
         val f = t / y0
         val fc = if (f < 0.6f) f else 1f
         return Profile(FloatArray(p.luma.size) { p.luma[it] * f }, FloatArray(p.chroma.size) { p.chroma[it] * fc }, p.shape, p.radial,
             p.rawLuma, p.binSigma, p.binCount)
     }
 
+    /** 2コマの差で縮めるときの下限（感度から見込むノイズに対する割合） */
+    const val TEMPORAL_FLOOR = 0.8f
+
+    /** 感度から見込む、いちばん細かい帯域の輝度ノイズの上限（8bit の値） */
+    fun isoCapLsb(iso: Int): Float = 1.3f * 0.9f * kotlin.math.sqrt(maxOf(iso, 50) / 125f)
+
     fun capForIso(p: Profile, iso: Int): Profile {
-        val capLsb = 1.3f * 0.9f * kotlin.math.sqrt(maxOf(iso, 50) / 125f)
+        val capLsb = isoCapLsb(iso)
         val y0 = p.luma.firstOrNull() ?: return p
         if (y0 * 255f <= capLsb || y0 <= 0f) return p
         val f = capLsb / (y0 * 255f)

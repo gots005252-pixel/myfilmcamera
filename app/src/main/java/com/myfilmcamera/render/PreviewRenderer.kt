@@ -846,7 +846,7 @@ class PreviewRenderer(
 
     /** 使うプロファイル：感度からの上限と、2コマの差で測ったノイズの上限をかける */
     private fun capped(p: NoiseReduction.Profile): NoiseReduction.Profile =
-        NoiseReduction.capByTemporal(NoiseReduction.capForIso(p, sensorIso), temporalSigma)
+        NoiseReduction.capByTemporal(NoiseReduction.capForIso(p, sensorIso), temporalSigma, sensorIso)
 
     private fun readCenterY(cn: Int, z: Float): NoiseReduction.Plane {
         val (tw, th) = textureSize
@@ -877,7 +877,7 @@ class PreviewRenderer(
         if (tempHistory.size > 5) tempHistory.removeFirst()
         // 揺れで差が大きく出る回があるので、最近の小さい方
         temporalSigma = tempHistory.sorted()[0]
-        noiseProfile?.let { noiseProfile = NoiseReduction.capByTemporal(it, temporalSigma) }
+        noiseProfile?.let { noiseProfile = NoiseReduction.capByTemporal(it, temporalSigma, sensorIso) }
     }
 
     private fun measureNoise() {

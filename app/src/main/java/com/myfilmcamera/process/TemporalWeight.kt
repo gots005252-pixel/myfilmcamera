@@ -17,6 +17,8 @@ object TemporalWeight {
     const val LOW_ISO_MIN_A = 0.5f
     /** 光学式手ぶれ補正で、ジャイロの揺れのうち映像に残る割合の見積もり */
     const val OIS_RESIDUAL = 0.5f
+    /** 高感度（ISO 3200 以上）で、揺れによる平均の減らし方をどれだけ弱めるか */
+    const val HIGH_ISO_KEEP = 0.6f
 
     /**
      * @param strength NR の強さ（0〜1）
@@ -29,7 +31,9 @@ object TemporalWeight {
         var base = MIN_A + (1f - MIN_A) * (1f - strength.coerceIn(0f, 1f))
         if (iso < 400) base = max(base, LOW_ISO_MIN_A)
         val blur = 1f - 0.5f * exposureFrac.coerceIn(0f, 1f)
-        val m = smooth(0.3f, 1.5f, motionPx * blur)
+        // 高感度ではノイズの害の方が大きいので、揺れていても平均をやめきらない（動いた所は画素ごとの判定で今のコマだけになる）
+        val keep = 1f - HIGH_ISO_KEEP * smooth(800f, 3200f, iso.toFloat())
+        val m = smooth(0.3f, 1.5f, motionPx * blur) * keep
         return (base + (1f - base) * m).coerceIn(MIN_A, 1f)
     }
 

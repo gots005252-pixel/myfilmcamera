@@ -605,6 +605,14 @@ class CameraController(private val context: Context) {
                 else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             b.set(CaptureRequest.CONTROL_AF_MODE,
                 if (continuous in afModes) continuous else CameraMetadata.CONTROL_AF_MODE_AUTO)
+            // ズームで拡大しているときは、ピントを測る範囲を見えている所の中央に絞る。
+            // 指定しないと画角の外（切り取られて見えない所）の被写体にも合わせにいき、迷う
+            if (maxAfRegions > 0 && zoomRatio >= AF_CENTER_ZOOM) {
+                val rw = (activeArray.width() * AF_CENTER_FRAC).toInt()
+                val rh = (activeArray.height() * AF_CENTER_FRAC).toInt()
+                b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(MeteringRectangle(
+                    activeArray.centerX() - rw / 2, activeArray.centerY() - rh / 2, rw, rh, MeteringRectangle.METERING_WEIGHT_MAX)))
+            }
         }
         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio)
         // 手ぶれ補正：レンズ（光学）は常にオン。動画では電子補正も重ねる
@@ -969,6 +977,9 @@ class CameraController(private val context: Context) {
         const val MAX_PROTECT_EV = 1.5f
         /** 張り付いた分をゲインで補う範囲 [EV]（明るくする側はノイズが増えるので控えめ） */
         private const val RESIDUAL_MIN_EV = -4f
+        /** これ以上のズームで、連続 AF の範囲を中央に絞る */
+        private const val AF_CENTER_ZOOM = 1.8f
+        private const val AF_CENTER_FRAC = 0.35f
         private const val MAX_STEP_UP_EV = 0.25f
         private const val MAX_STEP_DOWN_EV = 0.5f
         private const val RESIDUAL_MAX_EV = 2f
