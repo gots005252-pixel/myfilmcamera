@@ -500,7 +500,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        gyroWarp?.start()
+        if (renderer.usesGyro) gyroWarp?.start()
         resumed = true
         glView.onResume()
         orientationListener.enable()

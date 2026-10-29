@@ -141,13 +141,57 @@ class PreviewRenderer(
     /** 保存してあった覚えたプロファイルを読み込む */
     fun seedLearned(map: Map<String, NoiseReduction.Profile>) { learned.putAll(map) }
 
-    private fun noiseKey(): String {
-        val bin = (3f * kotlin.math.log2(maxOf(sensorIso, 25) / 100f)).roundToInt()
+    /** ISO の段（1/3 段ごと）の位置（小数）。段 b の中心の ISO は 100 × 2^(b/3) */
+    private fun isoPos(iso: Int): Float = 3f * kotlin.math.log2(maxOf(iso, 25) / 100f)
+    private fun binCenterIso(bin: Int): Float = 100f * 2f.pow(bin / 3f)
+
+    private fun noiseKey(): String = keyFor(isoPos(sensorIso).roundToInt())
+
+    /** 覚える単位：カメラ｜ISO の段｜ISP の NR｜ズームの段 */
+    private fun keyFor(bin: Int): String {
         // ズームの段（1・2・4・8倍）でも分ける。デジタルズームでは本体の拡大・処理でノイズの出方が変わり、
         // 1倍で覚えた値を 5倍で使うと 3〜4 分の1 に小さく見積もってしまう
         val zb = kotlin.math.log2(lastScale.coerceAtLeast(1f)).roundToInt()
         return "${lastSource.ifEmpty { "-" }}|$bin|${if (ispNr) 1 else 0}|z$zb"
     }
+
+    /** ノイズは感度の平方根に比例するとみなして、プロファイルを感度 fromIso から toIso へ直す */
+    private fun scaleIso(p: NoiseReduction.Profile, fromIso: Float, toIso: Float): NoiseReduction.Profile {
+        val f = kotlin.math.sqrt((toIso / fromIso).coerceIn(0.01f, 100f))
+        return NoiseReduction.Profile(FloatArray(p.luma.size) { p.luma[it] * f }, FloatArray(p.chroma.size) { p.chroma[it] * f },
+            p.shape, p.radial, p.rawLuma, p.binSigma, p.binCount)
+    }
+
+    /**
+     * いまの感度・ISP の NR・カメラ・ズームでのプロファイル（強さを掛ける前、上限をかけた値）。
+     * 段ごとに覚えた値（段の中心の感度にそろえてある）を、前後の段から対数で補間し、いまの感度に直す。
+     * 段の境目で別の値に飛ばないので、AE が ISO を少し動かしても NR の効き方が段で変わらない。
+     * ISO・ISP の NR が変わったら、測るのを待たずにこれで先回りして切り替える
+     */
+    private fun profileNow(): NoiseReduction.Profile? {
+        val iso = sensorIso.coerceAtLeast(25)
+        val pos = isoPos(iso)
+        val b0 = kotlin.math.floor(pos).toInt()
+        val t = pos - b0
+        val p0 = robustFor(keyFor(b0))?.let { scaleIso(it, binCenterIso(b0), iso.toFloat()) }
+        val p1 = robustFor(keyFor(b0 + 1))?.let { scaleIso(it, binCenterIso(b0 + 1), iso.toFloat()) }
+        val p = when {
+            p0 != null && p1 != null && p0.luma.size == p1.luma.size && p0.chroma.size == p1.chroma.size -> {
+                fun mix(a: Float, b: Float) = if (a <= 0f || b <= 0f) a * (1 - t) + b * t else a * (b / a).pow(t)
+                NoiseReduction.Profile(FloatArray(p0.luma.size) { mix(p0.luma[it], p1.luma[it]) },
+                    FloatArray(p0.chroma.size) { mix(p0.chroma[it], p1.chroma[it]) },
+                    if (t < 0.5f) p0.shape else p1.shape, mix(p0.radial, p1.radial), null, null, null)
+            }
+            else -> p0 ?: p1
+        } ?: return null
+        profileIso = iso; profileIspNr = ispNr
+        return capped(p)
+    }
+    /** profileNow を最後に作ったときの感度と ISP の NR */
+    private var profileIso = 0
+    private var profileIspNr = false
+    /** 次のコマでノイズを測る（ISP の NR が切り替わったときなど、ノイズの性質が変わったと分かっているとき） */
+    private var measureSoon = false
 
     /** その単位の、最近の測定と覚えた値から作る頑健なプロファイル。覚えた値は、測定が貯まるまで重みを持たせる */
     private fun robustFor(key: String): NoiseReduction.Profile? {
@@ -197,9 +241,8 @@ class PreviewRenderer(
     /** 時間方向の判定に実際に使った1画素のノイズ（0〜1。記録用） */
     @Volatile var temporalSig: Float = 0f
         private set
-    /** 時間方向の平均：いまの「今のコマの割合」と、1コマの間の画面の動きの見積もり [画素] */
+    /** 時間方向の平均：いまの「今のコマの割合」の下限 */
     private var temporalA: Float = 1f
-    private var motionPx: Float = 0f
 
     /** 焦点距離 [m]（映しているカメラ） */
     @Volatile var focalM: Float = 0f
@@ -371,6 +414,8 @@ class PreviewRenderer(
      * 軸の対応は測光の小さな画像で自動に決め、決まるまでは使わない（従来どおり同じ位置で比べる）
      */
     @Volatile var gyro: GyroWarp? = null
+    /** ジャイロを使うか（回転での位置合わせを使うときだけ。いまは使わないので、センサーも止めておく） */
+    val usesGyro: Boolean get() = GYRO_ROTATION
     /** 焦点距離（映像の幅を 1 とした値。ズームの切り出し込み）。0 = 分からない（使わない） */
     @Volatile var gyroFu: Float = 0f
     /** 使ってよいか（本体の手ぶれ補正で映像がすでに動かされているときは使わない） */
@@ -560,7 +605,7 @@ class PreviewRenderer(
             lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN
             motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0; coarseHistory.clear(); coarseSigma = Float.NaN
             measureGen++
-            robustFor(noiseKey())?.let { noiseProfile = capped(it) }   // ズームの段が変わったら、その段で覚えた値に
+            profileNow()?.let { noiseProfile = it }   // ズームの段が変わったら、その段で覚えた値に
             shownProfile = noiseProfile   // 時間方向の平均もやり直すので、ここは追従させずに切り替える
         }
         val src = noiseSource
@@ -569,14 +614,18 @@ class PreviewRenderer(
             measureGen++
             motionHistory.clear(); motionSigma = Float.NaN; motionPhase = 0; coarseHistory.clear(); coarseSigma = Float.NaN
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
-            robustFor(noiseKey())?.let { noiseProfile = capped(it) }
+            profileNow()?.let { noiseProfile = it }
             shownProfile = noiseProfile   // カメラが替わるとノイズも別物。平均もやり直すので、追従させずに切り替える
             scaleChangedAt = System.nanoTime()
             temporalReset = true
         }
         if (tempPending) measureTemporal()
         if (motionPhase > 0) measureMotionNoise()
-        if (frame % NOISE_EVERY == 0) measureNoise()
+        // 感度・ISP の NR が変わったら、測るのを待たずにその条件のプロファイルへ（先回り）。
+        // ISP の NR の切り替えはノイズの性質ごと変わるので、すぐ測り直す
+        if (ispNr != profileIspNr) { profileIspNr = ispNr; measureSoon = true; profileNow()?.let { noiseProfile = it } }
+        else if (noiseProfile != null && abs(isoPos(sensorIso) - isoPos(profileIso)) > ISO_REFRESH_STEP) profileNow()?.let { noiseProfile = it }
+        if (frame % NOISE_EVERY == 0 || measureSoon) measureNoise()
         // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
         val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && shownProfile != null && buildPyramid()
         if (!nrOn) temporalReset = true
@@ -611,7 +660,8 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(program, loc, "uKShoulder"), c[8])
         GLES30.glUniform1f(u(program, loc, "uSat"), c[9])
         GLES30.glUniform3f(u(program, loc, "uLuma"), c[10], c[11], c[12])
-        GLES30.glUniform1f(u(program, loc, "uSeed"), (frame % 64).toFloat())
+        // ディザは場所だけで決める（毎コマ変えると、時間方向でならした揺れを 1 LSB 分足し直し、64 コマごとに同じ模様が戻っていた）
+        GLES30.glUniform1f(u(program, loc, "uSeed"), 0f)
         val (tw, th) = textureSize
         GLES30.glUniform2f(u(program, loc, "uTexel"), 1f / tw, 1f / th)
         bindNr(nrOn)
@@ -743,7 +793,10 @@ class PreviewRenderer(
             val deficit = if (abs(extraGainEv) > 0.05f) 0f
                 else if (evaluative && hiEv > CameraController.HI_LIMIT_EV - HI_ACTIVE_MARGIN_EV)
                 ((userEv - headroom) - meanEv).coerceIn(0f, CameraController.MAX_PROTECT_EV) else 0f
-            protectGainEv += (deficit - protectGainEv) * SMOOTHING
+            // 露出を下げた段は、まず露出の段の打ち消し（expCompEv）がその場で戻し、毎コマ EXP_EASE で手放す。
+            // ここで同じ量をゲインに足し、表示のゲインは毎コマ同じ割合（EASE_PER_FRAME = EXP_EASE）で近づけるので、
+            // 二つの和は一定で、明るさはへこまない（以前はここで更になめらかにしていて、手放す方が速く一瞬暗くなっていた）
+            protectGainEv = deficit
             appliedExtraEv = extraGainEv
 
             // 白点・黒点。白点はハイライト優先の分だけ広げる。
@@ -755,8 +808,9 @@ class PreviewRenderer(
                 val hi = if (base.clipWhite > 0f) SceneWindow.percentiles(rawEvs, base.clipWhite).second + meteredGainEv else Float.NaN
                 SceneWindow.window(widened, lo, hi)
             } else widened.highlightEv to widened.shadowEv
-            windowH += (h - windowH) * SMOOTHING
-            windowS += (sh - windowS) * SMOOTHING
+            // 絵の形（白点・黒点）は明るさの追従（約 0.4 秒）より 5 倍ほど遅く（約 2 秒）。速さが近いと互いに追い合ってうねる
+            windowH += (h - windowH) * WINDOW_SMOOTHING
+            windowS += (sh - windowS) * WINDOW_SMOOTHING
         }
         targetGainEv = headroom + protectGainEv + appliedExtraEv
 
@@ -994,6 +1048,7 @@ class PreviewRenderer(
     private fun measureNoise() {
         // ズームを動かしている間と止まって間もない間、前の計算が終わっていない間は測らず、それまでのプロファイルを使う
         if (System.nanoTime() - scaleChangedAt < ZOOM_SETTLE_NS || measureBusy) { updateStrength(); return }
+        measureSoon = false
         val (tw, th) = textureSize
         // ズーム中は z 画素おきに切り出す（引き伸ばされたノイズをセンサーの画素に戻して測る）
         // 大きくズームしているときは切り出しを小さくし、間引きの間隔をズームの倍率どおりに保つ
@@ -1061,14 +1116,17 @@ class PreviewRenderer(
         // カメラ・ISO・ISP の NR ごとに測定を貯め、下側をとる（場面の模様・陰影の影響を外す）。
         // 校正中（白黒の境目を写している）は、ノイズの学習に使わない
         val dq = history.getOrPut(key) { ArrayDeque() }
+        // 段の中心の感度にそろえて貯める（段の中のどの感度で測っても同じ物差しになり、補間できる）
+        val bin = key.split('|').getOrNull(1)?.toIntOrNull() ?: isoPos(iso).roundToInt()
+        val mc = scaleIso(m, iso.coerceAtLeast(25).toFloat(), binCenterIso(bin))
         if (learn) {
-            dq.addLast(m)
+            dq.addLast(mc)
             if (dq.size > HISTORY_MAX) dq.removeFirst()
             nLearn++
             // 覚えた値（前の撮影）が、いまの測定と LEARN_MISMATCH 倍以上違う回が続いたら、覚えた値を捨てて測定から作り直す。
             // 覚えた値は測定が貯まるまで重く使うので、古い値が実態の 1/3 だと、追いつくまで 10 秒近く NR が弱かった
             val l = learned[key]
-            val now = capped(m).luma[0]
+            val now = mc.luma[0]
             val off = l != null && now > 0f && l.luma[0] > 0f &&
                 maxOf(now / l.luma[0], l.luma[0] / now) > LEARN_MISMATCH
             val c = if (off) (learnMismatch[key] ?: 0) + 1 else 0
@@ -1076,14 +1134,14 @@ class PreviewRenderer(
             if (c >= LEARN_MISMATCH_COUNT) {
                 learnMismatch[key] = 0
                 learned.remove(key)
-                robustFor(key)?.let { fresh -> capped(fresh).let { learned[key] = it; onLearned?.invoke(key, it) } }
+                robustFor(key)?.let { fresh -> learned[key] = fresh; onLearned?.invoke(key, fresh) }
             }
         }
         // 測ってから条件が変わった（ズーム・カメラ・ISO の段・ISP の NR）ら、今のプロファイルは変えない
         if (gen == measureGen && key == noiseKey()) {
-            robustFor(key)?.let { noiseProfile = capped(it) }
+            profileNow()?.let { noiseProfile = it }
             if (learn && nLearn % LEARN_SAVE_EVERY == 0 && dq.size >= LEARN_MIN_SAMPLES) {
-                noiseProfile?.let { learned[key] = it; onLearned?.invoke(key, it) }
+                robustFor(key)?.let { learned[key] = it; onLearned?.invoke(key, it) }
             }
         }
         updateStrength()
@@ -1368,18 +1426,10 @@ class PreviewRenderer(
         // ノイズリダクションを使わない（シャープネスだけの）ときは、前のコマと混ぜない
         // 前のコマまでの平均をどれだけ使うかは、感度・ノイズ・画面の動き・シャッター速度で変える（TemporalWeight）
         val dtNs = (curFrameTs - lastFrameTs).takeIf { lastFrameTs > 0 && it in 1..200_000_000 } ?: 33_333_333L
-        var mpx = 0f
-        val gw = gyro
-        if (gw != null && lastFrameTs > 0 && gyroFu > 0f) {
-            gw.rotation(lastFrameTs, curFrameTs)?.let { r ->
-                // 光軸まわりの回転は画面の端で効く分を半分ほどとみなす。OIS で打ち消される分も見込む
-                val rad = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + 0.25f * r[2] * r[2])
-                mpx = rad * gyroFu * tw * com.myfilmcamera.process.TemporalWeight.OIS_RESIDUAL
-            }
-        }
-        motionPx += (mpx - motionPx) * 0.5f
+        // 動きは画素ごとに、3×3 と粗い物差しの2つで見分ける（シェーダ）。以前はジャイロの大きさで画面全体の平均の割合を
+        // 下げていたが、OIS で像が止まっていても手の揺れで平均が減り（0.39.0 の不具合）、画素ごとの判定とも二重だった
         val expFrac = if (curExposureNs > 0) curExposureNs.toFloat() / dtNs else 0.5f
-        temporalA = com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso, motionPx, expFrac)
+        temporalA = com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso, 0f, expFrac)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), temporalA)
         val sh = shownProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
@@ -1609,6 +1659,13 @@ class PreviewRenderer(
         private const val SPARE_SLOT = NR_LEVELS + 2
         /** 測光で決めた値に毎コマ近づける割合（約 0.4 秒で 63%。以前の 6コマごと 0.25 とほぼ同じ速さ） */
         private const val EASE_PER_FRAME = 0.08f
+        /**
+         * 白点・黒点（場面に合わせた窓）の追い方（測光ごと＝6コマごと。約 2 秒で 63%）。
+         * 制御の速さの段：露出の段の打ち消し・ゲイン（約 0.4 秒）＜ 本体の AE への補正（約 1〜2 秒）＜ 窓・色かぶり・黒の補正（約 2〜3 秒）
+         */
+        private const val WINDOW_SMOOTHING = 0.1f
+        /** プロファイルを感度に合わせて作り直す、感度の変化（段＝1/3 EV の単位。0.25 段 ≒ 1/12 EV） */
+        private const val ISO_REFRESH_STEP = 0.25f
         /** これより大きく向きが変わったコマ（振り回し）は重ねない [rad]（約4°） */
         private const val MAX_WARP_RAD = 0.07f
         /** ジャイロの回転で前のコマをずらすか（OIS のある端末では使わない） */
@@ -1617,7 +1674,7 @@ class PreviewRenderer(
         /** コマの時刻と撮影結果の時刻がこれより近ければ同じコマ */
         private const val EXP_MATCH_NS = 2_000_000L
         /** 打ち消した段を戻す速さ（1コマあたり） */
-        private const val EXP_EASE = 0.08f
+        private const val EXP_EASE = EASE_PER_FRAME
         /** 時間方向の平均を露出にそろえる最小の段 [EV]（これより小さい差は同じ露出とみなす） */
         private const val EXP_STEP_MIN_EV = 0.01f
         /** 1コマだけの暗い点を前の平均に寄せる感度（黒の補正と同じく、これより下では使わない） */
