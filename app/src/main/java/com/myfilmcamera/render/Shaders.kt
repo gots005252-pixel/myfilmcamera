@@ -139,6 +139,32 @@ uniform float uRadial;      // 四隅のノイズが中央の何倍か（周辺�
 uniform float uAspect;      // 映像の横÷縦
 uniform mat3 uWarp;         // 今のコマの点 → 前のコマの点（ジャイロ。render/GyroWarp）
 uniform int uWarpOn;
+uniform float uExpRatio;    // 今のコマの露出量 ÷ 平均の露出量（1 = 同じ。露出が段で変わったコマだけ 1 以外）
+uniform int uTransfer;      // ISP の出力の伝達関数（0: sRGB, 1: ガンマ2.2）
+
+float decTr(float v) {
+    v = clamp(v, 0.0, 1.0);
+    if (uTransfer == 1) return pow(v, 2.2);
+    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+}
+
+float encTr(float v) {
+    v = clamp(v, 0.0, 1.0);   // 明るくした分が飽和を越えたら、センサーと同じく白で頭打ち
+    if (uTransfer == 1) return pow(v, 1.0 / 2.2);
+    return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+
+// 前のコマまでの平均（Y・B−Y+0.5・R−Y+0.5、エンコード後）を、今のコマの露出にそろえる。
+// 露出が段で変わったコマで前の平均とそのまま比べると、画面全体が「動いた」と判定されて平均が切れ、ノイズが一瞬増える
+vec3 matchExposure(vec3 ycc) {
+    float y = ycc.r;
+    float b = ycc.g - 0.5 + y;
+    float r = ycc.b - 0.5 + y;
+    float g = (y - 0.299 * r - 0.114 * b) / 0.587;
+    vec3 o = vec3(encTr(decTr(r) * uExpRatio), encTr(decTr(g) * uExpRatio), encTr(decTr(b) * uExpRatio));
+    float yo = dot(o, vec3(0.299, 0.587, 0.114));
+    return vec3(yo, o.b - yo + 0.5, o.r - yo + 0.5);
+}
 
 // 前のコマまでの平均を、ずらした位置から読む。ずらすたびに線形補間でぼけが積み重ならないよう、
 // Catmull-Rom（線形補間 5 回で読む形）で読む
@@ -202,6 +228,10 @@ void main() {
                     + texture(uCur, uv + vec2(-h.x, h.y)).rgb + texture(uCur, uv + h).rgb);
     vec3 mp = 0.25 * (texture(uPrev, uvp + vec2(-h.x, -h.y)).rgb + texture(uPrev, uvp + vec2(h.x, -h.y)).rgb
                     + texture(uPrev, uvp + vec2(-h.x, h.y)).rgb + texture(uPrev, uvp + h).rgb);
+    if (abs(uExpRatio - 1.0) > 0.001) {
+        p.rgb = matchExposure(p.rgb);
+        mp = matchExposure(mp);
+    }
     float dy = abs(mc.r - mp.r);
     vec2 dc = abs(mc.gb - mp.gb);
     float d = max(dy, 0.7 * max(dc.x, dc.y));

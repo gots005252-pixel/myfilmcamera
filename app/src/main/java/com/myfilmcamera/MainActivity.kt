@@ -131,13 +131,14 @@ class MainActivity : ComponentActivity() {
     private var nrMetaLastMs = 0L
 
     /** 記録の1行を作る（S = 使っている値、M = 測った値） */
-    private fun nrMetaRow(kind: Char, profile: com.myfilmcamera.process.NoiseReduction.Profile?, strength: Float, iso: Int): com.myfilmcamera.record.NrMetaLog.Row? {
+    private fun nrMetaRow(kind: Char, profile: com.myfilmcamera.process.NoiseReduction.Profile?, strength: Float, iso: Int,
+        used: com.myfilmcamera.process.NoiseReduction.Profile? = null, flicker: PreviewRenderer.Snapshot? = null): com.myfilmcamera.record.NrMetaLog.Row? {
         val first = renderer.encoderFirstFrameMs.takeIf { it > 0 } ?: return null
         val l = controller.live.value
         return com.myfilmcamera.record.NrMetaLog.Row(
             kind, (System.currentTimeMillis() - first) / 1000.0, l.physicalId ?: "", l.zoomRatio ?: zoom, renderer.noiseScale,
             iso, l.exposureTimeNs ?: 0L, renderer.meteredGainEv + renderer.expCompEv, strength, controller.ispNoiseReductionOn,
-            renderer.tintEstimate, renderer.tintGain, profile, renderer.blackLevel, renderer.darkDesat,
+            renderer.tintEstimate, renderer.tintGain, profile, renderer.blackLevel, renderer.darkDesat, used, flicker,
         )
     }
     private val scanner = com.myfilmcamera.scan.CodeScanner(true) { r ->
@@ -395,7 +396,8 @@ class MainActivity : ComponentActivity() {
                     val now = System.currentTimeMillis()
                     if (now - nrMetaLastMs >= 250) {
                         nrMetaLastMs = now
-                        nrMetaRow('S', renderer.noiseProfile, renderer.noiseStrength, controller.live.value.iso ?: 0)?.let(m::add)
+                        nrMetaRow('S', renderer.noiseProfile, renderer.noiseStrength, live.iso ?: 0,
+                            renderer.shownProfile, renderer.flicker.take())?.let(m::add)
                     }
                 }
                 delay(40)
@@ -1115,6 +1117,7 @@ class MainActivity : ComponentActivity() {
         recorder = rec
         gyro = if (s.gyro) GyroLogger(this).takeIf { it.available }?.also { it.start() } else null
         nrMeta = com.myfilmcamera.record.NrMetaLog(version, s.videoFps)
+        renderer.flicker.take()   // 録画の前の分は数えない
         recording = true
         recSeconds = 0
         controller.playRecordSound(true)

@@ -95,6 +95,12 @@ class PreviewRenderer(
     /** いま使っているノイズのプロファイル（測った値、強さを掛ける前）。null = まだ測っていない */
     @Volatile var noiseProfile: NoiseReduction.Profile? = null
         private set
+    /**
+     * 描画に使うプロファイル。測定（約1秒ごと）で noiseProfile が段で変わっても、毎コマ少しずつ近づける。
+     * σ は空間 NR の閾値・時間方向の判定・シャープの効き方を同時に決めるので、段で変えると画面全体が一斉に変わって揺らぐ
+     */
+    @Volatile var shownProfile: NoiseReduction.Profile? = null
+        private set
     /** ノイズの測定1回分（記録用）。プロファイルはなめらかにする前の生の値 */
     class NoiseSample(
         val cam: String, val scale: Float, val iso: Int, val gainEv: Float, val meanEv: Float,
@@ -209,6 +215,27 @@ class PreviewRenderer(
         private set
     /** 照らし合わせができたコマの割合（低ければ、いちばん新しい結果で代える） */
     private var expMatchRate: Float = 0f
+    /** 時間方向の平均が、どの露出量（log2(露出時間 × ISO × ブースト)）のコマでそろっているか。NaN = 不明 */
+    private var histExpLog = Float.NaN
+    /** このコマで、前のコマまでの平均を今の露出にそろえる倍率（今 ÷ 平均。1 = 段なし） */
+    private var histExpRatio = 1f
+
+    /** 揺らぎの確認用の数（録画の記録に出す）。GL スレッドで数え、記録のたびに取り出して 0 に戻す */
+    class FlickerStats {
+        private var frames = 0
+        private var resets = 0
+        private var expSteps = 0
+        private var expStepMax = 0f
+        @Synchronized fun frame(reset: Boolean, expStepEv: Float) {
+            frames++
+            if (reset) resets++
+            if (expStepEv > 0f) { expSteps++; expStepMax = maxOf(expStepMax, expStepEv) }
+        }
+        /** (NR を通したコマ数, 平均をやり直したコマ数, 露出をそろえたコマ数, そろえた段の最大 [EV]) */
+        @Synchronized fun take(): Snapshot = Snapshot(frames, resets, expSteps, expStepMax).also { frames = 0; resets = 0; expSteps = 0; expStepMax = 0f }
+    }
+    class Snapshot(val frames: Int, val resets: Int, val expSteps: Int, val expStepMax: Float)
+    val flicker = FlickerStats()
 
     /** 撮影結果ごとに呼ぶ（カメラのスレッドから） */
     fun onSensorResult(timestampNs: Long, exposureNs: Long, iso: Int, boost: Int, focusDiopters: Float = 0f) {
@@ -234,11 +261,15 @@ class PreviewRenderer(
             for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) {
                 exact = true
                 l = expLog[i]
+                // 時間方向の平均を今の露出にそろえる倍率（照らし合わせができたコマだけ。代えた値で掛けるとずれる）
+                val d = l - histExpLog
+                histExpRatio = if (!histExpLog.isNaN() && abs(d) > EXP_STEP_MIN_EV && abs(d) <= EXP_RESET_EV) 2f.pow(d) else 1f
+                histExpLog = l
                 curFocus = expFocus[i]
                 if (expTime[i] > 0) curExposureNs = expTime[i]
                 break
             }
-            if (!exact) curFocus = Float.NaN
+            if (!exact) { curFocus = Float.NaN; histExpRatio = 1f }
             expMatchRate += ((if (exact) 1f else 0f) - expMatchRate) * 0.02f
             // 照らし合わせがほとんどできない端末（時刻の基準が違う・結果が遅い）では、いちばん新しい結果で代える
             if (!exact && expMatchRate < 0.3f) {
@@ -445,6 +476,7 @@ class PreviewRenderer(
         // ノイズ測定用のFBO（中央を等倍で写す）
         makeTarget(NOISE_N, NOISE_N).let { (t, f) -> noiseTex = t; noiseFbo = f }
         noiseProfile = null
+        shownProfile = null
         history.clear()
         makeTarget(NOISE_N, NOISE_N).let { (t, f) -> cornerTex = t; cornerFbo = f }
 
@@ -470,6 +502,7 @@ class PreviewRenderer(
         val k = EASE_PER_FRAME
         meteredGainEv += (targetGainEv - meteredGainEv) * k
         noiseStrength = if (strengthTarget <= 0f) 0f else noiseStrength + (strengthTarget - noiseStrength) * k
+        easeProfile()
         tintGain += (tintTarget - tintGain) * k
         for (j in 0..5) shownBlack[j] += (blackOff[j] - shownBlack[j]) * k
         blackLevel = shownBlack.copyOf()
@@ -479,6 +512,25 @@ class PreviewRenderer(
             shownS += (windowS - shownS) * k
             curve = ToneCurve(SceneWindow.apply(tone, shownH, shownS))
         }
+    }
+
+    /** shownProfile を noiseProfile へ、対数で毎コマ PROFILE_EASE ずつ近づける（σ は倍率で変わるので対数で追う） */
+    private fun easeProfile() {
+        val target = noiseProfile ?: return
+        val cur = shownProfile
+        if (cur == null || cur.luma.size != target.luma.size || cur.chroma.size != target.chroma.size || cur.shape.size != target.shape.size) {
+            shownProfile = target; return
+        }
+        fun ease(a: Float, b: Float): Float =
+            if (a <= 0f || b <= 0f) b else a * (b / a).pow(PROFILE_EASE)
+        var moved = false
+        fun easeAll(a: FloatArray, b: FloatArray) = FloatArray(a.size) { i -> ease(a[i], b[i]).also { if (abs(it - a[i]) > 1e-6f) moved = true } }
+        val luma = easeAll(cur.luma, target.luma)
+        val chroma = easeAll(cur.chroma, target.chroma)
+        val shape = easeAll(cur.shape, target.shape)
+        val radial = ease(cur.radial, target.radial)
+        if (abs(radial - cur.radial) > 1e-6f) moved = true
+        if (moved) shownProfile = NoiseReduction.Profile(luma, chroma, shape, radial, target.rawLuma, target.binSigma, target.binCount)
     }
 
     private fun drawFrame() {
@@ -500,19 +552,21 @@ class PreviewRenderer(
         if (abs(sc - lastScale) > 0.005f) {
             lastScale = sc; scaleChangedAt = System.nanoTime(); temporalReset = true; tempHistory.clear(); temporalSigma = Float.NaN; tempPrev = null
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }   // ズームの段が変わったら、その段で覚えた値に
+            shownProfile = noiseProfile   // 時間方向の平均もやり直すので、ここは追従させずに切り替える
         }
         val src = noiseSource
         if (src != lastSource) {
             lastSource = src
             expRef = Float.NaN  // カメラが替わると露出量の基準も違う
             robustFor(noiseKey())?.let { noiseProfile = capped(it) }
+            shownProfile = noiseProfile   // カメラが替わるとノイズも別物。平均もやり直すので、追従させずに切り替える
             scaleChangedAt = System.nanoTime()
             temporalReset = true
         }
         if (tempPending) measureTemporal()
         if (frame % NOISE_EVERY == 0) measureNoise()
         // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
-        val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && noiseProfile != null && buildPyramid()
+        val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && shownProfile != null && buildPyramid()
         if (!nrOn) temporalReset = true
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
@@ -1150,10 +1204,10 @@ class PreviewRenderer(
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uRotation"), 0f)
         // 点状のノイズ：1画素のノイズの SPECK_K 倍（下限あり）より飛び出た孤立点を消す
         GLES30.glUniform2f(u(noiseProgram, noiseLoc, "uPix"), 1f / tw, 1f / th)
-        val sigPix0 = (noiseProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        val sigPix0 = (shownProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckT"),
             if (noiseStrength > 0f) maxOf(sigPix0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
-        val sigC0 = (noiseProfile?.chroma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        val sigC0 = (shownProfile?.chroma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         GLES30.glUniform1f(u(noiseProgram, noiseLoc, "uSpeckC"),
             if (noiseStrength > 0f) maxOf(sigC0 * NoiseReduction.SPECK_K, NoiseReduction.SPECK_MIN / 255f) else 0f)
         draw(noiseProgram)
@@ -1163,7 +1217,7 @@ class PreviewRenderer(
         GLES30.glUniform2f(u(temporalProgram, temporalLoc, "uTexel"), 1f / tw, 1f / th)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uCur"), 1)
         GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uPrev"), 2)
-        val sigPix = (noiseProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
+        val sigPix = (shownProfile?.luma?.get(0) ?: 0f) * PIXEL_SIGMA_FROM_BAND
         // 測ったノイズは本体のノイズ処理で細かい粒が消えた後の値で小さく出るので、感度に応じた下限を設ける
         // （下限がないと、残ったまだらの揺らぎを「動き」と判定して、前のコマと混ぜなくなる）
         val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
@@ -1184,12 +1238,15 @@ class PreviewRenderer(
         val expFrac = if (curExposureNs > 0) curExposureNs.toFloat() / dtNs else 0.5f
         temporalA = com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso, motionPx, expFrac)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), temporalA)
-        val sh = noiseProfile?.shape
+        val sh = shownProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uRadial"), noiseProfile?.radial ?: 1f)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uRadial"), shownProfile?.radial ?: 1f)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uAspect"), tw.toFloat() / th)
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uReset"), if (temporalReset) 1f else 0f)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uExpRatio"), if (temporalReset) 1f else histExpRatio)
+        GLES30.glUniform1i(u(temporalProgram, temporalLoc, "uTransfer"), transfer.glslId)
+        flicker.frame(reset = temporalReset, expStepEv = if (temporalReset || histExpRatio == 1f) 0f else abs(kotlin.math.log2(histExpRatio)))
         // 手ぶれの分だけ前のコマをずらして重ねる
         var warpOn = false
         val g = gyro
@@ -1263,7 +1320,7 @@ class PreviewRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniform1i(u(program, loc, "uNr"), if (on) 1 else 0)
         if (!on) return
-        val p = noiseProfile ?: return
+        val p = shownProfile ?: return
         val k = noiseStrength
         for (i in 0 until NR_LEVELS) { sigY[i] = p.luma[i] * k; sigC[i] = p.chroma[i] * k }
         GLES30.glUniform1fv(u(program, loc, "uSigY"), NR_LEVELS, sigY, 0)
@@ -1403,6 +1460,10 @@ class PreviewRenderer(
         private const val EXP_MATCH_NS = 2_000_000L
         /** 打ち消した段を戻す速さ（1コマあたり） */
         private const val EXP_EASE = 0.08f
+        /** 時間方向の平均を露出にそろえる最小の段 [EV]（これより小さい差は同じ露出とみなす） */
+        private const val EXP_STEP_MIN_EV = 0.01f
+        /** 描画に使うノイズのプロファイルを測定値へ近づける割合（1コマあたり。約 0.7 秒で 63%） */
+        private const val PROFILE_EASE = 0.05f
         /** これより大きい段（カメラの切り替えなど）は打ち消さない [EV] */
         private const val EXP_RESET_EV = 1f
         /** 黒のずれの目標の追い方（測るたび。約2秒で 63%） */
