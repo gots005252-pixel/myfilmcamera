@@ -13,6 +13,10 @@ adb shell am instrument -w -r -e class com.myfilmcamera.abtest.AbTest -e ver $VE
   -e seeds $SEEDS -e scenes $SCENES -e frameDiv $DIV com.myfilmcamera.test/androidx.test.runner.AndroidJUnitRunner > out/$VER/instrument.txt 2>&1
 echo "elapsed $(( $(date +%s) - start )) s" >> out/$VER/instrument.txt
 tail -30 out/$VER/instrument.txt
+# 結果の要点を注釈に出す（ログを開かなくても読めるように）
+tail -12 out/$VER/instrument.txt | tr '\n' ' ' | cut -c1-900 | sed 's/^/::notice::instrument: /'
+echo
+grep -E "AbTest|FATAL|Exception|Error" out/$VER/logcat.txt | tail -8 | while IFS= read -r l; do echo "::notice::${l:0:600}"; done
 adb pull /sdcard/Android/data/com.myfilmcamera/files/abtest out/$VER/ || true
 kill $LC || true
 ls -la out/$VER out/$VER/abtest || true

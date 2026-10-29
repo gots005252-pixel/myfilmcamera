@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { ver: old, ref: 696efcd, ispOn: 1600, ispOff: 1100 }
+          - { ver: old, ref: 696efcd7c4cfd8a24eef18fb4ee9655a285a80c8, ispOn: 1600, ispOff: 1100 }
           - { ver: new, ref: main, ispOn: 400, ispOff: 280 }
           - { ver: new_oldisp, ref: main, ispOn: 1600, ispOff: 1100 }
     runs-on: ubuntu-latest
@@ -50,8 +50,10 @@ jobs:
         with:
           api-level: 34
           arch: x86_64
-          target: google_apis
+          target: default
+          cores: 4
           ram-size: 4096M
+          emulator-boot-timeout: 1500
           disk-size: 6000M
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
