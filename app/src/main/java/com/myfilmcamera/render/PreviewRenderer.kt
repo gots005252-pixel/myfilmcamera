@@ -191,6 +191,21 @@ class PreviewRenderer(
     private val expLog = FloatArray(EXP_RING)
     /** コマごとのピントの位置 [ディオプター = 1/m]（ブリージングの見積もり） */
     private val expFocus = FloatArray(EXP_RING)
+    private val expTime = LongArray(EXP_RING)
+
+    /** そのコマの露出時間 [ns]。分からなければ 0 */
+    private fun exposureTimeFor(ts: Long): Long {
+        synchronized(expLock) {
+            for (i in 0 until EXP_RING) if (expTs[i] != 0L && abs(expTs[i] - ts) < EXP_MATCH_NS) return expTime[i]
+        }
+        return 0L
+    }
+    private var curExposureNs = 0L
+    /** 時間方向の平均：いまの「今のコマの割合」と、1コマの間の画面の動きの見積もり（確認用） */
+    @Volatile var temporalA: Float = 1f
+        private set
+    @Volatile var motionPx: Float = 0f
+        private set
 
     /** そのコマのピントの位置。分からなければ NaN */
     private fun focusFor(ts: Long): Float {
@@ -229,6 +244,7 @@ class PreviewRenderer(
             expTs[expHead] = timestampNs
             expLog[expHead] = l
             expFocus[expHead] = focusDiopters
+            expTime[expHead] = exposureNs
             expHead = (expHead + 1) % EXP_RING
         }
     }
@@ -547,6 +563,7 @@ class PreviewRenderer(
         curFrameTs = toBoot(st.timestamp)
         lastFocus = curFocus
         curFocus = focusFor(st.timestamp)
+        exposureTimeFor(st.timestamp).takeIf { it > 0 }?.let { curExposureNs = it }
 
         if (frame % METER_EVERY == 0) meter()
         val sc = noiseScale
@@ -873,7 +890,7 @@ class PreviewRenderer(
             val p = noiseProfile
             strengthTarget = if (!nrEnabled) 0f else maxOf(kIso, p?.let { NoiseReduction.strengthFromNoise(it.luma[0] * 255f) } ?: 0f)
             nrDebug = "NR #$nrCalls " + "%.2f".format(strengthTarget) + " ISO$sensorIso ×" + "%.2f".format(lastScale) +
-                " exp" + "%+.2f".format(expCompEv) + "(" + (expMatchRate * 100).toInt() + "%)" + " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
+                " tA" + "%.2f".format(temporalA) + "/" + "%.1f".format(motionPx) + "px" + " exp" + "%+.2f".format(expCompEv) + "(" + (expMatchRate * 100).toInt() + "%)" + " tint=" + "%+.3f".format(tintEst) + " cam${lastSource.ifEmpty { "-" }} m=" + "%.2f".format(p?.let { NoiseReduction.boost(it.luma[0] * 255f) } ?: 1f) +
                 " " + (p?.toString() ?: "未測定")
         }
         // ズームを動かしている間と止まって間もない間は測らず、それまでのプロファイルを使う
@@ -1242,7 +1259,21 @@ class PreviewRenderer(
         val sigFloor = (TEMPORAL_SIG_MIN + (TEMPORAL_SIG_HIGH - TEMPORAL_SIG_MIN) * noiseStrength) / 255f
         GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uSig"), sigPix.coerceAtLeast(sigFloor))
         // ノイズリダクションを使わない（シャープネスだけの）ときは、前のコマと混ぜない
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), if (noiseStrength > 0f) TEMPORAL_MIN_A else 1f)
+        // 前のコマまでの平均をどれだけ使うかは、感度・ノイズ・画面の動き・シャッター速度で変える（TemporalWeight）
+        val dtNs = (curFrameTs - lastFrameTs).takeIf { lastFrameTs > 0 && it in 1..200_000_000 } ?: 33_333_333L
+        var mpx = 0f
+        val gw = gyro
+        if (gw != null && lastFrameTs > 0 && gyroFu > 0f) {
+            gw.rotation(lastFrameTs, curFrameTs)?.let { r ->
+                // 光軸まわりの回転は画面の端で効く分を半分ほどとみなす。OIS で打ち消される分も見込む
+                val rad = kotlin.math.sqrt(r[0] * r[0] + r[1] * r[1] + 0.25f * r[2] * r[2])
+                mpx = rad * gyroFu * tw * TemporalWeight.OIS_RESIDUAL
+            }
+        }
+        motionPx += (mpx - motionPx) * 0.5f
+        val expFrac = if (curExposureNs > 0) curExposureNs.toFloat() / dtNs else 0.5f
+        temporalA = TemporalWeight.minA(noiseStrength, sensorIso, motionPx, expFrac)
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), temporalA)
         val sh = noiseProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)

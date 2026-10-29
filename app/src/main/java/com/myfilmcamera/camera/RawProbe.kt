@@ -55,6 +55,7 @@ class RawProbe(private val context: Context, private val cameraId: String, priva
     private fun f(v: Double, d: Int = 3) = String.format(Locale.US, "%.${d}f", v)
 
     private class Frame(val ts: Long, val data: ByteArray, val copyMs: Double)
+    private val oisCsv = StringBuilder()
 
     @SuppressLint("MissingPermission")
     suspend fun run(): Result {
@@ -238,6 +239,14 @@ class RawProbe(private val context: Context, private val cameraId: String, priva
                 "${r?.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.joinToString("/")} ${r?.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)} " +
                 "${f(Math.toDegrees(wMag), 2)} blur_mrad=${f(blurRad * 1000, 3)} shift_mrad=${f(shiftRad * 1000, 3)}")
         }
+        // OIS（光学式手ぶれ補正）がレンズを動かした量。映像のずれ = ジャイロの回転 × 焦点距離 − この量 の検証用
+        oisCsv.append("frame,ts_ns,x_px,y_px\n")
+        for ((i, fr) in frames.withIndex()) {
+            val r = byTs[fr.ts] ?: continue
+            runCatching { r.get(CaptureResult.STATISTICS_OIS_SAMPLES) }.getOrNull()?.forEach { o ->
+                oisCsv.append("$i,${o.timestamp},${o.xshift},${o.yshift}\n")
+            }
+        }
         val r0 = byTs[frames[0].ts]
         line("ccm=${r0?.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)}")
         line("noise_profile=${r0?.get(CaptureResult.SENSOR_NOISE_PROFILE)?.joinToString { "(${it.first},${it.second})" }}")
@@ -254,6 +263,7 @@ class RawProbe(private val context: Context, private val cameraId: String, priva
         val zip = File(dir, "mfc_rawtest_$stamp.zip")
         ZipOutputStream(FileOutputStream(zip).buffered()).use { z ->
             z.putNextEntry(ZipEntry("report.txt")); z.write(sb.toString().toByteArray()); z.closeEntry()
+            if (oisCsv.isNotEmpty()) { z.putNextEntry(ZipEntry("ois.csv")); z.write(oisCsv.toString().toByteArray()); z.closeEntry() }
             z.putNextEntry(ZipEntry("gyro.csv"))
             z.write("ts_ns,wx,wy,wz\n".toByteArray())
             for ((t, v) in gyro) z.write("$t,${v[0]},${v[1]},${v[2]}\n".toByteArray())
