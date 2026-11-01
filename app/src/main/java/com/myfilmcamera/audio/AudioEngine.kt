@@ -127,7 +127,15 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
 
     /** ズーム連動の位置（0〜1）。端末に指向性を頼む API にも渡す */
     var zoom01: Float = 0f
-        set(v) { field = v; chain.zoom01 = v }
+        set(v) {
+            field = v; chain.zoom01 = v
+            // ズーム連動：端末にも頼む（効くかどうかは端末次第。音のテストの fieldDimension で分かる）
+            if (params.directivity == Directivity.ZOOM && Build.VERSION.SDK_INT >= 29 && abs(v - fieldSent) > 0.05f) {
+                fieldSent = v
+                rec?.let { r -> runCatching { r.setPreferredMicrophoneFieldDimension(v) } }
+            }
+        }
+    private var fieldSent = 0f
 
     /** 学習した校正（止めたあとで保存する） */
     val calibration: FloatArray get() = chain.calibration.copyOf()
