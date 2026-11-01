@@ -159,6 +159,7 @@ object EditExporter {
         private var aenc: MediaCodec? = null
         private var pcmRaf: RandomAccessFile? = null
         private var audioFed = 0L
+        private val dither = com.myfilmcamera.audio.dsp.Pcm()
         private var audioInDone = false
         private var audioOutDone = false
 
@@ -387,12 +388,9 @@ object EditExporter {
                 val n = minOf((target - audioFed).toInt(), buf.capacity() / (EditAudio.CH * 2), 1024)
                 val raw = ByteArray(n * EditAudio.BPF)
                 raf.seek(audioFed * EditAudio.BPF); raf.readFully(raw)
-                // 24bit → 16bit（四捨五入）
+                // 24bit → 16bit（三角分布のディザをかけて丸める。小さい音の余韻で量子化の歪みを出さない）
                 buf.clear(); buf.order(ByteOrder.LITTLE_ENDIAN)
-                for (k in 0 until n * EditAudio.CH) {
-                    val v = (raw[k * 3].toInt() and 0xFF) or ((raw[k * 3 + 1].toInt() and 0xFF) shl 8) or (raw[k * 3 + 2].toInt() shl 16)
-                    buf.putShort(((v + 128) shr 8).coerceIn(-32768, 32767).toShort())
-                }
+                for (k in 0 until n * EditAudio.CH) buf.putShort(com.myfilmcamera.audio.dsp.Pcm.shortFrom24(raw, k * 3, dither))
                 a.queueInputBuffer(ii, 0, n * EditAudio.CH * 2, audioFed * 1_000_000L / EditAudio.RATE, 0)
                 audioFed += n
             }

@@ -33,19 +33,17 @@ enum class MicInput(val label: String) {
     EXTERNAL("外部"),    // USB・有線のマイクを優先
 }
 
-/** 録画の設定 */
+/** 録画の設定。音は AudioEngine が録る（null = 音なし） */
 data class VideoConfig(
     val width: Int,
     val height: Int,
     val fps: Int,
     val bitrate: Int,
     val codec: VideoCodec,
-    val audio: Boolean,
-    val mic: MicInput,
-    /** 録音の処理（自動音量・雑音除去）を切る */
-    val rawAudio: Boolean,
     val orientationHint: Int,
     val container: VideoContainer = VideoContainer.MP4,
+    /** 録音の向き（端末の向きを 0・90・180・270 にそろえたもの。左右の割り当てに使う） */
+    val audioOrientation: Int = 270,
 )
 
 /** 録画の結果 */
@@ -53,7 +51,9 @@ data class VideoResult(val uri: Uri, val name: String, val durationFrames: Long?
 
 /**
  * 動画の書き出し。映像は GL で仕上げた絵をサーフェス経由で受け取り（PreviewRenderer が描く）、
- * MP4・MOV として Movies/MyFilmCamera に保存する。止めたあとでタイムコードトラックを書き足す。
+ * MP4・MOV として Movies/MyFilmCamera に保存する。
+ * 音は AudioEngine がアプリの処理を通して別に録り、止めたあとで書き足す（MP4 は AAC、MOV は 24 bit の lpcm。
+ * 処理前の音は再生されない副のトラック）。その後でタイムコードトラックを書き足す。
  */
 class VideoRecorder(private val context: Context) {
 
@@ -61,14 +61,17 @@ class VideoRecorder(private val context: Context) {
     private var pfd: ParcelFileDescriptor? = null
     private var uri: Uri? = null
     private var config: VideoConfig? = null
-    /** MOV の無圧縮の録音（null = AAC を MediaRecorder で録る） */
-    private var pcm: PcmCapture? = null
+    /** 音を録っているエンジン（null = 音なし） */
+    private var engine: com.myfilmcamera.audio.AudioEngine? = null
+    /** 音の書き足しの結果（記録用） */
+    var audioLog: String = ""
+        private set
     /** 保存するファイル名（拡張子つき） */
     var fileName: String = ""
         private set
 
-    /** 録画を始め、映像の入力サーフェスを返す */
-    fun start(c: VideoConfig): Surface {
+    /** 録画を始め、映像の入力サーフェスを返す。engine は動いている（start 済みの）もの */
+    fun start(c: VideoConfig, audio: com.myfilmcamera.audio.AudioEngine?): Surface {
         config = c
         fileName = "MFC_${MediaFiles.stamp()}.${c.container.ext}"
         val u = MediaFiles.create(context, video = true, fileName, c.container.mime)
@@ -78,13 +81,6 @@ class VideoRecorder(private val context: Context) {
             pfd = fd
             val r = MediaRecorder(context)
             recorder = r
-            val source = if (c.rawAudio && supportsRawAudio(context)) MediaRecorder.AudioSource.UNPROCESSED
-                else MediaRecorder.AudioSource.CAMCORDER
-            // MOV：音声は別に無圧縮で録り、止めたあとで書き足す。用意できなければ AAC に戻す
-            val cap = if (c.audio && c.container == VideoContainer.MOV) PcmCapture.create(context, source, micDevice(context, c.mic)) else null
-            pcm = cap
-            val aac = c.audio && cap == null
-            if (aac) r.setAudioSource(source)
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             r.setOutputFile(fd.fileDescriptor)
@@ -92,27 +88,17 @@ class VideoRecorder(private val context: Context) {
             r.setVideoEncodingBitRate(c.bitrate)
             r.setVideoFrameRate(c.fps)
             r.setVideoSize(c.width, c.height)
-            if (aac) {
-                r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                r.setAudioSamplingRate(48_000)
-                r.setAudioEncodingBitRate(AAC_BITRATE)
-                r.setAudioChannels(2)
-                micDevice(context, c.mic)?.let { r.setPreferredDevice(it) }
-            }
             r.setOrientationHint(c.orientationHint)
             r.prepare()
             val surface = r.surface
-            cap?.start()
             r.start()
+            if (audio != null && audio.beginRecording(c.audioOrientation, context.cacheDir)) engine = audio
             return surface
         } catch (e: Exception) {
             cleanup(keep = false)
             throw e
         }
     }
-
-    /** 録音の大きさ（0〜1、前回呼んでからの最大）。音なしなら 0 */
-    fun level(): Float = pcm?.level() ?: runCatching { (recorder?.maxAmplitude ?: 0) / 32767f }.getOrDefault(0f)
 
     /**
      * 録画を止めて保存する。1コマも書けていなければ消して null を返す。
@@ -124,14 +110,17 @@ class VideoRecorder(private val context: Context) {
         val ok = runCatching { recorder?.stop() }.isSuccess
         runCatching { recorder?.release() }
         recorder = null
-        val cap = pcm
-        pcm = null
-        cap?.stop()
-        // 無圧縮の音声を最初に書き足す（タイムコードはその後で moov を書き直す）
+        val cap = engine?.endRecording()
+        engine = null
+        // 音を最初に書き足す（タイムコードはその後で moov を書き直す）
         if (ok && cap != null) {
-            pfd?.let { fd -> runCatching { appendPcm(FdIo(fd.fileDescriptor), cap, videoStartNs) } }
+            val mov = config?.container == VideoContainer.MOV
+            pfd?.let { fd ->
+                audioLog = runCatching { com.myfilmcamera.audio.AudioWriter.append(FdIo(fd.fileDescriptor), cap, videoStartNs, mov, context.cacheDir) }
+                    .getOrElse { "error: ${it.message}" } + "; " + cap.info
+            }
         }
-        cap?.file?.delete()
+        cap?.main?.delete(); cap?.raw?.delete()
         var frames: Long? = null
         val fps = config?.fps ?: 30
         if (ok && tcStartFrames != null) {
@@ -149,37 +138,11 @@ class VideoRecorder(private val context: Context) {
         return VideoResult(u, fileName, frames, tcStartFrames?.let { Timecode.format(it, fps) })
     }
 
-    /**
-     * 録った音声を映像の頭に合わせて書き足す。音声が先に始まっていればその分を捨て、遅れていれば無音を足す
-     */
-    private fun appendPcm(io: FdIo, cap: PcmCapture, videoStartNs: Long) {
-        if (cap.frames <= 0) return
-        val offset = if (videoStartNs > 0 && cap.startNs > 0)
-            Math.round((cap.startNs - videoStartNs) / 1e9 * cap.rate) else 0L
-        val pad = maxOf(0L, offset)
-        val skip = maxOf(0L, -offset).coerceAtMost(cap.frames)
-        val bpf = cap.bytesPerFrame
-        java.io.RandomAccessFile(cap.file, "r").use { raf ->
-            Mp4Timecode.appendLpcm(io, cap.rate, cap.channels, pad + cap.frames - skip) { from, n ->
-                val out = ByteArray(n * bpf)
-                // 先頭の無音の分は 0 のまま、残りをファイルから読む
-                val fileFrom = from - pad
-                val zeros = if (fileFrom < 0) minOf((-fileFrom).toInt(), n) else 0
-                val readN = n - zeros
-                if (readN > 0) {
-                    raf.seek((skip + maxOf(fileFrom, 0L)) * bpf)
-                    raf.readFully(out, zeros * bpf, readN * bpf)
-                }
-                out
-            }
-        }
-    }
-
     private fun cleanup(keep: Boolean): Uri? {
         runCatching { recorder?.release() }
         recorder = null
-        pcm?.let { runCatching { it.stop() }; it.file.delete() }
-        pcm = null
+        engine?.endRecording()?.let { it.main.delete(); it.raw?.delete() }
+        engine = null
         runCatching { pfd?.close() }
         pfd = null
         val u = uri ?: return null
@@ -212,32 +175,10 @@ class VideoRecorder(private val context: Context) {
     }
 
     companion object {
-        private const val AAC_BITRATE = 256_000
         const val WIDTH = 1920
         const val HEIGHT = 1080
 
-        /** 外部マイクとして扱う入力（Bluetooth は通話用の音質になるため除く） */
-        private val EXTERNAL_TYPES = setOf(
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY,
-            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL,
-        )
-
         /** つながっている外部マイク */
-        fun externalMics(context: Context): List<AudioDeviceInfo> =
-            context.getSystemService(AudioManager::class.java)
-                .getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .filter { it.type in EXTERNAL_TYPES }
-
-        private fun micDevice(context: Context, mic: MicInput): AudioDeviceInfo? = when (mic) {
-            MicInput.AUTO -> null
-            MicInput.EXTERNAL -> externalMics(context).firstOrNull()
-            MicInput.BUILTIN -> context.getSystemService(AudioManager::class.java)
-                .getDevices(AudioManager.GET_DEVICES_INPUTS)
-                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
-        }
-
-        fun supportsRawAudio(context: Context): Boolean =
-            context.getSystemService(AudioManager::class.java)
-                .getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+        fun externalMics(context: Context): List<AudioDeviceInfo> = com.myfilmcamera.audio.AudioEngine.externalMics(context)
     }
 }

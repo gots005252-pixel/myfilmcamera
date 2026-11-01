@@ -57,19 +57,21 @@ object VideoTrimmer {
             // 元のファイルは1回だけ開き、無圧縮の音声・タイムコード・NR の記録をそこから読む
             resolver.openFileDescriptor(item.uri, "r")!!.use { srcFd ->
                 val src = VideoRecorder.FdIo(srcFd.fileDescriptor)
-                // 元の無圧縮の音声（MOV）。MediaExtractor は 24bit の無圧縮を読めないので、自前で写す
-                val lpcm = runCatching { Mp4Timecode.readLpcm(src) }.getOrNull()
+                // 元の無圧縮の音声（MOV。主＝処理後・副＝処理前）。MediaExtractor は 24bit の無圧縮を読めないので、自前で写す
+                val lpcms = runCatching { Mp4Timecode.readLpcmAll(src) }.getOrDefault(emptyList())
                 MediaFiles.write(context, video = true, name, if (mov) "video/quicktime" else "video/mp4", item.dateMs) { uri ->
                     resolver.openFileDescriptor(uri, "rw")!!.use { out ->
-                        val baseUs = copySamples(context, item.uri, out.fileDescriptor, startUs, endUs, skipAudio = lpcm != null, extractors)
+                        val baseUs = copySamples(context, item.uri, out.fileDescriptor, startUs, endUs, skipAudio = lpcms.isNotEmpty(), extractors)
                         val dst = VideoRecorder.FdIo(out.fileDescriptor)
-                        // 無圧縮の音声：映像と同じ位置から切り出して写す
-                        if (lpcm != null) runCatching {
+                        // 無圧縮の音声：映像と同じ位置から切り出して写す（主→副の順、副は再生しない）
+                        for ((k, lpcm) in lpcms.withIndex()) runCatching {
                             val read = Mp4Timecode.lpcmReader(src, lpcm)
                             val from = baseUs * lpcm.rate / 1_000_000
                             val to = minOf(lpcm.frames, endUs * lpcm.rate / 1_000_000)
-                            if (to > from) Mp4Timecode.appendLpcm(dst, lpcm.rate, lpcm.channels, to - from) { f, n -> read(from + f, n) }
+                            if (to > from) Mp4Timecode.appendLpcm(dst, lpcm.rate, lpcm.channels, to - from, enabled = k == 0) { f, n -> read(from + f, n) }
                         }
+                        // AAC が 2 本（主・副）あれば、主だけを再生するようにそろえる（MediaMuxer はどちらも再生にする）
+                        runCatching { Mp4Timecode.setAudioRoles(dst) }
                         // タイムコード：元の開始＋切り出した位置
                         runCatching { Mp4Timecode.read(src) }.getOrNull()?.let { (start, fps) ->
                             runCatching { Mp4Timecode.write(dst, start + baseUs * fps / 1_000_000, fps) }

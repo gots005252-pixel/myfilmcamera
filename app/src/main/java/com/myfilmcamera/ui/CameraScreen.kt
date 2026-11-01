@@ -127,7 +127,7 @@ fun CameraScreen(
     recording: Boolean,
     recSeconds: Int,
     timecode: String?,
-    recLevel: Float,
+    audioMeter: AudioMeterUi?,
     micLabel: String?,
     texAspect: Float,
     levelDeg: Float?,
@@ -172,7 +172,7 @@ fun CameraScreen(
                 modifier = Modifier.aspectRatio(aspect.long.toFloat() / aspect.short, matchHeightConstraintsFirst = true),
                 glView = glView, live = live, meter = meter, settings = settings,
                 aperture = aperture, dialTarget = dialTarget, wheelTarget = wheelTarget, onDialTarget = onDialTarget,
-                recording = recording, recSeconds = recSeconds, timecode = timecode, recLevel = recLevel, micLabel = micLabel,
+                recording = recording, recSeconds = recSeconds, timecode = timecode, audioMeter = audioMeter, micLabel = micLabel,
                 onNega = onNega, onMono = onMono, aeLockOn = aeLockOn, onDisp = onDisp, onAeLock = onAeLock,
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
@@ -211,7 +211,7 @@ private fun LcdArea(
     recording: Boolean,
     recSeconds: Int,
     timecode: String?,
-    recLevel: Float,
+    audioMeter: AudioMeterUi?,
     micLabel: String?,
     onNega: () -> Unit,
     onMono: () -> Unit,
@@ -330,7 +330,7 @@ private fun LcdArea(
 
         // 撮影情報：上に設定・タイムコード・動画、下に露出
         if (settings.disp != Disp.NONE || recording) {
-            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, recLevel, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth())
+            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, audioMeter, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth())
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
@@ -748,7 +748,7 @@ private fun TopInfo(
     recording: Boolean,
     recSeconds: Int,
     timecode: String?,
-    level: Float,
+    meter: AudioMeterUi?,
     micLabel: String?,
     zoom: Float,
     modifier: Modifier,
@@ -777,7 +777,11 @@ private fun TopInfo(
         if (recording) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(Rec))
             Text(String.format(Locale.US, "%02d:%02d", recSeconds / 60, recSeconds % 60), color = Rec, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-            if (s.audio) Box(Modifier.width(48.dp)) { LevelMeter(level) }
+        }
+        // 録音のメーター（左右、dBFS）。待機中も出す
+        if (meter != null) {
+            Box(Modifier.width(64.dp)) { StereoMeter(meter) }
+            if (meter.flags.isNotEmpty()) Text(meter.flags, color = if (meter.warn) Rec else Ink, fontSize = 11.sp)
         }
         InfoText("FHD ${s.videoFps}p" + if (!s.audio) " 音なし" else micLabel?.let { " $it" } ?: "")
         if (timecode != null) InfoText("TC $timecode", mono = true)
@@ -833,17 +837,29 @@ private fun InfoText(text: String, mono: Boolean = false) =
     Text(text, color = Ink, fontSize = TCap, fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default, maxLines = 1)
 
 @Composable
-private fun LevelMeter(level: Float) {
-    val db = if (level <= 1e-4f) -60f else (20f * kotlin.math.log10(level)).coerceIn(-60f, 0f)
-    Canvas(Modifier.fillMaxWidth().height(6.dp)) {
-        drawRect(Color(0xFF2A2A2A), size = size)
-        val f = (db + 60f) / 60f
-        val warn = (54f / 60f) * size.width
-        val w = f * size.width
-        drawRect(Focus, size = Size(minOf(w, warn), size.height))
-        if (w > warn) drawRect(Rec, topLeft = Offset(warn, 0f), size = Size(w - warn, size.height))
+private fun StereoMeter(m: AudioMeterUi) {
+    // −48〜0 dBFS。−12 dBFS より上は黄、−1 dBFS（リミッターの上限）を超えたら赤。細い線はピークの保持
+    Canvas(Modifier.fillMaxWidth().height(9.dp)) {
+        val h = (size.height - 1f) / 2f
+        fun x(db: Float) = ((db.coerceIn(-48f, 0f) + 48f) / 48f) * size.width
+        for ((i, pair) in listOf(m.dbL to m.holdL, m.dbR to m.holdR).withIndex()) {
+            val y = i * (h + 1f)
+            drawRect(Color(0xFF2A2A2A), topLeft = Offset(0f, y), size = Size(size.width, h))
+            val w = x(pair.first); val warn = x(-12f)
+            drawRect(Focus, topLeft = Offset(0f, y), size = Size(minOf(w, warn), h))
+            if (w > warn) drawRect(Color(0xFFE0C040), topLeft = Offset(warn, y), size = Size(w - warn, h))
+            if (pair.second > -48f) drawRect(if (pair.second > -1.1f) Rec else Ink, topLeft = Offset(x(pair.second) - 1f, y), size = Size(2f, h))
+        }
+        if (m.clip) drawRect(Rec, topLeft = Offset(size.width - 4f, 0f), size = Size(4f, size.height))
     }
 }
+
+/** 録音のメーターの表示（左右の dBFS・ピークの保持・割れ・警告の文字） */
+data class AudioMeterUi(
+    val dbL: Float, val dbR: Float, val holdL: Float, val holdR: Float, val clip: Boolean,
+    /** 風・リミッター・塞ぎ・抜けなどの短い文字 */
+    val flags: String, val warn: Boolean,
+)
 
 
 @Composable

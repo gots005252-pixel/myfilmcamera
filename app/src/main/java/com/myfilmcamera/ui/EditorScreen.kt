@@ -351,6 +351,11 @@ private fun MultiPanel(srcs: List<EditSource>, edit: EditState, playhead: Long, 
             Box(Modifier.weight(1f)) { EdButton(srcs[i].label, small = true, active = edit.audioMaster == i) { onEdit(edit.copy(audioMaster = i)) } }
         }
     }
+    // 録画時の音処理の前・後（処理前の音は v0.47.0 以降の動画の副トラック）
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(Modifier.weight(1f)) { EdButton("処理後の音", small = true, active = !edit.rawAudio) { onEdit(edit.copy(rawAudio = false)) } }
+        Box(Modifier.weight(1f)) { EdButton("処理前の音", small = true, active = edit.rawAudio) { onEdit(edit.copy(rawAudio = true)) } }
+    }
 }
 
 @Composable

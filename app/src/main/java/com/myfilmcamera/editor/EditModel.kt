@@ -56,6 +56,8 @@ data class EditState(
     val segments: List<Segment>,
     val titles: List<Title> = emptyList(),
     val audioMaster: Int? = null,
+    /** 処理前の音（v0.47.0 の副トラック）を使う。副がない素材は主を使う */
+    val rawAudio: Boolean = false,
 ) {
     val totalUs: Long get() = segments.sumOf { it.lenUs }
 

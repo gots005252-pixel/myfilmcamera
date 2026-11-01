@@ -2,6 +2,12 @@ package com.myfilmcamera.camera
 
 import android.content.Context
 import android.hardware.camera2.CameraMetadata
+import com.myfilmcamera.audio.dsp.AudioParams
+import com.myfilmcamera.audio.dsp.AudioProcessing
+import com.myfilmcamera.audio.dsp.AudioScene
+import com.myfilmcamera.audio.dsp.Directivity
+import com.myfilmcamera.audio.dsp.NoiseMode
+import com.myfilmcamera.audio.dsp.WindMode
 import com.myfilmcamera.record.BleRole
 import com.myfilmcamera.record.MicInput
 import com.myfilmcamera.record.TcMode
@@ -68,8 +74,8 @@ data class CameraSettings(
     val videoMbps: Int = 20,
     val videoCodec: VideoCodec = VideoCodec.H264,
     val mic: MicInput = MicInput.AUTO,
-    /** 録音の処理（自動音量・雑音除去）を切る */
-    val rawAudio: Boolean = false,
+    /** 録音の処理（v0.47.0：アプリの処理・端末まかせ・なし と、その中身） */
+    val audioParams: AudioParams = AudioParams(),
     val tcMode: TcMode = TcMode.TOD,
     /** Bluetoothでのタイムコード同期の役割 */
     val bleRole: BleRole = BleRole.OFF,
@@ -117,7 +123,22 @@ data class CameraSettings(
             .putInt("videoMbps", videoMbps)
             .putString("videoCodec", videoCodec.name)
             .putString("mic", mic.name)
-            .putBoolean("rawAudio", rawAudio)
+            .putString("a_proc", audioParams.processing.name)
+            .putString("a_scene", audioParams.scene.name)
+            .putString("a_dir", audioParams.directivity.name)
+            .putString("a_wind", audioParams.wind.name)
+            .putString("a_noise", audioParams.noise.name)
+            .putInt("a_lowcut", audioParams.lowCutHz)
+            .putBoolean("a_voice", audioParams.voice)
+            .putBoolean("a_autogain", audioParams.autoGain)
+            .putInt("a_gain", audioParams.gainDb)
+            .putBoolean("a_limiter", audioParams.limiter)
+            .putBoolean("a_click", audioParams.clickSuppress)
+            .putBoolean("a_pmono", audioParams.portraitMono)
+            .putBoolean("a_swap", audioParams.swapLR)
+            .putBoolean("a_keepraw", audioParams.keepRaw)
+            .putBoolean("a_standby", audioParams.standbyMeter)
+            .putBoolean("a_monitor", audioParams.monitor)
             .putString("tcMode", tcMode.name)
             .putString("bleRole", bleRole.name)
             .putBoolean("eis", eis)
@@ -166,7 +187,7 @@ data class CameraSettings(
                 videoMbps = p.getInt("videoMbps", d.videoMbps),
                 videoCodec = pick(VideoCodec.entries.toTypedArray(), "videoCodec", d.videoCodec),
                 mic = pick(MicInput.entries.toTypedArray(), "mic", d.mic),
-                rawAudio = p.getBoolean("rawAudio", d.rawAudio),
+                audioParams = loadAudio(p),
                 tcMode = pick(TcMode.entries.toTypedArray(), "tcMode", d.tcMode),
                 bleRole = pick(BleRole.entries.toTypedArray(), "bleRole", d.bleRole),
                 eis = p.getBoolean("eis", d.eis),
@@ -175,6 +196,31 @@ data class CameraSettings(
                 gyro = p.getBoolean("gyro", d.gyro),
                 appNr = p.getBoolean("appNr", d.appNr),
                 sharpness = p.getInt("sharpness", d.sharpness).coerceIn(0, 3),
+            )
+        }
+
+        private fun loadAudio(p: android.content.SharedPreferences): AudioParams {
+            val d = AudioParams()
+            fun <E : Enum<E>> pick(values: Array<E>, key: String, def: E): E = values.firstOrNull { it.name == p.getString(key, null) } ?: def
+            // 以前の「音処理：なし」は、処理なしとして引き継ぐ
+            val oldRaw = !p.contains("a_proc") && p.getBoolean("rawAudio", false)
+            return AudioParams(
+                processing = if (oldRaw) AudioProcessing.NONE else pick(AudioProcessing.entries.toTypedArray(), "a_proc", d.processing),
+                scene = pick(AudioScene.entries.toTypedArray(), "a_scene", d.scene),
+                directivity = pick(Directivity.entries.toTypedArray(), "a_dir", d.directivity),
+                wind = pick(WindMode.entries.toTypedArray(), "a_wind", d.wind),
+                noise = pick(NoiseMode.entries.toTypedArray(), "a_noise", d.noise),
+                lowCutHz = p.getInt("a_lowcut", d.lowCutHz).let { v -> if (v in AudioParams.LOW_CUTS) v else d.lowCutHz },
+                voice = p.getBoolean("a_voice", d.voice),
+                autoGain = p.getBoolean("a_autogain", d.autoGain),
+                gainDb = p.getInt("a_gain", d.gainDb).coerceIn(-12, 24),
+                limiter = p.getBoolean("a_limiter", d.limiter),
+                clickSuppress = p.getBoolean("a_click", d.clickSuppress),
+                portraitMono = p.getBoolean("a_pmono", d.portraitMono),
+                swapLR = p.getBoolean("a_swap", d.swapLR),
+                keepRaw = p.getBoolean("a_keepraw", d.keepRaw),
+                standbyMeter = p.getBoolean("a_standby", d.standbyMeter),
+                monitor = p.getBoolean("a_monitor", d.monitor),
             )
         }
 

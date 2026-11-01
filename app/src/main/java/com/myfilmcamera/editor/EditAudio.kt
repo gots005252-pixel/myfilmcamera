@@ -34,8 +34,8 @@ object EditAudio {
                 val n = endFrames - total
                 if (n <= 0) continue
                 val written = when {
-                    src.lpcm -> copyLpcm(context, Uri.parse(src.uri), startUs, n, os)
-                    src.hasAudio -> decode(context, Uri.parse(src.uri), startUs, n, os, cancelled)
+                    src.lpcm -> copyLpcm(context, Uri.parse(src.uri), startUs, n, os, e.rawAudio)
+                    src.hasAudio -> decode(context, Uri.parse(src.uri), startUs, n, os, cancelled, e.rawAudio)
                     else -> 0L
                 }
                 // 足りない分（素材の音が短い・音なし）は無音
@@ -56,9 +56,10 @@ object EditAudio {
         }
     }
 
-    private fun copyLpcm(context: Context, uri: Uri, startUs: Long, frames: Long, os: BufferedOutputStream): Long {
+    private fun copyLpcm(context: Context, uri: Uri, startUs: Long, frames: Long, os: BufferedOutputStream, raw: Boolean): Long {
         return MediaFiles.withIo(context, uri) { io ->
-            val l = Mp4Timecode.readLpcm(io) ?: return 0L
+            val all = Mp4Timecode.readLpcmAll(io)
+            val l = (if (raw) all.getOrNull(1) else null) ?: all.firstOrNull() ?: return 0L
             if (l.rate != RATE) return 0L
             val read = Mp4Timecode.lpcmReader(io, l)
             val from = startUs * RATE / 1_000_000L
@@ -83,15 +84,17 @@ object EditAudio {
     }
 
     /** AAC などをデコードして startUs から frames 分を書く。書けたフレーム数を返す */
-    private fun decode(context: Context, uri: Uri, startUs: Long, frames: Long, os: BufferedOutputStream, cancelled: () -> Boolean): Long {
+    private fun decode(context: Context, uri: Uri, startUs: Long, frames: Long, os: BufferedOutputStream, cancelled: () -> Boolean, raw: Boolean = false): Long {
         val ex = MediaExtractor()
         var codec: MediaCodec? = null
         try {
             ex.setDataSource(context, uri, null)
-            val ti = (0 until ex.trackCount).firstOrNull {
+            val tracks = (0 until ex.trackCount).filter {
                 val m = ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME) ?: ""
                 m.startsWith("audio/") && m != MediaFormat.MIMETYPE_AUDIO_RAW
-            } ?: return 0L
+            }
+            // 主（処理後）は 1 本目、副（処理前）は 2 本目
+            val ti = (if (raw) tracks.getOrNull(1) else null) ?: tracks.firstOrNull() ?: return 0L
             val fmt = ex.getTrackFormat(ti)
             ex.selectTrack(ti)
             ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)

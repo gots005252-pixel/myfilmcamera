@@ -59,6 +59,9 @@ class NrMetaLog(private val appVersion: String, private val fps: Int) {
         synchronized(lock) { sb.append(line).append('\n') }
     }
 
+    /** 音声の行（A 行。列は AUDIO_COLUMNS）をそのまま足す */
+    fun addLine(line: String) { synchronized(lock) { sb.append(line).append('\n') } }
+
     /** 埋め込む CSV（行がなければ null） */
     fun csv(): String? = synchronized(lock) {
         if (sb.isEmpty()) null else buildString {
@@ -66,12 +69,15 @@ class NrMetaLog(private val appVersion: String, private val fps: Int) {
                 .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append("; fps=").append(fps).append('\n')
             append("# t = seconds from the first video frame; S = values in use (learned profile), M = raw measurement; ")
                 .append("sigma in 8-bit LSB of ISP output at sensor-pixel scale; m = luma boost; tint_g = gain on G\n")
+            append("# A = audio (once per second, v0.47.0): ").append(AUDIO_COLUMNS).append('\n')
             append(COLUMNS).append('\n')
             append(sb)
         }
     }
 
     companion object {
+        const val AUDIO_COLUMNS = "kind,t,source,format,rms_l_db,rms_r_db,peak_l_db,peak_r_db,noise_db,wind,ns_depth_db,gain_db," +
+            "limiter_gr_db,drift_ppm,gaps,clicks,occluded,degrade,hum_hz,mono_input,external,silenced,calib_s,ring_ms"
         const val COLUMNS = "kind,t,cam,zoom,scale,iso,exp_ns,gain_ev,strength,isp_nr,tint,tint_g,m," +
             "y0,y1,y2,y3,y4,y5,c0,c1,c2,c3,c4,c5,shape0,shape1,shape2,shape3,radial,black_r,black_g,black_b,dark_desat," +
             "y0_used,nr_frames,resets,exp_steps,exp_step_max,tsig_used,tsig_motion,tsig_coarse,noise_moving"

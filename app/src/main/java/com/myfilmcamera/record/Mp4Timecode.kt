@@ -145,7 +145,7 @@ object Mp4Timecode {
      * @param source (先頭からのフレーム位置, フレーム数) → その分のバイト列（フレーム数 × チャンネル数 × 3）
      * @return 書いたフレーム数。書けなければ null
      */
-    fun appendLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, source: (Long, Int) -> ByteArray): Long? {
+    fun appendLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, enabled: Boolean = true, source: (Long, Int) -> ByteArray): Long? {
         val top = topLevel(io)
         val moovIdx = top.indexOfFirst { it.type == "moov" }
         if (moovIdx < 0) return null
@@ -184,7 +184,7 @@ object Mp4Timecode {
         val nChunks = ((frames + CHUNK_FRAMES - 1) / CHUNK_FRAMES).toInt()
         val offsets = LongArray(nChunks) { dataStart + it.toLong() * CHUNK_FRAMES * bpf }
         val lastFrames = (frames - (nChunks - 1).toLong() * CHUNK_FRAMES).toInt()
-        val trak = lpcmTrak(trackId, frames * timescale / rate, rate, channels, frames, offsets, lastFrames)
+        val trak = lpcmTrak(trackId, frames * timescale / rate, rate, channels, frames, offsets, lastFrames, enabled)
 
         val out = ByteArrayOutputStream()
         val lastTrak = kids.lastOrNull { it.type == "trak" }
@@ -204,10 +204,14 @@ object Mp4Timecode {
         return frames
     }
 
-    /** 無圧縮の音声トラック（lpcm）があれば、その並びを返す */
-    fun readLpcm(io: Io): Lpcm? {
-        val moov = topLevel(io).firstOrNull { it.type == "moov" } ?: return null
-        if (moov.size > MAX_MOOV) return null
+    /** 無圧縮の音声トラック（lpcm）があれば、最初の（再生される）トラックの並びを返す */
+    fun readLpcm(io: Io): Lpcm? = readLpcmAll(io).firstOrNull()
+
+    /** 無圧縮の音声トラック（lpcm）をすべて、ファイルの並び順で返す（主＝処理後、副＝処理前） */
+    fun readLpcmAll(io: Io): List<Lpcm> {
+        val list = ArrayList<Lpcm>()
+        val moov = topLevel(io).firstOrNull { it.type == "moov" } ?: return list
+        if (moov.size > MAX_MOOV) return list
         val b = io.read(moov.start, moov.size.toInt())
         val bb = ByteBuffer.wrap(b)
         for (trak in children(b, moov.header, b.size).filter { it.type == "trak" && handler(b, it) == "soun" }) {
@@ -240,9 +244,9 @@ object Mp4Timecode {
                 chunks += offsets[i] to per[k]
                 total += per[k]
             }
-            return Lpcm(rate, channels, bpf, total, chunks)
+            list += Lpcm(rate, channels, bpf, total, chunks)
         }
-        return null
+        return list
     }
 
     /** readLpcm の並びから、(フレーム位置, フレーム数) のバイト列を読む口を作る */
@@ -269,13 +273,9 @@ object Mp4Timecode {
         }
     }
 
-    private fun lpcmTrak(trackId: Int, movieDuration: Long, rate: Int, channels: Int, frames: Long, offsets: LongArray, lastFrames: Int): ByteArray {
+    private fun lpcmTrak(trackId: Int, movieDuration: Long, rate: Int, channels: Int, frames: Long, offsets: LongArray, lastFrames: Int, enabled: Boolean): ByteArray {
         val bpf = channels * 3
-        val tkhd = fullBox("tkhd", 0, 0x7, Buf().apply {
-            u32(0); u32(0); u32(trackId.toLong()); u32(0); u32(movieDuration.coerceAtMost(0xFFFFFFFFL))
-            u32(0); u32(0); u16(0); u16(1); u16(0x0100); u16(0)
-            matrix(); u32(0); u32(0)
-        }.bytes())
+        val tkhd = soundTkhd(trackId, movieDuration, enabled)
         val mdhd = fullBox("mdhd", 0, 0, Buf().apply {
             u32(0); u32(0); u32(rate.toLong()); u32(frames.coerceAtMost(0xFFFFFFFFL)); u16(0x55C4); u16(0)
         }.bytes())
@@ -314,6 +314,161 @@ object Mp4Timecode {
         val mdia = box("mdia", mdhd + hdlr + minf)
         return box("trak", tkhd + mdia)
     }
+
+    private fun soundTkhd(trackId: Int, movieDuration: Long, enabled: Boolean): ByteArray =
+        // flags：1 = 再生する、2 = 動画に含む、4 = プレビューに含む。代替グループ 1（主と副のどちらか一方を鳴らす）
+        fullBox("tkhd", 0, if (enabled) 0x7 else 0x6, Buf().apply {
+            u32(0); u32(0); u32(trackId.toLong()); u32(0); u32(movieDuration.coerceAtMost(0xFFFFFFFFL))
+            u32(0); u32(0); u16(0); u16(1); u16(0x0100); u16(0)
+            matrix(); u32(0); u32(0)
+        }.bytes())
+
+    // ------------------------------------------------------------ AAC の音声（MP4）
+
+    /**
+     * AAC-LC のトラックを書き足す（MediaRecorder は映像だけを書き、音はアプリで処理して後から足す）。
+     * @param asc AudioSpecificConfig（エンコーダーの csd-0）
+     * @param sizes 各アクセスユニット（1024 フレーム）のバイト数
+     * @param data (先頭からのバイト位置, バイト数) → そのバイト列（アクセスユニットを詰めて並べたもの）
+     * @param enabled false なら再生されない副のトラックにする
+     * @return 書いたアクセスユニットの数。書けなければ null
+     */
+    fun appendAac(io: Io, rate: Int, channels: Int, asc: ByteArray, sizes: IntArray, bitrate: Int, enabled: Boolean,
+                  data: (Long, Int) -> ByteArray): Int? {
+        val top = topLevel(io)
+        val moovIdx = top.indexOfFirst { it.type == "moov" }
+        if (moovIdx < 0) return null
+        val moov = top[moovIdx]
+        if (moov.size > MAX_MOOV) return null
+        val moovBytes = io.read(moov.start, moov.size.toInt())
+        val kids = children(moovBytes, moov.header, moovBytes.size)
+        val mvhd = kids.firstOrNull { it.type == "mvhd" } ?: return null
+        val mv = ByteBuffer.wrap(moovBytes)
+        val body = mvhd.start + mvhd.header
+        val v1 = moovBytes[body].toInt() == 1
+        val timescale = (if (v1) mv.getInt(body + 20) else mv.getInt(body + 12)).toUInt().toLong()
+        val duration = if (v1) mv.getLong(body + 24) else mv.getInt(body + 16).toUInt().toLong()
+        val nextIdPos = if (v1) body + 108 else body + 96
+        if (timescale <= 0) return null
+        val trackId = mv.getInt(nextIdPos)
+        // 動画より長い分は捨てる（最後の 1 つは端数を含めて残す）
+        val maxAus = if (duration > 0) ((duration * rate / timescale + AAC_FRAME - 1) / AAC_FRAME).toInt() else Int.MAX_VALUE
+        val n = minOf(sizes.size, maxAus)
+        if (n <= 0) return null
+        var total = 0L
+        for (i in 0 until n) total += sizes[i]
+
+        val tailIsMoov = top.drop(moovIdx + 1).all { it.type == "free" || it.type == "skip" }
+        val writePos = if (tailIsMoov) moov.start else io.size()
+        if (!tailIsMoov) io.write(moov.start + 4, "free".toByteArray())
+        val dataStart = writePos + 16
+        io.write(writePos, Buf().apply { u32(1); raw("mdat"); u64(16 + total) }.bytes())
+        var done = 0L
+        while (done < total) {
+            val k = minOf(1L shl 20, total - done).toInt()
+            val b = data(done, k)
+            require(b.size == k) { "AAC の長さが合いません" }
+            io.write(dataStart + done, b)
+            done += k
+        }
+        // チャンク：32 個ずつ
+        val nChunks = (n + AAC_CHUNK - 1) / AAC_CHUNK
+        val offsets = LongArray(nChunks)
+        var pos = dataStart
+        for (i in 0 until n) { if (i % AAC_CHUNK == 0) offsets[i / AAC_CHUNK] = pos; pos += sizes[i] }
+        val lastCount = n - (nChunks - 1) * AAC_CHUNK
+        val mediaDur = n.toLong() * AAC_FRAME
+        val tkhd = soundTkhd(trackId, mediaDur * timescale / rate, enabled)
+        val mdhd = fullBox("mdhd", 0, 0, Buf().apply {
+            u32(0); u32(0); u32(rate.toLong()); u32(mediaDur.coerceAtMost(0xFFFFFFFFL)); u16(0x55C4); u16(0)
+        }.bytes())
+        val hdlr = fullBox("hdlr", 0, 0, Buf().apply {
+            u32(0); raw("soun"); u32(0); u32(0); u32(0); raw("SoundHandler"); u8(0)
+        }.bytes())
+        val smhd = fullBox("smhd", 0, 0, Buf().apply { u16(0); u16(0) }.bytes())
+        val dinf = box("dinf", fullBox("dref", 0, 0, Buf().apply { u32(1) }.bytes() + fullBox("url ", 0, 1, ByteArray(0))))
+        var maxSize = 0; for (i in 0 until n) maxSize = maxOf(maxSize, sizes[i])
+        val dsi = descriptor(0x05, asc)
+        val dcd = descriptor(0x04, Buf().apply {
+            u8(0x40); u8(0x15); u8(maxSize shr 16); u16(maxSize and 0xFFFF)
+            u32(bitrate.toLong()); u32(bitrate.toLong())
+        }.bytes() + dsi)
+        val es = descriptor(0x03, Buf().apply { u16(0); u8(0) }.bytes() + dcd + descriptor(0x06, byteArrayOf(0x02)))
+        val esds = fullBox("esds", 0, 0, es)
+        val mp4a = box("mp4a", Buf().apply {
+            repeat(6) { u8(0) }; u16(1); u32(0); u32(0)
+            u16(channels); u16(16); u16(0); u16(0); u32(rate.toLong() shl 16)
+        }.bytes() + esds)
+        val stsd = fullBox("stsd", 0, 0, Buf().apply { u32(1) }.bytes() + mp4a)
+        val stts = fullBox("stts", 0, 0, Buf().apply { u32(1); u32(n.toLong()); u32(AAC_FRAME.toLong()) }.bytes())
+        val stsc = fullBox("stsc", 0, 0, Buf().apply {
+            if (lastCount == AAC_CHUNK || nChunks == 1) { u32(1); u32(1); u32(if (nChunks == 1) lastCount.toLong() else AAC_CHUNK.toLong()); u32(1) }
+            else { u32(2); u32(1); u32(AAC_CHUNK.toLong()); u32(1); u32(nChunks.toLong()); u32(lastCount.toLong()); u32(1) }
+        }.bytes())
+        val stsz = fullBox("stsz", 0, 0, Buf().apply { u32(0); u32(n.toLong()); for (i in 0 until n) u32(sizes[i].toLong()) }.bytes())
+        val co64 = fullBox("co64", 0, 0, Buf().apply { u32(nChunks.toLong()); offsets.forEach { u64(it) } }.bytes())
+        val stbl = box("stbl", stsd + stts + stsc + stsz + co64)
+        val trak = box("trak", tkhd + box("mdia", mdhd + hdlr + box("minf", smhd + dinf + stbl)))
+
+        val out = ByteArrayOutputStream()
+        val lastTrak = kids.lastOrNull { it.type == "trak" }
+        for (k in kids) {
+            if (k === mvhd) {
+                val copy = moovBytes.copyOfRange(k.start, k.end)
+                ByteBuffer.wrap(copy).putInt(nextIdPos - k.start, trackId + 1)
+                out.write(copy)
+            } else out.write(moovBytes, k.start, k.end - k.start)
+            if (k === lastTrak) out.write(trak)
+        }
+        if (lastTrak == null) out.write(trak)
+        val newMoov = box("moov", out.toByteArray())
+        val moovPos = dataStart + total
+        io.write(moovPos, newMoov)
+        io.truncate(moovPos + newMoov.size)
+        return n
+    }
+
+    /** MPEG-4 の記述子（長さは 4 バイトの形で書く） */
+    private fun descriptor(tag: Int, body: ByteArray): ByteArray {
+        val n = body.size
+        return byteArrayOf(tag.toByte(), (0x80 or (n shr 21 and 0x7F)).toByte(), (0x80 or (n shr 14 and 0x7F)).toByte(),
+            (0x80 or (n shr 7 and 0x7F)).toByte(), (n and 0x7F).toByte()) + body
+    }
+
+    /**
+     * 音声トラックの役割をそろえる：最初の音声トラックだけを「再生する」にし、残りは止める。
+     * どれも代替グループ 1 にする（プレーヤーは 1 本だけを鳴らす）。大きさは変えずにその場で書き換える。
+     * 切り出し（MediaMuxer はすべてのトラックを「再生する」で書く）の後に呼ぶ。
+     * @return 音声トラックの数
+     */
+    fun setAudioRoles(io: Io): Int {
+        val moov = topLevel(io).firstOrNull { it.type == "moov" } ?: return 0
+        if (moov.size > MAX_MOOV) return 0
+        val b = io.read(moov.start, moov.size.toInt())
+        var count = 0
+        for (trak in children(b, moov.header, b.size).filter { it.type == "trak" && handler(b, it) == "soun" }) {
+            val tkhd = children(b, trak.start + trak.header, trak.end).firstOrNull { it.type == "tkhd" } ?: continue
+            val p = tkhd.start + tkhd.header
+            val v1 = b[p].toInt() == 1
+            val flags = if (count == 0) 0x7 else 0x6
+            io.write(moov.start + p + 1, byteArrayOf(0, 0, flags.toByte()))
+            val alt = p + (if (v1) 44 else 32) + 2   // layer の後
+            io.write(moov.start + alt, byteArrayOf(0, 1))
+            count++
+        }
+        return count
+    }
+
+    /** 音声トラックの数（AAC・lpcm を問わず） */
+    fun audioTrackCount(io: Io): Int {
+        val moov = topLevel(io).firstOrNull { it.type == "moov" } ?: return 0
+        if (moov.size > MAX_MOOV) return 0
+        val b = io.read(moov.start, moov.size.toInt())
+        return children(b, moov.header, b.size).count { it.type == "trak" && handler(b, it) == "soun" }
+    }
+
+    private const val AAC_FRAME = 1024
+    private const val AAC_CHUNK = 32
 
     /** 音声のチャンク（0.1秒）と、1回に写すフレーム数 */
     private const val CHUNK_FRAMES = 4800
