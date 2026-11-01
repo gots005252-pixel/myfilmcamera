@@ -324,6 +324,7 @@ class MainActivity : ComponentActivity() {
         renderer.transfer = controller.isp.transfer   // ISP のトーンは端末で決まる（設定では変わらない）
         loadSharpBase()
         controller.onSensorResult = { ts, t, iso, boost, focus -> renderer.onSensorResult(ts, t, iso, boost, focus) }
+        gyroRate = com.myfilmcamera.render.GyroRate(this) { renderer.panRate = it }
         glView.setEGLContextClientVersion(3)
         // 動画の録画先にも同じコンテキストで描くため、録画できる設定（EGL_RECORDABLE_ANDROID）を選ぶ
         glView.setEGLConfigChooser { egl, display ->
@@ -493,6 +494,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        gyroRate?.start()
         resumed = true
         glView.onResume()
         orientationListener.enable()
@@ -511,6 +513,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        gyroRate?.stop()
         stopRecordingNow()
         resumed = false
         openJob?.cancel()
@@ -583,6 +586,9 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    /** 振りの速さ（時間方向の NR 用） */
+    private var gyroRate: com.myfilmcamera.render.GyroRate? = null
 
     override fun onDestroy() {
         scanner.close()

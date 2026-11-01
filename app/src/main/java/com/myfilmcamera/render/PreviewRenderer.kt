@@ -245,6 +245,8 @@ class PreviewRenderer(
         private set
     /** 焦点距離 [m]（映しているカメラ） */
     @Volatile var focalM: Float = 0f
+    /** 端末の向きが変わる速さ [rad/s]（GyroRate）。意図した振りの間は時間方向の平均を減らす */
+    @Volatile var panRate: Float = 0f
     private var lastFocus = Float.NaN
     private var curFocus = Float.NaN
 
@@ -1398,7 +1400,7 @@ class PreviewRenderer(
         // 前のコマまでの平均をどれだけ使うかは、感度とノイズで変える（TemporalWeight）。動いた所は画素ごとに、3×3 と粗い物差しの
         // 2つで見分ける（シェーダ）。以前はジャイロの大きさで画面全体の平均の割合も下げていたが、OIS で像が止まっていても
         // 手の揺れで平均が減り（0.39.0 の不具合）、画素ごとの判定とも二重だった
-        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso))
+        GLES30.glUniform1f(u(temporalProgram, temporalLoc, "uMinA"), com.myfilmcamera.process.TemporalWeight.minA(noiseStrength, sensorIso, panRate))
         val sh = shownProfile?.shape
         if (sh != null && sh.size >= 4) GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), sh[0], sh[1], sh[2], sh[3])
         else GLES30.glUniform4f(u(temporalProgram, temporalLoc, "uShape"), 1f, 1f, 1f, 1f)

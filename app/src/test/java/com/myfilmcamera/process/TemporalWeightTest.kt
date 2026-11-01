@@ -17,6 +17,18 @@ class TemporalWeightTest {
         assertTrue(TemporalWeight.minA(0.5f, 3200) > TemporalWeight.minA(1f, 3200))
         assertEquals(7f, TemporalWeight.frames(0.25f), 1e-5f)
     }
+
+    @Test
+    fun stopsAveragingOnlyWhilePanning() {
+        fun rad(deg: Float) = Math.toRadians(deg.toDouble()).toFloat()
+        // 手の揺れ（毎秒 1.5°）では減らさない
+        assertEquals(TemporalWeight.minA(1f, 1600), TemporalWeight.minA(1f, 1600, rad(1.5f)), 1e-6f)
+        // 振り（毎秒 10°）では、中感度は平均をやめる
+        assertEquals(1f, TemporalWeight.minA(1f, 640, rad(10f)), 1e-6f)
+        // 高感度では振っていても平均を残す
+        assertTrue(TemporalWeight.minA(1f, 3200, rad(10f)) < 0.7f)
+        assertTrue(TemporalWeight.minA(1f, 3200, rad(10f)) > TemporalWeight.minA(1f, 3200))
+    }
 }
 
 class TemporalCapTest {

@@ -255,6 +255,8 @@ private class Lane(val egl: Egl, view: GLSurfaceView, nr: Boolean, prod: Produce
         }.getOrNull()
     }
 
+    private val setPanRate = runCatching { PreviewRenderer::class.java.getMethod("setPanRate", Float::class.javaPrimitiveType) }.getOrNull()
+    var panRate = 0f
     private var gyroT = 0L
     /** ジャイロの記録に、gyroT から t までの角速度を 200Hz で書き足す（古い版だけ） */
     fun feedGyro(t: Long, w: FloatArray) {
@@ -281,6 +283,8 @@ private class Lane(val egl: Egl, view: GLSurfaceView, nr: Boolean, prod: Produce
     fun render(ts: Long, iso: Int, isp: Boolean) {
         r.sensorIso = iso
         r.ispNr = isp
+        // 新しい版（v0.46.2〜）：振りの速さ（ジャイロ）をそのまま渡す
+        setPanRate?.invoke(r, panRate)
         r.onSensorResult(ts, EXP_NS, iso, 100, 0f)
         egl.current(pb, ctx)
         r.onDrawFrame(null)
@@ -436,6 +440,7 @@ class AbTest {
             val ts = base + i * FRAME_NS
             val dBoot = android.os.SystemClock.elapsedRealtimeNanos() - System.nanoTime()
             test.feedGyro(ts + dBoot, f.gyro)
+            test.panRate = sqrt(f.gyro[0] * f.gyro[0] + f.gyro[1] * f.gyro[1] + 0.25f * f.gyro[2] * f.gyro[2])
             prod.draw(test.prodSurf, ts, f, true, isp, i, seed + 1)
             test.render(ts, f.iso, isp)
             prod.draw(ref.prodSurf, ts, f, false, isp, i, seed + 1)
