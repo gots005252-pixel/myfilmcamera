@@ -181,6 +181,21 @@ class MainActivity : ComponentActivity() {
     /** 録画を止めて音を書き足している最中の数（その間はエンジンを作り直さない） */
     private var audioFinishing = 0
     private var audioMenuOpen by mutableStateOf(false)
+    /** 録音に使う入力の印（USB 機器の抜き差しで変わったらエンジンを作り直す） */
+    private var audioRouteKey = ""
+    private val audioDeviceCallback = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>?) = onAudioDevicesChanged()
+        override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) = onAudioDevicesChanged()
+    }
+
+    /** USB・有線の機器の抜き差し：マイクか聞く用かを判別し直し、録音の入力を切り替える（録画中は切り替えない） */
+    private fun onAudioDevicesChanged() {
+        val k = com.myfilmcamera.audio.AudioRoute.key(this, settings.mic)
+        menuTick++
+        if (k == audioRouteKey) return
+        audioRouteKey = k
+        syncAudioEngine()
+    }
     private var audioTesting by mutableStateOf(false)
     private var meterHoldL = -120f; private var meterHoldR = -120f
     private var meterHoldLAt = 0L; private var meterHoldRAt = 0L
@@ -515,6 +530,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        audioRouteKey = com.myfilmcamera.audio.AudioRoute.key(this, settings.mic)
+        getSystemService(android.media.AudioManager::class.java).registerAudioDeviceCallback(audioDeviceCallback, null)
         gyroRate?.start()
         resumed = true
         glView.onResume()
@@ -539,6 +556,7 @@ class MainActivity : ComponentActivity() {
         stopRecordingNow()
         resumed = false
         stopAudioEngine()
+        runCatching { getSystemService(android.media.AudioManager::class.java).unregisterAudioDeviceCallback(audioDeviceCallback) }
         openJob?.cancel()
         halfJob?.cancel()
         renderer.gainLocked = false
@@ -944,7 +962,14 @@ class MainActivity : ComponentActivity() {
     private fun micLabel(): String? {
         val s = settings
         if (!s.audio || s.mic == MicInput.BUILTIN) return null
-        return if (VideoRecorder.externalMics(this).isNotEmpty()) "外部マイク" else if (s.mic == MicInput.EXTERNAL) "外部マイクなし" else null
+        val ext = com.myfilmcamera.audio.AudioRoute.externals(this)
+        return when {
+            ext.any { it.role == com.myfilmcamera.audio.AudioRoute.Role.MIC } -> "外部マイク"
+            s.mic == MicInput.EXTERNAL && ext.isNotEmpty() -> "外部（聞く用の機器）"
+            s.mic == MicInput.EXTERNAL -> "外部マイクなし"
+            ext.isNotEmpty() -> "内蔵マイク"   // 聞く用の USB 機器がつながっている
+            else -> null
+        }
     }
 
     // ------------------------------------------------------------ Bluetooth同期
@@ -1242,7 +1267,7 @@ class MainActivity : ComponentActivity() {
         val s = settings
         val want = resumed && !galleryOpen && !audioTesting && s.audio && s.audioParams.standbyMeter &&
             hasPermission(Manifest.permission.RECORD_AUDIO)
-        val key = s.audioParams to s.mic
+        val key = Triple(s.audioParams, s.mic, audioRouteKey)
         if (!want || key != audioEngineKey) stopAudioEngine()
         if (want && audioEngine == null) startAudioEngine()
     }
@@ -1252,7 +1277,7 @@ class MainActivity : ComponentActivity() {
         val e = AudioEngine(this, s.audioParams, s.mic, loadMicCalib(s))
         if (!runCatching { e.start() }.getOrDefault(false)) { runCatching { e.stop() }; return null }
         audioEngine = e
-        audioEngineKey = s.audioParams to s.mic
+        audioEngineKey = Triple(s.audioParams, s.mic, audioRouteKey)
         return e
     }
 
@@ -1367,6 +1392,14 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Choice(Picto.WAVE, "操作音", item(listOf("抑える", "切"), if (a.clickSuppress) 0 else 1) { i -> set { it.copy(clickSuppress = i == 0) } }, enabled = app))
             add(MenuEntry.Choice(Picto.WAVE, "縦位置", item(listOf("モノラル", "上下のまま"), if (a.portraitMono) 0 else 1) { i -> set { it.copy(portraitMono = i == 0) } }, enabled = app))
             add(MenuEntry.Choice(Picto.WAVE, "左右", item(listOf("自動", "反転"), if (a.swapLR) 1 else 0) { i -> set { it.copy(swapLR = i == 1) } }, enabled = s.audio))
+            // つないでいる USB・有線の機器：マイクとして録るか、聞く用（録音は内蔵マイク）か
+            val ext = com.myfilmcamera.audio.AudioRoute.externals(this@MainActivity).firstOrNull()
+            add(MenuEntry.Choice(Picto.MIC, "USB機器", item(com.myfilmcamera.audio.AudioRoute.Role.entries.map { it.label },
+                ext?.role?.ordinal ?: 0) { i ->
+                if (recording || ext == null) return@item
+                com.myfilmcamera.audio.AudioRoute.setRole(this@MainActivity, ext.name, com.myfilmcamera.audio.AudioRoute.Role.entries[i])
+                onAudioDevicesChanged()
+            }, enabled = s.audio && ext != null && !recording))
             add(MenuEntry.Choice(Picto.FILE, "処理前も保存", item(onOff, if (a.keepRaw) 0 else 1) { i -> set { it.copy(keepRaw = i == 0) } }, enabled = app))
             add(MenuEntry.Choice(Picto.WAVE, "待機メーター", item(onOff, if (a.standbyMeter) 0 else 1) { i -> set { it.copy(standbyMeter = i == 0) } }, enabled = s.audio))
             add(MenuEntry.Choice(Picto.WAVE, "モニター", item(onOff, if (a.monitor) 0 else 1) { i -> set { it.copy(monitor = i == 0) } }, enabled = s.audio && (hp || a.monitor)))
@@ -1379,7 +1412,12 @@ class MainActivity : ComponentActivity() {
         val status = listOf(
             "音源" to (e?.let { "${it.sourceLabel}・${it.formatLabel}" + (if (it.monoSkipped.isEmpty()) "" else "（左右が同じため飛ばした：${it.monoSkipped.joinToString("・")}）") }
                 ?: if (!s.audio) "録音なし" else "待機メーター切（録画時に開く）"),
-            "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
+            "USB・有線の機器" to com.myfilmcamera.audio.AudioRoute.externals(this).let { list ->
+                if (list.isEmpty()) "未接続" else list.joinToString("、") { "${it.name}：${it.role.label}（${it.reason}）" }
+            },
+            "録音に使うマイク" to (com.myfilmcamera.audio.AudioRoute.chooseInput(this, s.mic)?.let {
+                if (it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC) "内蔵" else "外部：${it.productName}"
+            } ?: "なし"),
             "ヘッドホン" to (if (hp) "あり" else "なし"),
             "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(a.processing.name)) "保存済み" else "未学習")),
             "UNPROCESSED" to (if (AudioEngine.supportsUnprocessed(this)) "対応" else "非対応（VOICE_RECOGNITION を使う）"),

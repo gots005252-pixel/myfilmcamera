@@ -631,27 +631,18 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
     }
 
     companion object {
-        /** 外部マイクとして扱う入力（Bluetooth は通話用の音質になるため除く） */
-        val EXTERNAL_TYPES = setOf(
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_ACCESSORY,
-            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL,
-        )
+        val EXTERNAL_TYPES get() = AudioRoute.EXTERNAL_TYPES
         private val HEADPHONE_TYPES = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
         )
 
-        fun externalMics(context: Context): List<AudioDeviceInfo> =
-            context.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_INPUTS).filter { it.type in EXTERNAL_TYPES }
+        /** マイクと判定した外部機器（聞く用の USB 機器は含まない） */
+        fun externalMics(context: Context): List<AudioDeviceInfo> = AudioRoute.externalMics(context)
 
         fun headphones(context: Context): Boolean =
             context.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in HEADPHONE_TYPES }
 
-        fun micDevice(context: Context, mic: MicInput): AudioDeviceInfo? = when (mic) {
-            MicInput.AUTO -> null
-            MicInput.EXTERNAL -> externalMics(context).firstOrNull()
-            MicInput.BUILTIN -> context.getSystemService(AudioManager::class.java)
-                .getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
-        }
+        fun micDevice(context: Context, mic: MicInput): AudioDeviceInfo? = AudioRoute.chooseInput(context, mic)
 
         fun supportsUnprocessed(context: Context): Boolean =
             context.getSystemService(AudioManager::class.java).getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"

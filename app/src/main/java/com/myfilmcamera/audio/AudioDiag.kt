@@ -67,7 +67,10 @@ object AudioDiag {
         // 内蔵マイクに固定して測る（USB マイクがつながっていると、CAMCORDER 以外はそちらに回されるため）。
         // 外部マイクがあれば、最後にそれも 1 回測る
         val builtin = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC }
-        val ext = AudioEngine.externalMics(context).firstOrNull()
+        val exts = AudioRoute.externals(context)
+        for (e in exts) info.append("external: ").append(e.name).append(" role=").append(e.role).append(" (").append(e.reason)
+            .append(") address=").append(e.input.address).append('\n')
+        val ext = exts.firstOrNull()?.input
         val runs = sources.map { Triple(it.first, it.second, builtin) } +
             listOfNotNull(ext?.let { Triple(MediaRecorder.AudioSource.VOICE_RECOGNITION, "EXTERNAL", it) })
         for ((idx, run) in runs.withIndex()) {
