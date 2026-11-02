@@ -1343,6 +1343,7 @@ class MainActivity : ComponentActivity() {
             if (m.externalLost) add("外部マイク外れ")
             if (m.mono) add("モノ")
             if (m.msRaw) add("MS（左=M 右=S）")
+            if (m.float) add("32float")
         }.joinToString(" ")
         val warn = m.occluded != 0 || m.silenced || m.gaps > 0 || m.externalLost || m.clip
         // 重心はなめらかに動かす（大きい音ほど速く追う）。静かなときは真ん中へ戻す
@@ -1395,6 +1396,7 @@ class MainActivity : ComponentActivity() {
             usbRole = ext.firstOrNull()?.role?.ordinal, recording = recording, headphones = dev.headphones,
             testing = audioTesting, meter = audioMeter,
             zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f), status = status,
+            mov = s.container == com.myfilmcamera.record.VideoContainer.MOV,
         )
     }
 

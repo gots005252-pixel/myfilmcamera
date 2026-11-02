@@ -33,26 +33,31 @@ object AudioWriter {
      * 頭をそろえ、ずれを直した音を順に読む。
      * @param offset 音の最初のフレームが映像の最初のコマより何フレーム遅いか（負なら先に始まっている）
      */
-    class Aligned(file: File, frames: Long, offset: Long, ratio: Double) : AutoCloseable {
+    class Aligned(file: File, frames: Long, offset: Long, ratio: Double, private val float: Boolean = false) : AutoCloseable {
+        private val bpf = if (float) CH * 4 else BPF
         private val pad = maxOf(0L, offset)
         private val skip = maxOf(0L, -offset).coerceAtMost(frames)
         private val input = BufferedInputStream(FileInputStream(file), 1 shl 20).also { s ->
-            var left = skip * BPF
+            var left = skip * (if (float) CH * 4 else BPF)
             while (left > 0) { val k = s.skip(left); if (k <= 0) break; left -= k }
         }
         private var srcLeft = frames - skip
-        private val buf = ByteArray(4096 * BPF)
+        private val buf = ByteArray(4096 * CH * 4)
         private val resampler = Resampler(CH, ratio) { out, n -> readSource(out, n) }
         val totalFrames: Long = pad + floor((frames - skip) / ratio).toLong()
         private var produced = 0L
 
         private fun readSource(out: FloatArray, n: Int): Int {
-            val k = minOf(n.toLong(), srcLeft, (buf.size / BPF).toLong()).toInt()
+            val k = minOf(n.toLong(), srcLeft, (buf.size / bpf).toLong()).toInt()
             if (k <= 0) return 0
             var got = 0
-            while (got < k * BPF) { val r = input.read(buf, got, k * BPF - got); if (r <= 0) break; got += r }
-            val f = got / BPF
-            for (i in 0 until f * CH) out[i] = Pcm.from24(buf, i * 3)
+            while (got < k * bpf) { val r = input.read(buf, got, k * bpf - got); if (r <= 0) break; got += r }
+            val f = got / bpf
+            if (float) for (i in 0 until f * CH) {
+                val p = i * 4
+                out[i] = java.lang.Float.intBitsToFloat((buf[p].toInt() and 0xFF) or ((buf[p + 1].toInt() and 0xFF) shl 8) or
+                    ((buf[p + 2].toInt() and 0xFF) shl 16) or (buf[p + 3].toInt() shl 24))
+            } else for (i in 0 until f * CH) out[i] = Pcm.from24(buf, i * 3)
             srcLeft -= f
             return f
         }
@@ -93,30 +98,34 @@ object AudioWriter {
         )) {
             if (frames <= 0) continue
             if (mov) {
-                Aligned(file, frames, offset0, cap.rateRatio).use { a ->
+                Aligned(file, frames, offset0, cap.rateRatio, cap.float).use { a ->
                     val pcm = Pcm()
                     var next = 0L
                     val fl = FloatArray(48_000 * CH)
-                    val w = Mp4Timecode.appendLpcm(io, RATE, CH, a.totalFrames, enabled) { from, n ->
+                    val obpf = if (cap.float) CH * 4 else BPF
+                    val w = Mp4Timecode.appendLpcm(io, RATE, CH, a.totalFrames, enabled, float32 = cap.float) { from, n ->
                         require(from == next) { "音声は順に読む" }
-                        val out = ByteArray(n * BPF)
+                        val out = ByteArray(n * obpf)
                         var done = 0
                         while (done < n) {
                             val k = minOf(n - done, fl.size / CH)
                             val g = a.read(fl, k)
                             if (g <= 0) break
-                            for (i in 0 until g * CH) pcm.to24(fl[i], out, (done * CH + i) * 3)
+                            if (cap.float) for (i in 0 until g * CH) {
+                                val v = java.lang.Float.floatToRawIntBits(fl[i]); val p = (done * CH + i) * 4
+                                out[p] = v.toByte(); out[p + 1] = (v shr 8).toByte(); out[p + 2] = (v shr 16).toByte(); out[p + 3] = (v shr 24).toByte()
+                            } else for (i in 0 until g * CH) pcm.to24(fl[i], out, (done * CH + i) * 3)
                             done += g
                         }
                         next += n
                         out
                     }
-                    log.append(if (enabled) "main" else "raw").append(" lpcm=").append(w).append(' ')
+                    log.append(if (enabled) "main" else "raw").append(if (cap.float) " lpcm_f32=" else " lpcm=").append(w).append(' ')
                 }
             } else {
                 val tmp = File(cacheDir, "rec_aac_${System.nanoTime()}.aac")
                 try {
-                    val enc = Aligned(file, frames, offset0 - AAC_PRIMING, cap.rateRatio).use { a -> encodeAac(a, tmp) }
+                    val enc = Aligned(file, frames, offset0 - AAC_PRIMING, cap.rateRatio, cap.float).use { a -> encodeAac(a, tmp) }
                     RandomAccessFile(tmp, "r").use { raf ->
                         val w = Mp4Timecode.appendAac(io, RATE, CH, enc.asc, enc.sizes, AAC_BITRATE, enabled) { pos, n ->
                             val b = ByteArray(n); raf.seek(pos); raf.readFully(b); b

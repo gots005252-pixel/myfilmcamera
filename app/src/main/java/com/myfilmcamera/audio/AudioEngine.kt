@@ -61,6 +61,8 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         val corr: Float = 1f,
         /** その間の大きさ [dBFS]（重心の点の大きさに使う） */
         val rmsDb: Float = -120f,
+        /** 32bit float で書いている */
+        val float: Boolean = false,
     )
 
     /** 録り終えた音（VideoRecorder が映像に書き足す） */
@@ -71,6 +73,8 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         /** 音の時計の実際の速さ ÷ 48 kHz（ずれの補正に使う。1 = 補正なし） */
         val rateRatio: Double,
         val info: String,
+        /** 32bit 浮動小数点で書いた（false = 24bit 整数） */
+        val float: Boolean = false,
     )
 
     val rate = 48_000
@@ -124,6 +128,8 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     private var rawOut: BufferedOutputStream? = null
     private var mainFile: File? = null
     private var rawFile: File? = null
+    @Volatile private var recFloat = false
+    @Volatile private var bpfOut = 6
     @Volatile private var mainFrames = 0L
     @Volatile private var rawFrames = 0L
     private var doneLatch: CountDownLatch? = null
@@ -304,8 +310,12 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
      * ここから書き始める。
      * @param orientation 端末の向き（OrientationEventListener を 0・90・180・270 にそろえたもの）
      */
-    fun beginRecording(orientation: Int, dir: File): Boolean {
+    fun beginRecording(orientation: Int, dir: File, float: Boolean = false): Boolean {
         if (!running) return false
+        // 32bit float：0 dBFS を超えても割れずに残す（リミッターを掛けない）。処理後の音だけでなく処理前の音も float で書く
+        recFloat = float && processApp
+        chain.floatOut = recFloat
+        bpfOut = if (recFloat) 8 else 6
         // 左右：上端が左（270）なら上端のマイクが L。縦位置はモノラル（または上下のまま）
         val portrait = orientation == 0 || orientation == 180
         val topIsLeft = orientation == 270 || orientation == 0
@@ -342,7 +352,10 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             "top_ch=$topChannel; swap=$swap; mono=${chain.forceMono}; spacing=${String.format(Locale.US, "%.3f", chain.micSpacing)}; " +
             "external=$startedExternal; mono_skipped=$monoSkipped; ms_raw=${if (processApp && chain.stats.msRawOut) 1 else 0}; " +
             "stereo=${params.stereo}; width=${params.width}; focus=${params.focus}; zoom_link=${params.zoomLink}; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
-        return Captured(m, rawFile, mainFrames, rawFrames, startNs, ratio, info)
+        val fl = recFloat
+        chain.floatOut = false
+        recFloat = false; bpfOut = 6
+        return Captured(m, rawFile, mainFrames, rawFrames, startNs, ratio, info + "; float=$fl", fl)
     }
 
     private fun closeFiles() {
@@ -507,7 +520,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     private fun workLoop() {
         val b = 480
         val l = FloatArray(b); val r = FloatArray(b); val ol = FloatArray(b); val or = FloatArray(b)
-        val raw24 = ByteArray(b * 6); val main24 = ByteArray(b * 6)
+        val raw24 = ByteArray(b * 8); val main24 = ByteArray(b * 8)
         val mon = FloatArray(b * 2)
         val d = if (processApp) chain.delay.toLong() else 0L
         var slowSince = 0L; var fastSince = 0L
@@ -538,8 +551,9 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             if (rs >= 0 && raw != null) {
                 val from = max(0L, rs - base).toInt(); val to = min(b.toLong(), endOf(recEnd, -base)).toInt()
                 if (to > from) {
-                    for (i in from until to) { pcmRaw.to24(l[i], raw24, (i - from) * 6); pcmRaw.to24(r[i], raw24, (i - from) * 6 + 3) }
-                    raw.write(raw24, 0, (to - from) * 6); rawFrames += to - from
+                    if (recFloat) for (i in from until to) { putF(raw24, (i - from) * 8, l[i]); putF(raw24, (i - from) * 8 + 4, r[i]) }
+                    else for (i in from until to) { pcmRaw.to24(l[i], raw24, (i - from) * 6); pcmRaw.to24(r[i], raw24, (i - from) * 6 + 3) }
+                    raw.write(raw24, 0, (to - from) * bpfOut); rawFrames += to - from
                 }
             }
             if (processApp) chain.process(l, r, b, ol, or)
@@ -549,8 +563,9 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             if (rs >= 0 && mo != null) {
                 val from = max(0L, rs + d - base).toInt(); val to = min(b.toLong(), endOf(recEnd, d - base)).toInt()
                 if (to > from) {
-                    for (i in from until to) { pcmMain.to24(ol[i], main24, (i - from) * 6); pcmMain.to24(or[i], main24, (i - from) * 6 + 3) }
-                    mo.write(main24, 0, (to - from) * 6); mainFrames += to - from
+                    if (recFloat) for (i in from until to) { putF(main24, (i - from) * 8, ol[i]); putF(main24, (i - from) * 8 + 4, or[i]) }
+                    else for (i in from until to) { pcmMain.to24(ol[i], main24, (i - from) * 6); pcmMain.to24(or[i], main24, (i - from) * 6 + 3) }
+                    mo.write(main24, 0, (to - from) * bpfOut); mainFrames += to - from
                 }
                 if (recEnd != Long.MAX_VALUE && base + b >= recEnd + d) { runCatching { mo.flush(); rawOut?.flush() }; doneLatch?.countDown() }
             }
@@ -579,17 +594,24 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     /** 抜けた分の無音を、書いている最中のファイルに足す */
     private fun writeZeros(frames: Long) {
         if (recStart < 0 || frames <= 0) return
-        val z = ByteArray(6 * 480)
+        val z = ByteArray(8 * 480)
+        val bpf = bpfOut
         var left = frames
         while (left > 0) {
             val k = min(left, 480L).toInt()
-            mainOut?.write(z, 0, k * 6); mainFrames += k
-            rawOut?.let { it.write(z, 0, k * 6); rawFrames += k }
+            mainOut?.write(z, 0, k * bpf); mainFrames += k
+            rawOut?.let { it.write(z, 0, k * bpf); rawFrames += k }
             left -= k
         }
     }
 
     private var eLL = 0.0; private var eRR = 0.0; private var eLR = 0.0; private var eN = 0
+
+    /** 32bit 浮動小数点（リトルエンディアン） */
+    private fun putF(b: ByteArray, at: Int, x: Float) {
+        val v = java.lang.Float.floatToRawIntBits(x)
+        b[at] = v.toByte(); b[at + 1] = (v shr 8).toByte(); b[at + 2] = (v shr 16).toByte(); b[at + 3] = (v shr 24).toByte()
+    }
 
     private fun meter(l: FloatArray, r: FloatArray, n: Int) {
         var a = 0f; var c = 0f
@@ -605,7 +627,8 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         synchronized(meterLock) {
             eLL += ll; eRR += rr; eLR += lr; eN += n
             peakL = max(peakL, a); peakR = max(peakR, c)
-            if (a > 0.89f || c > 0.89f) clipUntil = System.nanoTime() + 3_000_000_000L
+            // 割れ：float で書いている間は 0 dBFS を超えても割れないので出さない
+            if ((a > 0.89f || c > 0.89f) && !chain.floatOut) clipUntil = System.nanoTime() + 3_000_000_000L
         }
     }
 
@@ -625,7 +648,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         val w = if (!processApp) 0 else when { st.windLevel > 0.7f -> 3; st.windLevel > 0.4f -> 2; st.windLevel > 0.15f -> 1; else -> 0 }
         return Meter(db(a), db(c), clip, w, System.nanoTime() < limitUntil, if (processApp) st.occluded else 0, silenced, gaps,
             if (processApp) chain.degrade else 0, externalLost, chain.forceMono || params.width == 0 && processApp,
-            processApp && st.msRawOut, pan, corr, rms)
+            processApp && st.msRawOut, pan, corr, rms, recFloat)
     }
 
     private var secStartIdx = -1L

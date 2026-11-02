@@ -21,6 +21,15 @@ enum class AudioScene(val label: String) {
  */
 enum class StereoMode(val label: String) { AB("AB"), MS("MS"); }
 
+/**
+ * 音量の決め方。
+ *  - 固定：gainDb のまま
+ *  - 自動：声の大きさに合わせて −12〜+18 dB（上げは毎秒 3 dB）
+ *  - 最適化：−30〜+30 dB を連続的に、約 3 秒の大きさで −20 dBFS に保つ。32bit float で記録すると、
+ *    上げた結果が 0 dBFS を超えても割れずに残る（リミッターで潰さない。編集で下げれば元に戻る）
+ */
+enum class GainMode(val label: String) { FIXED("固定"), AUTO("自動"), OPTIMIZE("最適化"); }
+
 enum class WindMode(val label: String) { OFF("切"), AUTO("自動"), STRONG("強"); }
 
 /** 定常雑音の除去。抑える上限 [dB] */
@@ -44,8 +53,10 @@ data class AudioParams(
     val lowCutHz: Int = 40,
     /** 声の聞きやすさ（低域を少し下げ、3 kHz 付近を上げ、遅れて届く残響を少し抑える） */
     val voice: Boolean = false,
-    /** 音量：true = 自動、false = 固定（gainDb） */
-    val autoGain: Boolean = false,
+    /** 音量の決め方（固定のときは gainDb） */
+    val gainMode: GainMode = GainMode.FIXED,
+    /** 32bit float で記録する（MOV のとき。0 dBFS を超えても割れない） */
+    val floatRec: Boolean = false,
     val gainDb: Int = 0,
     val limiter: Boolean = true,
     /** 操作音・衝撃音の抑制 */
@@ -65,10 +76,10 @@ data class AudioParams(
 ) {
     /** シーンの設定に戻す（シーン以外の個別の行は保つ） */
     fun withScene(s: AudioScene): AudioParams = when (s) {
-        AudioScene.NATURAL -> copy(scene = s, lowCutHz = 40, wind = WindMode.AUTO, noise = NoiseMode.LOW, width = 100, focus = 0, voice = false, autoGain = false, gainDb = 0)
-        AudioScene.SPEECH -> copy(scene = s, lowCutHz = 80, wind = WindMode.AUTO, noise = NoiseMode.MID, width = 50, focus = 100, voice = true, autoGain = true)
-        AudioScene.MUSIC -> copy(scene = s, lowCutHz = 40, wind = WindMode.OFF, noise = NoiseMode.OFF, width = 140, focus = 0, voice = false, autoGain = false, gainDb = -6)
-        AudioScene.OUTDOOR -> copy(scene = s, lowCutHz = 120, wind = WindMode.STRONG, noise = NoiseMode.MID, width = 100, focus = 0, voice = false, autoGain = false, gainDb = 0)
+        AudioScene.NATURAL -> copy(scene = s, lowCutHz = 40, wind = WindMode.AUTO, noise = NoiseMode.LOW, width = 100, focus = 0, voice = false, gainMode = GainMode.FIXED, gainDb = 0)
+        AudioScene.SPEECH -> copy(scene = s, lowCutHz = 80, wind = WindMode.AUTO, noise = NoiseMode.MID, width = 50, focus = 100, voice = true, gainMode = GainMode.AUTO)
+        AudioScene.MUSIC -> copy(scene = s, lowCutHz = 40, wind = WindMode.OFF, noise = NoiseMode.OFF, width = 140, focus = 0, voice = false, gainMode = GainMode.FIXED, gainDb = -6)
+        AudioScene.OUTDOOR -> copy(scene = s, lowCutHz = 120, wind = WindMode.STRONG, noise = NoiseMode.MID, width = 100, focus = 0, voice = false, gainMode = GainMode.FIXED, gainDb = 0)
         AudioScene.CUSTOM -> copy(scene = s)
     }
 
@@ -85,6 +96,7 @@ data class AudioParams(
     fun restartKey(): AudioParams = AudioParams(
         processing = processing, clickSuppress = clickSuppress, portraitMono = portraitMono, swapLR = swapLR,
         keepRaw = keepRaw, standbyMeter = standbyMeter, monitor = monitor, msRaw = msRaw && stereo == StereoMode.MS,
+        floatRec = floatRec,
     )
 
     /** ズーム連動を入れた、いまの絞り・広がり（0〜1・0〜2） */

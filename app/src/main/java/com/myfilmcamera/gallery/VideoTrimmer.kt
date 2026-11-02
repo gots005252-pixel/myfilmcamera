@@ -68,7 +68,7 @@ object VideoTrimmer {
                             val read = Mp4Timecode.lpcmReader(src, lpcm)
                             val from = baseUs * lpcm.rate / 1_000_000
                             val to = minOf(lpcm.frames, endUs * lpcm.rate / 1_000_000)
-                            if (to > from) Mp4Timecode.appendLpcm(dst, lpcm.rate, lpcm.channels, to - from, enabled = k == 0) { f, n -> read(from + f, n) }
+                            if (to > from) Mp4Timecode.appendLpcm(dst, lpcm.rate, lpcm.channels, to - from, enabled = k == 0, float32 = lpcm.float) { f, n -> read(from + f, n) }
                         }
                         // AAC が 2 本（主・副）あれば、主だけを再生するようにそろえる（MediaMuxer はどちらも再生にする）
                         runCatching { Mp4Timecode.setAudioRoles(dst) }

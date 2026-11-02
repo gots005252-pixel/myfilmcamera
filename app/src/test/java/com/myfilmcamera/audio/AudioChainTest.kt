@@ -4,6 +4,7 @@ import com.myfilmcamera.audio.dsp.AudioChain
 import com.myfilmcamera.audio.dsp.AudioParams
 import com.myfilmcamera.audio.dsp.StereoMode
 import com.myfilmcamera.audio.dsp.Fft
+import com.myfilmcamera.audio.dsp.GainMode
 import com.myfilmcamera.audio.dsp.NoiseMode
 import com.myfilmcamera.audio.dsp.Resampler
 import com.myfilmcamera.audio.dsp.WindMode
@@ -238,7 +239,7 @@ class AudioChainTest {
         // 声に似せて 3 Hz で大きさを上下させた音（約 −40 dBFS）。止まっている音は雑音の床として扱われるため
         val tone = FloatArray(n) { i -> if (i >= 4 * fs) (0.02 * sin(2 * PI * 500 * i / fs) * (0.5 + 0.5 * sin(2 * PI * 3 * i / fs))).toFloat() else 0f }
         val l = FloatArray(n) { nl[it] + tone[it] }
-        val chain = AudioChain(fs).apply { params = off.copy(autoGain = true) }
+        val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.AUTO) }
         val gains = ArrayList<Float>()
         var i = 0
         val b = 480; val bl = FloatArray(b); val br = FloatArray(b); val xl = FloatArray(b); val xr = FloatArray(b)
@@ -315,5 +316,33 @@ class AudioChainTest {
         assertTrue("正面の大きさは変わらない", abs(frontGain) < 1.0)
         assertTrue("正面の音の S は小さい", sRaw < -30.0)
         assertTrue("幅 0 はモノラル", maxd < 1e-5f)
+    }
+
+    /** 声に似せた音（3 Hz で大きさを上下）：amp は全振幅 */
+    private fun speechLike(n: Int, amp: Double, seed: Long): FloatArray {
+        val bg = noise(n, seed, 0.0003)
+        return FloatArray(n) { i -> (amp * sin(2 * PI * 500 * i / fs) * (0.5 + 0.5 * sin(2 * PI * 3 * i / fs))).toFloat() + bg[i] }
+    }
+
+    @Test fun optimizeHoldsLevelNearTarget() {
+        for ((name, amp) in listOf("quiet" to 0.006, "loud" to 0.5)) {
+            val n = fs * 14
+            val x = speechLike(n, amp, 31)
+            val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.OPTIMIZE); floatOut = true }
+            val (ol, _) = run(chain, x.copyOf(), x.copyOf())
+            val inDb = db(rms(x, 10 * fs, n)) + 3.01; val outDb = db(rms(ol, 10 * fs, n)) + 3.01
+            println("::notice::optimize $name: in ${"%.1f".format(inDb)} dBFS -> out ${"%.1f".format(outDb)} dBFS (gain ${"%.1f".format(chain.stats.gainDb)} dB)")
+            assertEquals(-20.0, outDb, 3.0)
+        }
+    }
+
+    @Test fun floatOutKeepsPeaksAboveFullScale() {
+        val n = fs * 2
+        val x = FloatArray(n) { (0.5 * sin(2 * PI * 1000 * it / fs)).toFloat() }
+        val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.FIXED, gainDb = 12, limiter = true); floatOut = true }
+        val (ol, _) = run(chain, x.copyOf(), x.copyOf())
+        val pk = (fs until n).maxOf { abs(ol[it]) }
+        println("::notice::float out: +12 dB on a -6 dBFS sine -> peak ${"%.3f".format(pk)} (not limited)")
+        assertEquals(0.5f * 3.98f, pk, 0.05f)
     }
 }

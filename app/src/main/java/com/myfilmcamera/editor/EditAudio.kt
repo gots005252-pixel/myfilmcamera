@@ -72,6 +72,14 @@ object EditAudio {
         }
     }
 
+    /** −1 dBFS までそのまま、その上は 0 dBFS に近づくように柔らかく丸める */
+    private fun softClip(x: Float): Float {
+        val a = kotlin.math.abs(x); val k = 0.891f
+        if (a <= k) return x
+        val y = k + (1f - k) * kotlin.math.tanh((a - k) / (1f - k))
+        return if (x < 0) -y else y
+    }
+
     private fun put24(b: ByteArray, at: Int, x: Float) {
         val v = (x.coerceIn(-1f, 1f) * 8388607f).roundToInt()
         b[at] = v.toByte(); b[at + 1] = (v shr 8).toByte(); b[at + 2] = (v shr 16).toByte()
@@ -97,7 +105,16 @@ object EditAudio {
             var done = 0L
             while (done < n) {
                 val k = minOf(n - done, RATE.toLong()).toInt()
-                val b = read(from + done, k)
+                val b0 = read(from + done, k)
+                // 32bit float の素材は 24bit にそろえる。0 dBFS を超える山は −1 dBFS から柔らかく丸める
+                val b = if (!l.float) b0 else ByteArray(k * l.channels * 3).also { o ->
+                    for (i in 0 until k * l.channels) {
+                        val p4 = i * 4
+                        val x = java.lang.Float.intBitsToFloat((b0[p4].toInt() and 0xFF) or ((b0[p4 + 1].toInt() and 0xFF) shl 8) or
+                            ((b0[p4 + 2].toInt() and 0xFF) shl 16) or (b0[p4 + 3].toInt() shl 24))
+                        put24(o, i * 3, softClip(x))
+                    }
+                }
                 if (l.channels == CH) os.write(b) else {
                     // モノラルなどはステレオにそろえる（先頭の2チャンネル、1チャンネルなら両方に）
                     val o = ByteArray(k * BPF)

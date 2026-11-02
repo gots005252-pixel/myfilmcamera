@@ -135,7 +135,9 @@ object Mp4Timecode {
     /** 書き足した無圧縮の音声トラックの中身の並び（読み出し・切り出し用） */
     class Lpcm(val rate: Int, val channels: Int, val bytesPerFrame: Int, val frames: Long,
                /** チャンク（ファイル上の位置, フレーム数）。並び順 */
-               val chunks: List<Pair<Long, Int>>)
+               val chunks: List<Pair<Long, Int>>,
+               /** 32bit 浮動小数点（false = 24bit 整数） */
+               val float: Boolean = false)
 
     /**
      * 無圧縮の音声トラック（24bit・リトルエンディアン、QuickTime の lpcm v2）を書き足す。
@@ -145,7 +147,8 @@ object Mp4Timecode {
      * @param source (先頭からのフレーム位置, フレーム数) → その分のバイト列（フレーム数 × チャンネル数 × 3）
      * @return 書いたフレーム数。書けなければ null
      */
-    fun appendLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, enabled: Boolean = true, source: (Long, Int) -> ByteArray): Long? {
+    fun appendLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, enabled: Boolean = true, float32: Boolean = false,
+                   source: (Long, Int) -> ByteArray): Long? {
         val top = topLevel(io)
         val moovIdx = top.indexOfFirst { it.type == "moov" }
         if (moovIdx < 0) return null
@@ -165,7 +168,7 @@ object Mp4Timecode {
         val movieFrames = if (duration > 0) duration * rate / timescale else Long.MAX_VALUE
         val frames = minOf(totalFrames, movieFrames)
         if (frames <= 0) return null
-        val bpf = channels * 3
+        val bpf = channels * (if (float32) 4 else 3)
 
         val tailIsMoov = top.drop(moovIdx + 1).all { it.type == "free" || it.type == "skip" }
         val writePos = if (tailIsMoov) moov.start else io.size()
@@ -184,7 +187,7 @@ object Mp4Timecode {
         val nChunks = ((frames + CHUNK_FRAMES - 1) / CHUNK_FRAMES).toInt()
         val offsets = LongArray(nChunks) { dataStart + it.toLong() * CHUNK_FRAMES * bpf }
         val lastFrames = (frames - (nChunks - 1).toLong() * CHUNK_FRAMES).toInt()
-        val trak = lpcmTrak(trackId, frames * timescale / rate, rate, channels, frames, offsets, lastFrames, enabled)
+        val trak = lpcmTrak(trackId, frames * timescale / rate, rate, channels, frames, offsets, lastFrames, enabled, float32)
 
         val out = ByteArrayOutputStream()
         val lastTrak = kids.lastOrNull { it.type == "trak" }
@@ -225,7 +228,10 @@ object Mp4Timecode {
             val channels = bb.getInt(e + 48)
             val bits = bb.getInt(e + 56)
             val bpf = bb.getInt(e + 64)
-            if (rate <= 0 || channels <= 0 || bits != 24 || bpf != channels * 3) continue
+            val flags = bb.getInt(e + 60)
+            val isFloat = (flags and 1) != 0
+            if (rate <= 0 || channels <= 0) continue
+            if (!(bits == 24 && !isFloat && bpf == channels * 3) && !(bits == 32 && isFloat && bpf == channels * 4)) continue
             val offsets: LongArray = kids.firstOrNull { it.type == "co64" }?.let { c ->
                 val n = bb.getInt(c.start + c.header + 4)
                 LongArray(n) { bb.getLong(c.start + c.header + 8 + it * 8) }
@@ -244,7 +250,7 @@ object Mp4Timecode {
                 chunks += offsets[i] to per[k]
                 total += per[k]
             }
-            list += Lpcm(rate, channels, bpf, total, chunks)
+            list += Lpcm(rate, channels, bpf, total, chunks, isFloat)
         }
         return list
     }
@@ -273,8 +279,9 @@ object Mp4Timecode {
         }
     }
 
-    private fun lpcmTrak(trackId: Int, movieDuration: Long, rate: Int, channels: Int, frames: Long, offsets: LongArray, lastFrames: Int, enabled: Boolean): ByteArray {
-        val bpf = channels * 3
+    private fun lpcmTrak(trackId: Int, movieDuration: Long, rate: Int, channels: Int, frames: Long, offsets: LongArray, lastFrames: Int,
+                         enabled: Boolean, float32: Boolean = false): ByteArray {
+        val bpf = channels * (if (float32) 4 else 3)
         val tkhd = soundTkhd(trackId, movieDuration, enabled)
         val mdhd = fullBox("mdhd", 0, 0, Buf().apply {
             u32(0); u32(0); u32(rate.toLong()); u32(frames.coerceAtMost(0xFFFFFFFFL)); u16(0x55C4); u16(0)
@@ -293,8 +300,8 @@ object Mp4Timecode {
             u64(java.lang.Double.doubleToRawLongBits(rate.toDouble()))
             u32(channels.toLong())
             u32(0x7F000000)
-            u32(24)                                       // 1サンプルのビット数
-            u32(0x0C)                                     // 符号付き整数・詰めて並べる（リトルエンディアン）
+            u32(if (float32) 32 else 24)                  // 1サンプルのビット数
+            u32(if (float32) 0x09 else 0x0C)              // 浮動小数点・詰めて／符号付き整数・詰めて（リトルエンディアン）
             u32(bpf.toLong())                             // 1フレームのバイト数
             u32(1)                                        // 1パケット = 1フレーム
         }.bytes())

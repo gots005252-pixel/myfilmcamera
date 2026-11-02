@@ -133,7 +133,8 @@ data class CameraSettings(
             .putString("a_noise", audioParams.noise.name)
             .putInt("a_lowcut", audioParams.lowCutHz)
             .putBoolean("a_voice", audioParams.voice)
-            .putBoolean("a_autogain", audioParams.autoGain)
+            .putString("a_gainmode", audioParams.gainMode.name)
+            .putBoolean("a_float", audioParams.floatRec)
             .putInt("a_gain", audioParams.gainDb)
             .putBoolean("a_limiter", audioParams.limiter)
             .putBoolean("a_click", audioParams.clickSuppress)
@@ -226,7 +227,9 @@ data class CameraSettings(
                 noise = pick(NoiseMode.entries.toTypedArray(), "a_noise", d.noise),
                 lowCutHz = p.getInt("a_lowcut", d.lowCutHz).let { v -> if (v in AudioParams.LOW_CUTS) v else d.lowCutHz },
                 voice = p.getBoolean("a_voice", d.voice),
-                autoGain = p.getBoolean("a_autogain", d.autoGain),
+                gainMode = if (p.contains("a_gainmode")) pick(com.myfilmcamera.audio.dsp.GainMode.entries.toTypedArray(), "a_gainmode", d.gainMode)
+                    else if (p.getBoolean("a_autogain", false)) com.myfilmcamera.audio.dsp.GainMode.AUTO else d.gainMode,
+                floatRec = p.getBoolean("a_float", d.floatRec),
                 gainDb = p.getInt("a_gain", d.gainDb).coerceIn(AudioParams.GAIN_MIN, AudioParams.GAIN_MAX),
                 limiter = p.getBoolean("a_limiter", d.limiter),
                 clickSuppress = p.getBoolean("a_click", d.clickSuppress),

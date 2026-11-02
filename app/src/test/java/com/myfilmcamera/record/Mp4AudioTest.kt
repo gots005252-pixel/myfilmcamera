@@ -85,4 +85,26 @@ class Mp4AudioTest {
         }
         assertEquals(listOf(true) + List(base + 1) { false }, enabledFlags(out))
     }
+
+    @Test
+    fun floatLpcmTrack() {
+        val outDir = File("build/tc-test").apply { mkdirs() }
+        val out = File(outDir, "moov_end_f32.mov")
+        out.writeBytes(javaClass.getResourceAsStream("/tc/moov_end.mp4")!!.readBytes())
+        val frames = 48000L
+        // 0 dBFS を超える値（±1.5）も入る 440 Hz
+        fun bytes(from: Long, n: Int): ByteArray {
+            val b = java.nio.ByteBuffer.allocate(n * 8).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until n) { val v = (1.5 * Math.sin(2 * Math.PI * 440 * (from + i) / 48000)).toFloat(); b.putFloat(v); b.putFloat(-v) }
+            return b.array()
+        }
+        RandomAccessFile(out, "rw").use { f ->
+            val io = FileIo(f)
+            assertEquals(frames, Mp4Timecode.appendLpcm(io, 48000, 2, frames, enabled = true, float32 = true) { a, n -> bytes(a, n) })
+            Mp4Timecode.markQuickTime(io)
+            val l = Mp4Timecode.readLpcmAll(io).last()
+            assertEquals(true, l.float); assertEquals(8, l.bytesPerFrame)
+            assertEquals(bytes(1000, 10).toList(), Mp4Timecode.lpcmReader(io, l)(1000, 10).toList())
+        }
+    }
 }
