@@ -79,6 +79,10 @@ class VideoRecorder(private val context: Context) {
         try {
             val fd = context.contentResolver.openFileDescriptor(u, "rw") ?: error("出力先を開けません")
             pfd = fd
+            // 音は MediaRecorder の準備・開始より前から書き始める（映像の最初のコマは撮った時刻で記録され、
+            // 開始の手続きより前の時刻になるため。v0.47.0 は後から始めて頭の約 0.3 秒が無音になっていた）。
+            // 余った分は止めたあとで頭合わせのときに捨てる
+            if (audio != null && audio.beginRecording(c.audioOrientation, context.cacheDir)) engine = audio
             val r = MediaRecorder(context)
             recorder = r
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
@@ -92,7 +96,6 @@ class VideoRecorder(private val context: Context) {
             r.prepare()
             val surface = r.surface
             r.start()
-            if (audio != null && audio.beginRecording(c.audioOrientation, context.cacheDir)) engine = audio
             return surface
         } catch (e: Exception) {
             cleanup(keep = false)

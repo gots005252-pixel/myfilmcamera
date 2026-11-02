@@ -304,7 +304,8 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         synchronized(stamps) { stamps.clear() }
         doneLatch = CountDownLatch(1)
         recEnd = Long.MAX_VALUE
-        recStart = writeIdx
+        // まだ処理していない一番古い所から書く（処理は 100 ms 遅れて進むので、その分さかのぼれる）
+        recStart = maxOf(readIdx + 2 * 480, writeIdx - lag)
         return true
     }
 
