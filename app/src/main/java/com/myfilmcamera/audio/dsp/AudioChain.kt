@@ -72,6 +72,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         @Volatile var calibSeconds = 0f
         /** いまのリミッターの抑圧 [dB]（画面の表示用） */
         @Volatile var grNow = 0f
+        /** MS のまま（左 = M・右 = S）で出している */
+        @Volatile var msRawOut = false
         private var grMax = 0f
         private var clicks = 0
         @Synchronized fun addGr(db: Float) { if (db > grMax) grMax = db }
@@ -112,6 +114,12 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     private val pll = FloatArray(K); private val prr = FloatArray(K); private val plrR = FloatArray(K); private val plrI = FloatArray(K)
     private val sll = FloatArray(K); private val srr = FloatArray(K); private val slrR = FloatArray(K); private val slrI = FloatArray(K)
     private val gamma = FloatArray(K)
+    /**
+     * MS の S の持ち上げ：2 本の差は、真横の音でも 2·sin(π f d / c) の大きさしか出ない。
+     * その逆数で平らにする（c/2d ≒ 1.2 kHz より上は 1、最大 +12 dB、80 Hz より下は S を絞る）
+     */
+    private val sEq = FloatArray(K)
+
     private var fAlias = 1143f
 
     // 定常雑音の推定（最小値の追跡、約 1.5 秒）
@@ -199,6 +207,12 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     }
 
     private fun updateGeometry() {
+        for (k in 0 until K) {
+            val x = PI * hz[k] * micSpacing / C
+            val e = if (x >= PI / 2) 1.0 else min(4.0, 1.0 / max(sin(x), 1e-6))
+            val fade = (hz[k] / 80.0).coerceAtMost(1.0).let { it * it }
+            sEq[k] = (e * fade).toFloat()
+        }
         for (k in 0 until K) {
             val x = 2 * PI * hz[k] * micSpacing / C
             val s = if (x < 1e-6) 1.0 else sin(x) / x
@@ -350,8 +364,14 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
             Directivity.FRONT -> { width = 0.5f; latDepth = 0.5f; diffFloor = 0.42f }
             Directivity.ZOOM -> { val z = zoom01.coerceIn(0f, 1f); width = 1f - 0.5f * z; latDepth = 0.5f * z; diffFloor = 1f - 0.58f * z }
             Directivity.MONO -> width = 0f
+            Directivity.MS -> { width = p.msWidth / 100f; latDepth = p.msMid.lateral; diffFloor = p.msMid.diffuseFloor }
         }
-        if (degrade >= 2 && dirMode != Directivity.MONO) { width = 1f; latDepth = 0f; diffFloor = 1f }
+        val ms = dirMode == Directivity.MS
+        // MS のまま書くのは、左右の差が意味を持つ（モノラルの入力でない）ときだけ
+        val msRaw = ms && p.msRaw && !stats.monoInput
+        stats.msRawOut = msRaw
+        if (degrade >= 2 && dirMode != Directivity.MONO && !ms) { width = 1f; latDepth = 0f; diffFloor = 1f }
+        if (degrade >= 2 && ms) { latDepth = 0f; diffFloor = 1f }
         if (!internalStereo) { latDepth = 0f; diffFloor = 1f }
         val kLo = (300f / (fs.toFloat() / N)).toInt()
         val kHi = (8000f / (fs.toFloat() / N)).toInt()
@@ -372,7 +392,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                 if (ml > mr) { val s = (mr / ml).pow(a); reL[k] *= s; imL[k] *= s }
                 else { val s = (ml / mr).pow(a); reR[k] *= s; imR[k] *= s }
             }
-            var g = nsGain[k] * dirGain[k] * revGain[k]
+            // MS では指向（dirGain）は M にだけ掛ける
+            var g = nsGain[k] * (if (ms) 1f else dirGain[k]) * revGain[k]
             if (p.voice) g *= voiceEq[k]
             if (windStrength > 0f && wind > 0.02f) {
                 if (k <= kWind && internalStereo) {
@@ -385,6 +406,24 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                     val hw = x2 / sqrt(1 + x2 * x2); val hu = u2 / sqrt(1 + u2 * u2)
                     if (hu > 1e-6f) g *= min(1f, hw / hu)
                 }
+            }
+            if (ms) {
+                // MS：M = (L+R)/2、S = (L−R)/2。内蔵の 2 本では S を −90° 回して低域を持ち上げ、
+                // 横向きの 8 の字にそろえる（デコードした左右が位相差でなく大きさの差で定位する）
+                var mr = 0.5f * (reL[k] + reR[k]); var mi = 0.5f * (imL[k] + imR[k])
+                var sr = 0.5f * (reL[k] - reR[k]); var si = 0.5f * (imL[k] - imR[k])
+                val dg = dirGain[k]; mr *= dg; mi *= dg
+                if (internalStereo) {
+                    val e = sEq[k]
+                    val r0 = sr
+                    sr = si * e; si = -r0 * e
+                }
+                val w = if (msRaw) 1f else width
+                sr *= w; si *= w
+                if (msRaw) { reL[k] = mr; imL[k] = mi; reR[k] = sr; imR[k] = si }
+                else { reL[k] = mr + sr; imL[k] = mi + si; reR[k] = mr - sr; imR[k] = mi - si }
+                reL[k] *= g; imL[k] *= g; reR[k] *= g; imR[k] *= g
+                continue
             }
             // 広がり（M/S）
             val wk = when {

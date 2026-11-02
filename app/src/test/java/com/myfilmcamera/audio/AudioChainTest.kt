@@ -4,6 +4,7 @@ import com.myfilmcamera.audio.dsp.AudioChain
 import com.myfilmcamera.audio.dsp.AudioParams
 import com.myfilmcamera.audio.dsp.Directivity
 import com.myfilmcamera.audio.dsp.Fft
+import com.myfilmcamera.audio.dsp.MidPattern
 import com.myfilmcamera.audio.dsp.NoiseMode
 import com.myfilmcamera.audio.dsp.Resampler
 import com.myfilmcamera.audio.dsp.WindMode
@@ -282,5 +283,37 @@ class AudioChainTest {
         // 振幅はほぼ同じ
         var pk = 0f; for (i in fs until fs + 4800) pk = max(pk, abs(out[i * 2]))
         assertEquals(0.5f, pk, 0.01f)
+    }
+
+    @Test fun msDecodesSideByLevelAndKeepsFront() {
+        val n = fs * 3
+        val delay = 21   // 真横（左）：左のマイクに 0.44 ms 先に届く
+        val src = noise(n + delay, 21, 0.05)
+        val sl = FloatArray(n) { src[it + delay] }; val sr = FloatArray(n) { src[it] }
+        val front = noise(n, 22, 0.05)
+        val ms = off.copy(directivity = Directivity.MS, msWidth = 100, msMid = MidPattern.OMNI)
+        fun bandDb(x: FloatArray) = db(bandRms(x, fs, n, 300.0, 1000.0))
+        // 真横の音：左右の大きさの差（AB のままだと時間差だけで大きさはほぼ同じ）
+        val (al, ar) = run(AudioChain(fs).apply { params = off }, sl.copyOf(), sr.copyOf())
+        val (ml, mr) = run(AudioChain(fs).apply { params = ms }, sl.copyOf(), sr.copyOf())
+        val abDiff = bandDb(al) - bandDb(ar); val msDiff = bandDb(ml) - bandDb(mr)
+        // 正面の音：左右同じ、大きさも変わらない
+        val (fl, fr) = run(AudioChain(fs).apply { params = ms }, front.copyOf(), front.copyOf())
+        val frontDiff = bandDb(fl) - bandDb(fr)
+        val frontGain = bandDb(fl) - db(bandRms(front, fs, n, 300.0, 1000.0))
+        // MS のまま：正面の音の S（右）は M（左）よりずっと小さい
+        // （左右がまったく同じだとモノラルの入力とみなされ MS のままにしないので、−40 dB の別々の雑音を足す）
+        val e1 = noise(n, 23, 0.0005); val e2 = noise(n, 24, 0.0005)
+        val (rl, rr) = run(AudioChain(fs).apply { params = ms.copy(msRaw = true) }, FloatArray(n) { front[it] + e1[it] }, FloatArray(n) { front[it] + e2[it] })
+        val sRaw = bandDb(rr) - bandDb(rl)
+        // 幅 0 はモノラル
+        val (zl, zr) = run(AudioChain(fs).apply { params = ms.copy(msWidth = 0) }, sl.copyOf(), sr.copyOf())
+        var maxd = 0f; for (i in fs until n) maxd = max(maxd, abs(zl[i] - zr[i]))
+        println("::notice::MS: side L-R AB ${"%.1f".format(abDiff)} dB -> MS ${"%.1f".format(msDiff)} dB; front L-R ${"%.2f".format(frontDiff)} dB, front gain ${"%.2f".format(frontGain)} dB; raw S/M (front) ${"%.1f".format(sRaw)} dB; width0 max |L-R| $maxd")
+        assertTrue("真横の音は左が大きくなる", msDiff > 6.0 && msDiff > abDiff + 4.0)
+        assertTrue("正面は真ん中", abs(frontDiff) < 0.5)
+        assertTrue("正面の大きさは変わらない", abs(frontGain) < 1.0)
+        assertTrue("正面の音の S は小さい", sRaw < -30.0)
+        assertTrue("幅 0 はモノラル", maxd < 1e-5f)
     }
 }

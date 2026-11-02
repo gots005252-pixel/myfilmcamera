@@ -24,6 +24,8 @@ object EditAudio {
     /** 編集の音声を out に書き、フレーム数を返す。progress は 0〜1 */
     fun render(context: Context, e: EditState, out: File, progress: (Float) -> Unit, cancelled: () -> Boolean): Long {
         var total = 0L
+        // MS のまま録った片（処理後の音を使うとき）の位置。書き終えてから LR に戻す
+        val msRanges = ArrayList<LongRange>()
         BufferedOutputStream(FileOutputStream(out), 1 shl 20).use { os ->
             for (i in e.segments.indices) {
                 if (cancelled()) break
@@ -40,11 +42,39 @@ object EditAudio {
                 }
                 // 足りない分（素材の音が短い・音なし）は無音
                 if (written < n) writeSilence(os, n - written)
+                if (src.ms && !e.rawAudio) msRanges += total until total + n
                 total += n
                 progress((i + 1f) / e.segments.size)
             }
         }
+        if (msRanges.isNotEmpty()) decodeMs(out, msRanges, e.msWidth / 100f)
         return total
+    }
+
+    /** MS（左 = M・右 = S）を LR に戻す：L = M + w·S、R = M − w·S（その場で書き換える） */
+    private fun decodeMs(file: File, ranges: List<LongRange>, w: Float) {
+        java.io.RandomAccessFile(file, "rw").use { raf ->
+            val blk = RATE / 10
+            val b = ByteArray(blk * BPF)
+            for (r in ranges) {
+                var f = r.first
+                while (f <= r.last) {
+                    val k = minOf(blk.toLong(), r.last - f + 1).toInt()
+                    raf.seek(f * BPF); raf.readFully(b, 0, k * BPF)
+                    for (i in 0 until k) {
+                        val m = com.myfilmcamera.audio.dsp.Pcm.from24(b, i * BPF); val s = com.myfilmcamera.audio.dsp.Pcm.from24(b, i * BPF + 3)
+                        put24(b, i * BPF, m + w * s); put24(b, i * BPF + 3, m - w * s)
+                    }
+                    raf.seek(f * BPF); raf.write(b, 0, k * BPF)
+                    f += k
+                }
+            }
+        }
+    }
+
+    private fun put24(b: ByteArray, at: Int, x: Float) {
+        val v = (x.coerceIn(-1f, 1f) * 8388607f).roundToInt()
+        b[at] = v.toByte(); b[at + 1] = (v shr 8).toByte(); b[at + 2] = (v shr 16).toByte()
     }
 
     private fun writeSilence(os: BufferedOutputStream, frames: Long) {

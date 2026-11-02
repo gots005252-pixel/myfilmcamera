@@ -16,7 +16,14 @@ enum class AudioScene(val label: String) {
 
 /** 指向性と広がり（内蔵マイクのときだけ。外部マイクは広がりだけ） */
 enum class Directivity(val label: String) {
-    WIDE("広め"), NATURAL("自然"), NARROW("狭め"), FRONT("前方強調"), ZOOM("ズーム連動"), MONO("モノラル");
+    WIDE("広め"), NATURAL("自然"), NARROW("狭め"), FRONT("前方強調"), ZOOM("ズーム連動"), MONO("モノラル"),
+    /** MS：M（前・指向を選べる）と S（横向きの 8 の字）に分け、S の量で広がりを決める */
+    MS("MS");
+}
+
+/** MS の M（前）の指向。横から来る音・周りに広がった音を M からだけ抑える */
+enum class MidPattern(val label: String, val lateral: Float, val diffuseFloor: Float) {
+    OMNI("全方向", 0f, 1f), NARROW("狭め", 0.5f, 1f), SHARP("鋭い", 0.75f, 0.42f);
 }
 
 enum class WindMode(val label: String) { OFF("切"), AUTO("自動"), STRONG("強"); }
@@ -52,6 +59,12 @@ data class AudioParams(
     val standbyMeter: Boolean = true,
     /** ヘッドホンで処理後の音を聞く */
     val monitor: Boolean = false,
+    /** MS：S の量 [%]（0 = モノラル、100 = M と同じ重み、200 = 広く） */
+    val msWidth: Int = 100,
+    /** MS：M の指向 */
+    val msMid: MidPattern = MidPattern.NARROW,
+    /** MS：デコードせず、左 = M・右 = S のまま書く（編集で広がりを決める） */
+    val msRaw: Boolean = false,
 ) {
     /** シーンの設定に戻す（シーン以外の個別の行は保つ） */
     fun withScene(s: AudioScene): AudioParams = when (s) {
@@ -71,5 +84,6 @@ data class AudioParams(
     companion object {
         val LOW_CUTS = listOf(0, 40, 80, 120)
         val GAINS = (-12..24 step 3).toList()
+        val MS_WIDTHS = listOf(0, 25, 50, 75, 100, 125, 150, 200)
     }
 }

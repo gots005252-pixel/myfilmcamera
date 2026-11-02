@@ -139,6 +139,9 @@ data class CameraSettings(
             .putBoolean("a_keepraw", audioParams.keepRaw)
             .putBoolean("a_standby", audioParams.standbyMeter)
             .putBoolean("a_monitor", audioParams.monitor)
+            .putInt("a_msw", audioParams.msWidth)
+            .putString("a_msmid", audioParams.msMid.name)
+            .putBoolean("a_msraw", audioParams.msRaw)
             .putString("tcMode", tcMode.name)
             .putString("bleRole", bleRole.name)
             .putBoolean("eis", eis)
@@ -221,6 +224,9 @@ data class CameraSettings(
                 keepRaw = p.getBoolean("a_keepraw", d.keepRaw),
                 standbyMeter = p.getBoolean("a_standby", d.standbyMeter),
                 monitor = p.getBoolean("a_monitor", d.monitor),
+                msWidth = p.getInt("a_msw", d.msWidth).let { v -> if (v in AudioParams.MS_WIDTHS) v else d.msWidth },
+                msMid = pick(com.myfilmcamera.audio.dsp.MidPattern.entries.toTypedArray(), "a_msmid", d.msMid),
+                msRaw = p.getBoolean("a_msraw", d.msRaw),
             )
         }
 

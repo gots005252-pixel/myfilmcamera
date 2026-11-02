@@ -22,6 +22,8 @@ data class EditSource(
     val lpcm: Boolean,
     val hasAudio: Boolean,
     val mov: Boolean,
+    /** 音を MS のまま（左 = M・右 = S）で録った素材（v0.47.4 の「MS 出力：MS のまま」） */
+    val ms: Boolean = false,
 ) {
     /** 最初のコマのタイムコードを µs で（0時ちょうどから）。なければ null */
     val tcStartUs: Long? get() = tcStartFrames?.let { EditState.framesToUs(it, tcFps) }
@@ -58,6 +60,8 @@ data class EditState(
     val audioMaster: Int? = null,
     /** 処理前の音（v0.47.0 の副トラック）を使う。副がない素材は主を使う */
     val rawAudio: Boolean = false,
+    /** MS のまま録った素材を LR に戻すときの S の量 [%] */
+    val msWidth: Int = 100,
 ) {
     val totalUs: Long get() = segments.sumOf { it.lenUs }
 

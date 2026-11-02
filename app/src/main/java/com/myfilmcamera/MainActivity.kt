@@ -1327,6 +1327,7 @@ class MainActivity : ComponentActivity() {
             if (m.degraded > 0) add("処理軽減${m.degraded}")
             if (m.externalLost) add("外部マイク外れ")
             if (m.mono) add("モノ")
+            if (m.msRaw) add("MS（左=M 右=S）")
         }.joinToString(" ")
         val warn = m.occluded != 0 || m.silenced || m.gaps > 0 || m.externalLost || m.clip
         audioMeter = AudioMeterUi(meterShownL, meterShownR, meterHoldL, meterHoldR, m.clip, flags, warn)
@@ -1371,6 +1372,18 @@ class MainActivity : ComponentActivity() {
             add(MenuEntry.Choice(Picto.WAVE, "指向性", item(Directivity.entries.map { it.label }, a.directivity.ordinal) { i ->
                 set { it.copy(directivity = Directivity.entries[i]) }
             }, enabled = app))
+            // MS：S の量（広がり）・M の指向・出力（LR にデコード／MS のまま）
+            val msOn = app && a.directivity == Directivity.MS
+            val widths = AudioParams.MS_WIDTHS
+            add(MenuEntry.Choice(Picto.WAVE, "S の量", item(widths.map { "$it%" }, widths.indexOf(a.msWidth).coerceAtLeast(0)) { i ->
+                set { it.copy(msWidth = widths[i]) }
+            }, enabled = msOn))
+            add(MenuEntry.Choice(Picto.WAVE, "M の指向", item(com.myfilmcamera.audio.dsp.MidPattern.entries.map { it.label }, a.msMid.ordinal) { i ->
+                set { it.copy(msMid = com.myfilmcamera.audio.dsp.MidPattern.entries[i]) }
+            }, enabled = msOn))
+            add(MenuEntry.Choice(Picto.WAVE, "MS 出力", item(listOf("LR", "MS のまま"), if (a.msRaw) 1 else 0) { i ->
+                set { it.copy(msRaw = i == 1) }
+            }, enabled = msOn))
             add(MenuEntry.Choice(Picto.WAVE, "風", item(WindMode.entries.map { it.label }, a.wind.ordinal) { i ->
                 set { it.copy(wind = WindMode.entries[i]) }
             }, enabled = app))

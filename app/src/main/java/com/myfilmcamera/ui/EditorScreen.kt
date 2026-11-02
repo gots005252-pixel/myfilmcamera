@@ -356,6 +356,15 @@ private fun MultiPanel(srcs: List<EditSource>, edit: EditState, playhead: Long, 
         Box(Modifier.weight(1f)) { EdButton("処理後の音", small = true, active = !edit.rawAudio) { onEdit(edit.copy(rawAudio = false)) } }
         Box(Modifier.weight(1f)) { EdButton("処理前の音", small = true, active = edit.rawAudio) { onEdit(edit.copy(rawAudio = true)) } }
     }
+    // MS のまま録った素材があれば、LR に戻すときの広がり（S の量）を選ぶ
+    if (srcs.any { it.ms } && !edit.rawAudio) {
+        Label2("MS の広がり（S の量）")
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf(0, 50, 100, 150, 200).forEach { w ->
+                Box(Modifier.weight(1f)) { EdButton("$w%", small = true, active = edit.msWidth == w) { onEdit(edit.copy(msWidth = w)) } }
+            }
+        }
+    }
 }
 
 @Composable

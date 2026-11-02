@@ -80,11 +80,16 @@ object EditExporter {
         val (tc, lpcm) = runCatching {
             MediaFiles.withIo(context, item.uri) { io -> Mp4Timecode.read(io) to (Mp4Timecode.readLpcm(io) != null) }
         }.getOrNull() ?: (null to false)
+        // 埋め込んだ記録に「ms_raw=1」があれば、音は MS のまま（左 = M・右 = S）
+        val ms = runCatching {
+            MediaFiles.withIo(context, item.uri) { io -> com.myfilmcamera.record.Mp4NrMeta.read(io)?.contains("ms_raw=1") == true }
+        }.getOrNull() == true
         EditSource(
             uri = item.uri.toString(), name = item.name, label = ('A' + i).toString(),
             durationUs = dur, fps = tc?.second ?: fps, tcStartFrames = tc?.first, tcFps = tc?.second ?: fps,
             width = w, height = h, rotation = rot, lpcm = lpcm, hasAudio = hasAudio || lpcm,
             mov = item.name.endsWith(".mov", ignoreCase = true),
+            ms = ms,
         )
     }
 

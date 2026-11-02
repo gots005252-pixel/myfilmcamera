@@ -50,6 +50,8 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
     data class Meter(
         val dbL: Float, val dbR: Float, val clip: Boolean, val wind: Int, val limiting: Boolean, val occluded: Int,
         val silenced: Boolean, val gaps: Int, val degraded: Int, val externalLost: Boolean, val mono: Boolean,
+        /** MS のまま書いている（メーターの左 = M、右 = S） */
+        val msRaw: Boolean = false,
     )
 
     /** 録り終えた音（VideoRecorder が映像に書き足す） */
@@ -322,7 +324,8 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         val ratio = measuredRatio()
         val info = "source=$sourceLabel; format=$formatLabel; processing=${params.processing}; scene=${params.scene}; mics=$micInfo; " +
             "top_ch=$topChannel; swap=$swap; mono=${chain.forceMono}; spacing=${String.format(Locale.US, "%.3f", chain.micSpacing)}; " +
-            "external=$startedExternal; mono_skipped=$monoSkipped; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
+            "external=$startedExternal; mono_skipped=$monoSkipped; ms_raw=${if (processApp && chain.stats.msRawOut) 1 else 0}; " +
+            "ms_width=${params.msWidth}; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
         return Captured(m, rawFile, mainFrames, rawFrames, startNs, ratio, info)
     }
 
@@ -538,7 +541,11 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
             readIdx = base + b
             meter(ol, or, b)
             track?.let { t ->
-                for (i in 0 until b) { mon[2 * i] = ol[i]; mon[2 * i + 1] = or[i] }
+                // MS のままなら、聞くときだけ LR に戻す（S の量の設定で）
+                if (processApp && chain.stats.msRawOut) {
+                    val w = params.msWidth / 100f
+                    for (i in 0 until b) { mon[2 * i] = (ol[i] + w * or[i]).coerceIn(-1f, 1f); mon[2 * i + 1] = (ol[i] - w * or[i]).coerceIn(-1f, 1f) }
+                } else for (i in 0 until b) { mon[2 * i] = ol[i]; mon[2 * i + 1] = or[i] }
                 runCatching { t.write(mon, 0, b * 2, AudioTrack.WRITE_NON_BLOCKING) }
             }
             // 間に合わないときは重い段から外し、余裕が続けば戻す
@@ -583,7 +590,8 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         if (st.grNow > 0.5f) limitUntil = System.nanoTime() + 1_000_000_000L
         val w = if (!processApp) 0 else when { st.windLevel > 0.7f -> 3; st.windLevel > 0.4f -> 2; st.windLevel > 0.15f -> 1; else -> 0 }
         return Meter(db(a), db(c), clip, w, System.nanoTime() < limitUntil, if (processApp) st.occluded else 0, silenced, gaps,
-            if (processApp) chain.degrade else 0, externalLost, chain.forceMono || params.directivity == Directivity.MONO && processApp)
+            if (processApp) chain.degrade else 0, externalLost, chain.forceMono || params.directivity == Directivity.MONO && processApp,
+            processApp && st.msRawOut)
     }
 
     private var secStartIdx = -1L
