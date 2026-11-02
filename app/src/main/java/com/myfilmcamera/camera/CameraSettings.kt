@@ -5,7 +5,7 @@ import android.hardware.camera2.CameraMetadata
 import com.myfilmcamera.audio.dsp.AudioParams
 import com.myfilmcamera.audio.dsp.AudioProcessing
 import com.myfilmcamera.audio.dsp.AudioScene
-import com.myfilmcamera.audio.dsp.Directivity
+import com.myfilmcamera.audio.dsp.StereoMode
 import com.myfilmcamera.audio.dsp.NoiseMode
 import com.myfilmcamera.audio.dsp.WindMode
 import com.myfilmcamera.record.BleRole
@@ -125,7 +125,10 @@ data class CameraSettings(
             .putString("mic", mic.name)
             .putString("a_proc", audioParams.processing.name)
             .putString("a_scene", audioParams.scene.name)
-            .putString("a_dir", audioParams.directivity.name)
+            .putString("a_stereo", audioParams.stereo.name)
+            .putInt("a_width", audioParams.width)
+            .putInt("a_focus", audioParams.focus)
+            .putBoolean("a_zoomlink", audioParams.zoomLink)
             .putString("a_wind", audioParams.wind.name)
             .putString("a_noise", audioParams.noise.name)
             .putInt("a_lowcut", audioParams.lowCutHz)
@@ -139,8 +142,6 @@ data class CameraSettings(
             .putBoolean("a_keepraw", audioParams.keepRaw)
             .putBoolean("a_standby", audioParams.standbyMeter)
             .putBoolean("a_monitor", audioParams.monitor)
-            .putInt("a_msw", audioParams.msWidth)
-            .putString("a_msmid", audioParams.msMid.name)
             .putBoolean("a_msraw", audioParams.msRaw)
             .putString("tcMode", tcMode.name)
             .putString("bleRole", bleRole.name)
@@ -207,16 +208,26 @@ data class CameraSettings(
             fun <E : Enum<E>> pick(values: Array<E>, key: String, def: E): E = values.firstOrNull { it.name == p.getString(key, null) } ?: def
             // 以前の「音処理：なし」は、処理なしとして引き継ぐ
             val oldRaw = !p.contains("a_proc") && p.getBoolean("rawAudio", false)
+            // v0.48 までの「指向性」の選択を、広がりと絞りの量に読み替える
+            val old = when (p.getString("a_dir", null)) {
+                "WIDE" -> 140 to 0; "NARROW" -> 50 to 50; "FRONT" -> 50 to 100; "MONO" -> 0 to 0
+                "MS" -> p.getInt("a_msw", 100) to when (p.getString("a_msmid", null)) { "OMNI" -> 0; "SHARP" -> 100; else -> 50 }
+                else -> 100 to 0
+            }
             return AudioParams(
                 processing = if (oldRaw) AudioProcessing.NONE else pick(AudioProcessing.entries.toTypedArray(), "a_proc", d.processing),
                 scene = pick(AudioScene.entries.toTypedArray(), "a_scene", d.scene),
-                directivity = pick(Directivity.entries.toTypedArray(), "a_dir", d.directivity),
+                stereo = if (p.contains("a_stereo")) pick(StereoMode.entries.toTypedArray(), "a_stereo", d.stereo)
+                    else if (p.getString("a_dir", null) == "MS") StereoMode.MS else d.stereo,
+                width = (if (p.contains("a_width")) p.getInt("a_width", d.width) else old.first).coerceIn(0, 200),
+                focus = (if (p.contains("a_focus")) p.getInt("a_focus", d.focus) else old.second).coerceIn(0, 100),
+                zoomLink = p.getBoolean("a_zoomlink", p.getString("a_dir", null) == "ZOOM"),
                 wind = pick(WindMode.entries.toTypedArray(), "a_wind", d.wind),
                 noise = pick(NoiseMode.entries.toTypedArray(), "a_noise", d.noise),
                 lowCutHz = p.getInt("a_lowcut", d.lowCutHz).let { v -> if (v in AudioParams.LOW_CUTS) v else d.lowCutHz },
                 voice = p.getBoolean("a_voice", d.voice),
                 autoGain = p.getBoolean("a_autogain", d.autoGain),
-                gainDb = p.getInt("a_gain", d.gainDb).coerceIn(-12, 24),
+                gainDb = p.getInt("a_gain", d.gainDb).coerceIn(AudioParams.GAIN_MIN, AudioParams.GAIN_MAX),
                 limiter = p.getBoolean("a_limiter", d.limiter),
                 clickSuppress = p.getBoolean("a_click", d.clickSuppress),
                 portraitMono = p.getBoolean("a_pmono", d.portraitMono),
@@ -224,8 +235,6 @@ data class CameraSettings(
                 keepRaw = p.getBoolean("a_keepraw", d.keepRaw),
                 standbyMeter = p.getBoolean("a_standby", d.standbyMeter),
                 monitor = p.getBoolean("a_monitor", d.monitor),
-                msWidth = p.getInt("a_msw", d.msWidth).let { v -> if (v in AudioParams.MS_WIDTHS) v else d.msWidth },
-                msMid = pick(com.myfilmcamera.audio.dsp.MidPattern.entries.toTypedArray(), "a_msmid", d.msMid),
                 msRaw = p.getBoolean("a_msraw", d.msRaw),
             )
         }

@@ -55,7 +55,6 @@ import com.myfilmcamera.audio.AudioEngine
 import com.myfilmcamera.audio.dsp.AudioParams
 import com.myfilmcamera.audio.dsp.AudioProcessing
 import com.myfilmcamera.audio.dsp.AudioScene
-import com.myfilmcamera.audio.dsp.Directivity
 import com.myfilmcamera.audio.dsp.NoiseMode
 import com.myfilmcamera.audio.dsp.WindMode
 import com.myfilmcamera.ui.AudioMeterUi
@@ -472,6 +471,7 @@ class MainActivity : ComponentActivity() {
                         zoomMax = controller.zoomRange.upper,
                         onPinch = { f -> applyZoom(zoom * f) },
                         audioMeter = audioMeter,
+                        onAudio = { funcOpen = false; audioMenuOpen = true },
                         micLabel = micLabel(),
                         countdown = countdown,
                         message = message,
@@ -516,8 +516,20 @@ class MainActivity : ComponentActivity() {
                     )
                     if (menuOpen) {
                         key(menuTick) {
-                            if (audioMenuOpen) MenuScreen(audioMenuLayout(settings), version) { audioMenuOpen = false }
-                            else MenuScreen(menuLayout(settings), version) { menuOpen = false }
+                            if (!audioMenuOpen) MenuScreen(menuLayout(settings), version) { menuOpen = false }
+                        }
+                    }
+                    if (audioMenuOpen) {
+                        key(menuTick) {
+                            com.myfilmcamera.ui.AudioScreen(
+                                audioUi(), version,
+                                onParams = { setAudioParams(it) },
+                                onScene = { sc -> setAudioParams(settings.audioParams.withScene(sc)) },
+                                onMic = { setAudioMic(it) },
+                                onUsbRole = { setUsbRole(it) },
+                                onTest = { runAudioTest() },
+                                onClose = { audioMenuOpen = false },
+                            )
                         }
                     }
                     if (galleryOpen) {
@@ -876,7 +888,7 @@ class MainActivity : ComponentActivity() {
             val a = s.audioParams
             add(MenuEntry.Buttons(Picto.MIC, "音声", listOf(
                 (if (!s.audio) "なし" else if (a.processing == AudioProcessing.APP) "アプリ・${a.scene.label}" else a.processing.label) to { audioMenuOpen = true },
-            ), enabled = !recording))
+            )))
         }
 
         val right = buildList {
@@ -1263,11 +1275,13 @@ class MainActivity : ComponentActivity() {
 
     /** 録音のエンジンを、設定と状態に合わせて動かす・止める・作り直す（待機中のメーター） */
     private fun syncAudioEngine() {
-        if (recording || recStarting || audioFinishing > 0) return
         val s = settings
+        // その場で変えられる設定（広がり・絞り・風・雑音・音量など）は、録画中でも止めずに渡す
+        audioEngine?.let { e -> if (e.params != s.audioParams && e.params.restartKey() == s.audioParams.restartKey()) e.update(s.audioParams) }
+        if (recording || recStarting || audioFinishing > 0) return
         val want = resumed && !galleryOpen && !audioTesting && s.audio && s.audioParams.standbyMeter &&
             hasPermission(Manifest.permission.RECORD_AUDIO)
-        val key = Triple(s.audioParams, s.mic, audioRouteKey)
+        val key = Triple(s.audioParams.restartKey(), s.mic, audioRouteKey)
         if (!want || key != audioEngineKey) stopAudioEngine()
         if (want && audioEngine == null) startAudioEngine()
     }
@@ -1277,7 +1291,7 @@ class MainActivity : ComponentActivity() {
         val e = AudioEngine(this, s.audioParams, s.mic, loadMicCalib(s))
         if (!runCatching { e.start() }.getOrDefault(false)) { runCatching { e.stop() }; return null }
         audioEngine = e
-        audioEngineKey = Triple(s.audioParams, s.mic, audioRouteKey)
+        audioEngineKey = Triple(s.audioParams.restartKey(), s.mic, audioRouteKey)
         return e
     }
 
@@ -1345,97 +1359,60 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 音声の画面（MENU → 音声） */
-    private fun audioMenuLayout(s: CameraSettings): MenuLayout {
-        fun item(options: List<String>, selected: Int, onSelect: (Int) -> Unit) = FuncItem("", "", "", options, selected, onSelect = onSelect)
-        fun set(f: (AudioParams) -> AudioParams) { if (!recording) applySettings(settings.copy(audioParams = f(settings.audioParams).normalizedScene())) }
+    /** 機器の情報（メーターで毎秒 25 回描き直すので、抜き差し・設定の変更のときだけ取り直す） */
+    private class DevInfo(val ext: List<com.myfilmcamera.audio.AudioRoute.Ext>, val chosen: android.media.AudioDeviceInfo?, val headphones: Boolean)
+    private var devInfo: DevInfo? = null
+    private var devInfoKey: Any? = null
+
+    /** 音声の画面に出す状態 */
+    private fun audioUi(): com.myfilmcamera.ui.AudioUi {
+        val s = settings
         val a = s.audioParams
-        val app = s.audio && a.processing == AudioProcessing.APP
-        val onOff = listOf("入", "切")
-        val hp = AudioEngine.headphones(this)
-        val left = buildList {
-            add(MenuEntry.Choice(Picto.MIC, "録音", item(listOf("なし") + MicInput.entries.map { it.label }, if (!s.audio) 0 else s.mic.ordinal + 1) { i ->
-                if (recording) return@item
-                if (i == 0) applySettings(settings.copy(audio = false))
-                else {
-                    applySettings(settings.copy(audio = true, mic = MicInput.entries[i - 1]))
-                    if (!hasPermission(Manifest.permission.RECORD_AUDIO)) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }))
-            add(MenuEntry.Choice(Picto.WAVE, "音処理", item(AudioProcessing.entries.map { it.label }, a.processing.ordinal) { i ->
-                set { it.copy(processing = AudioProcessing.entries[i]) }
-            }, enabled = s.audio))
-            val scenes = AudioScene.entries.filter { it != AudioScene.CUSTOM || a.scene == AudioScene.CUSTOM }
-            add(MenuEntry.Choice(Picto.WAVE, "シーン", item(scenes.map { it.label }, scenes.indexOf(a.scene).coerceAtLeast(0)) { i ->
-                if (!recording && scenes[i] != AudioScene.CUSTOM) applySettings(settings.copy(audioParams = settings.audioParams.withScene(scenes[i])))
-            }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "指向性", item(Directivity.entries.map { it.label }, a.directivity.ordinal) { i ->
-                set { it.copy(directivity = Directivity.entries[i]) }
-            }, enabled = app))
-            // MS：S の量（広がり）・M の指向・出力（LR にデコード／MS のまま）
-            val msOn = app && a.directivity == Directivity.MS
-            val widths = AudioParams.MS_WIDTHS
-            add(MenuEntry.Choice(Picto.WAVE, "S の量", item(widths.map { "$it%" }, widths.indexOf(a.msWidth).coerceAtLeast(0)) { i ->
-                set { it.copy(msWidth = widths[i]) }
-            }, enabled = msOn))
-            add(MenuEntry.Choice(Picto.WAVE, "M の指向", item(com.myfilmcamera.audio.dsp.MidPattern.entries.map { it.label }, a.msMid.ordinal) { i ->
-                set { it.copy(msMid = com.myfilmcamera.audio.dsp.MidPattern.entries[i]) }
-            }, enabled = msOn))
-            add(MenuEntry.Choice(Picto.WAVE, "MS 出力", item(listOf("LR", "MS のまま"), if (a.msRaw) 1 else 0) { i ->
-                set { it.copy(msRaw = i == 1) }
-            }, enabled = msOn))
-            add(MenuEntry.Choice(Picto.WAVE, "風", item(WindMode.entries.map { it.label }, a.wind.ordinal) { i ->
-                set { it.copy(wind = WindMode.entries[i]) }
-            }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "雑音除去", item(NoiseMode.entries.map { it.label }, a.noise.ordinal) { i ->
-                set { it.copy(noise = NoiseMode.entries[i]) }
-            }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "低域カット", item(AudioParams.LOW_CUTS.map { if (it == 0) "切" else "$it" }, AudioParams.LOW_CUTS.indexOf(a.lowCutHz).coerceAtLeast(0)) { i ->
-                set { it.copy(lowCutHz = AudioParams.LOW_CUTS[i]) }
-            }, enabled = app))
-            val gains = AudioParams.GAINS
-            add(MenuEntry.Choice(Picto.WAVE, "音量", item(listOf("自動") + gains.map { String.format(java.util.Locale.US, "%+d", it) },
-                if (a.autoGain) 0 else gains.indexOf(gains.minBy { kotlin.math.abs(it - a.gainDb) }) + 1) { i ->
-                set { if (i == 0) it.copy(autoGain = true) else it.copy(autoGain = false, gainDb = gains[i - 1]) }
-            }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "声", item(onOff, if (a.voice) 0 else 1) { i -> set { it.copy(voice = i == 0) } }, enabled = app))
-        }
-        val right = buildList {
-            add(MenuEntry.Choice(Picto.WAVE, "リミッター", item(onOff, if (a.limiter) 0 else 1) { i -> set { it.copy(limiter = i == 0) } }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "操作音", item(listOf("抑える", "切"), if (a.clickSuppress) 0 else 1) { i -> set { it.copy(clickSuppress = i == 0) } }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "縦位置", item(listOf("モノラル", "上下のまま"), if (a.portraitMono) 0 else 1) { i -> set { it.copy(portraitMono = i == 0) } }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "左右", item(listOf("自動", "反転"), if (a.swapLR) 1 else 0) { i -> set { it.copy(swapLR = i == 1) } }, enabled = s.audio))
-            // つないでいる USB・有線の機器：マイクとして録るか、聞く用（録音は内蔵マイク）か
-            val ext = com.myfilmcamera.audio.AudioRoute.externals(this@MainActivity).firstOrNull()
-            add(MenuEntry.Choice(Picto.MIC, "USB機器", item(com.myfilmcamera.audio.AudioRoute.Role.entries.map { it.label },
-                ext?.role?.ordinal ?: 0) { i ->
-                if (recording || ext == null) return@item
-                com.myfilmcamera.audio.AudioRoute.setRole(this@MainActivity, ext.name, com.myfilmcamera.audio.AudioRoute.Role.entries[i])
-                onAudioDevicesChanged()
-            }, enabled = s.audio && ext != null && !recording))
-            add(MenuEntry.Choice(Picto.FILE, "処理前も保存", item(onOff, if (a.keepRaw) 0 else 1) { i -> set { it.copy(keepRaw = i == 0) } }, enabled = app))
-            add(MenuEntry.Choice(Picto.WAVE, "待機メーター", item(onOff, if (a.standbyMeter) 0 else 1) { i -> set { it.copy(standbyMeter = i == 0) } }, enabled = s.audio))
-            add(MenuEntry.Choice(Picto.WAVE, "モニター", item(onOff, if (a.monitor) 0 else 1) { i -> set { it.copy(monitor = i == 0) } }, enabled = s.audio && (hp || a.monitor)))
-            add(MenuEntry.Divider)
-            add(MenuEntry.Buttons(Picto.SHARE, "音のテスト", listOf((if (audioTesting) "実行中" else "実行して送る") to { runAudioTest() }),
-                enabled = !recording && !audioTesting))
-        }
         val e = audioEngine
-        val mics = VideoRecorder.externalMics(this)
+        val dk = Triple(menuTick, s.mic, audioRouteKey)
+        val dev = devInfo?.takeIf { devInfoKey == dk } ?: DevInfo(
+            com.myfilmcamera.audio.AudioRoute.externals(this), com.myfilmcamera.audio.AudioRoute.chooseInput(this, s.mic), AudioEngine.headphones(this),
+        ).also { devInfo = it; devInfoKey = dk }
+        val ext = dev.ext
         val status = listOf(
             "音源" to (e?.let { "${it.sourceLabel}・${it.formatLabel}" + (if (it.monoSkipped.isEmpty()) "" else "（左右が同じため飛ばした：${it.monoSkipped.joinToString("・")}）") }
                 ?: if (!s.audio) "録音なし" else "待機メーター切（録画時に開く）"),
-            "USB・有線の機器" to com.myfilmcamera.audio.AudioRoute.externals(this).let { list ->
-                if (list.isEmpty()) "未接続" else list.joinToString("、") { "${it.name}：${it.role.label}（${it.reason}）" }
-            },
-            "録音に使うマイク" to (com.myfilmcamera.audio.AudioRoute.chooseInput(this, s.mic)?.let {
+            "録音に使うマイク" to (dev.chosen?.let {
                 if (it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC) "内蔵" else "外部：${it.productName}"
             } ?: "なし"),
-            "ヘッドホン" to (if (hp) "あり" else "なし"),
+            "USB・有線の機器" to (if (ext.isEmpty()) "未接続" else ext.joinToString("、") { "${it.name}：${it.role.label}（${it.reason}）" }),
+            "ヘッドホン" to (if (dev.headphones) "あり" else "なし"),
             "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(a.processing.name)) "保存済み" else "未学習")),
-            "UNPROCESSED" to (if (AudioEngine.supportsUnprocessed(this)) "対応" else "非対応（VOICE_RECOGNITION を使う）"),
         )
-        return MenuLayout(left, right, status, controller.sensorInfo)
+        return com.myfilmcamera.ui.AudioUi(
+            params = a, micIndex = if (!s.audio) 0 else s.mic.ordinal + 1,
+            usbRole = ext.firstOrNull()?.role?.ordinal, recording = recording, headphones = dev.headphones,
+            testing = audioTesting, meter = audioMeter,
+            zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f), status = status,
+        )
+    }
+
+    /** 音声の画面からの変更。録画中は、その場で変えられる設定（restartKey が同じもの）だけを受け付ける */
+    private fun setAudioParams(p: AudioParams) {
+        val cur = settings.audioParams
+        if (recording && p.restartKey() != cur.restartKey()) { showMessage("録画中は変えられません（止めてから）"); return }
+        applySettings(settings.copy(audioParams = p.normalizedScene()))
+    }
+
+    private fun setAudioMic(i: Int) {
+        if (recording) return
+        if (i == 0) applySettings(settings.copy(audio = false))
+        else {
+            applySettings(settings.copy(audio = true, mic = MicInput.entries[i - 1]))
+            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun setUsbRole(i: Int) {
+        if (recording) return
+        val ext = com.myfilmcamera.audio.AudioRoute.externals(this).firstOrNull() ?: return
+        com.myfilmcamera.audio.AudioRoute.setRole(this, ext.name, com.myfilmcamera.audio.AudioRoute.Role.entries[i])
+        onAudioDevicesChanged()
     }
 
     /** 音のテスト：音源ごとに 8 秒ずつ録り、結果（zip）を共有する */

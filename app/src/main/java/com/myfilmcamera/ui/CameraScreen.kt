@@ -129,6 +129,7 @@ fun CameraScreen(
     timecode: String?,
     audioMeter: AudioMeterUi?,
     micLabel: String?,
+    onAudio: () -> Unit = {},
     texAspect: Float,
     levelDeg: Float?,
     zoom: Float,
@@ -172,7 +173,7 @@ fun CameraScreen(
                 modifier = Modifier.aspectRatio(aspect.long.toFloat() / aspect.short, matchHeightConstraintsFirst = true),
                 glView = glView, live = live, meter = meter, settings = settings,
                 aperture = aperture, dialTarget = dialTarget, wheelTarget = wheelTarget, onDialTarget = onDialTarget,
-                recording = recording, recSeconds = recSeconds, timecode = timecode, audioMeter = audioMeter, micLabel = micLabel,
+                recording = recording, recSeconds = recSeconds, timecode = timecode, audioMeter = audioMeter, micLabel = micLabel, onAudio = onAudio,
                 onNega = onNega, onMono = onMono, aeLockOn = aeLockOn, onDisp = onDisp, onAeLock = onAeLock,
                 funcItems = funcItems, funcOpen = funcOpen, funcIndex = funcIndex,
                 countdown = countdown, message = message,
@@ -213,6 +214,7 @@ private fun LcdArea(
     timecode: String?,
     audioMeter: AudioMeterUi?,
     micLabel: String?,
+    onAudio: () -> Unit = {},
     onNega: () -> Unit,
     onMono: () -> Unit,
     aeLockOn: Boolean,
@@ -330,7 +332,7 @@ private fun LcdArea(
 
         // 撮影情報：上に設定・タイムコード・動画、下に露出
         if (settings.disp != Disp.NONE || recording) {
-            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, audioMeter, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth())
+            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, audioMeter, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth(), onAudio)
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
@@ -752,6 +754,7 @@ private fun TopInfo(
     micLabel: String?,
     zoom: Float,
     modifier: Modifier,
+    onAudio: () -> Unit = {},
 ) {
     Row(
         modifier.background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent)))
@@ -780,7 +783,8 @@ private fun TopInfo(
         }
         // 録音のメーター（左右、dBFS）。待機中も出す
         if (meter != null) {
-            Box(Modifier.width(64.dp)) { StereoMeter(meter) }
+            // メーターを押すと音声の画面（指向性のパッド）を開く
+            Box(Modifier.width(64.dp).clickable(onClick = onAudio).padding(vertical = 6.dp)) { StereoMeter(meter) }
             if (meter.flags.isNotEmpty()) Text(meter.flags, color = if (meter.warn) Rec else Ink, fontSize = 11.sp)
         }
         InfoText("FHD ${s.videoFps}p" + if (!s.audio) " 音なし" else micLabel?.let { " $it" } ?: "")
@@ -837,7 +841,7 @@ private fun InfoText(text: String, mono: Boolean = false) =
     Text(text, color = Ink, fontSize = TCap, fontFamily = if (mono) FontFamily.Monospace else FontFamily.Default, maxLines = 1)
 
 @Composable
-private fun StereoMeter(m: AudioMeterUi) {
+internal fun StereoMeter(m: AudioMeterUi) {
     // −48〜0 dBFS。−12 dBFS より上は黄、−1 dBFS（リミッターの上限）を超えたら赤。細い線はピークの保持
     Canvas(Modifier.fillMaxWidth().height(9.dp)) {
         val h = (size.height - 1f) / 2f

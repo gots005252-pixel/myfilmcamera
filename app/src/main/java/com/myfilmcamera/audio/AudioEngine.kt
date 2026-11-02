@@ -19,7 +19,6 @@ import android.os.SystemClock
 import com.myfilmcamera.audio.dsp.AudioChain
 import com.myfilmcamera.audio.dsp.AudioParams
 import com.myfilmcamera.audio.dsp.AudioProcessing
-import com.myfilmcamera.audio.dsp.Directivity
 import com.myfilmcamera.audio.dsp.Pcm
 import com.myfilmcamera.record.MicInput
 import java.io.BufferedOutputStream
@@ -44,7 +43,11 @@ import kotlin.math.sqrt
  *
  * 録画していない間も動かしておけば、メーターと雑音の床・校正の学習が録画の前からそろう（待機中のメーター）。
  */
-class AudioEngine(private val context: Context, val params: AudioParams, private val mic: MicInput, calibDb: FloatArray?) {
+class AudioEngine(private val context: Context, params: AudioParams, private val mic: MicInput, calibDb: FloatArray?) {
+
+    /** いまの設定。広がり・絞り・風・雑音・音量などは [update] で録音を止めずに変えられる */
+    @Volatile var params: AudioParams = params
+        private set
 
     /** 画面のメーター（読み出すたびに山をリセット） */
     data class Meter(
@@ -66,6 +69,13 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
 
     val rate = 48_000
     private val chain = AudioChain(rate, calibDb).also { it.params = params }
+
+    /** その場で変えられる設定を反映する（restartKey が同じときだけ呼ぶ） */
+    fun update(p: AudioParams) {
+        params = p
+        chain.params = p
+        if (p.zoomLink && Build.VERSION.SDK_INT >= 29) fieldSent = -1f   // 次のズームで送り直す
+    }
     private val pcmMain = Pcm(); private val pcmRaw = Pcm()
 
     private var rec: AudioRecord? = null
@@ -132,7 +142,7 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         set(v) {
             field = v; chain.zoom01 = v
             // ズーム連動：端末にも頼む（効くかどうかは端末次第。音のテストの fieldDimension で分かる）
-            if (params.directivity == Directivity.ZOOM && Build.VERSION.SDK_INT >= 29 && abs(v - fieldSent) > 0.05f) {
+            if (params.zoomLink && Build.VERSION.SDK_INT >= 29 && abs(v - fieldSent) > 0.05f) {
                 fieldSent = v
                 rec?.let { r -> runCatching { r.setPreferredMicrophoneFieldDimension(v) } }
             }
@@ -167,7 +177,7 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         running = true
         readMicLayout(r)
         chain.externalMic = startedExternal
-        if (params.directivity == Directivity.ZOOM && Build.VERSION.SDK_INT >= 29) runCatching { r.setPreferredMicrophoneFieldDimension(0f) }
+        if (params.zoomLink && Build.VERSION.SDK_INT >= 29) runCatching { r.setPreferredMicrophoneFieldDimension(0f) }
         if (params.monitor) track = openMonitor()
         if (params.clickSuppress && processApp) startShockSensor()
         reader = Thread({
@@ -325,7 +335,7 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         val info = "source=$sourceLabel; format=$formatLabel; processing=${params.processing}; scene=${params.scene}; mics=$micInfo; " +
             "top_ch=$topChannel; swap=$swap; mono=${chain.forceMono}; spacing=${String.format(Locale.US, "%.3f", chain.micSpacing)}; " +
             "external=$startedExternal; mono_skipped=$monoSkipped; ms_raw=${if (processApp && chain.stats.msRawOut) 1 else 0}; " +
-            "ms_width=${params.msWidth}; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
+            "stereo=${params.stereo}; width=${params.width}; focus=${params.focus}; zoom_link=${params.zoomLink}; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
         return Captured(m, rawFile, mainFrames, rawFrames, startNs, ratio, info)
     }
 
@@ -543,7 +553,7 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
             track?.let { t ->
                 // MS のままなら、聞くときだけ LR に戻す（S の量の設定で）
                 if (processApp && chain.stats.msRawOut) {
-                    val w = params.msWidth / 100f
+                    val w = params.effectiveWidth(zoom01)
                     for (i in 0 until b) { mon[2 * i] = (ol[i] + w * or[i]).coerceIn(-1f, 1f); mon[2 * i + 1] = (ol[i] - w * or[i]).coerceIn(-1f, 1f) }
                 } else for (i in 0 until b) { mon[2 * i] = ol[i]; mon[2 * i + 1] = or[i] }
                 runCatching { t.write(mon, 0, b * 2, AudioTrack.WRITE_NON_BLOCKING) }
@@ -590,7 +600,7 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         if (st.grNow > 0.5f) limitUntil = System.nanoTime() + 1_000_000_000L
         val w = if (!processApp) 0 else when { st.windLevel > 0.7f -> 3; st.windLevel > 0.4f -> 2; st.windLevel > 0.15f -> 1; else -> 0 }
         return Meter(db(a), db(c), clip, w, System.nanoTime() < limitUntil, if (processApp) st.occluded else 0, silenced, gaps,
-            if (processApp) chain.degrade else 0, externalLost, chain.forceMono || params.directivity == Directivity.MONO && processApp,
+            if (processApp) chain.degrade else 0, externalLost, chain.forceMono || params.width == 0 && processApp,
             processApp && st.msRawOut)
     }
 

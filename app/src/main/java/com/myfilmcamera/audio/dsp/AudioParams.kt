@@ -14,17 +14,12 @@ enum class AudioScene(val label: String) {
     NATURAL("自然"), SPEECH("会話"), MUSIC("音楽"), OUTDOOR("屋外"), CUSTOM("カスタム");
 }
 
-/** 指向性と広がり（内蔵マイクのときだけ。外部マイクは広がりだけ） */
-enum class Directivity(val label: String) {
-    WIDE("広め"), NATURAL("自然"), NARROW("狭め"), FRONT("前方強調"), ZOOM("ズーム連動"), MONO("モノラル"),
-    /** MS：M（前・指向を選べる）と S（横向きの 8 の字）に分け、S の量で広がりを決める */
-    MS("MS");
-}
-
-/** MS の M（前）の指向。横から来る音・周りに広がった音を M からだけ抑える */
-enum class MidPattern(val label: String, val lateral: Float, val diffuseFloor: Float) {
-    OMNI("全方向", 0f, 1f), NARROW("狭め", 0.5f, 1f), SHARP("鋭い", 0.75f, 0.42f);
-}
+/**
+ * ステレオの作り方（v0.49.0 から指向性は「広がり」と「前の絞り」の 2 つの量で決める）。
+ *  - AB：2 本の音をそのまま使う（時間差の定位）。絞りは左右の両方に掛ける
+ *  - MS：M（和）と S（差を横向きの 8 の字にそろえたもの）に分ける（大きさの差の定位）。絞りは M にだけ掛ける
+ */
+enum class StereoMode(val label: String) { AB("AB"), MS("MS"); }
 
 enum class WindMode(val label: String) { OFF("切"), AUTO("自動"), STRONG("強"); }
 
@@ -36,7 +31,13 @@ enum class NoiseMode(val label: String, val depthDb: Float) {
 data class AudioParams(
     val processing: AudioProcessing = AudioProcessing.APP,
     val scene: AudioScene = AudioScene.NATURAL,
-    val directivity: Directivity = Directivity.NATURAL,
+    val stereo: StereoMode = StereoMode.AB,
+    /** 広がり [%]：0 = モノラル、100 = そのまま、200 = 広く（MS では S の量） */
+    val width: Int = 100,
+    /** 前の絞り [%]：0 = 全方向、100 = 横の音と周りに広がった音を強く抑える（内蔵マイクのとき） */
+    val focus: Int = 0,
+    /** ズームに合わせて絞り・広がりを動かす */
+    val zoomLink: Boolean = false,
     val wind: WindMode = WindMode.AUTO,
     val noise: NoiseMode = NoiseMode.LOW,
     /** 低域カット [Hz]。0 = 切（20 Hz 以下は常に切る） */
@@ -59,19 +60,15 @@ data class AudioParams(
     val standbyMeter: Boolean = true,
     /** ヘッドホンで処理後の音を聞く */
     val monitor: Boolean = false,
-    /** MS：S の量 [%]（0 = モノラル、100 = M と同じ重み、200 = 広く） */
-    val msWidth: Int = 100,
-    /** MS：M の指向 */
-    val msMid: MidPattern = MidPattern.NARROW,
     /** MS：デコードせず、左 = M・右 = S のまま書く（編集で広がりを決める） */
     val msRaw: Boolean = false,
 ) {
     /** シーンの設定に戻す（シーン以外の個別の行は保つ） */
     fun withScene(s: AudioScene): AudioParams = when (s) {
-        AudioScene.NATURAL -> copy(scene = s, lowCutHz = 40, wind = WindMode.AUTO, noise = NoiseMode.LOW, directivity = Directivity.NATURAL, voice = false, autoGain = false, gainDb = 0)
-        AudioScene.SPEECH -> copy(scene = s, lowCutHz = 80, wind = WindMode.AUTO, noise = NoiseMode.MID, directivity = Directivity.FRONT, voice = true, autoGain = true)
-        AudioScene.MUSIC -> copy(scene = s, lowCutHz = 40, wind = WindMode.OFF, noise = NoiseMode.OFF, directivity = Directivity.WIDE, voice = false, autoGain = false, gainDb = -6)
-        AudioScene.OUTDOOR -> copy(scene = s, lowCutHz = 120, wind = WindMode.STRONG, noise = NoiseMode.MID, directivity = Directivity.NATURAL, voice = false, autoGain = false, gainDb = 0)
+        AudioScene.NATURAL -> copy(scene = s, lowCutHz = 40, wind = WindMode.AUTO, noise = NoiseMode.LOW, width = 100, focus = 0, voice = false, autoGain = false, gainDb = 0)
+        AudioScene.SPEECH -> copy(scene = s, lowCutHz = 80, wind = WindMode.AUTO, noise = NoiseMode.MID, width = 50, focus = 100, voice = true, autoGain = true)
+        AudioScene.MUSIC -> copy(scene = s, lowCutHz = 40, wind = WindMode.OFF, noise = NoiseMode.OFF, width = 140, focus = 0, voice = false, autoGain = false, gainDb = -6)
+        AudioScene.OUTDOOR -> copy(scene = s, lowCutHz = 120, wind = WindMode.STRONG, noise = NoiseMode.MID, width = 100, focus = 0, voice = false, autoGain = false, gainDb = 0)
         AudioScene.CUSTOM -> copy(scene = s)
     }
 
@@ -81,9 +78,25 @@ data class AudioParams(
         return copy(scene = match ?: AudioScene.CUSTOM)
     }
 
+    /**
+     * 作り直しが要る設定だけを残した印（音源・記録の形・センサー・録画の始めに決めるもの）。
+     * それ以外（広がり・絞り・風・雑音・音量など）は録音を止めずにその場で変えられる
+     */
+    fun restartKey(): AudioParams = AudioParams(
+        processing = processing, clickSuppress = clickSuppress, portraitMono = portraitMono, swapLR = swapLR,
+        keepRaw = keepRaw, standbyMeter = standbyMeter, monitor = monitor, msRaw = msRaw && stereo == StereoMode.MS,
+    )
+
+    /** ズーム連動を入れた、いまの絞り・広がり（0〜1・0〜2） */
+    fun effectiveFocus(zoom01: Float): Float { val f = focus / 100f; val z = if (zoomLink) zoom01.coerceIn(0f, 1f) else 0f; return f + (1 - f) * z }
+    fun effectiveWidth(zoom01: Float): Float { val z = if (zoomLink) zoom01.coerceIn(0f, 1f) else 0f; return width / 100f * (1 - 0.5f * z) }
+
     companion object {
         val LOW_CUTS = listOf(0, 40, 80, 120)
-        val GAINS = (-12..24 step 3).toList()
-        val MS_WIDTHS = listOf(0, 25, 50, 75, 100, 125, 150, 200)
+        const val GAIN_MIN = -12
+        const val GAIN_MAX = 24
+        /** 絞りの量 → 横の音の抑え（0〜0.75）と、周りに広がった音の残し方（1〜0.42） */
+        fun lateralDepth(focus01: Float) = 0.75f * focus01
+        fun diffuseFloor(focus01: Float): Float { val t = ((focus01 - 0.4f) / 0.6f).coerceIn(0f, 1f); return 1f - 0.58f * t * t * (3 - 2 * t) }
     }
 }

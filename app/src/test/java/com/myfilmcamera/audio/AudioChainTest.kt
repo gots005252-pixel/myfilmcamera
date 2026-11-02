@@ -2,9 +2,8 @@ package com.myfilmcamera.audio
 
 import com.myfilmcamera.audio.dsp.AudioChain
 import com.myfilmcamera.audio.dsp.AudioParams
-import com.myfilmcamera.audio.dsp.Directivity
+import com.myfilmcamera.audio.dsp.StereoMode
 import com.myfilmcamera.audio.dsp.Fft
-import com.myfilmcamera.audio.dsp.MidPattern
 import com.myfilmcamera.audio.dsp.NoiseMode
 import com.myfilmcamera.audio.dsp.Resampler
 import com.myfilmcamera.audio.dsp.WindMode
@@ -26,7 +25,7 @@ import kotlin.math.sqrt
 class AudioChainTest {
     private val fs = 48_000
     private val off = AudioParams(wind = WindMode.OFF, noise = NoiseMode.OFF, lowCutHz = 0, limiter = false, clickSuppress = false,
-        directivity = Directivity.NATURAL)
+        width = 100, focus = 0)
 
     private fun run(chain: AudioChain, l: FloatArray, r: FloatArray, block: Int = 480): Pair<FloatArray, FloatArray> {
         val ol = FloatArray(l.size); val orr = FloatArray(r.size)
@@ -143,14 +142,15 @@ class AudioChainTest {
         // 真横だけ
         val sl = FloatArray(n) { side[it + delay] }; val sr = FloatArray(n) { side[it] }
         val fl = front.copyOf(); val fr = front.copyOf()
-        fun level(dir: Directivity, l: FloatArray, r: FloatArray): Double {
-            val c = AudioChain(fs).apply { params = off.copy(directivity = dir) }
+        // 「前方強調」に当たる位置：広がり 50%・絞り 100%
+        fun level(front: Boolean, l: FloatArray, r: FloatArray): Double {
+            val c = AudioChain(fs).apply { params = if (front) off.copy(width = 50, focus = 100) else off }
             val (ol, orr) = run(c, l.copyOf(), r.copyOf())
             val m = FloatArray(n) { 0.5f * (ol[it] + orr[it]) }
             return bandRms(m, fs, n, 400.0, 1000.0) + 0 * bandRms(orr, fs, n, 400.0, 1000.0)
         }
-        val sideNat = level(Directivity.NATURAL, sl, sr); val sideFront = level(Directivity.FRONT, sl, sr)
-        val frontNat = level(Directivity.NATURAL, fl, fr); val frontFront = level(Directivity.FRONT, fl, fr)
+        val sideNat = level(false, sl, sr); val sideFront = level(true, sl, sr)
+        val frontNat = level(false, fl, fr); val frontFront = level(true, fl, fr)
         val sideDb = db(sideFront / sideNat); val frontDb = db(frontFront / frontNat)
         println("::notice::directivity FRONT: side ${"%.1f".format(sideDb)} dB, front ${"%.1f".format(frontDb)} dB")
         assertTrue("真横は正面より 3 dB 以上弱まるはず", sideDb < frontDb - 3)
@@ -291,7 +291,7 @@ class AudioChainTest {
         val src = noise(n + delay, 21, 0.05)
         val sl = FloatArray(n) { src[it + delay] }; val sr = FloatArray(n) { src[it] }
         val front = noise(n, 22, 0.05)
-        val ms = off.copy(directivity = Directivity.MS, msWidth = 100, msMid = MidPattern.OMNI)
+        val ms = off.copy(stereo = StereoMode.MS, width = 100, focus = 0)
         fun bandDb(x: FloatArray) = db(bandRms(x, fs, n, 300.0, 1000.0))
         // 真横の音：左右の大きさの差（AB のままだと時間差だけで大きさはほぼ同じ）
         val (al, ar) = run(AudioChain(fs).apply { params = off }, sl.copyOf(), sr.copyOf())
@@ -307,7 +307,7 @@ class AudioChainTest {
         val (rl, rr) = run(AudioChain(fs).apply { params = ms.copy(msRaw = true) }, FloatArray(n) { front[it] + e1[it] }, FloatArray(n) { front[it] + e2[it] })
         val sRaw = bandDb(rr) - bandDb(rl)
         // 幅 0 はモノラル
-        val (zl, zr) = run(AudioChain(fs).apply { params = ms.copy(msWidth = 0) }, sl.copyOf(), sr.copyOf())
+        val (zl, zr) = run(AudioChain(fs).apply { params = ms.copy(width = 0) }, sl.copyOf(), sr.copyOf())
         var maxd = 0f; for (i in fs until n) maxd = max(maxd, abs(zl[i] - zr[i]))
         println("::notice::MS: side L-R AB ${"%.1f".format(abDiff)} dB -> MS ${"%.1f".format(msDiff)} dB; front L-R ${"%.2f".format(frontDiff)} dB, front gain ${"%.2f".format(frontGain)} dB; raw S/M (front) ${"%.1f".format(sRaw)} dB; width0 max |L-R| $maxd")
         assertTrue("真横の音は左が大きくなる", msDiff > 6.0 && msDiff > abDiff + 4.0)

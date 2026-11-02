@@ -355,23 +355,16 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         if (depth > 0.01f) noiseGains(gMin) else nsGain.fill(1f)
 
         // --- 指向性
-        val dirMode = if (forceMono) Directivity.MONO else p.directivity
-        var width = 1f; var latDepth = 0f; var diffFloor = 1f
-        when (dirMode) {
-            Directivity.WIDE -> width = 1.4f
-            Directivity.NATURAL -> {}
-            Directivity.NARROW -> { width = 0.5f; latDepth = 0.5f }
-            Directivity.FRONT -> { width = 0.5f; latDepth = 0.5f; diffFloor = 0.42f }
-            Directivity.ZOOM -> { val z = zoom01.coerceIn(0f, 1f); width = 1f - 0.5f * z; latDepth = 0.5f * z; diffFloor = 1f - 0.58f * z }
-            Directivity.MONO -> width = 0f
-            Directivity.MS -> { width = p.msWidth / 100f; latDepth = p.msMid.lateral; diffFloor = p.msMid.diffuseFloor }
-        }
-        val ms = dirMode == Directivity.MS
+        // 広がり（0 = モノラル、1 = そのまま、2 = 広い）と前の絞り（0〜1）。ズーム連動ならズームで動かす
+        val focus = p.effectiveFocus(zoom01)
+        var width = if (forceMono) 0f else p.effectiveWidth(zoom01)
+        var latDepth = AudioParams.lateralDepth(focus)
+        var diffFloor = AudioParams.diffuseFloor(focus)
+        val ms = p.stereo == StereoMode.MS && width > 0f
         // MS のまま書くのは、左右の差が意味を持つ（モノラルの入力でない）ときだけ
         val msRaw = ms && p.msRaw && !stats.monoInput
         stats.msRawOut = msRaw
-        if (degrade >= 2 && dirMode != Directivity.MONO && !ms) { width = 1f; latDepth = 0f; diffFloor = 1f }
-        if (degrade >= 2 && ms) { latDepth = 0f; diffFloor = 1f }
+        if (degrade >= 2) { latDepth = 0f; diffFloor = 1f; if (!ms && width > 0f) width = 1f }
         if (!internalStereo) { latDepth = 0f; diffFloor = 1f }
         val kLo = (300f / (fs.toFloat() / N)).toInt()
         val kHi = (8000f / (fs.toFloat() / N)).toInt()
@@ -425,13 +418,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                 reL[k] *= g; imL[k] *= g; reR[k] *= g; imR[k] *= g
                 continue
             }
-            // 広がり（M/S）
-            val wk = when {
-                dirMode == Directivity.MONO -> 0f
-                dirMode == Directivity.WIDE -> if (hz[k] >= 200f) width else 1f
-                k in kLo..kHi -> width
-                else -> 1f
-            }
+            // 広がり（M/S）。広げるのは 200 Hz より上だけ（低い音を広げると位相が崩れる）
+            val wk = if (width > 1f && hz[k] < 200f) 1f else width
             if (wk != 1f) {
                 val mr = 0.5f * (reL[k] + reR[k]); val mi = 0.5f * (imL[k] + imR[k])
                 val sr = 0.5f * (reL[k] - reR[k]) * wk; val si = 0.5f * (imL[k] - imR[k]) * wk
