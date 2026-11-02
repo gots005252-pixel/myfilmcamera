@@ -290,10 +290,9 @@ private fun DirectivityPad(p: AudioParams, zoom01: Float, meter: AudioMeterUi?, 
             val c = Offset(size.width / 2, size.height / 2)
             val r0 = s * 0.36f
             val ms = p.stereo == StereoMode.MS
-            fun g(th: Double): Float {   // 絞り：横から来る音ほど下がる
-                val l = abs(sin(th)).toFloat()
-                val t = ((l - 0.35f) / 0.5f).coerceIn(0f, 1f)
-                return 1f - lat * t * t * (3 - 2 * t)
+            fun g(th: Double): Float {   // 絞り：横から来る音ほど下がる（図はなめらかな sin² で描く）
+                val sn = sin(th).toFloat()
+                return 1f - lat * sn * sn
             }
             // 左チャンネル（side = −1）・右チャンネル（+1）の大きさ。MS：(M ∓ w·S)/2、AB：時間差の定位を大きさに置き換えた目安
             fun lobe(side: Int, th: Double): Float {
