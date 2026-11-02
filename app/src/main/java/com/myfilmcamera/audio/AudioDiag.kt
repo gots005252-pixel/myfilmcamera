@@ -30,7 +30,8 @@ object AudioDiag {
     class Result(val zip: File, val summary: String)
 
     private const val RATE = 48_000
-    private val PHASES = listOf("静かにしてください", "話してください（いつもの声で）", "上端（カメラ側）を指で軽く叩いてください", "下端（充電口側）を指で軽く叩いてください")
+    private val PHASES = listOf("静かにしてください", "話してください（いつもの声で）",
+        "上端（カメラ側）の縁を爪で何回か叩いてください", "下端（充電口側）の縁を爪で何回か叩いてください")
 
     @SuppressLint("MissingPermission")
     fun run(context: Context, version: String, prompt: (String) -> Unit): Result {
@@ -63,10 +64,17 @@ object AudioDiag {
             MediaRecorder.AudioSource.MIC to "MIC",
             MediaRecorder.AudioSource.VOICE_PERFORMANCE to "VOICE_PERFORMANCE",
         )
-        for ((idx, sp) in sources.withIndex()) {
-            val (src, name) = sp
+        // 内蔵マイクに固定して測る（USB マイクがつながっていると、CAMCORDER 以外はそちらに回されるため）。
+        // 外部マイクがあれば、最後にそれも 1 回測る
+        val builtin = am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        val ext = AudioEngine.externalMics(context).firstOrNull()
+        val runs = sources.map { Triple(it.first, it.second, builtin) } +
+            listOfNotNull(ext?.let { Triple(MediaRecorder.AudioSource.VOICE_RECOGNITION, "EXTERNAL", it) })
+        for ((idx, run) in runs.withIndex()) {
+            val (src, name, dev) = run
             val r = open(src)
             if (r == null) { info.append("\n[$name] open failed\n"); continue }
+            dev?.let { r.first.setPreferredDevice(it) }
             val (rec, label) = r
             info.append("\n[$name] format=").append(label).append(" ch=").append(rec.channelCount).append(" session=").append(rec.audioSessionId).append('\n')
             val wav = File(dir, "${idx + 1}_$name.wav")
@@ -82,7 +90,8 @@ object AudioDiag {
                     info.append("  fieldDimension(1)=").append(runCatching { rec.setPreferredMicrophoneFieldDimension(1f) }.getOrNull())
                         .append(" direction(away)=").append(runCatching { rec.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_AWAY_FROM_USER) }.getOrNull()).append('\n')
                 }
-                val stats = record(rec, wav) { phase -> prompt("音のテスト ${idx + 1}/${sources.size}（$name）：${PHASES[phase]}") }
+                info.append("  routed: ").append(rec.routedDevice?.let { "${it.productName} type=${it.type}" }).append('\n')
+                val stats = record(rec, wav) { phase -> prompt("音のテスト ${idx + 1}/${runs.size}（$name）：${PHASES[phase]}") }
                 info.append(stats.text)
                 summary.append(name).append("：").append(stats.short).append('\n')
             } catch (e: Exception) {
@@ -131,6 +140,8 @@ object AudioDiag {
         val sh = if (enc == AudioFormat.ENCODING_PCM_16BIT) ShortArray(n) else null
         val total = RATE * 8
         val sum = Array(4) { DoubleArray(2) }; val peak = Array(4) { FloatArray(2) }; val cross = DoubleArray(4)
+        // 叩いた区間（3・4 区間目）の音を残し、立ち上がりの時間差で上端のマイクを決める
+        val tapL = Array(2) { FloatArray(RATE * 2) }; val tapR = Array(2) { FloatArray(RATE * 2) }
         val pcm = Pcm()
         RandomAccessFile(wav, "rw").use { out ->
             out.setLength(0); out.write(ByteArray(44))
@@ -151,6 +162,7 @@ object AudioDiag {
                     val a = s(b24, fl, sh, i * ch); val b = if (ch > 1) s(b24, fl, sh, i * ch + 1) else a
                     sum[ph][0] += a * a.toDouble(); sum[ph][1] += b * b.toDouble(); cross[ph] += a * b.toDouble()
                     peak[ph][0] = max(peak[ph][0], abs(a)); peak[ph][1] = max(peak[ph][1], abs(b))
+                    if (ph >= 2) { val k = done + i - ph * RATE * 2; if (k in 0 until RATE * 2) { tapL[ph - 2][k] = a; tapR[ph - 2][k] = b } }
                     pcm.to24(a, buf, i * 6); pcm.to24(b, buf, i * 6 + 3)
                 }
                 out.write(buf, 0, f * 6)
@@ -168,14 +180,50 @@ object AudioDiag {
             t.append(String.format(Locale.US, "  %-10s rms_ch0=%.1f rms_ch1=%.1f dBFS  peak_ch0=%.1f peak_ch1=%.1f  corr=%.3f\n",
                 names[p], db(sum[p][0] / nPh), db(sum[p][1] / nPh), 20 * log10(peak[p][0] + 1e-9f), 20 * log10(peak[p][1] + 1e-9f), c))
         }
-        // 叩いた側のチャンネル（山の比）
+        // 叩いた側：立ち上がりで先に届いたチャンネル（時間差、正 = ch0 が遅い = ch1 が近い）と山の比
         val top = 20 * log10((peak[2][1] + 1e-9f) / (peak[2][0] + 1e-9f))
         val bottom = 20 * log10((peak[3][1] + 1e-9f) / (peak[3][0] + 1e-9f))
+        val lagTop = onsetLags(tapL[0], tapR[0]); val lagBottom = onsetLags(tapL[1], tapR[1])
         t.append(String.format(Locale.US, "  tap: top ch1/ch0=%+.1f dB, bottom ch1/ch0=%+.1f dB\n", top, bottom))
-        val topCh = if (top > bottom) 1 else 0
-        val short = String.format(Locale.US, "静か %.0f dB、声 %.0f dB、上端=ch%d（差 %.0f dB）", db(sum[0][0] / nPh), db(sum[1][0] / nPh), topCh, abs(top - bottom))
+        t.append("  tap lags (samples, + = ch0 later): top=").append(lagTop).append(" bottom=").append(lagBottom).append('\n')
+        val mt = median(lagTop); val mb = median(lagBottom)
+        val topCh = when {
+            mt == null || mb == null || mt == mb -> -1
+            mt > mb -> 1          // 上端を叩くと ch0 が遅れる → ch1 が上端
+            else -> 0
+        }
+        t.append("  top_channel=").append(topCh).append('\n')
+        val short = String.format(Locale.US, "静か %.0f dB、声 %.0f dB、左右の相関 %.2f、", db(sum[0][0] / nPh), db(sum[1][0] / nPh),
+            cross[0] / sqrt(sum[0][0] * sum[0][1] + 1e-30)) + if (topCh < 0) "上端は判定できず" else "上端=ch$topCh（時間差 ${mt}→${mb}）"
         return Stats(t.toString(), short)
     }
+
+    /** 大きい立ち上がり（最大 6 個、0.1 秒以上離れたもの）ごとの、ch0 と ch1 の時間差 [サンプル] */
+    private fun onsetLags(l: FloatArray, r: FloatArray): List<Int> {
+        val env = FloatArray(l.size) { max(abs(l[it]), abs(r[it])) }
+        val out = ArrayList<Int>()
+        repeat(6) {
+            var bi = -1; var bv = 1e-3f
+            for (i in env.indices) if (env[i] > bv) { bv = env[i]; bi = i }
+            if (bi < 0) return out
+            val from = max(1, bi - 480); val to = minOf(l.size, bi + 480)
+            var best = 0; var bestV = -Double.MAX_VALUE
+            for (lag in -30..30) {
+                var acc = 0.0
+                for (i in from until to) {
+                    val j = i + lag
+                    if (j < 1 || j >= r.size) continue
+                    acc += (l[i] - l[i - 1]).toDouble() * (r[j] - r[j - 1])
+                }
+                if (acc > bestV) { bestV = acc; best = lag }
+            }
+            out += -best
+            for (i in max(0, bi - 4800) until minOf(env.size, bi + 4800)) env[i] = 0f
+        }
+        return out
+    }
+
+    private fun median(v: List<Int>): Int? = if (v.size < 2) null else v.sorted()[v.size / 2]
 
     private fun s(b24: ByteArray?, fl: FloatArray?, sh: ShortArray?, i: Int): Float = when {
         b24 != null -> Pcm.from24(b24, i * 3)

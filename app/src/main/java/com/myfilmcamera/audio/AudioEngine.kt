@@ -148,14 +148,22 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
 
     /** 音源を開いて動かし始める。開けなければ false */
     fun start(): Boolean {
-        val r = open() ?: return false
+        // 内蔵マイクで左右が同じ（片方のマイクを両方に写した）音源は飛ばし、次の音源を試す
+        val skip = HashSet<String>()
+        var r: AudioRecord
+        while (true) {
+            r = open(skip) ?: return false
+            r.startRecording()
+            if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) { runCatching { r.release() }; skip += sourceLabel; continue }
+            val routed = r.routedDevice
+            startedExternal = routed != null && routed.type in EXTERNAL_TYPES
+            if (startedExternal || inChannels < 2 || isStereo(r)) break
+            monoSkipped += sourceLabel
+            runCatching { r.stop() }; r.release(); skip += sourceLabel
+        }
         rec = r
         running = true
-        r.startRecording()
-        if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) { runCatching { r.release() }; rec = null; running = false; return false }
         readMicLayout(r)
-        val routed = r.routedDevice
-        startedExternal = routed != null && routed.type in EXTERNAL_TYPES
         chain.externalMic = startedExternal
         if (params.directivity == Directivity.ZOOM && Build.VERSION.SDK_INT >= 29) runCatching { r.setPreferredMicrophoneFieldDimension(0f) }
         if (params.monitor) track = openMonitor()
@@ -182,8 +190,35 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         closeFiles()
     }
 
+    /** 左右が同じで飛ばした音源（表示・記録用） */
+    val monoSkipped = ArrayList<String>()
+
+    /** 0.3 秒読んで、左右が本当に別の音か（同じなら片方のマイクを両方に写している） */
+    private fun isStereo(r: AudioRecord): Boolean {
+        val n = rate * 3 / 10 * inChannels
+        var d = 0.0; var s = 0.0; var got = 0
+        val b24 = if (encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED) ByteArray(n * 3) else null
+        val fl = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) FloatArray(n) else null
+        val sh = if (encoding == AudioFormat.ENCODING_PCM_16BIT) ShortArray(n) else null
+        while (got < n) {
+            val k = when {
+                b24 != null -> r.read(b24, got * 3, (n - got) * 3, AudioRecord.READ_BLOCKING).let { if (it > 0) it / 3 else it }
+                fl != null -> r.read(fl, got, n - got, AudioRecord.READ_BLOCKING)
+                else -> r.read(sh!!, got, n - got, AudioRecord.READ_BLOCKING)
+            }
+            if (k <= 0) return true
+            got += k
+        }
+        for (i in 0 until got / 2) {
+            val a = sample(b24, fl, sh, 2 * i); val b = sample(b24, fl, sh, 2 * i + 1)
+            d += (a - b).toDouble() * (a - b); s += (a + b).toDouble() * (a + b)
+        }
+        // 無音なら判定できないのでステレオとみなす
+        return s < 1e-12 || d > 1e-6 * s
+    }
+
     @SuppressLint("MissingPermission")
-    private fun open(): AudioRecord? {
+    private fun open(skip: Set<String>): AudioRecord? {
         val unprocessed = context.getSystemService(AudioManager::class.java)
             .getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
         val sources = when (params.processing) {
@@ -192,8 +227,10 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
                 if (unprocessed) MediaRecorder.AudioSource.UNPROCESSED to "UNPROCESSED" else null,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
                 MediaRecorder.AudioSource.MIC to "MIC",
+                // どれも内蔵マイクで左右が同じなら、端末の処理が入っても 2 本のステレオを取る
+                MediaRecorder.AudioSource.CAMCORDER to "CAMCORDER",
             )
-        }
+        }.filter { it.second !in skip }
         val device = micDevice(context, mic)
         for (mask in listOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)) for ((src, name) in sources) for ((enc, label) in listOf(
             AudioFormat.ENCODING_PCM_24BIT_PACKED to "24bit",
@@ -284,7 +321,7 @@ class AudioEngine(private val context: Context, val params: AudioParams, private
         val ratio = measuredRatio()
         val info = "source=$sourceLabel; format=$formatLabel; processing=${params.processing}; scene=${params.scene}; mics=$micInfo; " +
             "top_ch=$topChannel; swap=$swap; mono=${chain.forceMono}; spacing=${String.format(Locale.US, "%.3f", chain.micSpacing)}; " +
-            "external=$startedExternal; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
+            "external=$startedExternal; mono_skipped=$monoSkipped; gaps=$gaps; drift_ppm=${String.format(Locale.US, "%.1f", (ratio - 1) * 1e6)}; flushed=$ok"
         return Captured(m, rawFile, mainFrames, rawFrames, startNs, ratio, info)
     }
 

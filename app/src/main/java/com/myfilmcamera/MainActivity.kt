@@ -1377,7 +1377,8 @@ class MainActivity : ComponentActivity() {
         val e = audioEngine
         val mics = VideoRecorder.externalMics(this)
         val status = listOf(
-            "音源" to (e?.let { "${it.sourceLabel}・${it.formatLabel}" } ?: if (!s.audio) "録音なし" else "待機メーター切（録画時に開く）"),
+            "音源" to (e?.let { "${it.sourceLabel}・${it.formatLabel}" + (if (it.monoSkipped.isEmpty()) "" else "（左右が同じため飛ばした：${it.monoSkipped.joinToString("・")}）") }
+                ?: if (!s.audio) "録音なし" else "待機メーター切（録画時に開く）"),
             "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
             "ヘッドホン" to (if (hp) "あり" else "なし"),
             "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(a.processing.name)) "保存済み" else "未学習")),
