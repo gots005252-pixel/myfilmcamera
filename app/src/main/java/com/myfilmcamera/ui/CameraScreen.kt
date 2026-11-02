@@ -863,6 +863,8 @@ data class AudioMeterUi(
     val dbL: Float, val dbR: Float, val holdL: Float, val holdR: Float, val clip: Boolean,
     /** 風・リミッター・塞ぎ・抜けなどの短い文字 */
     val flags: String, val warn: Boolean,
+    /** いまの音の重心：左右の偏り（−1 = 左、+1 = 右）・左右の似かた・大きさ [dBFS] */
+    val pan: Float = 0f, val corr: Float = 1f, val rmsDb: Float = -120f,
 )
 
 

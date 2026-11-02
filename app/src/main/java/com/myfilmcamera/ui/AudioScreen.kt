@@ -108,7 +108,7 @@ fun AudioScreen(
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 val side = if (maxWidth < maxHeight) maxWidth else maxHeight
-                DirectivityPad(p, ui.zoom01, enabled = app, modifier = Modifier.size(side)) { w, f -> onParams(p.copy(width = w, focus = f)) }
+                DirectivityPad(p, ui.zoom01, ui.meter, enabled = app, modifier = Modifier.size(side)) { w, f -> onParams(p.copy(width = w, focus = f)) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 StereoMode.entries.forEach { m ->
@@ -256,7 +256,7 @@ private fun GainSlider(db: Int, enabled: Boolean, onChange: (Int) -> Unit) {
  * 中央の線（100%）と下端（0%）の近くでは吸い付く。
  */
 @Composable
-private fun DirectivityPad(p: AudioParams, zoom01: Float, enabled: Boolean, modifier: Modifier, onChange: (Int, Int) -> Unit) {
+private fun DirectivityPad(p: AudioParams, zoom01: Float, meter: AudioMeterUi?, enabled: Boolean, modifier: Modifier, onChange: (Int, Int) -> Unit) {
     val cb by rememberUpdatedState(onChange)
     Box(modifier) {
         Canvas(
@@ -282,38 +282,72 @@ private fun DirectivityPad(p: AudioParams, zoom01: Float, enabled: Boolean, modi
             drawLine(Color(0xFF444444), Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 2f, pathEffect = dash)
             drawLine(Color(0xFF2C2C2C), Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 1f)
 
-            // 拾い方の形（上 = 前）。M の大きさ：横から来る音ほど絞りで下がる
+            // 左右それぞれのチャンネルの拾い方（上から見た形、上 = 前、右 = 右）。
+            // 広がりを上げると 2 つが左右に割れて重心が外へ動き、0% では 1 つの円に重なる。
+            // 絞りを上げると横がへこみ、前に寄る。内蔵の 2 本は前後を区別できないので、後ろ半分は薄く描く
             val focus = p.effectiveFocus(zoom01); val width = p.effectiveWidth(zoom01)
             val lat = AudioParams.lateralDepth(focus)
-            val diff = AudioParams.diffuseFloor(focus)
             val c = Offset(size.width / 2, size.height / 2)
-            val r0 = s * 0.30f * (0.75f + 0.25f * diff)   // 周りの音を抑えるほど全体を少し小さく描く
-            val mPath = Path()
-            for (i in 0..72) {
-                val th = 2 * PI * i / 72
+            val r0 = s * 0.36f
+            val ms = p.stereo == StereoMode.MS
+            fun g(th: Double): Float {   // 絞り：横から来る音ほど下がる
                 val l = abs(sin(th)).toFloat()
                 val t = ((l - 0.35f) / 0.5f).coerceIn(0f, 1f)
-                val g = 1f - lat * t * t * (3 - 2 * t)
-                val pt = Offset(c.x + (r0 * g * sin(th)).toFloat(), c.y - (r0 * g * cos(th)).toFloat())
-                if (i == 0) mPath.moveTo(pt.x, pt.y) else mPath.lineTo(pt.x, pt.y)
+                return 1f - lat * t * t * (3 - 2 * t)
             }
-            mPath.close()
-            drawPath(mPath, Accent.copy(alpha = if (enabled) 0.22f else 0.08f))
-            drawPath(mPath, Accent.copy(alpha = if (enabled) 0.9f else 0.3f), style = Stroke(2.5f))
-            // 広がりの成分：横向きの 8 の字（MS は実線、AB は点線）
-            if (width > 0.01f) {
-                for (sign in listOf(-1, 1)) {
-                    val sPath = Path()
-                    for (i in 0..36) {
-                        val th = PI * i / 36
-                        val rr = r0 * 0.9f * (width / 2f).coerceAtMost(1f) * sin(th).toFloat()
-                        val pt = Offset(c.x + sign * (rr * sin(th)).toFloat(), c.y - (rr * cos(th)).toFloat())
-                        if (i == 0) sPath.moveTo(pt.x, pt.y) else sPath.lineTo(pt.x, pt.y)
-                    }
-                    drawPath(sPath, Amber.copy(alpha = if (enabled) 0.85f else 0.3f),
-                        style = Stroke(2f, pathEffect = if (p.stereo == StereoMode.MS) null else PathEffect.dashPathEffect(floatArrayOf(6f, 6f))))
+            // 左チャンネル（side = −1）・右チャンネル（+1）の大きさ。MS：(M ∓ w·S)/2、AB：時間差の定位を大きさに置き換えた目安
+            fun lobe(side: Int, th: Double): Float {
+                val sn = sin(th).toFloat()
+                return if (ms) abs(g(th) + side * width * sn) / 2f
+                else g(th) * (1f + side * 0.45f * width.coerceAtMost(2f) * sn) / 2f
+            }
+            var mx = 1e-6f
+            for (i in 0..72) { val th = 2 * PI * i / 72; mx = maxOf(mx, lobe(-1, th), lobe(1, th)) }
+            fun pt(side: Int, th: Double): Offset {
+                val r = r0 * lobe(side, th) / mx
+                return Offset(c.x + (r * sin(th)).toFloat(), c.y - (r * cos(th)).toFloat())
+            }
+            val alphaOn = if (enabled) 1f else 0.35f
+            for ((side, col) in listOf(-1 to Accent, 1 to Amber)) {
+                val full = Path(); val front = Path()
+                for (i in 0..96) {
+                    val th = 2 * PI * i / 96 - PI   // 真後ろから一周
+                    val q = pt(side, th)
+                    if (i == 0) full.moveTo(q.x, q.y) else full.lineTo(q.x, q.y)
                 }
+                full.close()
+                for (i in 0..48) {
+                    val th = PI * i / 48 - PI / 2   // 左（−90°）から前を通って右（+90°）
+                    val q = pt(side, th)
+                    if (i == 0) front.moveTo(q.x, q.y) else front.lineTo(q.x, q.y)
+                }
+                drawPath(full, col.copy(alpha = 0.10f * alphaOn))
+                drawPath(full, col.copy(alpha = 0.25f * alphaOn), style = Stroke(1.5f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))))
+                drawPath(front, col.copy(alpha = 0.95f * alphaOn), style = Stroke(3f))
+                // チャンネルの重心（前半分の形の重心）
+                var sx = 0f; var sy = 0f; var sw = 0f
+                for (i in 0..48) {
+                    val th = PI * i / 48 - PI / 2
+                    val w2 = lobe(side, th) / mx
+                    val q = pt(side, th)
+                    sx += (q.x - c.x) * w2; sy += (q.y - c.y) * w2; sw += w2
+                }
+                if (sw > 0f) drawCircle(col.copy(alpha = alphaOn), 6f, Offset(c.x + sx / sw, c.y + sy / sw))
             }
+
+            // いまの音の重心：左右の偏りの向きに点、左右の似かたが低いほど広い弧（実際に録れている音）
+            if (meter != null && enabled && meter.rmsDb > -70f) {
+                val ang = kotlin.math.asin(meter.pan.coerceIn(-1f, 1f).toDouble())       // 0 = 正面、± = 左右
+                val spread = Math.toDegrees(kotlin.math.acos(meter.corr.coerceIn(-1f, 1f).toDouble())).toFloat().coerceIn(6f, 90f)
+                val rr = r0 * 1.12f
+                val box = androidx.compose.ui.geometry.Rect(c.x - rr, c.y - rr, c.x + rr, c.y + rr)
+                val startDeg = (Math.toDegrees(ang).toFloat() - 90f) - spread
+                drawArc(Color.White.copy(alpha = 0.35f), startDeg, spread * 2, useCenter = false,
+                    topLeft = box.topLeft, size = box.size, style = Stroke(10f))
+                val loud = ((meter.rmsDb + 60f) / 60f).coerceIn(0.15f, 1f)
+                drawCircle(Color.White, 5f + 9f * loud, Offset(c.x + (rr * sin(ang)).toFloat(), c.y - (rr * cos(ang)).toFloat()))
+            }
+
             // 端末（上から見た横向き）と前の向き
             drawRect(Color(0xFF888888), Offset(c.x - s * 0.08f, c.y - s * 0.012f), Size(s * 0.16f, s * 0.024f))
             drawLine(Color(0xFF888888), Offset(c.x, c.y - s * 0.02f), Offset(c.x, c.y - s * 0.07f), 2f)
@@ -333,5 +367,6 @@ private fun DirectivityPad(p: AudioParams, zoom01: Float, enabled: Boolean, modi
         Text("モノ", color = lc, fontSize = 11.sp, modifier = Modifier.align(Alignment.CenterStart).padding(start = 6.dp))
         Text("広い", color = lc, fontSize = 11.sp, modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp))
         Text("前 ↑", color = lc, fontSize = 10.sp, modifier = Modifier.align(Alignment.TopStart).padding(6.dp))
+        Text("L 青・R 黄　○ いまの音", color = lc, fontSize = 10.sp, modifier = Modifier.align(Alignment.BottomStart).padding(6.dp))
     }
 }

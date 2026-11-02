@@ -199,6 +199,7 @@ class MainActivity : ComponentActivity() {
     private var meterHoldL = -120f; private var meterHoldR = -120f
     private var meterHoldLAt = 0L; private var meterHoldRAt = 0L
     private var meterShownL = -120f; private var meterShownR = -120f
+    private var meterPan = 0f; private var meterCorr = 1f; private var meterRms = -120f
     /** 画面に出すタイムコード（動画モードのとき） */
     private var tcText by mutableStateOf<String?>(null)
     private var tcSyncing by mutableStateOf(false)
@@ -1344,7 +1345,12 @@ class MainActivity : ComponentActivity() {
             if (m.msRaw) add("MS（左=M 右=S）")
         }.joinToString(" ")
         val warn = m.occluded != 0 || m.silenced || m.gaps > 0 || m.externalLost || m.clip
-        audioMeter = AudioMeterUi(meterShownL, meterShownR, meterHoldL, meterHoldR, m.clip, flags, warn)
+        // 重心はなめらかに動かす（大きい音ほど速く追う）。静かなときは真ん中へ戻す
+        val k = if (m.rmsDb > -60f) 0.35f else 0.05f
+        meterPan += ((if (m.rmsDb > -70f) m.pan else 0f) - meterPan) * k
+        meterCorr += (m.corr - meterCorr) * k
+        meterRms = maxOf(m.rmsDb, meterRms - 1.2f)
+        audioMeter = AudioMeterUi(meterShownL, meterShownR, meterHoldL, meterHoldR, m.clip, flags, warn, meterPan, meterCorr, meterRms)
         nrMeta?.let { drainAudioMeta(it) }
     }
 

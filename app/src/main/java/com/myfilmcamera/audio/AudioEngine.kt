@@ -55,6 +55,12 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         val silenced: Boolean, val gaps: Int, val degraded: Int, val externalLost: Boolean, val mono: Boolean,
         /** MS のまま書いている（メーターの左 = M、右 = S） */
         val msRaw: Boolean = false,
+        /** いまの音の重心：左右の偏り（−1 = 左だけ、+1 = 右だけ。MS のままなら左右に戻して測る） */
+        val pan: Float = 0f,
+        /** 左右の似かた（1 = 真ん中にまとまる、0 = 広がる、負 = 逆相） */
+        val corr: Float = 1f,
+        /** その間の大きさ [dBFS]（重心の点の大きさに使う） */
+        val rmsDb: Float = -120f,
     )
 
     /** 録り終えた音（VideoRecorder が映像に書き足す） */
@@ -583,10 +589,21 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         }
     }
 
+    private var eLL = 0.0; private var eRR = 0.0; private var eLR = 0.0; private var eN = 0
+
     private fun meter(l: FloatArray, r: FloatArray, n: Int) {
         var a = 0f; var c = 0f
         for (i in 0 until n) { a = max(a, abs(l[i])); c = max(c, abs(r[i])) }
+        // 重心：MS のままなら、聞こえる左右（S の量で戻したもの）で測る
+        val msw = if (processApp && chain.stats.msRawOut) params.effectiveWidth(zoom01) else -1f
+        var ll = 0.0; var rr = 0.0; var lr = 0.0
+        for (i in 0 until n) {
+            val x = if (msw >= 0f) l[i] + msw * r[i] else l[i]
+            val y = if (msw >= 0f) l[i] - msw * r[i] else r[i]
+            ll += x * x.toDouble(); rr += y * y.toDouble(); lr += x * y.toDouble()
+        }
         synchronized(meterLock) {
+            eLL += ll; eRR += rr; eLR += lr; eN += n
             peakL = max(peakL, a); peakR = max(peakR, c)
             if (a > 0.89f || c > 0.89f) clipUntil = System.nanoTime() + 3_000_000_000L
         }
@@ -596,12 +613,19 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         val (a, c, clip) = synchronized(meterLock) {
             val v = Triple(peakL, peakR, System.nanoTime() < clipUntil); peakL = 0f; peakR = 0f; v
         }
+        val (pan, corr, rms) = synchronized(meterLock) {
+            val e = eLL + eRR
+            val v = if (eN == 0 || e < 1e-12) Triple(0f, 1f, -120f)
+                else Triple(((eLL - eRR) / e).toFloat().let { -it }, (eLR / sqrt(eLL * eRR + 1e-24)).toFloat().coerceIn(-1f, 1f),
+                    (10 * log10(e / (2.0 * eN) + 1e-20)).toFloat())
+            eLL = 0.0; eRR = 0.0; eLR = 0.0; eN = 0; v
+        }
         val st = chain.stats
         if (st.grNow > 0.5f) limitUntil = System.nanoTime() + 1_000_000_000L
         val w = if (!processApp) 0 else when { st.windLevel > 0.7f -> 3; st.windLevel > 0.4f -> 2; st.windLevel > 0.15f -> 1; else -> 0 }
         return Meter(db(a), db(c), clip, w, System.nanoTime() < limitUntil, if (processApp) st.occluded else 0, silenced, gaps,
             if (processApp) chain.degrade else 0, externalLost, chain.forceMono || params.width == 0 && processApp,
-            processApp && st.msRawOut)
+            processApp && st.msRawOut, pan, corr, rms)
     }
 
     private var secStartIdx = -1L
