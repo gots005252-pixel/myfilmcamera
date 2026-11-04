@@ -25,7 +25,7 @@ import kotlin.math.sqrt
  */
 class AudioChainTest {
     private val fs = 48_000
-    private val off = AudioParams(wind = WindMode.OFF, noise = NoiseMode.OFF, lowCutHz = 0, limiter = false, clickSuppress = false,
+    private val off = AudioParams(wind = WindMode.OFF, noise = NoiseMode.OFF, lowCutHz = 0, clickSuppress = false,
         width = 100, focus = 0)
 
     private fun run(chain: AudioChain, l: FloatArray, r: FloatArray, block: Int = 480): Pair<FloatArray, FloatArray> {
@@ -208,7 +208,7 @@ class AudioChainTest {
     @Test fun limiterKeepsPeaksUnderCeiling() {
         val n = fs
         val l = FloatArray(n) { i -> if (i > fs / 2) (2.0 * sin(2 * PI * 3000 * i / fs)).toFloat() else (0.1 * sin(2 * PI * 3000 * i / fs)).toFloat() }
-        val chain = AudioChain(fs).apply { params = off.copy(limiter = true) }
+        val chain = AudioChain(fs).apply { params = off }
         val (ol, _) = run(chain, l.copyOf(), l.copyOf())
         val peak = ol.maxOf { abs(it) }
         println("::notice::limiter: peak ${"%.4f".format(peak)}")
@@ -235,7 +235,8 @@ class AudioChainTest {
 
     @Test fun autoGainRaisesQuietSoundButNotNoise() {
         val n = fs * 10
-        val nl = noise(n, 13, 0.0005)
+        // 背景は −83 dBFS（雑音の床の上限 −60 dBFS まで 23 dB の余裕がある）
+        val nl = noise(n, 13, 0.00005)
         // 声に似せて 3 Hz で大きさを上下させた音（約 −40 dBFS）。止まっている音は雑音の床として扱われるため
         val tone = FloatArray(n) { i -> if (i >= 4 * fs) (0.02 * sin(2 * PI * 500 * i / fs) * (0.5 + 0.5 * sin(2 * PI * 3 * i / fs))).toFloat() else 0f }
         val l = FloatArray(n) { nl[it] + tone[it] }
@@ -319,30 +320,38 @@ class AudioChainTest {
     }
 
     /** 声に似せた音（3 Hz で大きさを上下）：amp は全振幅 */
-    private fun speechLike(n: Int, amp: Double, seed: Long): FloatArray {
-        val bg = noise(n, seed, 0.0003)
+    private fun speechLike(n: Int, amp: Double, seed: Long, bgAmp: Double = 0.0003): FloatArray {
+        val bg = noise(n, seed, bgAmp)
         return FloatArray(n) { i -> (amp * sin(2 * PI * 500 * i / fs) * (0.5 + 0.5 * sin(2 * PI * 3 * i / fs))).toFloat() + bg[i] }
     }
 
-    @Test fun optimizeHoldsLevelNearTarget() {
+    @Test fun autoGainTargetsLevelWithinPeakAndNoiseLimits() {
+        // 1) 小さい声・大きい声とも −20 dBFS 付近へ（背景はとても静か：−90 dBFS）
         for ((name, amp) in listOf("quiet" to 0.006, "loud" to 0.5)) {
             val n = fs * 14
-            val x = speechLike(n, amp, 31)
-            val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.OPTIMIZE); floatOut = true }
+            val x = speechLike(n, amp, 31, bgAmp = 0.00003)
+            val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.AUTO) }
             val (ol, _) = run(chain, x.copyOf(), x.copyOf())
-            val inDb = db(rms(x, 10 * fs, n)) + 3.01; val outDb = db(rms(ol, 10 * fs, n)) + 3.01
-            println("::notice::optimize $name: in ${"%.1f".format(inDb)} dBFS -> out ${"%.1f".format(outDb)} dBFS (gain ${"%.1f".format(chain.stats.gainDb)} dB)")
+            val outDb = db(rms(ol, 10 * fs, n)) + 3.01
+            println("::notice::auto $name: in ${"%.1f".format(db(rms(x, 10 * fs, n)) + 3.01)} -> out ${"%.1f".format(outDb)} dBFS (gain ${"%.1f".format(chain.stats.gainDb)} dB)")
             assertEquals(-20.0, outDb, 3.0)
         }
-    }
-
-    @Test fun floatOutKeepsPeaksAboveFullScale() {
-        val n = fs * 2
-        val x = FloatArray(n) { (0.5 * sin(2 * PI * 1000 * it / fs)).toFloat() }
-        val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.FIXED, gainDb = 12, limiter = true); floatOut = true }
-        val (ol, _) = run(chain, x.copyOf(), x.copyOf())
-        val pk = (fs until n).maxOf { abs(ol[it]) }
-        println("::notice::float out: +12 dB on a -6 dBFS sine -> peak ${"%.3f".format(pk)} (not limited)")
-        assertEquals(0.5f * 3.98f, pk, 0.05f)
+        // 2) 背景が −70 dBFS なら、雑音の床が −60 dBFS を超えるほどは上げない（静かな部屋のサーッを持ち上げない）
+        val n = fs * 14
+        val x = speechLike(n, 0.006, 32, bgAmp = 0.0003)
+        val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.AUTO) }
+        run(chain, x.copyOf(), x.copyOf())
+        val floorOut = chain.stats.noiseDb - chain.stats.nsDepthDb + chain.stats.gainDb
+        println("::notice::auto with -70 dBFS background: gain ${"%.1f".format(chain.stats.gainDb)} dB, noise floor after gain ${"%.1f".format(floorOut)} dBFS")
+        assertTrue("雑音の床は −60 dBFS 以下", floorOut < -59f)
+        // 3) 静かな所で上げたあと急に大きな音：その場で下げ、リミッターで −1 dBFS に収まる
+        val m = fs * 10
+        val y = speechLike(m, 0.006, 33, bgAmp = 0.00003)
+        for (i in 7 * fs until 7 * fs + fs / 2) y[i] += (0.9 * sin(2 * PI * 300 * i / fs)).toFloat()
+        val c2 = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.AUTO) }
+        val (yl, _) = run(c2, y.copyOf(), y.copyOf())
+        val pk = (6 * fs until m).maxOf { abs(yl[it]) }
+        println("::notice::auto sudden loud: peak ${"%.3f".format(pk)}")
+        assertTrue("急に大きな音でも −1 dBFS を超えない", pk <= 0.8913f + 0.002f)
     }
 }

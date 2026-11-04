@@ -5,9 +5,12 @@ package com.myfilmcamera.audio.dsp
  * シーンを選ぶと各項目がまとめて決まり、個別に変えるとシーンは「カスタム」になる。
  */
 
-/** 音処理：アプリの処理か、端末の処理（CAMCORDER）か、処理なし（UNPROCESSED） */
+/**
+ * 音処理：アプリの処理か、端末の処理（CAMCORDER、比べる用）か。
+ * v0.51.0 で「なし」をやめた（処理前の音は、アプリの処理のときに副トラックとして必ず残るため）
+ */
 enum class AudioProcessing(val label: String) {
-    APP("アプリ"), DEVICE("端末まかせ"), NONE("なし");
+    APP("アプリ"), DEVICE("端末まかせ");
 }
 
 enum class AudioScene(val label: String) {
@@ -22,13 +25,13 @@ enum class AudioScene(val label: String) {
 enum class StereoMode(val label: String) { AB("AB"), MS("MS"); }
 
 /**
- * 音量の決め方。
- *  - 固定：gainDb のまま
- *  - 自動：声の大きさに合わせて −12〜+18 dB（上げは毎秒 3 dB）
- *  - 最適化：−30〜+30 dB を連続的に、約 3 秒の大きさで −20 dBFS に保つ。32bit float で記録すると、
- *    上げた結果が 0 dBFS を超えても割れずに残る（リミッターで潰さない。編集で下げれば元に戻る）
+ * 音量の決め方（v0.51.0 で「自動」と「最適化」を 1 つにまとめた）。
+ *  - 固定：gainDb のまま（リミッターだけが山を抑える）
+ *  - 自動：約 3 秒の大きさを −20 dBFS に向けて連続的に動かす（−20〜+30 dB）。ただし同時に 2 つの上限を守る：
+ *    山（最近 2 秒）が −3 dBFS を超えない、雑音の床（雑音除去の後）が −60 dBFS を超えない。
+ *    録り始め（エンジンを動かして 3 秒）は速く合わせる
  */
-enum class GainMode(val label: String) { FIXED("固定"), AUTO("自動"), OPTIMIZE("最適化"); }
+enum class GainMode(val label: String) { FIXED("固定"), AUTO("自動"); }
 
 enum class WindMode(val label: String) { OFF("切"), AUTO("自動"), STRONG("強"); }
 
@@ -53,12 +56,9 @@ data class AudioParams(
     val lowCutHz: Int = 40,
     /** 声の聞きやすさ（低域を少し下げ、3 kHz 付近を上げ、遅れて届く残響を少し抑える） */
     val voice: Boolean = false,
-    /** 音量の決め方（固定のときは gainDb） */
+    /** 音量の決め方（固定のときは gainDb）。リミッター（−1 dBFS）は常に掛ける */
     val gainMode: GainMode = GainMode.FIXED,
-    /** 32bit float で記録する（MOV のとき。0 dBFS を超えても割れない） */
-    val floatRec: Boolean = false,
     val gainDb: Int = 0,
-    val limiter: Boolean = true,
     /** 操作音・衝撃音の抑制 */
     val clickSuppress: Boolean = true,
     /** 縦位置で録るときモノラルにする（false = 上下のまま） */
@@ -96,7 +96,6 @@ data class AudioParams(
     fun restartKey(): AudioParams = AudioParams(
         processing = processing, clickSuppress = clickSuppress, portraitMono = portraitMono, swapLR = swapLR,
         keepRaw = keepRaw, standbyMeter = standbyMeter, monitor = monitor, msRaw = msRaw && stereo == StereoMode.MS,
-        floatRec = floatRec,
     )
 
     /** ズーム連動を入れた、いまの絞り・広がり（0〜1・0〜2） */
@@ -107,6 +106,10 @@ data class AudioParams(
         val LOW_CUTS = listOf(0, 40, 80, 120)
         const val GAIN_MIN = -12
         const val GAIN_MAX = 24
+        /** 自動の音量が保つ大きさ・山の上限・雑音の床の上限 [dBFS] */
+        const val AUTO_TARGET = -20f
+        const val AUTO_PEAK_MAX = -3f
+        const val AUTO_NOISE_MAX = -60f
         /** 絞りの量 → 横の音の抑え（0〜0.75）と、周りに広がった音の残し方（1〜0.42） */
         fun lateralDepth(focus01: Float) = 0.75f * focus01
         fun diffuseFloor(focus01: Float): Float { val t = ((focus01 - 0.4f) / 0.6f).coerceIn(0f, 1f); return 1f - 0.58f * t * t * (3 - 2 * t) }

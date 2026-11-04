@@ -422,6 +422,8 @@ private fun ZoomImage(item: MediaItem, modifier: Modifier) {
 /** MediaPlayer の状態（TextureView に描く） */
 private class PlayerState {
     var player: MediaPlayer? = null
+    /** MOV の無圧縮の音（MediaPlayer が鳴らせない）を鳴らす。MP4 では null */
+    var lpcm: com.myfilmcamera.gallery.LpcmPlayback? = null
     var playing by mutableStateOf(false)
     var positionMs by mutableLongStateOf(0L)
     var durationMs by mutableLongStateOf(0L)
@@ -442,6 +444,8 @@ private class PlayerState {
         runCatching { player?.release() }
         player = null
         playing = false
+        runCatching { lpcm?.close() }
+        lpcm = null
     }
 }
 
@@ -464,8 +468,17 @@ private fun VideoPane(item: MediaItem, state: PlayerState, modifier: Modifier, c
     }
     DisposableEffect(item.uri) { onDispose { state.release() } }
     LaunchedEffect(item.uri) {
+        // MOV の無圧縮の音は、ここで鳴らす（映像の位置に合わせる）
+        val lp = withContext(Dispatchers.IO) { com.myfilmcamera.gallery.LpcmPlayback(context, item.uri) }
+        if (lp.active) state.lpcm = lp else lp.close()
         while (true) {
-            state.player?.let { p -> runCatching { if (p.isPlaying) state.positionMs = p.currentPosition.toLong() } }
+            state.player?.let { p ->
+                runCatching {
+                    val playing = p.isPlaying
+                    if (playing) state.positionMs = p.currentPosition.toLong()
+                    state.lpcm?.follow(playing, p.currentPosition.toLong())
+                }
+            }
             delay(100)
         }
     }

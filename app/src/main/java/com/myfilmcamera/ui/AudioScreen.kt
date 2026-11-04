@@ -69,8 +69,8 @@ class AudioUi(
     val zoom01: Float,
     /** 右端に出す状態（音源・機器・学習など） */
     val status: List<Pair<String, String>>,
-    /** 動画の入れ物が MOV（32bit float で記録できる） */
-    val mov: Boolean = false,
+    /** いま掛かっている音量 [dB]（自動のとき、つまみに出す） */
+    val gainNowDb: Float? = null,
 )
 
 private val Amber = Color(0xFFE0B040)
@@ -156,18 +156,14 @@ fun AudioScreen(
 
             Section("音量")
             Seg("", com.myfilmcamera.audio.dsp.GainMode.entries.map { it.label }, p.gainMode.ordinal, app) {
-                val m = com.myfilmcamera.audio.dsp.GainMode.entries[it]
-                // 最適化を選んだら、録画していなければ 32bit float も入れる（上げた音が割れないように）
-                onParams(p.copy(gainMode = m, floatRec = if (m == com.myfilmcamera.audio.dsp.GainMode.OPTIMIZE && live) true else p.floatRec))
+                onParams(p.copy(gainMode = com.myfilmcamera.audio.dsp.GainMode.entries[it]))
             }
-            GainSlider(p.gainDb, enabled = app && p.gainMode == com.myfilmcamera.audio.dsp.GainMode.FIXED) { onParams(p.copy(gainDb = it)) }
-            Seg("記録", listOf("24bit", "32bit float"), if (p.floatRec) 1 else 0, app && live) { onParams(p.copy(floatRec = it == 1)) }
+            val auto = p.gainMode == com.myfilmcamera.audio.dsp.GainMode.AUTO
+            GainSlider(if (auto) (ui.gainNowDb ?: p.gainDb.toFloat()).roundToInt().coerceIn(AudioParams.GAIN_MIN, AudioParams.GAIN_MAX) else p.gainDb,
+                enabled = app && !auto) { onParams(p.copy(gainDb = it)) }
             Text(
-                when {
-                    !p.floatRec -> "24bit：0 dBFS で頭打ち（リミッターで −1 dBFS に抑える）"
-                    ui.mov -> "32bit float：0 dBFS を超えても割れずに残す。リミッターは掛けない（編集で下げれば元の波形）"
-                    else -> "32bit float は MOV のとき。いまは MP4 なので 24bit 相当（リミッターあり）"
-                } + if (p.gainMode == com.myfilmcamera.audio.dsp.GainMode.OPTIMIZE) "。最適化：約 3 秒の大きさを −20 dBFS に保つ（−30〜+30 dB）" else "",
+                if (auto) "自動：約 3 秒の大きさを −20 dBFS に。山は −3 dBFS、静かな所の雑音は −60 dBFS を超えない所まで（つまみは今の音量）"
+                else "固定：この音量のまま。大きな音はリミッターで −1 dBFS に抑える",
                 color = Quiet, fontSize = 11.sp, lineHeight = 13.sp,
             )
 
@@ -175,7 +171,6 @@ fun AudioScreen(
                 Text(if (more) "詳細 ▲" else "詳細 ▼", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
             if (more) {
-                Seg("リミッター", listOf("入", "切"), if (p.limiter) 0 else 1, app) { onParams(p.copy(limiter = it == 0)) }
                 Seg("操作音", listOf("抑える", "切"), if (p.clickSuppress) 0 else 1, app && live) { onParams(p.copy(clickSuppress = it == 0)) }
                 Seg("縦位置", listOf("モノラル", "上下のまま"), if (p.portraitMono) 0 else 1, app && live) { onParams(p.copy(portraitMono = it == 0)) }
                 Seg("左右", listOf("自動", "反転"), if (p.swapLR) 1 else 0, on && live) { onParams(p.copy(swapLR = it == 1)) }

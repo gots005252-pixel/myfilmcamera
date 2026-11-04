@@ -37,8 +37,6 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     /** 2 本のマイクの間隔 [m] */
     var micSpacing = 0.15
         set(v) { field = v.coerceIn(0.05, 0.3); updateGeometry() }
-    /** 32bit float で書いている（リミッターと ±1 の切り捨てをしない。0 dBFS を超えても残す） */
-    @Volatile var floatOut = false
     /** 処理が間に合わないときに外す段（0 = 全部、1 = 雑音を外す、2 = ＋指向性、3 = ＋風） */
     var degrade = 0
 
@@ -133,6 +131,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     private var subFrame = 0; private var subIdx = 0
     private var framesSeen = 0
     private val prevClean = FloatArray(K)
+    private val sortTmp = FloatArray(K)
     private val nsGain = FloatArray(K) { 1f }
 
     // 風
@@ -198,6 +197,10 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     private val optA = exp(-1.0 / (3.0 * fs))
     private var optMs = 0.0
     private var blockPeak = 0f
+    private var peakHold = 0f
+    private var peakAge = 0
+    /** 6 dB/s で下がる（256 サンプルごと） */
+    private val peakDecay = 10f.pow(-6f * 256f / fs / 20f)
     private var oL = 0f; private var oR = 0f
 
     init {
@@ -332,7 +335,13 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
             curMin.copyInto(subMins[subIdx]); subIdx = (subIdx + 1) % nSub
             curMin.fill(Float.MAX_VALUE)
         }
-        val noiseDb = levelDb(4.0 * nSum / (N.toDouble() * N))
+        // 広い帯域の雑音の床：中央値の 10 倍より突き出たビンは頭を切る（続いている音そのもの＝音楽の持続音や声の
+        // 伸ばしが最小値の追跡に残っても、背景の雑音とみなさない。背景の雑音は全帯域に広がり、音は一部の帯域に集まる）
+        noise.copyInto(sortTmp, 0, 2, K); java.util.Arrays.sort(sortTmp, 0, K - 2)
+        val cap = 10f * sortTmp[(K - 2) / 2]
+        var nRobust = 0.0
+        for (k in 2 until K) nRobust += min(noise[k], cap)
+        val noiseDb = levelDb(4.0 * nRobust / (N.toDouble() * N))
         stats.noiseDb = noiseDb
         val quiet = pSum < 2.0 * nSum
 
@@ -354,7 +363,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val fcW = max(p.lowCutHz.toFloat(), 20f) + wind * (windCut - max(p.lowCutHz.toFloat(), 20f))
 
         // --- 定常雑音
-        val depth = if (degrade >= 1) 0f else p.noise.depthDb * smoothstep(-76f, -64f, noiseDb)
+        // 雑音除去の強さは、音量を掛けた後の雑音の床で決める（音量で持ち上げる雑音を見落とさない）
+        val depth = if (degrade >= 1) 0f else p.noise.depthDb * smoothstep(-76f, -64f, noiseDb + max(0f, gainDbNow))
         stats.nsDepthDb = depth
         val gMin = 10f.pow(-depth / 20f)
         if (depth > 0.01f) noiseGains(gMin) else nsGain.fill(1f)
@@ -630,6 +640,30 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
 
     // ------------------------------------------------------------ 音量とリミッター（1 サンプルずつ）
 
+    /**
+     * 自動の音量（256 サンプルごと）。3 つを同時に守る：
+     *  1. 約 3 秒の大きさを −20 dBFS に向ける（音があるとき＝雑音の床 +10 dB より大きいときだけ）
+     *  2. 山：最近の山（2 秒保持、その後 6 dB/s で下がる）が −3 dBFS を超えない所まで。急な大きな音ではその場で下げる
+     *  3. 雑音：雑音除去の後の雑音の床が −60 dBFS を超えない所まで（静かな部屋でサーッという音を持ち上げない）
+     * 録り始め（エンジンを動かして 3 秒）は 0.3 秒の大きさで、毎秒 30 dB まで速く合わせる。その後は上げ 6・下げ 10 dB/s
+     */
+    private fun autoGain(step: Float) {
+        if (blockPeak >= peakHold) { peakHold = blockPeak; peakAge = 0 }
+        else if (++peakAge > 2 * fs / 256) peakHold *= peakDecay
+        blockPeak = 0f
+        val fast = framesSeen < 3 * framesPerSec
+        val lvl = levelDb(if (fast) agcMs else optMs)
+        val maxPeak = AudioParams.AUTO_PEAK_MAX - 20f * log10(peakHold + 1e-9f)
+        val maxNoise = AudioParams.AUTO_NOISE_MAX - (stats.noiseDb - stats.nsDepthDb)
+        val maxG = minOf(maxPeak, maxNoise, 30f)
+        if (lvl > stats.noiseDb + 10f && framesSeen > framesPerSec / 2) {
+            val want = (AudioParams.AUTO_TARGET - lvl).coerceIn(-20f, max(-20f, maxG))
+            val up = if (fast) 30f else 6f; val down = if (fast) 30f else 10f
+            gainDbNow = if (want > gainDbNow) min(want, gainDbNow + up * step) else max(want, gainDbNow - down * step)
+        }
+        if (gainDbNow > maxG) gainDbNow = max(maxG, -20f)
+    }
+
     /** 1 サンプルの音量とリミッター。結果は oL・oR */
     private fun post(xl: Float, xr: Float) {
         val p = params
@@ -638,32 +672,9 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         agcMs = agcA * agcMs + (1 - agcA) * e2
         optMs = optA * optMs + (1 - optA) * e2
         if ((sampleIdx and 255L) == 0L) {
-            if (p.gainMode == GainMode.OPTIMIZE) {
-                // 最適化：約 3 秒の大きさを −20 dBFS に。−30〜+30 dB を連続的に（上げ 6 dB/s、下げ 10 dB/s）。
-                // 音がない間（雑音の床 +6 dB 以下）は動かさない。float でないときは、山が −3 dBFS を超えそうなら速く下げる
-                val lvl = levelDb(optMs)
-                val settled = framesSeen > 2 * framesPerSec
-                val step = 256f / fs
-                if (lvl > stats.noiseDb + 6f && settled) {
-                    val want = (-20f - lvl).coerceIn(-30f, 30f)
-                    gainDbNow = if (want > gainDbNow) min(want, gainDbNow + 6f * step) else max(want, gainDbNow - 10f * step)
-                }
-                if (!floatOut) {
-                    val pkDb = 20f * log10(blockPeak + 1e-9f) + gainDbNow
-                    if (pkDb > -3f) gainDbNow -= min(pkDb + 3f, 40f * step)
-                }
+            if (p.gainMode == GainMode.AUTO) autoGain(256f / fs)
+            else {
                 blockPeak = 0f
-            } else if (p.gainMode == GainMode.AUTO) {
-                val lvl = levelDb(agcMs)
-                // 雑音の床 +6 dB より小さい間は上げない（静かな所で雑音を持ち上げない）。
-                // 雑音の床の推定がそろう最初の 2 秒は上げない
-                val settled = framesSeen > 2 * framesPerSec
-                if (lvl > stats.noiseDb + 6f && (settled || lvl > -20f)) {
-                    val want = (-20f - lvl).coerceIn(-12f, 18f)
-                    val step = 256f / fs
-                    gainDbNow = if (want > gainDbNow) min(want, gainDbNow + 3f * step) else max(want, gainDbNow - 20f * step)
-                }
-            } else {
                 val want = p.gainDb.toFloat()
                 gainDbNow += (want - gainDbNow) * 0.2f
                 if (abs(want - gainDbNow) < 0.01f) gainDbNow = want
@@ -681,7 +692,9 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val midR = abs((-r3 + 9 * r2 + 9 * r1 - yr) / 16f)
         l3 = l2; l2 = l1; l1 = yl; r3 = r2; r2 = r1; r1 = yr
         val peak = max(max(abs(yl), abs(yr)), max(midL, midR))
-        val req = if (p.limiter && !floatOut && peak > CEIL) CEIL / peak else 1f
+        // リミッターは float でも掛ける（先読みで音量をなめらかに下げるだけで、波形は潰さない。
+        // 0 dBFS を超えた音は、普通のプレーヤーでは再生するときに割れるため）
+        val req = if (peak > CEIL) CEIL / peak else 1f
         // 窓（LOOKAHEAD+1 サンプル）の中の最小を単調な待ち行列で
         while (dqN > 0 && dqVal[(dqHead + dqN - 1) % cap] >= req) dqN--
         val w = (dqHead + dqN) % cap
@@ -702,7 +715,6 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         laL[laPos] = yl; laR[laPos] = yr
         laPos = (laPos + 1) % LOOKAHEAD
         sampleIdx++
-        if (floatOut) { oL = dl * env; oR = dr * env }   // float：0 dBFS を超えても残す
-        else { oL = (dl * env).coerceIn(-0.999f, 0.999f); oR = (dr * env).coerceIn(-0.999f, 0.999f) }
+        oL = (dl * env).coerceIn(-0.999f, 0.999f); oR = (dr * env).coerceIn(-0.999f, 0.999f)
     }
 }

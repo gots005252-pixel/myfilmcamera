@@ -1189,7 +1189,7 @@ class MainActivity : ComponentActivity() {
         renderer.flicker.take()   // 録画の前の分は数えない
         recording = true
         recSeconds = 0
-        controller.playRecordSound(true)
+        recordCue(true)
         renderer.attachEncoder(surface, VideoRecorder.WIDTH, VideoRecorder.HEIGHT) { ok ->
             if (!ok) runOnUiThread {
                 showMessage("録画用の描画を準備できません")
@@ -1218,7 +1218,7 @@ class MainActivity : ComponentActivity() {
 
     private fun stopRecording() {
         val (rec, latch) = endRecording() ?: return
-        controller.playRecordSound(false)
+        recordCue(false)
         val s = settings
         audioFinishing++
         if (s.audio) showMessage("保存中（音を書き込んでいます）")
@@ -1273,6 +1273,20 @@ class MainActivity : ComponentActivity() {
     }
 
     // ------------------------------------------------------------ 音声（v0.47.0）
+
+    /**
+     * 録画の始め・終わりの合図。音を録っているときは鳴らさずに振動だけにし、その時刻を操作音の抑制に渡す
+     * （v0.50 までは 1.2 kHz の開始音が頭に入り、自動の音量で持ち上げられていた）
+     */
+    private fun recordCue(start: Boolean) {
+        if (settings.audio && audioEngine != null) {
+            window.decorView.performHapticFeedback(if (start) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.REJECT)
+            audioEngine?.addEventNs(System.nanoTime())
+        } else controller.playRecordSound(start)
+    }
+
+    /** いま掛かっている音量 [dB]（自動のときの表示用） */
+    private fun m0GainDb(): Float? = audioEngine?.gainNowDb
 
     /** 録音のエンジンを、設定と状態に合わせて動かす・止める・作り直す（待機中のメーター） */
     private fun syncAudioEngine() {
@@ -1343,7 +1357,6 @@ class MainActivity : ComponentActivity() {
             if (m.externalLost) add("外部マイク外れ")
             if (m.mono) add("モノ")
             if (m.msRaw) add("MS（左=M 右=S）")
-            if (m.float) add("32float")
         }.joinToString(" ")
         val warn = m.occluded != 0 || m.silenced || m.gaps > 0 || m.externalLost || m.clip
         // 重心はなめらかに動かす（大きい音ほど速く追う）。静かなときは真ん中へ戻す
@@ -1396,7 +1409,7 @@ class MainActivity : ComponentActivity() {
             usbRole = ext.firstOrNull()?.role?.ordinal, recording = recording, headphones = dev.headphones,
             testing = audioTesting, meter = audioMeter,
             zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f), status = status,
-            mov = s.container == com.myfilmcamera.record.VideoContainer.MOV,
+            gainNowDb = m0GainDb(),
         )
     }
 

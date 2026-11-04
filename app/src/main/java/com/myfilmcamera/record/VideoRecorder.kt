@@ -82,9 +82,7 @@ class VideoRecorder(private val context: Context) {
             // 音は MediaRecorder の準備・開始より前から書き始める（映像の最初のコマは撮った時刻で記録され、
             // 開始の手続きより前の時刻になるため。v0.47.0 は後から始めて頭の約 0.3 秒が無音になっていた）。
             // 余った分は止めたあとで頭合わせのときに捨てる
-            // 32bit float は MOV（lpcm）のときだけ（MP4 の AAC は 0 dBFS を超えられない）
-            val float = c.container == VideoContainer.MOV && audio?.params?.floatRec == true
-            if (audio != null && audio.beginRecording(c.audioOrientation, context.cacheDir, float)) engine = audio
+            if (audio != null && audio.beginRecording(c.audioOrientation, context.cacheDir)) engine = audio
             val r = MediaRecorder(context)
             recorder = r
             r.setVideoSource(MediaRecorder.VideoSource.SURFACE)

@@ -431,6 +431,8 @@ private class EditPlayer(private val context: Context) {
     private var surface: Surface? = null
     private var mp: MediaPlayer? = null
     private var loadedUri: String? = null
+    /** MOV の無圧縮の音（MediaPlayer が鳴らせない）を鳴らす */
+    private var lpcm: com.myfilmcamera.gallery.LpcmPlayback? = null
     private var prepared = false
     private var pendingSeekMs = -1L
     private var startWhenReady = false
@@ -472,6 +474,7 @@ private class EditPlayer(private val context: Context) {
         playing = false
         startWhenReady = false
         runCatching { mp?.let { if (it.isPlaying) it.pause() } }
+        lpcm?.follow(false, 0)
     }
 
     /** 再生中の位置（できあがりの時刻）。片の終わりなら次の片へ移す */
@@ -481,6 +484,7 @@ private class EditPlayer(private val context: Context) {
         val i = seg.coerceIn(0, e.segments.size - 1)
         val s = e.segments[i]
         val cur = runCatching { p.currentPosition.toLong() * 1000 }.getOrNull() ?: return null
+        lpcm?.follow(runCatching { p.isPlaying }.getOrDefault(false), cur / 1000)
         if (cur >= s.outUs - 20_000 || completed) {
             completed = false
             if (i + 1 >= e.segments.size) { pause(); return e.totalUs }
@@ -500,6 +504,8 @@ private class EditPlayer(private val context: Context) {
             return
         }
         runCatching { mp?.release() }
+        lpcm?.close()
+        lpcm = com.myfilmcamera.gallery.LpcmPlayback(context, Uri.parse(uri)).let { if (it.active) it else { it.close(); null } }
         prepared = false
         completed = false
         loadedUri = uri
@@ -523,6 +529,7 @@ private class EditPlayer(private val context: Context) {
     fun release() {
         runCatching { mp?.release() }
         mp = null
+        lpcm?.close(); lpcm = null
         loadedUri = null
         prepared = false
         playing = false

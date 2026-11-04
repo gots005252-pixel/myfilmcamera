@@ -134,9 +134,7 @@ data class CameraSettings(
             .putInt("a_lowcut", audioParams.lowCutHz)
             .putBoolean("a_voice", audioParams.voice)
             .putString("a_gainmode", audioParams.gainMode.name)
-            .putBoolean("a_float", audioParams.floatRec)
             .putInt("a_gain", audioParams.gainDb)
-            .putBoolean("a_limiter", audioParams.limiter)
             .putBoolean("a_click", audioParams.clickSuppress)
             .putBoolean("a_pmono", audioParams.portraitMono)
             .putBoolean("a_swap", audioParams.swapLR)
@@ -216,7 +214,8 @@ data class CameraSettings(
                 else -> 100 to 0
             }
             return AudioParams(
-                processing = if (oldRaw) AudioProcessing.NONE else pick(AudioProcessing.entries.toTypedArray(), "a_proc", d.processing),
+                // 「なし」（v0.50 まで）は、処理前の音が副トラックに残る「アプリ」として読む
+                processing = if (oldRaw) AudioProcessing.APP else pick(AudioProcessing.entries.toTypedArray(), "a_proc", d.processing),
                 scene = pick(AudioScene.entries.toTypedArray(), "a_scene", d.scene),
                 stereo = if (p.contains("a_stereo")) pick(StereoMode.entries.toTypedArray(), "a_stereo", d.stereo)
                     else if (p.getString("a_dir", null) == "MS") StereoMode.MS else d.stereo,
@@ -227,11 +226,13 @@ data class CameraSettings(
                 noise = pick(NoiseMode.entries.toTypedArray(), "a_noise", d.noise),
                 lowCutHz = p.getInt("a_lowcut", d.lowCutHz).let { v -> if (v in AudioParams.LOW_CUTS) v else d.lowCutHz },
                 voice = p.getBoolean("a_voice", d.voice),
-                gainMode = if (p.contains("a_gainmode")) pick(com.myfilmcamera.audio.dsp.GainMode.entries.toTypedArray(), "a_gainmode", d.gainMode)
-                    else if (p.getBoolean("a_autogain", false)) com.myfilmcamera.audio.dsp.GainMode.AUTO else d.gainMode,
-                floatRec = p.getBoolean("a_float", d.floatRec),
+                // 「最適化」（v0.50）は「自動」にまとめた
+                gainMode = when (p.getString("a_gainmode", null)) {
+                    "AUTO", "OPTIMIZE" -> com.myfilmcamera.audio.dsp.GainMode.AUTO
+                    "FIXED" -> com.myfilmcamera.audio.dsp.GainMode.FIXED
+                    else -> if (p.getBoolean("a_autogain", false)) com.myfilmcamera.audio.dsp.GainMode.AUTO else d.gainMode
+                },
                 gainDb = p.getInt("a_gain", d.gainDb).coerceIn(AudioParams.GAIN_MIN, AudioParams.GAIN_MAX),
-                limiter = p.getBoolean("a_limiter", d.limiter),
                 clickSuppress = p.getBoolean("a_click", d.clickSuppress),
                 portraitMono = p.getBoolean("a_pmono", d.portraitMono),
                 swapLR = p.getBoolean("a_swap", d.swapLR),
