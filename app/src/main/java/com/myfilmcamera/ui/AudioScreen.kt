@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.myfilmcamera.audio.dsp.AudioParams
+import com.myfilmcamera.audio.dsp.MonitorMode
 import com.myfilmcamera.audio.dsp.AudioProcessing
 import com.myfilmcamera.audio.dsp.AudioScene
 import com.myfilmcamera.audio.dsp.NoiseMode
@@ -63,7 +64,12 @@ class AudioUi(
     /** つないでいる USB・有線の機器の役割（0 = マイク、1 = 聞く用）。null = つないでいない */
     val usbRole: Int?,
     val recording: Boolean,
-    val headphones: Boolean,
+    /** つながっているイヤホン（null = なし） */
+    val headphones: String?,
+    /** いまイヤホンに鳴らしている */
+    val monitorOn: Boolean = false,
+    /** マイクからイヤホンまでの遅れ [ms] */
+    val monitorLatencyMs: Int = 0,
     val testing: Boolean,
     val meter: AudioMeterUi?,
     val zoom01: Float,
@@ -167,6 +173,23 @@ fun AudioScreen(
                 color = Quiet, fontSize = 11.sp, lineHeight = 13.sp,
             )
 
+            Section("イヤホンで聞く")
+            Seg("聞く音", MonitorMode.entries.map { it.label }, p.monitor.ordinal, on) { onParams(p.copy(monitor = MonitorMode.entries[it])) }
+            Seg("音量", AudioParams.MONITOR_DBS.map { if (it > 0) "+$it" else if (it < 0) "−${-it}" else "0" },
+                AudioParams.MONITOR_DBS.indexOf(p.monitorDb).coerceAtLeast(0), on && p.monitor != MonitorMode.OFF) {
+                onParams(p.copy(monitorDb = AudioParams.MONITOR_DBS[it]))
+            }
+            Text(
+                when {
+                    p.monitor == MonitorMode.OFF -> "録画中もいつでも入れられる。" + (ui.headphones?.let { "（$it）" } ?: "イヤホンをつなぐと聞ける")
+                    ui.headphones == null -> "イヤホンがつながっていません（スピーカーには鳴らさない）"
+                    !ui.monitorOn -> "${ui.headphones}：開いています…"
+                    else -> "${ui.headphones}：約 ${ui.monitorLatencyMs} ms 遅れ。" +
+                        (if (p.monitor == MonitorMode.DIRECT) "マイクの音をすぐ返す（処理は掛からない）" else "録る音そのもの（風・雑音・指向性・音量の効きを確かめられる）")
+                },
+                color = Quiet, fontSize = 11.sp, lineHeight = 13.sp,
+            )
+
             Row(Modifier.fillMaxWidth().clickable { more = !more }.padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(if (more) "詳細 ▲" else "詳細 ▼", color = Accent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             }
@@ -176,7 +199,6 @@ fun AudioScreen(
                 Seg("左右", listOf("自動", "反転"), if (p.swapLR) 1 else 0, on && live) { onParams(p.copy(swapLR = it == 1)) }
                 Seg("処理前も保存", listOf("入", "切"), if (p.keepRaw) 0 else 1, app && live) { onParams(p.copy(keepRaw = it == 0)) }
                 Seg("待機メーター", listOf("入", "切"), if (p.standbyMeter) 0 else 1, on && live) { onParams(p.copy(standbyMeter = it == 0)) }
-                Seg("モニター", listOf("入", "切"), if (p.monitor) 0 else 1, on && live && (ui.headphones || p.monitor)) { onParams(p.copy(monitor = it == 0)) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("音のテスト", color = Quiet, fontSize = 12.sp, modifier = Modifier.width(76.dp))
                     Key(if (ui.testing) "実行中" else "実行して送る", false, live && !ui.testing, Modifier.weight(1f)) { onTest() }

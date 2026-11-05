@@ -191,8 +191,9 @@ class MainActivity : ComponentActivity() {
     private fun onAudioDevicesChanged() {
         val k = com.myfilmcamera.audio.AudioRoute.key(this, settings.mic)
         menuTick++
-        if (k == audioRouteKey) return
-        audioRouteKey = k
+        // イヤホンの抜き差し：録画中でもその場で鳴らす・止める
+        audioEngine?.refreshMonitor()
+        if (k != audioRouteKey) audioRouteKey = k
         syncAudioEngine()
     }
     private var audioTesting by mutableStateOf(false)
@@ -1294,7 +1295,9 @@ class MainActivity : ComponentActivity() {
         // その場で変えられる設定（広がり・絞り・風・雑音・音量など）は、録画中でも止めずに渡す
         audioEngine?.let { e -> if (e.params != s.audioParams && e.params.restartKey() == s.audioParams.restartKey()) e.update(s.audioParams) }
         if (recording || recStarting || audioFinishing > 0) return
-        val want = resumed && !galleryOpen && !audioTesting && s.audio && s.audioParams.standbyMeter &&
+        // 待機メーターを切っていても、イヤホンで聞くなら開いておく
+        val monitorWanted = s.audioParams.monitor != com.myfilmcamera.audio.dsp.MonitorMode.OFF && AudioEngine.headphones(this)
+        val want = resumed && !galleryOpen && !audioTesting && s.audio && (s.audioParams.standbyMeter || monitorWanted) &&
             hasPermission(Manifest.permission.RECORD_AUDIO)
         val key = Triple(s.audioParams.restartKey(), s.mic, audioRouteKey)
         if (!want || key != audioEngineKey) stopAudioEngine()
@@ -1342,6 +1345,7 @@ class MainActivity : ComponentActivity() {
         val e = audioEngine
         if (e == null) { audioMeter = null; return }
         e.zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f)
+        e.standbyOrientation(audioOrientation())
         val m = e.takeMeter()
         val now = System.currentTimeMillis()
         meterShownL = maxOf(m.dbL, meterShownL - 1.2f); meterShownR = maxOf(m.dbR, meterShownR - 1.2f)
@@ -1357,6 +1361,7 @@ class MainActivity : ComponentActivity() {
             if (m.externalLost) add("外部マイク外れ")
             if (m.mono) add("モノ")
             if (m.msRaw) add("MS（左=M 右=S）")
+            if (e.monitorName != null) add("🎧" + (if (settings.audioParams.monitor == com.myfilmcamera.audio.dsp.MonitorMode.DIRECT) "直接" else ""))
         }.joinToString(" ")
         val warn = m.occluded != 0 || m.silenced || m.gaps > 0 || m.externalLost || m.clip
         // 重心はなめらかに動かす（大きい音ほど速く追う）。静かなときは真ん中へ戻す
@@ -1380,7 +1385,7 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 機器の情報（メーターで毎秒 25 回描き直すので、抜き差し・設定の変更のときだけ取り直す） */
-    private class DevInfo(val ext: List<com.myfilmcamera.audio.AudioRoute.Ext>, val chosen: android.media.AudioDeviceInfo?, val headphones: Boolean)
+    private class DevInfo(val ext: List<com.myfilmcamera.audio.AudioRoute.Ext>, val chosen: android.media.AudioDeviceInfo?, val headphones: String?)
     private var devInfo: DevInfo? = null
     private var devInfoKey: Any? = null
 
@@ -1391,7 +1396,7 @@ class MainActivity : ComponentActivity() {
         val e = audioEngine
         val dk = Triple(menuTick, s.mic, audioRouteKey)
         val dev = devInfo?.takeIf { devInfoKey == dk } ?: DevInfo(
-            com.myfilmcamera.audio.AudioRoute.externals(this), com.myfilmcamera.audio.AudioRoute.chooseInput(this, s.mic), AudioEngine.headphones(this),
+            com.myfilmcamera.audio.AudioRoute.externals(this), com.myfilmcamera.audio.AudioRoute.chooseInput(this, s.mic), AudioEngine.headphoneName(this),
         ).also { devInfo = it; devInfoKey = dk }
         val ext = dev.ext
         val status = listOf(
@@ -1401,12 +1406,13 @@ class MainActivity : ComponentActivity() {
                 if (it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC) "内蔵" else "外部：${it.productName}"
             } ?: "なし"),
             "USB・有線の機器" to (if (ext.isEmpty()) "未接続" else ext.joinToString("、") { "${it.name}：${it.role.label}（${it.reason}）" }),
-            "ヘッドホン" to (if (dev.headphones) "あり" else "なし"),
+            "イヤホン" to (dev.headphones ?: "なし"),
             "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(a.processing.name)) "保存済み" else "未学習")),
         )
         return com.myfilmcamera.ui.AudioUi(
             params = a, micIndex = if (!s.audio) 0 else s.mic.ordinal + 1,
             usbRole = ext.firstOrNull()?.role?.ordinal, recording = recording, headphones = dev.headphones,
+            monitorOn = e?.monitorName != null, monitorLatencyMs = e?.monitorLatencyMs ?: 0,
             testing = audioTesting, meter = audioMeter,
             zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f), status = status,
             gainNowDb = m0GainDb(),

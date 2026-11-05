@@ -620,6 +620,12 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
 
     // ------------------------------------------------------------ 校正の学習
 
+    /** 左右を入れ替えたとき：2 本の差（L÷R）を反対向きにする */
+    fun mirrorCalibration() {
+        for (b in calibration.indices) calibration[b] = -calibration[b]
+        if (calibApplied) for (b in 0 until BANDS) { val t = bandGl[b]; bandGl[b] = bandGr[b]; bandGr[b] = t }
+    }
+
     private fun learnCalibration() {
         bandL.fill(0.0); bandR.fill(0.0)
         for (k in 2 until K) {

@@ -33,6 +33,13 @@ enum class StereoMode(val label: String) { AB("AB"), MS("MS"); }
  */
 enum class GainMode(val label: String) { FIXED("固定"), AUTO("自動"); }
 
+/**
+ * イヤホンで聞く音。
+ *  - RECORDED：録る音（処理後）そのもの。処理の分だけ約 0.13 秒遅れる
+ *  - DIRECT：マイクの音をすぐ返す（約 0.02 秒）。処理は掛からない（口の動きと合わせて聞きたいとき）
+ */
+enum class MonitorMode(val label: String) { OFF("切"), RECORDED("録る音"), DIRECT("直接") }
+
 enum class WindMode(val label: String) { OFF("切"), AUTO("自動"), STRONG("強"); }
 
 /** 定常雑音の除去。抑える上限 [dB] */
@@ -69,8 +76,10 @@ data class AudioParams(
     val keepRaw: Boolean = true,
     /** 録画していない間もメーターを出す */
     val standbyMeter: Boolean = true,
-    /** ヘッドホンで処理後の音を聞く */
-    val monitor: Boolean = false,
+    /** イヤホンで聞く（切・録る音・直接） */
+    val monitor: MonitorMode = MonitorMode.OFF,
+    /** イヤホンの音量 [dB]（録る音には影響しない） */
+    val monitorDb: Int = 0,
     /** MS：デコードせず、左 = M・右 = S のまま書く（編集で広がりを決める） */
     val msRaw: Boolean = false,
 ) {
@@ -95,7 +104,7 @@ data class AudioParams(
      */
     fun restartKey(): AudioParams = AudioParams(
         processing = processing, clickSuppress = clickSuppress, portraitMono = portraitMono, swapLR = swapLR,
-        keepRaw = keepRaw, standbyMeter = standbyMeter, monitor = monitor, msRaw = msRaw && stereo == StereoMode.MS,
+        keepRaw = keepRaw, standbyMeter = standbyMeter, msRaw = msRaw && stereo == StereoMode.MS,
     )
 
     /** ズーム連動を入れた、いまの絞り・広がり（0〜1・0〜2） */
@@ -105,6 +114,8 @@ data class AudioParams(
     companion object {
         val LOW_CUTS = listOf(0, 40, 80, 120)
         const val GAIN_MIN = -12
+        /** イヤホンの音量の選択肢 [dB] */
+        val MONITOR_DBS = listOf(-12, -6, 0, 6, 12)
         const val GAIN_MAX = 24
         /** 自動の音量が保つ大きさ・山の上限・雑音の床の上限 [dBFS] */
         const val AUTO_TARGET = -20f
