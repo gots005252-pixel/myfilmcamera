@@ -10,7 +10,7 @@ import com.myfilmcamera.record.Mp4Timecode
 import com.myfilmcamera.record.VideoRecorder
 
 /**
- * MOV の無圧縮の音（lpcm：24 bit・32 bit float）を鳴らす。MediaPlayer は lpcm を鳴らせないため（v0.51.0 まで
+ * MOV の無圧縮の音（lpcm：24 bit・32 bit float）を鳴らす。MediaPlayer は lpcm を鳴らせないため（v0.50 まで
  * 再生画面で MOV は無音だった）、映像は MediaPlayer、音はここで AudioTrack に流し、MediaPlayer の位置に合わせる。
  *
  * 使い方：約 0.1 秒ごとに [follow]（再生中か・映像の位置）を呼ぶ。止まれば止め、ずれ（80 ms 超）や飛びがあれば

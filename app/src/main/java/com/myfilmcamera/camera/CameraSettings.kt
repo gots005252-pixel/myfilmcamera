@@ -242,7 +242,7 @@ data class CameraSettings(
                 monitor = p.getString("a_monitor3", null)?.let { n -> com.myfilmcamera.audio.dsp.MonitorMode.entries.firstOrNull { it.name == n } }
                     ?: p.getString("a_monitor2", null)?.takeIf { it == "DIRECT" }?.let { com.myfilmcamera.audio.dsp.MonitorMode.DIRECT }
                     ?: d.monitor,
-                monitorDb = p.getInt("a_monitor_db", d.monitorDb).coerceIn(-12, 12),
+                monitorDb = p.getInt("a_monitor_db", d.monitorDb).let { v -> if (v in AudioParams.MONITOR_DBS) v else d.monitorDb },
                 msRaw = p.getBoolean("a_msraw", d.msRaw),
             )
         }

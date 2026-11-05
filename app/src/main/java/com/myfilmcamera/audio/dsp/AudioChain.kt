@@ -45,7 +45,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         const val H = 256
         /** リミッターの先読み [サンプル] */
         const val LOOKAHEAD = 240
-        /** 風「自動」：風の帯域で下げる深さの上限（そろえる段と合わせて。0.5 ≈ −6 dB） */
+        /** 風「自動」：風の帯域で下げる深さの上限（そろえる段と合わせて。0.71 ≈ −3 dB） */
         const val WIND_FLOOR_AUTO = 0.71f
         /** 風「自動」：片方だけ大きいマイクを小さい方にそろえる割合（dB で） */
         const val WIND_MATCH_AUTO = 0.6f
@@ -125,6 +125,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     private val sEq = FloatArray(K)
 
     private var fAlias = 1143f
+    /** 風を扱う一番上のビン：拡散音でも 2 本がまだ似ている（gamma ≥ 0.3）所まで。15 cm なら約 600 Hz */
+    private var kWindTop = 0
 
     // 定常雑音の推定（最小値の追跡、約 1.5 秒）
     private val psm = FloatArray(K)
@@ -231,6 +233,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
             gamma[k] = (s * s).toFloat()
         }
         fAlias = (C / (2 * micSpacing)).toFloat()
+        kWindTop = ((1 until K).firstOrNull { gamma[it] < 0.3f } ?: K) - 1
     }
 
     /** 操作・衝撃の時刻（入力の何サンプル目か）。その前後の急な音を抑える */
@@ -361,14 +364,15 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val windStrength = if (degrade >= 3) 0f else when (p.wind) { WindMode.OFF -> 0f; WindMode.AUTO -> 1f; WindMode.STRONG -> 1.5f }
         windDetect(internalStereo)
         stats.windLevel = wind
-        val kWind = (1500f / (fs.toFloat() / N)).toInt()
-        // 抑える深さの上限：「自動」は −3 dB まで（v0.53.3：風を消し切らず、低い音を残す）、「強」は −30 dB まで
-        val windFloor = if (p.wind == WindMode.STRONG) 0.03f else WIND_FLOOR_AUTO
-        val windMatch = if (p.wind == WindMode.STRONG) 1f else WIND_MATCH_AUTO
-        val windCut = if (p.wind == WindMode.STRONG) 300f else 200f
-        // 風の間に低域カットを上げるのは「強」だけ（v0.53.1）。「自動」は左右で似ていない分（風）だけを抑え、
+        val strong = p.wind == WindMode.STRONG
+        val windOn = windStrength > 0f && wind > 0.02f
+        // 抑える深さの上限：「自動」は −3 dB まで（風を消し切らず、低い音を残す）、「強」は −30 dB まで
+        val windFloor = if (strong) 0.03f else WIND_FLOOR_AUTO
+        val windMatch = if (strong) 1f else WIND_MATCH_AUTO
+        val fcUser = max(p.lowCutHz.toFloat(), 20f)
+        // 風の間に低域カットを上げる（最大 300 Hz）のは「強」だけ。「自動」は 2 本で似ていない分（風）だけを抑え、
         // 車・エンジンのような本当の低い音（2 本で似ている）は残す
-        val fcW = if (p.wind != WindMode.STRONG) 0f else max(p.lowCutHz.toFloat(), 20f) + wind * (windCut - max(p.lowCutHz.toFloat(), 20f))
+        val fcW = if (strong) fcUser + wind * (300f - fcUser) else 0f
 
         // --- 定常雑音
         // 雑音除去の強さは、音量を掛けた後の雑音の床で決める（音量で持ち上げる雑音を見落とさない）
@@ -399,12 +403,14 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         if (p.voice) reverbGains() else revGain.fill(1f)
 
         // --- 掛ける
-        val minIdx = if (p.wind != WindMode.OFF && windStrength > 0f && internalStereo) kWind else -1
-        val fcUser = max(p.lowCutHz.toFloat(), 20f)
         for (k in 0 until K) {
+            // 風を扱うビン：内蔵の 2 本で、拡散音でも似ているはずの低い帯域（似ていない分を風とみなせる所）
+            val windBin = windOn && internalStereo && k <= kWindTop
+            // 2 本の似かた（風と MS の S の持ち上げで使う）
+            val msc = if (windBin || (ms && internalStereo && sEq[k] > 1f)) coherence(k, fast = true) else 1f
             // 風：片方だけに当たる突風は、小さい方のマイクの大きさにそろえる
             var matched = 1f   // そろえたことで減った大きさ（2 本の合計の比）
-            if (k <= minIdx && wind > 0.02f && gamma[k] >= 0.3f) {
+            if (windBin) {
                 val a = min(1f, windStrength * wind) * windMatch
                 val ml = sqrt(reL[k] * reL[k] + imL[k] * imL[k]) + EPS
                 val mr = sqrt(reR[k] * reR[k] + imR[k] * imR[k]) + EPS
@@ -421,11 +427,10 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
             // MS では指向（dirGain）は M にだけ掛ける
             var g = nsGain[k] * (if (ms) 1f else dirGain[k]) * revGain[k]
             if (p.voice) g *= voiceEq[k]
-            if (windStrength > 0f && wind > 0.02f) {
-                if (k <= kWind && internalStereo && gamma[k] >= 0.3f) {
+            if (windOn) {
+                if (windBin) {
                     // 似ていない分のうち、周りから来る音（拡散音）でも似ない分（gamma）を超えた所だけを風とみなす。
                     // 15 cm 離れた 2 本では、拡散音も 500 Hz 付近から似なくなる。それを風と取り違えて街の音を削っていた（v0.53.3）
-                    val msc = coherence(k, fast = true)
                     val excess = ((gamma[k] - msc) / gamma[k]).coerceIn(0f, 1f)
                     // 2 つの段（そろえる・似ていない分を抑える）を合わせて windFloor より深くは下げない
                     g *= max(min(1f, windFloor / matched), 1f - min(1f, windStrength * wind * excess))
@@ -447,7 +452,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                     // S を持ち上げるのは、2 本で似た音（空気を伝わって来た音）だけ。似ていない音（風・マイクのサーッという音）は
                     // S にそのまま入るので、持ち上げると風を左右に最大 12 dB 増やしてしまう（v0.53.5）
                     val e0 = sEq[k]
-                    val e = if (e0 > 1f) 1f + (e0 - 1f) * smoothstep(0.2f, 0.5f, coherence(k, fast = true)) else e0
+                    val e = if (e0 > 1f) 1f + (e0 - 1f) * smoothstep(0.2f, 0.5f, msc) else e0
                     val r0 = sr
                     sr = si * e; si = -r0 * e
                 }
@@ -690,16 +695,17 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         // （車・街・風）なので、それを理由に下げない（v0.53.1：車が近づくと −25 dB 下げて、近づく感じを消していた）
         val hiss = 1f - smoothstep(-64f, -56f, stats.noiseDb)
         val maxNoiseRaw = AudioParams.AUTO_NOISE_MAX - (stats.noiseDb - stats.nsDepthDb)
-        val maxNoise = maxNoiseRaw + max(0f, 30f - maxNoiseRaw) * (1f - hiss)
-        val maxG = minOf(maxPeak, maxNoise, 30f)
+        val maxNoise = maxNoiseRaw + max(0f, AudioParams.GAIN_MAX - maxNoiseRaw) * (1f - hiss)
+        val gMin = AudioParams.GAIN_MIN.toFloat(); val gMax = AudioParams.GAIN_MAX.toFloat()
+        val maxG = minOf(maxPeak, maxNoise, gMax)
         if (lvl > stats.noiseDb + 10f && framesSeen > framesPerSec / 2) {
             // 上げるのは足りない分の半分（距離の手がかりを残す）、下げるのは全部
             val full = AudioParams.AUTO_TARGET - lvl
-            val want = (if (full > 0f) AudioParams.AUTO_BOOST_RATIO * full else full).coerceIn(-20f, max(-20f, maxG))
+            val want = (if (full > 0f) AudioParams.AUTO_BOOST_RATIO * full else full).coerceIn(gMin, max(gMin, maxG))
             val up = if (fast) 30f else 3f; val down = if (fast) 30f else 10f
             gainDbNow = if (want > gainDbNow) min(want, gainDbNow + up * step) else max(want, gainDbNow - down * step)
         }
-        if (gainDbNow > maxG) gainDbNow = max(maxG, -20f)
+        if (gainDbNow > maxG) gainDbNow = max(maxG, gMin)
     }
 
     /** 1 サンプルの音量とリミッター。結果は oL・oR */
@@ -730,8 +736,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val midR = abs((-r3 + 9 * r2 + 9 * r1 - yr) / 16f)
         l3 = l2; l2 = l1; l1 = yl; r3 = r2; r2 = r1; r1 = yr
         val peak = max(max(abs(yl), abs(yr)), max(midL, midR))
-        // リミッターは float でも掛ける（先読みで音量をなめらかに下げるだけで、波形は潰さない。
-        // 0 dBFS を超えた音は、普通のプレーヤーでは再生するときに割れるため）
+        // リミッターは常に掛ける（先読みで音量をなめらかに下げるだけで、波形は潰さない）
         val req = if (peak > CEIL) CEIL / peak else 1f
         // 窓（LOOKAHEAD+1 サンプル）の中の最小を単調な待ち行列で
         while (dqN > 0 && dqVal[(dqHead + dqN - 1) % cap] >= req) dqN--

@@ -27,7 +27,7 @@ enum class StereoMode(val label: String) { AB("AB"), MS("MS"); }
 /**
  * 音量の決め方（v0.51.0 で「自動」と「最適化」を 1 つにまとめた）。
  *  - 固定：gainDb のまま（リミッターだけが山を抑える）
- *  - 自動：約 10 秒の大きさを −20 dBFS に向けて連続的に動かす（−20〜+30 dB）。ただし同時に 2 つの上限を守る：
+ *  - 自動：約 10 秒の大きさを −20 dBFS に向けて連続的に動かす（固定と同じ GAIN_MIN〜GAIN_MAX の範囲）。ただし同時に 2 つの上限を守る：
  *    山（最近 2 秒）が −3 dBFS を超えない、雑音の床（雑音除去の後）が −60 dBFS を超えない。
  *    録り始め（エンジンを動かして 3 秒）は速く合わせる。
  *    v0.53.0：小さい音を上げるのは足りない分の半分（2:1）。遠い音ほど小さいという距離の手がかりを残す
@@ -37,8 +37,8 @@ enum class GainMode(val label: String) { FIXED("固定"), AUTO("自動"); }
 
 /**
  * イヤホンで聞く音（v0.53.0 から既定は「録る音」：イヤホンをつなげばそのまま聞ける。スピーカーには鳴らさない）。
- *  - RECORDED：録る音（処理後）そのもの。処理の分だけ約 0.13 秒遅れる
- *  - DIRECT：マイクの音をすぐ返す（約 0.02 秒）。処理は掛からない（口の動きと合わせて聞きたいとき）
+ *  - RECORDED：録る音（処理後）そのもの。処理の分だけ約 0.12 秒遅れる
+ *  - DIRECT：マイクの音をすぐ返す（約 0.03 秒）。処理は掛からない（口の動きと合わせて聞きたいとき）
  */
 enum class MonitorMode(val label: String) { OFF("切"), RECORDED("録る音"), DIRECT("直接") }
 
@@ -100,13 +100,15 @@ data class AudioParams(
         return copy(scene = match ?: AudioScene.CUSTOM)
     }
 
+    /** エンジンの作り直しが要る設定（音源を開き直す・衝撃のセンサーを付け外しする）。それ以外は動かしたまま渡す */
+    fun restartKey(): AudioParams = AudioParams(processing = processing, clickSuppress = clickSuppress)
+
     /**
-     * 作り直しが要る設定だけを残した印（音源・記録の形・センサー・録画の始めに決めるもの）。
-     * それ以外（広がり・絞り・風・雑音・音量など）は録音を止めずにその場で変えられる
+     * 録画中は変えられない設定（録り始めに決まり、途中で変えるとファイルの中身の意味が変わるもの）。
+     * 作り直しの要るもの＋向きの扱い・処理前の保存・MS のまま。広がり・絞り・風・雑音・音量・イヤホンは録画中も変えられる
      */
-    fun restartKey(): AudioParams = AudioParams(
-        processing = processing, clickSuppress = clickSuppress, portraitMono = portraitMono, swapLR = swapLR,
-        keepRaw = keepRaw, standbyMeter = standbyMeter, msRaw = msRaw && stereo == StereoMode.MS,
+    fun recordingLockKey(): AudioParams = restartKey().copy(
+        portraitMono = portraitMono, swapLR = swapLR, keepRaw = keepRaw, msRaw = msRaw && stereo == StereoMode.MS,
     )
 
     /** ズーム連動を入れた、いまの絞り・広がり（0〜1・0〜2） */
@@ -115,10 +117,11 @@ data class AudioParams(
 
     companion object {
         val LOW_CUTS = listOf(0, 40, 80, 120)
-        const val GAIN_MIN = -12
+        /** 音量の範囲 [dB]（固定のつまみと、自動が動ける範囲。同じにする） */
+        const val GAIN_MIN = -20
+        const val GAIN_MAX = 30
         /** イヤホンの音量の選択肢 [dB] */
         val MONITOR_DBS = listOf(-12, -6, 0, 6, 12)
-        const val GAIN_MAX = 24
         /** 自動の音量が保つ大きさ・山の上限・雑音の床の上限 [dBFS] */
         const val AUTO_TARGET = -20f
         const val AUTO_PEAK_MAX = -3f

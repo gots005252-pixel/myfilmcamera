@@ -46,6 +46,7 @@ object AudioWriter {
         private val resampler = Resampler(CH, ratio) { out, n -> readSource(out, n) }
         val totalFrames: Long = pad + floor((frames - skip) / ratio).toLong()
         private var produced = 0L
+        private var tmp = FloatArray(0)
 
         private fun readSource(out: FloatArray, n: Int): Int {
             val k = minOf(n.toLong(), srcLeft, (buf.size / bpf).toLong()).toInt()
@@ -64,8 +65,8 @@ object AudioWriter {
             if (want <= 0) return 0
             var done = 0
             while (done < want && produced + done < pad) { out[done * CH] = 0f; out[done * CH + 1] = 0f; done++ }
+            if (tmp.size < want * CH) tmp = FloatArray(want * CH)
             while (done < want) {
-                val tmp = FloatArray((want - done) * CH)
                 val g = resampler.read(tmp, want - done)
                 if (g <= 0) break
                 System.arraycopy(tmp, 0, out, done * CH, g * CH)

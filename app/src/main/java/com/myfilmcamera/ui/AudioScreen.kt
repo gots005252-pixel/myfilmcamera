@@ -200,7 +200,7 @@ fun AudioScreen(
                 Seg("縦位置", listOf("モノラル", "上下のまま"), if (p.portraitMono) 0 else 1, app && live) { onParams(p.copy(portraitMono = it == 0)) }
                 Seg("左右", listOf("自動", "反転"), if (p.swapLR) 1 else 0, on && live) { onParams(p.copy(swapLR = it == 1)) }
                 Seg("処理前も保存", listOf("入", "切"), if (p.keepRaw) 0 else 1, app && live) { onParams(p.copy(keepRaw = it == 0)) }
-                Seg("待機メーター", listOf("入", "切"), if (p.standbyMeter) 0 else 1, on && live) { onParams(p.copy(standbyMeter = it == 0)) }
+                Seg("待機メーター", listOf("入", "切"), if (p.standbyMeter) 0 else 1, on) { onParams(p.copy(standbyMeter = it == 0)) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("音のテスト", color = Quiet, fontSize = 12.sp, modifier = Modifier.width(76.dp))
                     Key(if (ui.testing) "実行中" else "実行して送る", false, live && !ui.testing, Modifier.weight(1f)) { onTest() }
@@ -256,7 +256,7 @@ private fun Key(label: String, selected: Boolean, enabled: Boolean, modifier: Mo
     }
 }
 
-/** 固定の音量 −12〜+24 dB（1 dB 刻み）。押したまま左右に動かす */
+/** 固定の音量 GAIN_MIN〜GAIN_MAX（1 dB 刻み）。押したまま左右に動かす。自動のときは今の音量を出す（触れない） */
 @Composable
 private fun GainSlider(db: Int, enabled: Boolean, onChange: (Int) -> Unit) {
     val cb by rememberUpdatedState(onChange)
@@ -286,7 +286,7 @@ private fun GainSlider(db: Int, enabled: Boolean, onChange: (Int) -> Unit) {
 /**
  * 指向性のパッド：横 = 広がり（左端 0% = モノラル、中央 100% = そのまま、右端 200% = 広い）、
  * 縦 = 前の絞り（下 0% = 全方向、上 100% = 横と周りの音を強く抑える）。押したまま動かすレバー。
- * 後ろには、いまの値での拾い方を上から見た形で描く（青 = 前の音、黄 = 広がりの成分）。
+ * 後ろには、いまの値での左右のチャンネルの拾い方を上から見た形で描く（青 = L、黄 = R）。
  * 中央の線（100%）と下端（0%）の近くでは吸い付く。
  */
 @Composable

@@ -353,11 +353,6 @@ class MainActivity : ComponentActivity() {
             }
         }
         ble = BleTimecodeSync(this)
-        // 外部マイクの抜き差しで MENU の表示を更新する
-        getSystemService(android.media.AudioManager::class.java)?.registerAudioDeviceCallback(object : android.media.AudioDeviceCallback() {
-            override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>?) { menuTick++ }
-            override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) { menuTick++ }
-        }, null)
         lifecycleScope.launch { ble.status.collect { bleStatus = it } }
 
         glView = GLSurfaceView(this)
@@ -868,7 +863,6 @@ class MainActivity : ComponentActivity() {
     private fun menuLayout(s: CameraSettings): MenuLayout {
         val fpsList = controller.videoFpsChoices
         val mbps = listOf(20, 40)
-        val mics = VideoRecorder.externalMics(this)
         fun set(f: (CameraSettings) -> CameraSettings) { if (!recording) applySettings(f(settings)) }
         fun item(options: List<String>, selected: Int, onSelect: (Int) -> Unit) = FuncItem("", "", "", options, selected, onSelect = onSelect)
         val synced = Timecode.syncedAt(this)
@@ -952,7 +946,6 @@ class MainActivity : ComponentActivity() {
             "シャープ適正値" to (sharpPrefs.all.entries.sortedBy { it.key }.joinToString("、") { (k, v) ->
                 (if (k.startsWith("p|")) "動画" else "写真") + " カメラ" + k.drop(2) + " " + String.format(java.util.Locale.US, "%.2f", v as? Float ?: 0f)
             }.ifEmpty { "未測定（${com.myfilmcamera.process.Sharpen.DEFAULT_BASE}）" }),
-            "外部マイク" to (if (mics.isEmpty()) "未接続" else mics.joinToString("、") { it.productName?.toString()?.ifBlank { null } ?: "USB/有線" }),
             "BT同期" to (if (!ble.available) "非対応" else bleStatus.text.ifEmpty { "オフ" }),
             "時刻のずれ" to (if (synced == 0L) "未同期" else
                 "${String.format(java.util.Locale.US, "%+.3f", Timecode.offsetMs(this@MainActivity) / 1000.0)}秒（${Timecode.syncSource(this@MainActivity)}・" +
@@ -1295,9 +1288,6 @@ class MainActivity : ComponentActivity() {
         } else controller.playRecordSound(start)
     }
 
-    /** いま掛かっている音量 [dB]（自動のときの表示用） */
-    private fun m0GainDb(): Float? = audioEngine?.gainNowDb
-
     /** 録音のエンジンを、設定と状態に合わせて動かす・止める・作り直す（待機中のメーター） */
     private fun syncAudioEngine() {
         val s = settings
@@ -1331,16 +1321,16 @@ class MainActivity : ComponentActivity() {
         saveMicCalib(e)
     }
 
-    /** 内蔵の 2 本のマイクの差（学習した校正）。音処理ごとに覚える */
+    /** 内蔵の 2 本のマイクの差（学習した校正）。アプリの処理のときだけ使う（端末まかせでは校正しない） */
     private val micCalibPrefs by lazy { getSharedPreferences("mic_calib_v1", MODE_PRIVATE) }
-    private fun micCalibKey(s: CameraSettings) = s.audioParams.processing.name
+    private val micCalibKey = AudioProcessing.APP.name
 
-    private fun loadMicCalib(s: CameraSettings): FloatArray? =
-        micCalibPrefs.getString(micCalibKey(s), null)?.split(',')?.mapNotNull { it.toFloatOrNull() }?.toFloatArray()?.takeIf { it.isNotEmpty() }
+    private fun loadMicCalib(s: CameraSettings): FloatArray? = if (s.audioParams.processing != AudioProcessing.APP) null else
+        micCalibPrefs.getString(micCalibKey, null)?.split(',')?.mapNotNull { it.toFloatOrNull() }?.toFloatArray()?.takeIf { it.isNotEmpty() }
 
     private fun saveMicCalib(e: AudioEngine) {
         if (e.external || e.calibSeconds < 5f || e.params.processing != AudioProcessing.APP) return
-        micCalibPrefs.edit().putString(e.params.processing.name, e.calibration.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) }).apply()
+        micCalibPrefs.edit().putString(micCalibKey, e.calibration.joinToString(",") { String.format(java.util.Locale.US, "%.2f", it) }).apply()
     }
 
     /** 録音の左右の割り当てに使う端末の向き（0・90・180・270） */
@@ -1370,7 +1360,7 @@ class MainActivity : ComponentActivity() {
             if (m.externalLost) add("外部マイク外れ")
             if (m.mono) add("モノ")
             if (m.msRaw) add("MS（左=M 右=S）")
-            if (e.monitorName != null) add("🎧" + (if (settings.audioParams.monitor == com.myfilmcamera.audio.dsp.MonitorMode.DIRECT) "直接" else ""))
+            if (e.monitorOn) add("🎧" + (if (settings.audioParams.monitor == com.myfilmcamera.audio.dsp.MonitorMode.DIRECT) "直接" else ""))
         }.joinToString(" ")
         val warn = m.occluded != 0 || m.silenced || m.gaps > 0 || m.externalLost || m.clip
         // 重心はなめらかに動かす（大きい音ほど速く追う）。静かなときは真ん中へ戻す
@@ -1417,22 +1407,22 @@ class MainActivity : ComponentActivity() {
             "USB・有線の機器" to (if (ext.isEmpty()) "未接続" else ext.joinToString("、") { "${it.name}：${it.role.label}（${it.reason}）" }),
             "イヤホン" to (dev.headphones ?: "なし"),
             "モニター" to (e?.monitorState ?: "録音のエンジンが止まっている"),
-            "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(a.processing.name)) "保存済み" else "未学習")),
+            "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(micCalibKey)) "保存済み" else "未学習")),
         )
         return com.myfilmcamera.ui.AudioUi(
             params = a, micIndex = if (!s.audio) 0 else s.mic.ordinal + 1,
             usbRole = ext.firstOrNull()?.role?.ordinal, recording = recording, headphones = dev.headphones,
-            monitorOn = e?.monitorName != null, monitorLatencyMs = e?.monitorLatencyMs ?: 0, monitorState = e?.monitorState ?: "録音のエンジンが止まっている",
+            monitorOn = e?.monitorOn == true, monitorLatencyMs = e?.monitorLatencyMs ?: 0, monitorState = e?.monitorState ?: "録音のエンジンが止まっている",
             testing = audioTesting, meter = audioMeter,
             zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f), status = status,
-            gainNowDb = m0GainDb(),
+            gainNowDb = audioEngine?.gainNowDb,
         )
     }
 
-    /** 音声の画面からの変更。録画中は、その場で変えられる設定（restartKey が同じもの）だけを受け付ける */
+    /** 音声の画面からの変更。録画中は、録画中も変えられる設定（recordingLockKey が同じもの）だけを受け付ける */
     private fun setAudioParams(p: AudioParams) {
         val cur = settings.audioParams
-        if (recording && p.restartKey() != cur.restartKey()) { showMessage("録画中は変えられません（止めてから）"); return }
+        if (recording && p.recordingLockKey() != cur.recordingLockKey()) { showMessage("録画中は変えられません（止めてから）"); return }
         applySettings(settings.copy(audioParams = p.normalizedScene()))
     }
 

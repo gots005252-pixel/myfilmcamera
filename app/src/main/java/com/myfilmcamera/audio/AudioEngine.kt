@@ -14,7 +14,6 @@ import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.os.Build
 import android.os.SystemClock
 import com.myfilmcamera.audio.dsp.AudioChain
 import com.myfilmcamera.audio.dsp.AudioParams
@@ -40,7 +39,7 @@ import kotlin.math.sqrt
  * ファイル（24 bit・48 kHz・2ch）に貯める。映像への書き足し（AAC・lpcm）は録画を止めた後に VideoRecorder が行う。
  *
  * スレッド：読み取り（読むだけ、最優先）→ リングバッファ（4 秒）→ 処理（AudioChain・メーター・モニター・ファイル）。
- * 処理は読み取りより 100 ms 遅らせて進める（操作音の時刻が少し遅れて届いても間に合うように）。
+ * 処理は読み取りより 60 ms 遅らせて進める（操作音の時刻が少し遅れて届いても間に合うように）。
  *
  * 録画していない間も動かしておけば、メーターと雑音の床・校正の学習が録画の前からそろう（待機中のメーター）。
  */
@@ -81,7 +80,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     fun update(p: AudioParams) {
         params = p
         chain.params = p
-        if (p.zoomLink && Build.VERSION.SDK_INT >= 29) fieldSent = -1f   // 次のズームで送り直す
+        if (p.zoomLink) fieldSent = -1f   // 次のズームで送り直す
         refreshMonitor()
     }
     private val pcmMain = Pcm(); private val pcmRaw = Pcm()
@@ -155,7 +154,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         set(v) {
             field = v; chain.zoom01 = v
             // ズーム連動：端末にも頼む（効くかどうかは端末次第。音のテストの fieldDimension で分かる）
-            if (params.zoomLink && Build.VERSION.SDK_INT >= 29 && abs(v - fieldSent) > 0.05f) {
+            if (params.zoomLink && abs(v - fieldSent) > 0.05f) {
                 fieldSent = v
                 rec?.let { r -> runCatching { r.setPreferredMicrophoneFieldDimension(v) } }
             }
@@ -183,7 +182,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             r.startRecording()
             if (r.recordingState != AudioRecord.RECORDSTATE_RECORDING) { runCatching { r.release() }; skip += sourceLabel; continue }
             val routed = r.routedDevice
-            startedExternal = routed != null && routed.type in EXTERNAL_TYPES
+            startedExternal = routed != null && routed.type in AudioRoute.EXTERNAL_TYPES
             if (startedExternal || inChannels < 2 || isStereo(r)) break
             monoSkipped += sourceLabel
             runCatching { r.stop() }; r.release(); skip += sourceLabel
@@ -192,7 +191,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         running = true
         readMicLayout(r)
         chain.externalMic = startedExternal
-        if (params.zoomLink && Build.VERSION.SDK_INT >= 29) runCatching { r.setPreferredMicrophoneFieldDimension(0f) }
+        if (params.zoomLink) runCatching { r.setPreferredMicrophoneFieldDimension(0f) }
         monDirty = true
         if (params.clickSuppress && processApp) startShockSensor()
         reader = Thread({
@@ -257,7 +256,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
                 MediaRecorder.AudioSource.CAMCORDER to "CAMCORDER",
             )
         }.filter { it.second !in skip }
-        val device = micDevice(context, mic)
+        val device = AudioRoute.chooseInput(context, mic)
         for (mask in listOf(AudioFormat.CHANNEL_IN_STEREO, AudioFormat.CHANNEL_IN_MONO)) for ((src, name) in sources) for ((enc, label) in listOf(
             AudioFormat.ENCODING_PCM_24BIT_PACKED to "24bit",
             AudioFormat.ENCODING_PCM_FLOAT to "float",
@@ -339,7 +338,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         synchronized(stamps) { stamps.clear() }
         doneLatch = CountDownLatch(1)
         recEnd = Long.MAX_VALUE
-        // まだ処理していない一番古い所から書く（処理は 100 ms 遅れて進むので、その分さかのぼれる）
+        // まだ処理していない一番古い所から書く（処理は lag だけ遅れて進むので、その分さかのぼれる）
         recStart = maxOf(readIdx + 2 * 480, writeIdx - lag)
         return true
     }
@@ -519,13 +518,11 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     }
 
     private fun checkRouting(r: AudioRecord, am: AudioManager) {
-        if (Build.VERSION.SDK_INT >= 29) {
-            silenced = runCatching {
-                am.activeRecordingConfigurations.any { it.clientAudioSessionId == r.audioSessionId && it.isClientSilenced }
-            }.getOrDefault(false)
-        }
+        silenced = runCatching {
+            am.activeRecordingConfigurations.any { it.clientAudioSessionId == r.audioSessionId && it.isClientSilenced }
+        }.getOrDefault(false)
         val dev = r.routedDevice
-        if (startedExternal && (dev == null || dev.type !in EXTERNAL_TYPES)) externalLost = true
+        if (startedExternal && (dev == null || dev.type !in AudioRoute.EXTERNAL_TYPES)) externalLost = true
     }
 
     // ------------------------------------------------------------ 処理
@@ -707,8 +704,8 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     private var monLastHead = -1L
     private var monStuckSince = 0L
     private var monDropped = 0; private var monFilled = 0
-    /** 鳴らしている機器の名前（null = 鳴らしていない） */
-    @Volatile var monitorName: String? = null
+    /** いまイヤホンに鳴らしている */
+    @Volatile var monitorOn: Boolean = false
         private set
     /** マイクからイヤホンまでのおおよその遅れ [ms] */
     @Volatile var monitorLatencyMs: Int = 0
@@ -767,7 +764,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         val t = runCatching {
             val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, enc)
             AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioAttributes(MEDIA_ATTR)
                 .setAudioFormat(AudioFormat.Builder().setEncoding(enc).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
                 .setPerformanceMode(if (monStage < 2) AudioTrack.PERFORMANCE_MODE_LOW_LATENCY else AudioTrack.PERFORMANCE_MODE_NONE)
                 .setTransferMode(AudioTrack.MODE_STREAM)
@@ -797,7 +794,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         val bt = out.type in BLUETOOTH_TYPES
         val pathMs = (if (mode == MonitorMode.DIRECT) 10 else (lag + dspDelay).toInt() * 1000 / rate) + target * 1000 / rate + 10
         monitorLatencyMs = pathMs + (if (bt) 150 else 0)
-        monitorName = out.productName?.toString()?.takeIf { it.isNotBlank() } ?: typeLabel(out.type)
+        monitorOn = true
         monitorState = "開いた：${typeLabel(out.type)}（段 $monStage）"
     }
 
@@ -831,14 +828,13 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             val t = monTrack ?: run { monMode = MonitorMode.OFF; return }
             monTrack = null
             monMode = MonitorMode.OFF
-            monitorName = null
+            monitorOn = false
             runCatching { t.pause(); t.flush() }
             runCatching { t.release() }
         }
     }
 
     companion object {
-        val EXTERNAL_TYPES get() = AudioRoute.EXTERNAL_TYPES
         /** 有線・USB（遅れが少ない。先に選ぶ） */
         private val WIRED_TYPES = setOf(
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
@@ -884,14 +880,6 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             typeLabel(o.type) + (n?.let { "：$it" } ?: "")
         }
 
-        /** マイクと判定した外部機器（聞く用の USB 機器は含まない） */
-        fun externalMics(context: Context): List<AudioDeviceInfo> = AudioRoute.externalMics(context)
-
         fun headphones(context: Context): Boolean = headphoneOut(context) != null
-
-        fun micDevice(context: Context, mic: MicInput): AudioDeviceInfo? = AudioRoute.chooseInput(context, mic)
-
-        fun supportsUnprocessed(context: Context): Boolean =
-            context.getSystemService(AudioManager::class.java).getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
     }
 }

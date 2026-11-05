@@ -1,8 +1,6 @@
 package com.myfilmcamera.record
 
 import android.content.Context
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -180,8 +178,5 @@ class VideoRecorder(private val context: Context) {
     companion object {
         const val WIDTH = 1920
         const val HEIGHT = 1080
-
-        /** つながっている外部マイク */
-        fun externalMics(context: Context): List<AudioDeviceInfo> = com.myfilmcamera.audio.AudioEngine.externalMics(context)
     }
 }
