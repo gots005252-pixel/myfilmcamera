@@ -120,9 +120,17 @@ class AudioChainTest {
         val lfRef = bandRms(rl, 2 * fs, n, 40.0, 300.0); val lfOut = bandRms(ol, 2 * fs, n, 40.0, 300.0)
         val tRef = bandRms(rl, 2 * fs, n, 950.0, 1050.0); val tOut = bandRms(ol, 2 * fs, n, 950.0, 1050.0)
         println("::notice::wind: low band ${"%.1f".format(db(lfOut / lfRef))} dB, 1 kHz tone ${"%.2f".format(db(tOut / tRef))} dB, wind level ${"%.2f".format(chain.stats.windLevel)}")
-        assertTrue("風の低域が 10 dB 以上減るはず", db(lfOut / lfRef) < -10)
+        // 「自動」は消し切らず、低い音とつり合わせる（v0.53.2：下げるのは約 6 dB まで）
+        assertTrue("風の低域が減るはず", db(lfOut / lfRef) < -3)
+        assertTrue("「自動」は 6 dB より深く下げない", db(lfOut / lfRef) > -7.5)
         assertTrue("1 kHz の音は 2 dB 以内", abs(db(tOut / tRef)) < 2)
         assertTrue(chain.stats.windLevel > 0.3f)
+        // 「強」は今までどおり深く抑える
+        val strong = AudioChain(fs).apply { params = off.copy(wind = WindMode.STRONG, lowCutHz = 40) }
+        val (sl, _) = run(strong, l.copyOf(), r.copyOf())
+        val lfStrong = bandRms(sl, 2 * fs, n, 40.0, 300.0)
+        println("::notice::wind strong: low band ${"%.1f".format(db(lfStrong / lfRef))} dB")
+        assertTrue("「強」は風の低域が 10 dB 以上減るはず", db(lfStrong / lfRef) < -10)
     }
 
     @Test fun noWindOnCoherentLowSound() {

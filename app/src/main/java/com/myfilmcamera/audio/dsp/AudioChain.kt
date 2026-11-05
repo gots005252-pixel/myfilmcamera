@@ -45,6 +45,10 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         const val H = 256
         /** リミッターの先読み [サンプル] */
         const val LOOKAHEAD = 240
+        /** 風「自動」：風の帯域で下げる深さの上限（そろえる段と合わせて。0.5 ≈ −6 dB） */
+        const val WIND_FLOOR_AUTO = 0.5f
+        /** 風「自動」：片方だけ大きいマイクを小さい方にそろえる割合（dB で） */
+        const val WIND_MATCH_AUTO = 0.6f
         const val DELAY = N + LOOKAHEAD
         private const val C = 343.0
         private const val EPS = 1e-12f
@@ -358,7 +362,9 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         windDetect(internalStereo)
         stats.windLevel = wind
         val kWind = (1500f / (fs.toFloat() / N)).toInt()
-        val windFloor = if (p.wind == WindMode.STRONG) 0.03f else 0.1f
+        // 抑える深さの上限：「自動」は −6 dB まで（v0.53.2：風を消し切らず、低い音とつり合わせる）、「強」は −30 dB まで
+        val windFloor = if (p.wind == WindMode.STRONG) 0.03f else WIND_FLOOR_AUTO
+        val windMatch = if (p.wind == WindMode.STRONG) 1f else WIND_MATCH_AUTO
         val windCut = if (p.wind == WindMode.STRONG) 300f else 200f
         // 風の間に低域カットを上げるのは「強」だけ（v0.53.1）。「自動」は左右で似ていない分（風）だけを抑え、
         // 車・エンジンのような本当の低い音（2 本で似ている）は残す
@@ -397,12 +403,14 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val fcUser = max(p.lowCutHz.toFloat(), 20f)
         for (k in 0 until K) {
             // 風：片方だけに当たる突風は、小さい方のマイクの大きさにそろえる
+            var matched = 1f   // そろえたことで減った大きさ（2 本の合計の比）
             if (k <= minIdx && wind > 0.02f) {
-                val a = min(1f, windStrength * wind)
+                val a = min(1f, windStrength * wind) * windMatch
                 val ml = sqrt(reL[k] * reL[k] + imL[k] * imL[k]) + EPS
                 val mr = sqrt(reR[k] * reR[k] + imR[k] * imR[k]) + EPS
-                if (ml > mr) { val s = (mr / ml).pow(a); reL[k] *= s; imL[k] *= s }
-                else { val s = (ml / mr).pow(a); reR[k] *= s; imR[k] *= s }
+                val before = ml * ml + mr * mr
+                if (ml > mr) { val s = (mr / ml).pow(a); reL[k] *= s; imL[k] *= s; matched = sqrt((ml * ml * s * s + mr * mr) / before) }
+                else { val s = (ml / mr).pow(a); reR[k] *= s; imR[k] *= s; matched = sqrt((ml * ml + mr * mr * s * s) / before) }
             }
             // MS では指向（dirGain）は M にだけ掛ける
             var g = nsGain[k] * (if (ms) 1f else dirGain[k]) * revGain[k]
@@ -410,7 +418,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
             if (windStrength > 0f && wind > 0.02f) {
                 if (k <= kWind && internalStereo) {
                     val msc = coherence(k, fast = true)
-                    g *= max(windFloor, 1f - min(1f, windStrength * wind * (1f - msc)))
+                    // 2 つの段（そろえる・似ていない分を抑える）を合わせて windFloor より深くは下げない
+                    g *= max(min(1f, windFloor / matched), 1f - min(1f, windStrength * wind * (1f - msc)))
                 }
                 if (fcW > fcUser + 1f) {
                     // 風の間だけ低域カットを上げる（2 次のバターワースの大きさの比）
