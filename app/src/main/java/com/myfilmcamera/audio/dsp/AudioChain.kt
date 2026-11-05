@@ -360,11 +360,15 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val kWind = (1500f / (fs.toFloat() / N)).toInt()
         val windFloor = if (p.wind == WindMode.STRONG) 0.03f else 0.1f
         val windCut = if (p.wind == WindMode.STRONG) 300f else 200f
-        val fcW = max(p.lowCutHz.toFloat(), 20f) + wind * (windCut - max(p.lowCutHz.toFloat(), 20f))
+        // 風の間に低域カットを上げるのは「強」だけ（v0.53.1）。「自動」は左右で似ていない分（風）だけを抑え、
+        // 車・エンジンのような本当の低い音（2 本で似ている）は残す
+        val fcW = if (p.wind != WindMode.STRONG) 0f else max(p.lowCutHz.toFloat(), 20f) + wind * (windCut - max(p.lowCutHz.toFloat(), 20f))
 
         // --- 定常雑音
         // 雑音除去の強さは、音量を掛けた後の雑音の床で決める（音量で持ち上げる雑音を見落とさない）
-        val depth = if (degrade >= 1) 0f else p.noise.depthDb * smoothstep(-76f, -64f, noiseDb + max(0f, gainDbNow))
+        // 「弱」はマイクのサーッという音（−60 dBFS より下の床）だけが相手。それより大きい床は車の音・街の音なので消さない
+        val ambient = if (p.noise == NoiseMode.LOW) 1f - smoothstep(-62f, -54f, noiseDb) else 1f
+        val depth = if (degrade >= 1) 0f else p.noise.depthDb * smoothstep(-76f, -64f, noiseDb + max(0f, gainDbNow)) * ambient
         stats.nsDepthDb = depth
         val gMin = 10f.pow(-depth / 20f)
         if (depth > 0.01f) noiseGains(gMin) else nsGain.fill(1f)
@@ -661,7 +665,11 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val fast = framesSeen < 3 * framesPerSec
         val lvl = levelDb(if (fast) agcMs else optMs)
         val maxPeak = AudioParams.AUTO_PEAK_MAX - 20f * log10(peakHold + 1e-9f)
-        val maxNoise = AudioParams.AUTO_NOISE_MAX - (stats.noiseDb - stats.nsDepthDb)
+        // 雑音の上限は、マイクのサーッという音（床が −64 dBFS より下）のときだけ。床がそれより大きいのは周りの音
+        // （車・街・風）なので、それを理由に下げない（v0.53.1：車が近づくと −25 dB 下げて、近づく感じを消していた）
+        val hiss = 1f - smoothstep(-64f, -56f, stats.noiseDb)
+        val maxNoiseRaw = AudioParams.AUTO_NOISE_MAX - (stats.noiseDb - stats.nsDepthDb)
+        val maxNoise = maxNoiseRaw + max(0f, 30f - maxNoiseRaw) * (1f - hiss)
         val maxG = minOf(maxPeak, maxNoise, 30f)
         if (lvl > stats.noiseDb + 10f && framesSeen > framesPerSec / 2) {
             // 上げるのは足りない分の半分（距離の手がかりを残す）、下げるのは全部

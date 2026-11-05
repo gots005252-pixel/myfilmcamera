@@ -357,4 +357,23 @@ class AudioChainTest {
         println("::notice::auto sudden loud: peak ${"%.3f".format(pk)}")
         assertTrue("急に大きな音でも −1 dBFS を超えない", pk <= 0.8913f + 0.002f)
     }
+
+    @Test fun loudSteadyAmbienceIsNotTreatedAsHiss() {
+        // 車の走る音のような、2 本でそろった低い連続音（−40 dBFS 前後、少しずつ大きくなる）。
+        // 自動の音量で下げ過ぎない・「弱」の雑音除去で消さない・風の「自動」で低域を切らない（v0.53.1）
+        val n = fs * 12
+        val rnd = java.util.Random(41)
+        // 200 Hz の 1 次の低域通過（車のゴーという音）
+        val a = kotlin.math.exp(-2 * PI * 200.0 / fs).toFloat(); var y = 0f
+        val base = FloatArray(n) { y = a * y + (1 - a) * (rnd.nextGaussian() * 0.3).toFloat(); y }
+        val l = FloatArray(n) { base[it] * (0.5f + 0.5f * it / n) }
+        val r = FloatArray(n) { if (it >= 10) l[it - 10] else 0f }   // 約 7 cm 分の時間差
+        val chain = AudioChain(fs).apply { params = AudioParams(gainMode = GainMode.AUTO, noise = NoiseMode.LOW, wind = WindMode.AUTO, lowCutHz = 40, clickSuppress = false) }
+        val (ol, _) = run(chain, l.copyOf(), r.copyOf())
+        val inDb = db(rms(l, 9 * fs, 11 * fs)); val outDb = db(rms(ol, 9 * fs, 11 * fs))
+        println("::notice::steady ambience: in ${"%.1f".format(inDb)} out ${"%.1f".format(outDb)} gain ${"%.1f".format(chain.stats.gainDb)} ns ${"%.1f".format(chain.stats.nsDepthDb)} wind ${"%.2f".format(chain.stats.windLevel)}")
+        assertTrue("周りの大きな音を理由に下げない", chain.stats.gainDb > -1f)
+        assertTrue("「弱」はサーッという音だけ", chain.stats.nsDepthDb < 1f)
+        assertTrue("低い音を残す", outDb > inDb - 3.0)
+    }
 }
