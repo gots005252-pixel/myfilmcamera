@@ -70,6 +70,8 @@ class AudioUi(
     val monitorOn: Boolean = false,
     /** マイクからイヤホンまでの遅れ [ms] */
     val monitorLatencyMs: Int = 0,
+    /** モニターの状態（鳴らないときの手がかり） */
+    val monitorState: String = "",
     val testing: Boolean,
     val meter: AudioMeterUi?,
     val zoom01: Float,
@@ -183,7 +185,7 @@ fun AudioScreen(
                 when {
                     p.monitor == MonitorMode.OFF -> "録画中もいつでも入れられる。" + (ui.headphones?.let { "（$it）" } ?: "イヤホンをつなぐと聞ける")
                     ui.headphones == null -> "イヤホンがつながっていません（スピーカーには鳴らさない）"
-                    !ui.monitorOn -> "${ui.headphones}：開いています…"
+                    !ui.monitorOn -> "${ui.headphones}：${ui.monitorState}"
                     else -> "${ui.headphones}：約 ${ui.monitorLatencyMs} ms 遅れ。" +
                         (if (p.monitor == MonitorMode.DIRECT) "マイクの音をすぐ返す（処理は掛からない）" else "録る音そのもの（風・雑音・指向性・音量の効きを確かめられる）")
                 },

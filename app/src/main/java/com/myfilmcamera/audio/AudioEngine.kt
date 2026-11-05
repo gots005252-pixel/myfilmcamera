@@ -690,71 +690,122 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     /** いま鳴らしている音（OFF = 鳴らしていない）。読み取り（直接）と処理（録る音）のどちらが書くかを決める */
     @Volatile private var monMode = MonitorMode.OFF
     @Volatile private var monDirty = true
-    /** 行き先がスピーカーに変わったので止めた（ハウリングを防ぐ）。機器の抜き差し・設定の変更まで開き直さない */
-    private var monBlocked = false
+    /** スピーカーに回された・鳴らないので止めた時刻（2 秒おいてから開き直す） */
+    private var monRetryAt = 0L
     private var monCheckNs = 0L
     private var monWritten = 0L
     private var monTarget = 0
     private var monGain = 1f
+    /** 開き方の段（0 = float・低遅延、1 = 16bit・低遅延、2 = 16bit・普通）。鳴らなければ次の段へ */
+    private var monStage = 0
+    private var monShort = false
+    private var monShortBuf = ShortArray(0)
+    private var monLastHead = -1L
+    private var monStuckSince = 0L
+    private var monDropped = 0; private var monFilled = 0
     /** 鳴らしている機器の名前（null = 鳴らしていない） */
     @Volatile var monitorName: String? = null
         private set
     /** マイクからイヤホンまでのおおよその遅れ [ms] */
     @Volatile var monitorLatencyMs: Int = 0
         private set
+    /** モニターの状態（音声の画面に出す。鳴らないときの手がかり） */
+    @Volatile var monitorState: String = "切"
+        private set
 
     /** 機器の抜き差し・設定の変更のあとに呼ぶ（次の処理の回で開く・閉じるを決め直す） */
     fun refreshMonitor() { monDirty = true }
 
-    /** 処理の回ごとに呼ぶ。0.5 秒ごと（または変更のあと）に、開く・閉じる・行き先を確かめる */
+    /** 処理の回ごとに呼ぶ。0.25 秒ごと（または変更のあと）に、開く・閉じる・行き先・鳴っているかを確かめる */
     private fun manageMonitor(dspDelay: Long) {
         val now = System.nanoTime()
         val dirty = monDirty
-        if (!dirty && now - monCheckNs < 500_000_000L) return
+        if (!dirty && now - monCheckNs < 250_000_000L) return
         monDirty = false; monCheckNs = now
-        if (dirty) monBlocked = false
+        if (dirty) { monRetryAt = 0L; monStage = 0 }
         val want = params.monitor
         monGain = Math.pow(10.0, params.monitorDb / 20.0).toFloat()
-        val out = if (want == MonitorMode.OFF || monBlocked) null else headphoneOut(context)
+        if (want == MonitorMode.OFF) { closeMonitor(); monitorState = "切"; return }
+        val out = headphoneOut(context)
+        if (out == null) { closeMonitor(); monitorState = "イヤホンが見つからない（出力：${outputsLabel(context)}）"; return }
         val t = monTrack
-        if (t != null && out != null && monMode == want) {
-            // スピーカーに回されたら止める（イヤホンを抜いた直後など）
+        if (t != null && monMode == want) {
             val routed = runCatching { t.routedDevice }.getOrNull()
-            if (routed == null || routed.type in HEADPHONE_TYPES) return
-            closeMonitor(); monBlocked = true; return
+            // スピーカーに回されたら止める（イヤホンを抜いた直後など）。ハウリングを防ぐ
+            if (routed != null && routed.type !in HEADPHONE_TYPES) {
+                closeMonitor(); monRetryAt = now + 2_000_000_000L
+                monitorState = "スピーカーに回されたので止めた（${typeLabel(routed.type)} ${routed.type}）"; return
+            }
+            // 鳴っているか：再生位置が 1 秒進まなければ、開き方を変えて開き直す
+            val head = runCatching { t.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+            if (head != monLastHead) { monLastHead = head; monStuckSince = now }
+            else if (now - monStuckSince > 1_000_000_000L) {
+                closeMonitor(); monStage = (monStage + 1) % 3
+                monitorState = "鳴らないので開き直す（段 $monStage）"; return
+            }
+            monitorState = "鳴らしている：${routed?.let { typeLabel(it.type) + " " + it.productName } ?: "行き先不明"}・" +
+                (if (monShort) "16bit" else "float") + (if (monStage < 2) "・低遅延" else "") +
+                "・位置 ${head / rate} 秒・捨て $monDropped・足し $monFilled"
+            return
         }
         closeMonitor()
-        if (out != null) openMonitor(out, want, dspDelay)
+        if (now < monRetryAt) return
+        openMonitor(out, want, dspDelay)
     }
 
     private fun openMonitor(out: AudioDeviceInfo, mode: MonitorMode, dspDelay: Long) {
         // 直接は短く（10 ms ごとに書く）、録る音は処理の回のむらを吸う分だけ長めに
         val target = if (mode == MonitorMode.DIRECT) rate / 50 else rate / 25
+        val short = monStage >= 1
+        val enc = if (short) AudioFormat.ENCODING_PCM_16BIT else AudioFormat.ENCODING_PCM_FLOAT
+        val bpf = if (short) 4 else 8
+        var err = ""
         val t = runCatching {
-            val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
+            val min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, enc)
             AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .setAudioFormat(AudioFormat.Builder().setEncoding(enc).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                .setPerformanceMode(if (monStage < 2) AudioTrack.PERFORMANCE_MODE_LOW_LATENCY else AudioTrack.PERFORMANCE_MODE_NONE)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(max(min, target * 3 * 8))
+                .setBufferSizeInBytes(max(min, target * 3 * bpf))
                 .build()
-        }.getOrNull() ?: return
-        if (t.state != AudioTrack.STATE_INITIALIZED) { runCatching { t.release() }; return }
-        runCatching { t.setPreferredDevice(out) }
+        }.onFailure { err = it.toString() }.getOrNull()
+        if (t == null || t.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { t?.release() }
+            monitorState = "開けない（段 $monStage）：$err"
+            monStage = (monStage + 1) % 3
+            monRetryAt = System.nanoTime() + 500_000_000L
+            return
+        }
+        // 行き先は端末の音の行き先（いまメディアが鳴る所）に任せる。イヤホンでなければ上で止める
         synchronized(monLock) {
             monTarget = target
+            monShort = short
+            monDropped = 0; monFilled = 0
             // 頭に少し無音を入れてから鳴らす（鳴らし始めの途切れを防ぐ）
-            val z = FloatArray(target * 2)
-            monWritten = max(0, t.write(z, 0, z.size, AudioTrack.WRITE_NON_BLOCKING)).toLong() / 2
+            monWritten = 0
+            writeTrack(t, FloatArray(target * 2), target)
             runCatching { t.play() }
             monTrack = t
             monMode = mode
         }
+        monLastHead = -1L; monStuckSince = System.nanoTime()
         val bt = out.type in BLUETOOTH_TYPES
         val pathMs = (if (mode == MonitorMode.DIRECT) 10 else (lag + dspDelay).toInt() * 1000 / rate) + target * 1000 / rate + 10
         monitorLatencyMs = pathMs + (if (bt) 150 else 0)
         monitorName = out.productName?.toString()?.takeIf { it.isNotBlank() } ?: typeLabel(out.type)
+        monitorState = "開いた：${typeLabel(out.type)}（段 $monStage）"
+    }
+
+    /** float を書く（16bit で開いたときは変換して書く）。書けたフレーム数を monWritten に足す */
+    private fun writeTrack(t: AudioTrack, buf: FloatArray, frames: Int) {
+        val n = frames * 2
+        val w = if (monShort) {
+            if (monShortBuf.size < n) monShortBuf = ShortArray(n)
+            for (i in 0 until n) monShortBuf[i] = (buf[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            t.write(monShortBuf, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+        } else t.write(buf, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+        if (w > 0) monWritten += w / 2
     }
 
     /** イヤホンに書く（音量を掛け、たまり過ぎたら捨て、空になりそうなら無音を足して途切れを短くする） */
@@ -763,14 +814,11 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             val t = monTrack ?: return
             val head = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
             val fill = monWritten - head
-            if (fill > monTarget * 2) return        // 入力の時計が速い：この回は捨てる
-            if (fill < frames / 2) {                 // 出力の時計が速い：無音で埋めてから
-                val z = FloatArray(frames * 2)
-                monWritten += max(0, t.write(z, 0, z.size, AudioTrack.WRITE_NON_BLOCKING)) / 2
-            }
+            if (fill > monTarget * 3) { monDropped++; return }       // 入力の時計が速い：この回は捨てる
+            if (fill < frames / 2) { monFilled++; writeTrack(t, FloatArray(frames * 2), frames) }   // 出力の時計が速い：無音で埋めてから
             val g = monGain
             for (i in 0 until frames * 2) buf[i] = (buf[i] * g).coerceIn(-1f, 1f)
-            monWritten += max(0, t.write(buf, 0, frames * 2, AudioTrack.WRITE_NON_BLOCKING)) / 2
+            writeTrack(t, buf, frames)
         }
     }
 
@@ -801,10 +849,29 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             else -> "有線"
         }
 
-        /** 聞く先のイヤホン（有線・USB を先に。なければ Bluetooth）。スピーカーには決して鳴らさない */
+        private val MEDIA_ATTR = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+
+        /**
+         * 聞く先のイヤホン：端末がいまメディアの音を鳴らす所がイヤホンなら、それ（音楽アプリと同じ所に鳴る）。
+         * 分からなければ、つながっている出力から有線・USB → Bluetooth の順。スピーカーには決して鳴らさない
+         */
         fun headphoneOut(context: Context): AudioDeviceInfo? {
-            val outs = context.getSystemService(AudioManager::class.java).getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val am = context.getSystemService(AudioManager::class.java)
+            val routed = runCatching { am.getAudioDevicesForAttributes(MEDIA_ATTR) }.getOrNull()
+            if (routed != null && routed.isNotEmpty()) {
+                val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                for (r in routed) if (r.type in HEADPHONE_TYPES) return outs.firstOrNull { it.type == r.type && it.address == r.address } ?: outs.firstOrNull { it.type == r.type }
+                return null
+            }
+            val outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             return outs.firstOrNull { it.type in WIRED_TYPES } ?: outs.firstOrNull { it.type in BLUETOOTH_TYPES }
+        }
+
+        /** つながっている出力の一覧（鳴らないときの手がかり） */
+        fun outputsLabel(context: Context): String {
+            val am = context.getSystemService(AudioManager::class.java)
+            val media = runCatching { am.getAudioDevicesForAttributes(MEDIA_ATTR).joinToString("/") { "${it.type}" } }.getOrDefault("?")
+            return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).joinToString(",") { "${it.type}" } + "・メディア先 $media"
         }
 
         /** イヤホンの表示名（null = つながっていない） */

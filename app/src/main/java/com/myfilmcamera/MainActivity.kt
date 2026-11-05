@@ -1407,12 +1407,13 @@ class MainActivity : ComponentActivity() {
             } ?: "なし"),
             "USB・有線の機器" to (if (ext.isEmpty()) "未接続" else ext.joinToString("、") { "${it.name}：${it.role.label}（${it.reason}）" }),
             "イヤホン" to (dev.headphones ?: "なし"),
+            "モニター" to (e?.monitorState ?: "録音のエンジンが止まっている"),
             "2本の差の学習" to (e?.let { String.format(java.util.Locale.US, "%.0f 秒", it.calibSeconds) } ?: (if (micCalibPrefs.contains(a.processing.name)) "保存済み" else "未学習")),
         )
         return com.myfilmcamera.ui.AudioUi(
             params = a, micIndex = if (!s.audio) 0 else s.mic.ordinal + 1,
             usbRole = ext.firstOrNull()?.role?.ordinal, recording = recording, headphones = dev.headphones,
-            monitorOn = e?.monitorName != null, monitorLatencyMs = e?.monitorLatencyMs ?: 0,
+            monitorOn = e?.monitorName != null, monitorLatencyMs = e?.monitorLatencyMs ?: 0, monitorState = e?.monitorState ?: "録音のエンジンが止まっている",
             testing = audioTesting, meter = audioMeter,
             zoom01 = (kotlin.math.ln(maxOf(1f, zoom)) / kotlin.math.ln(5f)).coerceIn(0f, 1f), status = status,
             gainNowDb = m0GainDb(),
