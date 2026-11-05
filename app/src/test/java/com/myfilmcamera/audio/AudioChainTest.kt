@@ -120,9 +120,9 @@ class AudioChainTest {
         val lfRef = bandRms(rl, 2 * fs, n, 40.0, 300.0); val lfOut = bandRms(ol, 2 * fs, n, 40.0, 300.0)
         val tRef = bandRms(rl, 2 * fs, n, 950.0, 1050.0); val tOut = bandRms(ol, 2 * fs, n, 950.0, 1050.0)
         println("::notice::wind: low band ${"%.1f".format(db(lfOut / lfRef))} dB, 1 kHz tone ${"%.2f".format(db(tOut / tRef))} dB, wind level ${"%.2f".format(chain.stats.windLevel)}")
-        // 「自動」は消し切らず、低い音とつり合わせる（v0.53.2：下げるのは約 6 dB まで）
-        assertTrue("風の低域が減るはず", db(lfOut / lfRef) < -3)
-        assertTrue("「自動」は 6 dB より深く下げない", db(lfOut / lfRef) > -7.5)
+        // 「自動」は消し切らず、低い音とつり合わせる（v0.53.3：下げるのは約 3 dB まで）
+        assertTrue("風の低域が減るはず", db(lfOut / lfRef) < -2)
+        assertTrue("「自動」は深く下げない", db(lfOut / lfRef) > -6)
         assertTrue("1 kHz の音は 2 dB 以内", abs(db(tOut / tRef)) < 2)
         assertTrue(chain.stats.windLevel > 0.3f)
         // 「強」は今までどおり深く抑える

@@ -46,7 +46,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         /** リミッターの先読み [サンプル] */
         const val LOOKAHEAD = 240
         /** 風「自動」：風の帯域で下げる深さの上限（そろえる段と合わせて。0.5 ≈ −6 dB） */
-        const val WIND_FLOOR_AUTO = 0.5f
+        const val WIND_FLOOR_AUTO = 0.71f
         /** 風「自動」：片方だけ大きいマイクを小さい方にそろえる割合（dB で） */
         const val WIND_MATCH_AUTO = 0.6f
         const val DELAY = N + LOOKAHEAD
@@ -362,7 +362,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         windDetect(internalStereo)
         stats.windLevel = wind
         val kWind = (1500f / (fs.toFloat() / N)).toInt()
-        // 抑える深さの上限：「自動」は −6 dB まで（v0.53.2：風を消し切らず、低い音とつり合わせる）、「強」は −30 dB まで
+        // 抑える深さの上限：「自動」は −3 dB まで（v0.53.3：風を消し切らず、低い音を残す）、「強」は −30 dB まで
         val windFloor = if (p.wind == WindMode.STRONG) 0.03f else WIND_FLOOR_AUTO
         val windMatch = if (p.wind == WindMode.STRONG) 1f else WIND_MATCH_AUTO
         val windCut = if (p.wind == WindMode.STRONG) 300f else 200f
@@ -404,7 +404,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         for (k in 0 until K) {
             // 風：片方だけに当たる突風は、小さい方のマイクの大きさにそろえる
             var matched = 1f   // そろえたことで減った大きさ（2 本の合計の比）
-            if (k <= minIdx && wind > 0.02f) {
+            if (k <= minIdx && wind > 0.02f && gamma[k] >= 0.3f) {
                 val a = min(1f, windStrength * wind) * windMatch
                 val ml = sqrt(reL[k] * reL[k] + imL[k] * imL[k]) + EPS
                 val mr = sqrt(reR[k] * reR[k] + imR[k] * imR[k]) + EPS
@@ -416,10 +416,13 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
             var g = nsGain[k] * (if (ms) 1f else dirGain[k]) * revGain[k]
             if (p.voice) g *= voiceEq[k]
             if (windStrength > 0f && wind > 0.02f) {
-                if (k <= kWind && internalStereo) {
+                if (k <= kWind && internalStereo && gamma[k] >= 0.3f) {
+                    // 似ていない分のうち、周りから来る音（拡散音）でも似ない分（gamma）を超えた所だけを風とみなす。
+                    // 15 cm 離れた 2 本では、拡散音も 500 Hz 付近から似なくなる。それを風と取り違えて街の音を削っていた（v0.53.3）
                     val msc = coherence(k, fast = true)
+                    val excess = ((gamma[k] - msc) / gamma[k]).coerceIn(0f, 1f)
                     // 2 つの段（そろえる・似ていない分を抑える）を合わせて windFloor より深くは下げない
-                    g *= max(min(1f, windFloor / matched), 1f - min(1f, windStrength * wind * (1f - msc)))
+                    g *= max(min(1f, windFloor / matched), 1f - min(1f, windStrength * wind * excess))
                 }
                 if (fcW > fcUser + 1f) {
                     // 風の間だけ低域カットを上げる（2 次のバターワースの大きさの比）
