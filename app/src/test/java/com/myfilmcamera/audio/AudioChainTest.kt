@@ -398,4 +398,18 @@ class AudioChainTest {
         println("::notice::MS incoherent low: side 80-300 Hz MS vs AB ${"%.1f".format(d)} dB")
         assertTrue("似ていない低い音を S で持ち上げない", d < 2.0)
     }
+
+    @Test fun msDoesNotSpreadMicMismatchToSides() {
+        // 2 本の低い音の感度が 8 dB 違う（正面の音でも L≠R）。その差が S に漏れても、持ち上げて M より大きくしない（v0.54.1）。
+        // 直す前は S が M より 4 dB 大きくなり、正面の声の低い成分が左右に逆向きに広がってこもった
+        val n = fs * 6
+        val x = lowNoise(n, 11, 0.05, 400.0)
+        val l = x.copyOf(); val r = FloatArray(n) { 0.4f * x[it] }
+        val ms = AudioChain(fs).apply { params = off.copy(stereo = StereoMode.MS) }
+        val (ol, or) = run(ms, l, r)
+        val m = FloatArray(n) { 0.5f * (ol[it] + or[it]) }; val sd = FloatArray(n) { 0.5f * (ol[it] - or[it]) }
+        val d = db(bandRms(sd, 2 * fs, n, 120.0, 400.0) / bandRms(m, 2 * fs, n, 120.0, 400.0))
+        println("::notice::MS mic mismatch: S/M 120-400 Hz ${"%.1f".format(d)} dB (raw −7.4 dB)")
+        assertTrue("S は M の 0.7 倍まで", d < -2.5)
+    }
 }

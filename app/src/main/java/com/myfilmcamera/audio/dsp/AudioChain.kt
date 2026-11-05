@@ -45,6 +45,11 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         const val H = 256
         /** リミッターの先読み [サンプル] */
         const val LOOKAHEAD = 240
+        /** MS：S の持ち上げの上限（×2 = +6 dB）と、それを弱め始める低さ [Hz]。v0.54.1 まで ×4・80 Hz */
+        const val S_EQ_MAX = 2.0
+        const val S_FADE_HZ = 150.0
+        /** MS：持ち上げた S は M のこの倍まで */
+        const val S_MAX_OF_M = 0.7f
         /** 風「自動」：風の帯域で下げる深さの上限（そろえる段と合わせて。0.71 ≈ −3 dB） */
         const val WIND_FLOOR_AUTO = 0.71f
         /** 風「自動」：片方だけ大きいマイクを小さい方にそろえる割合（dB で） */
@@ -223,8 +228,8 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     private fun updateGeometry() {
         for (k in 0 until K) {
             val x = PI * hz[k] * micSpacing / C
-            val e = if (x >= PI / 2) 1.0 else min(4.0, 1.0 / max(sin(x), 1e-6))
-            val fade = (hz[k] / 80.0).coerceAtMost(1.0).let { it * it }
+            val e = if (x >= PI / 2) 1.0 else min(S_EQ_MAX, 1.0 / max(sin(x), 1e-6))
+            val fade = (hz[k] / S_FADE_HZ).coerceAtMost(1.0).let { it * it }
             sEq[k] = (e * fade).toFloat()
         }
         for (k in 0 until K) {
@@ -452,7 +457,14 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                     // S を持ち上げるのは、2 本で似た音（空気を伝わって来た音）だけ。似ていない音（風・マイクのサーッという音）は
                     // S にそのまま入るので、持ち上げると風を左右に最大 12 dB 増やしてしまう（v0.53.5）
                     val e0 = sEq[k]
-                    val e = if (e0 > 1f) 1f + (e0 - 1f) * smoothstep(0.2f, 0.5f, msc) else e0
+                    var e = if (e0 > 1f) 1f + (e0 - 1f) * smoothstep(0.2f, 0.5f, msc) else e0
+                    // 持ち上げた S は M の S_MAX_OF_M 倍まで。空気を伝わって来た音なら、正しく持ち上げても S は M を超えない
+                    // （真横の音で同じ、響きで約 0.58 倍）。超える分は 2 本の感度の差や雑音が S に漏れたもので、持ち上げると
+                    // 正面の声の低い成分が左右に逆向きに広がり、こもって聞こえる（v0.54.1。実測で S が M より 4 dB 大きかった）
+                    if (e > 1f) {
+                        val pm = sll[k] + srr[k] + 2 * slrR[k]; val ps = sll[k] + srr[k] - 2 * slrR[k]
+                        if (ps > EPS) e = min(e, max(1f, S_MAX_OF_M * sqrt(max(pm, 0f) / ps)))
+                    }
                     val r0 = sr
                     sr = si * e; si = -r0 * e
                 }
