@@ -409,8 +409,14 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                 val ml = sqrt(reL[k] * reL[k] + imL[k] * imL[k]) + EPS
                 val mr = sqrt(reR[k] * reR[k] + imR[k] * imR[k]) + EPS
                 val before = ml * ml + mr * mr
-                if (ml > mr) { val s = (mr / ml).pow(a); reL[k] *= s; imL[k] *= s; matched = sqrt((ml * ml * s * s + mr * mr) / before) }
-                else { val s = (ml / mr).pow(a); reR[k] *= s; imR[k] *= s; matched = sqrt((ml * ml + mr * mr * s * s) / before) }
+                // 2 本の合計が windFloor より小さくならない所までしかそろえない（v0.53.4：上限がこの段に効いておらず、
+                // 片方だけに入った低い音を −12 dB 削っていた）
+                val f2 = windFloor * windFloor
+                val hi = max(ml, mr); val lo = min(ml, mr)
+                val sMin = sqrt(max(0f, (f2 * before - lo * lo) / (hi * hi)))
+                val s = max((lo / hi).pow(a), sMin).coerceAtMost(1f)
+                if (ml > mr) { reL[k] *= s; imL[k] *= s } else { reR[k] *= s; imR[k] *= s }
+                matched = sqrt((hi * hi * s * s + lo * lo) / before)
             }
             // MS では指向（dirGain）は M にだけ掛ける
             var g = nsGain[k] * (if (ms) 1f else dirGain[k]) * revGain[k]
