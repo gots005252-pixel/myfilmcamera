@@ -140,7 +140,7 @@ data class CameraSettings(
             .putBoolean("a_swap", audioParams.swapLR)
             .putBoolean("a_keepraw", audioParams.keepRaw)
             .putBoolean("a_standby", audioParams.standbyMeter)
-            .putString("a_monitor2", audioParams.monitor.name).putInt("a_monitor_db", audioParams.monitorDb)
+            .putString("a_monitor3", audioParams.monitor.name).putInt("a_monitor_db", audioParams.monitorDb)
             .putBoolean("a_msraw", audioParams.msRaw)
             .putString("tcMode", tcMode.name)
             .putString("bleRole", bleRole.name)
@@ -238,8 +238,10 @@ data class CameraSettings(
                 swapLR = p.getBoolean("a_swap", d.swapLR),
                 keepRaw = p.getBoolean("a_keepraw", d.keepRaw),
                 standbyMeter = p.getBoolean("a_standby", d.standbyMeter),
-                monitor = p.getString("a_monitor2", null)?.let { n -> com.myfilmcamera.audio.dsp.MonitorMode.entries.firstOrNull { it.name == n } }
-                    ?: if (p.getBoolean("a_monitor", false)) com.myfilmcamera.audio.dsp.MonitorMode.RECORDED else d.monitor,
+                // v0.53.0：既定を「録る音」にした。前の版で残った「切」（既定のまま）は引き継がない。「直接」は引き継ぐ
+                monitor = p.getString("a_monitor3", null)?.let { n -> com.myfilmcamera.audio.dsp.MonitorMode.entries.firstOrNull { it.name == n } }
+                    ?: p.getString("a_monitor2", null)?.takeIf { it == "DIRECT" }?.let { com.myfilmcamera.audio.dsp.MonitorMode.DIRECT }
+                    ?: d.monitor,
                 monitorDb = p.getInt("a_monitor_db", d.monitorDb).coerceIn(-12, 12),
                 msRaw = p.getBoolean("a_msraw", d.msRaw),
             )

@@ -194,7 +194,7 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
     private var r1 = 0f; private var r2 = 0f; private var r3 = 0f
     private val relCoef = 1f - exp(-1.0 / (0.2 * fs)).toFloat()
     private val agcA = exp(-1.0 / (0.3 * fs))
-    private val optA = exp(-1.0 / (3.0 * fs))
+    private val optA = exp(-1.0 / (10.0 * fs))
     private var optMs = 0.0
     private var blockPeak = 0f
     private var peakHold = 0f
@@ -648,10 +648,11 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
 
     /**
      * 自動の音量（256 サンプルごと）。3 つを同時に守る：
-     *  1. 約 3 秒の大きさを −20 dBFS に向ける（音があるとき＝雑音の床 +10 dB より大きいときだけ）
+     *  1. 約 10 秒の大きさを −20 dBFS に向ける（音があるとき＝雑音の床 +10 dB より大きいときだけ）
      *  2. 山：最近の山（2 秒保持、その後 6 dB/s で下がる）が −3 dBFS を超えない所まで。急な大きな音ではその場で下げる
      *  3. 雑音：雑音除去の後の雑音の床が −60 dBFS を超えない所まで（静かな部屋でサーッという音を持ち上げない）
-     * 録り始め（エンジンを動かして 3 秒）は 0.3 秒の大きさで、毎秒 30 dB まで速く合わせる。その後は上げ 6・下げ 10 dB/s
+     * 録り始め（エンジンを動かして 3 秒）は 0.3 秒の大きさで、毎秒 30 dB まで速く合わせる。その後は約 10 秒の大きさで、上げ 3・下げ 10 dB/s。
+     * 小さい音は足りない分の半分だけ上げる（2:1）。遠い音を近い音と同じ大きさにしない
      */
     private fun autoGain(step: Float) {
         if (blockPeak >= peakHold) { peakHold = blockPeak; peakAge = 0 }
@@ -663,8 +664,10 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
         val maxNoise = AudioParams.AUTO_NOISE_MAX - (stats.noiseDb - stats.nsDepthDb)
         val maxG = minOf(maxPeak, maxNoise, 30f)
         if (lvl > stats.noiseDb + 10f && framesSeen > framesPerSec / 2) {
-            val want = (AudioParams.AUTO_TARGET - lvl).coerceIn(-20f, max(-20f, maxG))
-            val up = if (fast) 30f else 6f; val down = if (fast) 30f else 10f
+            // 上げるのは足りない分の半分（距離の手がかりを残す）、下げるのは全部
+            val full = AudioParams.AUTO_TARGET - lvl
+            val want = (if (full > 0f) AudioParams.AUTO_BOOST_RATIO * full else full).coerceIn(-20f, max(-20f, maxG))
+            val up = if (fast) 30f else 3f; val down = if (fast) 30f else 10f
             gainDbNow = if (want > gainDbNow) min(want, gainDbNow + up * step) else max(want, gainDbNow - down * step)
         }
         if (gainDbNow > maxG) gainDbNow = max(maxG, -20f)

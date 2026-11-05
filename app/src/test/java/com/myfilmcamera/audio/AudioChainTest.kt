@@ -333,8 +333,11 @@ class AudioChainTest {
             val chain = AudioChain(fs).apply { params = off.copy(gainMode = GainMode.AUTO) }
             val (ol, _) = run(chain, x.copyOf(), x.copyOf())
             val outDb = db(rms(ol, 10 * fs, n)) + 3.01
-            println("::notice::auto $name: in ${"%.1f".format(db(rms(x, 10 * fs, n)) + 3.01)} -> out ${"%.1f".format(outDb)} dBFS (gain ${"%.1f".format(chain.stats.gainDb)} dB)")
-            assertEquals(-20.0, outDb, 3.0)
+            val inDb = db(rms(x, 10 * fs, n)) + 3.01
+            println("::notice::auto $name: in ${"%.1f".format(inDb)} -> out ${"%.1f".format(outDb)} dBFS (gain ${"%.1f".format(chain.stats.gainDb)} dB)")
+            // 大きい声は −20 dBFS へ下げる。小さい声は足りない分の半分だけ上げる（遠近を残す）
+            val expect = if (inDb > -20.0) -20.0 else inDb + 0.5 * (-20.0 - inDb)
+            assertEquals(expect, outDb, 3.0)
         }
         // 2) 背景が −70 dBFS なら、雑音の床が −60 dBFS を超えるほどは上げない（静かな部屋のサーッを持ち上げない）
         val n = fs * 14

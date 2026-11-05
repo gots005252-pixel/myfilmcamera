@@ -108,7 +108,11 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     private val ring = FloatArray(ringFrames * 2)
     @Volatile private var writeIdx = 0L
     @Volatile private var readIdx = 0L
-    private val lag = rate / 10
+    /**
+     * 処理を読み取りより遅らせる分。操作音の抑制が、操作の知らせ（タッチ・キー・衝撃。音より 10〜40 ms 遅れて届く）を
+     * 音を処理する前に受け取るため。v0.53.0 で 100 → 60 ms（イヤホンで聞く「録る音」の遅れを詰める）
+     */
+    private val lag = rate * 6 / 100
 
     // 時刻：HAL のフレーム位置と時刻の組（最後の 1 組）と、ずれを求めるための組の並び
     @Volatile private var anchorIdx = -1L
@@ -755,7 +759,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
 
     private fun openMonitor(out: AudioDeviceInfo, mode: MonitorMode, dspDelay: Long) {
         // 直接は短く（10 ms ごとに書く）、録る音は処理の回のむらを吸う分だけ長めに
-        val target = if (mode == MonitorMode.DIRECT) rate / 50 else rate / 25
+        val target = if (mode == MonitorMode.DIRECT) rate / 50 else rate / 40
         val short = monStage >= 1
         val enc = if (short) AudioFormat.ENCODING_PCM_16BIT else AudioFormat.ENCODING_PCM_FLOAT
         val bpf = if (short) 4 else 8

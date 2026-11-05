@@ -170,7 +170,7 @@ fun AudioScreen(
             GainSlider(if (auto) (ui.gainNowDb ?: p.gainDb.toFloat()).roundToInt().coerceIn(AudioParams.GAIN_MIN, AudioParams.GAIN_MAX) else p.gainDb,
                 enabled = app && !auto) { onParams(p.copy(gainDb = it)) }
             Text(
-                if (auto) "自動：約 3 秒の大きさを −20 dBFS に。山は −3 dBFS、静かな所の雑音は −60 dBFS を超えない所まで（つまみは今の音量）"
+                if (auto) "自動：約 10 秒の大きさを −20 dBFS に。小さい音は足りない分の半分だけ上げて遠近を残す。山は −3 dBFS、静かな所の雑音は −60 dBFS を超えない所まで（つまみは今の音量）"
                 else "固定：この音量のまま。大きな音はリミッターで −1 dBFS に抑える",
                 color = Quiet, fontSize = 11.sp, lineHeight = 13.sp,
             )

@@ -182,6 +182,8 @@ class MainActivity : ComponentActivity() {
     private var audioMenuOpen by mutableStateOf(false)
     /** 録音に使う入力の印（USB 機器の抜き差しで変わったらエンジンを作り直す） */
     private var audioRouteKey = ""
+    /** イヤホンがつながっていたか（つないだ瞬間を知るため） */
+    private var headphonesSeen = true
     private val audioDeviceCallback = object : android.media.AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>?) = onAudioDevicesChanged()
         override fun onAudioDevicesRemoved(removed: Array<out android.media.AudioDeviceInfo>?) = onAudioDevicesChanged()
@@ -191,7 +193,14 @@ class MainActivity : ComponentActivity() {
     private fun onAudioDevicesChanged() {
         val k = com.myfilmcamera.audio.AudioRoute.key(this, settings.mic)
         menuTick++
-        // イヤホンの抜き差し：録画中でもその場で鳴らす・止める
+        // イヤホンの抜き差し：録画中でもその場で鳴らす・止める。つないだときに「切」なら「録る音」にする
+        val hp = AudioEngine.headphones(this)
+        if (hp && !headphonesSeen && settings.audio && settings.audioParams.monitor == com.myfilmcamera.audio.dsp.MonitorMode.OFF) {
+            applySettings(settings.copy(audioParams = settings.audioParams.copy(monitor = com.myfilmcamera.audio.dsp.MonitorMode.RECORDED)))
+        }
+        if (hp && !headphonesSeen && settings.audio)
+            showMessage("イヤホン：" + (if (settings.audioParams.monitor == com.myfilmcamera.audio.dsp.MonitorMode.DIRECT) "マイクの音を直接" else "録る音") + "を聞いています")
+        headphonesSeen = hp
         audioEngine?.refreshMonitor()
         if (k != audioRouteKey) audioRouteKey = k
         syncAudioEngine()

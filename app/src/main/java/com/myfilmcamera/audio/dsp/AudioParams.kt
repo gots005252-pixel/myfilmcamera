@@ -27,14 +27,16 @@ enum class StereoMode(val label: String) { AB("AB"), MS("MS"); }
 /**
  * 音量の決め方（v0.51.0 で「自動」と「最適化」を 1 つにまとめた）。
  *  - 固定：gainDb のまま（リミッターだけが山を抑える）
- *  - 自動：約 3 秒の大きさを −20 dBFS に向けて連続的に動かす（−20〜+30 dB）。ただし同時に 2 つの上限を守る：
+ *  - 自動：約 10 秒の大きさを −20 dBFS に向けて連続的に動かす（−20〜+30 dB）。ただし同時に 2 つの上限を守る：
  *    山（最近 2 秒）が −3 dBFS を超えない、雑音の床（雑音除去の後）が −60 dBFS を超えない。
- *    録り始め（エンジンを動かして 3 秒）は速く合わせる
+ *    録り始め（エンジンを動かして 3 秒）は速く合わせる。
+ *    v0.53.0：小さい音を上げるのは足りない分の半分（2:1）。遠い音ほど小さいという距離の手がかりを残す
+ *    （全部埋めると、遠い音も近い音と同じ大きさになり、近くに聞こえる）。大きい音を下げるのは全部
  */
 enum class GainMode(val label: String) { FIXED("固定"), AUTO("自動"); }
 
 /**
- * イヤホンで聞く音。
+ * イヤホンで聞く音（v0.53.0 から既定は「録る音」：イヤホンをつなげばそのまま聞ける。スピーカーには鳴らさない）。
  *  - RECORDED：録る音（処理後）そのもの。処理の分だけ約 0.13 秒遅れる
  *  - DIRECT：マイクの音をすぐ返す（約 0.02 秒）。処理は掛からない（口の動きと合わせて聞きたいとき）
  */
@@ -77,7 +79,7 @@ data class AudioParams(
     /** 録画していない間もメーターを出す */
     val standbyMeter: Boolean = true,
     /** イヤホンで聞く（切・録る音・直接） */
-    val monitor: MonitorMode = MonitorMode.OFF,
+    val monitor: MonitorMode = MonitorMode.RECORDED,
     /** イヤホンの音量 [dB]（録る音には影響しない） */
     val monitorDb: Int = 0,
     /** MS：デコードせず、左 = M・右 = S のまま書く（編集で広がりを決める） */
@@ -121,6 +123,8 @@ data class AudioParams(
         const val AUTO_TARGET = -20f
         const val AUTO_PEAK_MAX = -3f
         const val AUTO_NOISE_MAX = -60f
+        /** 小さい音を上げるとき、−20 dBFS まで足りない分のうち埋める割合 */
+        const val AUTO_BOOST_RATIO = 0.5f
         /** 絞りの量 → 横の音の抑え（0〜0.75）と、周りに広がった音の残し方（1〜0.42） */
         fun lateralDepth(focus01: Float) = 0.75f * focus01
         fun diffuseFloor(focus01: Float): Float { val t = ((focus01 - 0.4f) / 0.6f).coerceIn(0f, 1f); return 1f - 0.58f * t * t * (3 - 2 * t) }
