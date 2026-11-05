@@ -444,7 +444,10 @@ class AudioChain(private val fs: Int = 48_000, calibDb: FloatArray? = null) {
                 var sr = 0.5f * (reL[k] - reR[k]); var si = 0.5f * (imL[k] - imR[k])
                 val dg = dirGain[k]; mr *= dg; mi *= dg
                 if (internalStereo) {
-                    val e = sEq[k]
+                    // S を持ち上げるのは、2 本で似た音（空気を伝わって来た音）だけ。似ていない音（風・マイクのサーッという音）は
+                    // S にそのまま入るので、持ち上げると風を左右に最大 12 dB 増やしてしまう（v0.53.5）
+                    val e0 = sEq[k]
+                    val e = if (e0 > 1f) 1f + (e0 - 1f) * smoothstep(0.2f, 0.5f, coherence(k, fast = true)) else e0
                     val r0 = sr
                     sr = si * e; si = -r0 * e
                 }

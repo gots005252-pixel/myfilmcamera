@@ -384,4 +384,18 @@ class AudioChainTest {
         assertTrue("「弱」はサーッという音だけ", chain.stats.nsDepthDb < 1f)
         assertTrue("低い音を残す", outDb > inDb - 3.0)
     }
+
+    @Test fun msDoesNotBoostIncoherentLowSound() {
+        // 風・マイクのサーッという音のように 2 本で似ていない低い音は、MS の S の持ち上げ（最大 ×4）を受けない（v0.53.5）
+        val n = fs * 6
+        val wl = lowNoise(n, 7, 0.02, 300.0); val wr = lowNoise(n, 8, 0.02, 300.0)
+        val ab = AudioChain(fs).apply { params = off.copy(stereo = StereoMode.AB) }
+        val ms = AudioChain(fs).apply { params = off.copy(stereo = StereoMode.MS) }
+        val (al, ar) = run(ab, wl.copyOf(), wr.copyOf())
+        val (ml, mr) = run(ms, wl.copyOf(), wr.copyOf())
+        val side = { l: FloatArray, r: FloatArray -> bandRms(FloatArray(n) { 0.5f * (l[it] - r[it]) }, 2 * fs, n, 80.0, 300.0) }
+        val d = db(side(ml, mr) / side(al, ar))
+        println("::notice::MS incoherent low: side 80-300 Hz MS vs AB ${"%.1f".format(d)} dB")
+        assertTrue("似ていない低い音を S で持ち上げない", d < 2.0)
+    }
 }
