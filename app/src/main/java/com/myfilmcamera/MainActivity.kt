@@ -718,18 +718,18 @@ class MainActivity : ComponentActivity() {
         }
         var s = settings.copy(mode = m, video = false)
         // Tv のシャッター速度を、選べる値に合わせる
-        if (m != ExposureMode.P) s = s.copy(shutterNs = nearest(controller.shutterChoices, s.shutterNs))
+        if (m == ExposureMode.TV) s = s.copy(shutterNs = nearest(controller.shutterChoices, s.shutterNs))
         applySettings(s)
         dialTarget = wheelTarget(m)
         showAssignment()
     }
 
     /**
-     * ダイヤル（コントロールホイール）の割り当て：P＝露出補正、Tv＝シャッター速度。
+     * ダイヤル（コントロールホイール）の割り当て：AUTO・P＝露出補正、Tv＝シャッター速度。
      * 音量キーも初めはこれと同じ（Tv では下の帯の項目をタップすると変えられる。露出補正はゲージのタッチで）
      */
     private fun wheelTarget(m: ExposureMode): DialTarget = when (m) {
-        ExposureMode.P -> DialTarget.EV
+        ExposureMode.AUTO, ExposureMode.P -> DialTarget.EV
         ExposureMode.TV -> DialTarget.SHUTTER
     }
 
@@ -739,9 +739,9 @@ class MainActivity : ComponentActivity() {
         DialTarget.ISO -> "ISO"
     }
 
-    /** 音量キーで動かす項目：P は露出補正に固定、Tv は露出表示で選んだ項目 */
+    /** 音量キーで動かす項目：AUTO・P は露出補正に固定、Tv は露出表示で選んだ項目 */
     private fun volumeTarget(): DialTarget =
-        if (settings.mode == ExposureMode.P) DialTarget.EV else dialTarget
+        if (settings.mode != ExposureMode.TV) DialTarget.EV else dialTarget
 
     /** いまの割り当てを知らせる */
     private fun showAssignment() {
@@ -759,7 +759,8 @@ class MainActivity : ComponentActivity() {
     private fun selectDialTarget(t: DialTarget) {
         when {
             // P では Tv の項目は押せない（下の帯で無効）ので、ここに来るのは ISO
-            settings.mode == ExposureMode.P && t != DialTarget.EV -> showMessage("P はダイヤル・音量キーとも露出補正です（ISOは FUNC で）")
+            settings.mode != ExposureMode.TV && t != DialTarget.EV ->
+                showMessage("${settings.mode.label} はダイヤル・音量キーとも露出補正です（ISOは FUNC で。AUTO では固定した ISO が上限）")
             else -> { dialTarget = t; showMessage("音量キー：${targetLabel(t)}") }
         }
     }
@@ -812,7 +813,7 @@ class MainActivity : ComponentActivity() {
     private fun adjust(target: DialTarget, d: Int) {
         when (target) {
             DialTarget.EV -> applySettings(settings.copy(userEv = stepEv(settings.userEv, d)))
-            DialTarget.SHUTTER -> if (settings.mode != ExposureMode.P) {
+            DialTarget.SHUTTER -> if (settings.mode == ExposureMode.TV) {
                 // 長い順。動画では1コマより長い速度は選べない
                 val list = controller.shutterChoices.let { l -> if (settings.video) l.filter { it <= settings.frameNs + 1_000_000L }.ifEmpty { l } else l }
                 val i = list.indexOf(nearest(list, settings.shutterNs))

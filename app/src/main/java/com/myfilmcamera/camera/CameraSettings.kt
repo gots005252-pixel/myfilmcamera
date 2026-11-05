@@ -17,8 +17,14 @@ import com.myfilmcamera.tone.ToneParams
 import java.util.Locale
 
 /** 撮影モード。Pixel は絞り固定なので Av は持たない。M はやめた（保存されていた M は P として読む） */
+/**
+ * 露出のモード。
+ *  - AUTO：ISO とシャッター速度の両方をアプリが決める（プログラム線図で釣り合いをとる。ISO を固定するとそれが上限）
+ *  - P：本体の自動露出（ISO を固定すると、シャッター速度だけをアプリが合わせる）
+ *  - Tv：シャッター速度を決め、ISO をアプリが合わせる（ISO を固定するとそれが上限）
+ */
 enum class ExposureMode(val label: String) {
-    P("P"), TV("Tv");
+    AUTO("AUTO"), P("P"), TV("Tv");
 }
 
 enum class WhiteBalance(val label: String, val awbMode: Int) {

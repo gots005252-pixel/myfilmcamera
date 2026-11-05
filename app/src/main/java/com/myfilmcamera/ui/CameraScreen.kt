@@ -590,10 +590,10 @@ private fun Panel(
         verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
     ) {
         // モードと再生
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Key("P", Modifier.size(52.dp, 36.dp), selected = settings.mode == ExposureMode.P, enabled = !recording) { onMode(ExposureMode.P) }
-            Key("Tv", Modifier.size(52.dp, 36.dp), selected = settings.mode == ExposureMode.TV, enabled = !recording) { onMode(ExposureMode.TV) }
-            IconKey(Picto.PLAY, Modifier.size(52.dp, 36.dp), selected = false, enabled = !recording, onClick = onPlayback)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            for (m in ExposureMode.entries)
+                Key(m.label, Modifier.weight(if (m == ExposureMode.AUTO) 1.3f else 1f).height(36.dp), selected = settings.mode == m, enabled = !recording) { onMode(m) }
+            IconKey(Picto.PLAY, Modifier.weight(1f).height(36.dp), selected = false, enabled = !recording, onClick = onPlayback)
         }
         // 露出補正（タッチ・ドラッグ）
         EvGauge(settings.userEv, active = dialTarget == DialTarget.EV, dial = wheelTarget == DialTarget.EV, onEvSet = onEvSet)
@@ -814,8 +814,8 @@ private fun BottomInfo(
         ExpoItem("Tv", CameraSettings.shutterLabel(if (shutterSet) setNs else live.exposureTimeNs),
             active = target == DialTarget.SHUTTER, dial = wheel == DialTarget.SHUTTER, enabled = shutterSet) { onTarget(DialTarget.SHUTTER) }
         ExpoItem("Av", "F" + (aperture?.let { String.format(Locale.US, "%.1f", it) } ?: "-"), active = false, dial = false, enabled = false) {}
-        // Tv で ISO を固定したときは、その値を上限に自動で動く
-        val tvCap = s.mode == ExposureMode.TV && s.iso != null
+        // AUTO・Tv で ISO を固定したときは、その値を上限に自動で動く
+        val tvCap = s.mode != ExposureMode.P && s.iso != null
         ExpoItem(if (s.iso == null) "ISO A" else if (tvCap) "ISO A≤${s.iso}" else "ISO", (if (tvCap) live.iso else s.iso ?: live.iso)?.toString() ?: "-",
             active = target == DialTarget.ISO, dial = wheel == DialTarget.ISO, enabled = true) { onTarget(DialTarget.ISO) }
         ExpoItem("±", CameraSettings.evLabel(s.userEv), active = target == DialTarget.EV, dial = wheel == DialTarget.EV, enabled = true) { onTarget(DialTarget.EV) }

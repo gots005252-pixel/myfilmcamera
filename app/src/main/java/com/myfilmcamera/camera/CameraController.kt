@@ -50,6 +50,7 @@ import java.util.concurrent.Executor
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
+import kotlin.math.log2
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -200,7 +201,22 @@ class CameraController(private val context: Context) {
 
     /** 撮影設定。変えるとプレビューの要求に反映する */
     @Volatile var settings: CameraSettings = CameraSettings()
-        set(value) { field = value; handler.post { updateRepeating() } }
+        set(value) {
+            val before = field
+            field = value
+            // 本体の自動露出からアプリの露出に切り替えたとき：いま本体が使っている露出から始める（明るさが跳ばない）
+            if (!before.manualSensor && value.manualSensor) _live.value.let { l ->
+                val t = l.exposureTimeNs; val iso = l.iso
+                if (t != null && iso != null && t > 0 && iso > 0) { autoExposureNs = t; autoIso = iso }
+            }
+            // AUTO に入ったとき：いまセンサーが使っている露出量（Tv・P のどちらから来ても）を、プログラム線図に振り分け直す
+            if (value.mode == ExposureMode.AUTO && before.mode != ExposureMode.AUTO) {
+                val l = _live.value
+                val e = if (l.exposureTimeNs != null && l.iso != null) l.exposureTimeNs.toDouble() * l.iso else autoExposureNs.toDouble() * autoIso
+                handler.post { val r = programLine(e, value); autoExposureNs = r.first; autoIso = r.second }
+            }
+            handler.post { updateRepeating() }
+        }
 
     /** アプリ側AEが決めている現在の露出（マニュアル系のモードで使う） */
     @Volatile private var autoExposureNs: Long = 1_000_000_000L / 60
@@ -460,21 +476,63 @@ class CameraController(private val context: Context) {
 
     // ---------------------------------------------------------------- 露出
 
-    /** 自動で動かす ISO の上限（Tv で ISO を固定したときはその値） */
+    /** 自動で動かす ISO の上限（AUTO・Tv で ISO を固定したときはその値） */
     private fun isoCap(s: CameraSettings): Int =
-        if (s.mode == ExposureMode.TV && s.iso != null) s.iso.coerceIn(isoRange.lower, isoRange.upper) else isoRange.upper
+        if (s.mode != ExposureMode.P && s.iso != null) s.iso.coerceIn(isoRange.lower, isoRange.upper) else isoRange.upper
+
+    /** 自動で決めるシャッター速度の上限（写真は手ぶれの限界、動画は 1 コマ） */
+    private fun maxAutoShutterNs(s: CameraSettings): Long =
+        minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS, if (s.video) s.frameNs else Long.MAX_VALUE)
+
+    /**
+     * AUTO のプログラム線図：露出量 E（露出時間 [ns] × ISO）を、ISO とシャッター速度に振り分ける。戻り値の 3 つ目は
+     * 合わせきれずに端に張り付いたか（−1 = 明るすぎ、+1 = 暗すぎ、0 = 合っている）。
+     *  1. 明るい所：ISO は最低のまま、シャッター速度を速くする（ノイズが一番少ない）
+     *  2. 暗くなると、ぶれない速さ tSafe から、ISO（〜AUTO_ISO_SOFT）とシャッター速度（〜tSafe の 2 倍）を
+     *     同じ割合（段数の比）で一緒に動かす。どちらか一方だけを使い切らない
+     *  3. まだ足りなければ ISO を上限まで
+     *  4. 最後にシャッター速度を上限（写真 1/8 秒・動画 1 コマ）まで
+     * tSafe は、写真 1/60 秒をズームの倍率で速くしたもの（望遠ほどぶれやすい）、動画は 1/(2×コマ数)（180° シャッター。
+     * 動きが自然に流れる）
+     */
+    private fun programLine(e: Double, s: CameraSettings): Triple<Long, Int, Int> {
+        val isoMin = isoRange.lower.toDouble()
+        val isoMax = isoCap(s).toDouble().coerceAtLeast(isoMin)
+        val isoSoft = AUTO_ISO_SOFT.toDouble().coerceIn(isoMin, isoMax)
+        val tMin = exposureRange.lower.toDouble()
+        val tMax = maxAutoShutterNs(s).toDouble().coerceAtLeast(tMin)
+        val tSafe = (if (s.video) 1e9 / (2.0 * s.videoFps) else 1e9 / (AUTO_HAND_HZ * zoomRatio.coerceAtLeast(1f))).coerceIn(tMin, tMax)
+        val tBal = (tSafe * 2).coerceAtMost(tMax)
+        fun out(t: Double, iso: Double, lim: Int) = Triple(t.toLong(), iso.roundToInt(), lim)
+        // 1. ISO 最低
+        if (e <= isoMin * tSafe) {
+            val t = e / isoMin
+            return if (t < tMin) out(tMin, isoMin, -1) else out(t, isoMin, 0)
+        }
+        // 2. ISO とシャッター速度を一緒に
+        val a = log2(isoSoft / isoMin); val b = log2(tBal / tSafe)
+        val x = log2(e / (isoMin * tSafe))
+        if (x <= a + b && a + b > 0) {
+            return out(tSafe * 2.0.pow(x * b / (a + b)), isoMin * 2.0.pow(x * a / (a + b)), 0)
+        }
+        // 3. ISO を上限まで
+        if (e <= isoMax * tBal) return out(tBal, e / tBal, 0)
+        // 4. シャッター速度を上限まで
+        val t = e / isoMax
+        return if (t > tMax) out(tMax, isoMax, 1) else out(t, isoMax, 0)
+    }
 
     /** 現在のモードでセンサーに渡す露出時間とISO。null = ISPのAEに任せる */
     private fun manualExposure(s: CameraSettings): Pair<Long, Int>? {
         if (!s.manualSensor || !supportsManual) return null
         var t = when (s.mode) {
             ExposureMode.TV -> s.shutterNs
-            ExposureMode.P -> autoExposureNs
+            ExposureMode.P, ExposureMode.AUTO -> autoExposureNs
         }
         // 動画：1コマより長い露出はできない
         if (s.video) t = minOf(t, s.frameNs)
-        // Tv：ISO は自動（固定した値は上限）。P：固定した ISO はそのまま
-        val iso = if (s.mode == ExposureMode.TV) autoIso.coerceAtMost(isoCap(s)) else s.iso ?: autoIso
+        // AUTO・Tv：ISO は自動（固定した値は上限）。P：固定した ISO はそのまま
+        val iso = if (s.mode != ExposureMode.P) autoIso.coerceAtMost(isoCap(s)) else s.iso ?: autoIso
         return t.coerceIn(exposureRange.lower, exposureRange.upper) to iso.coerceIn(isoRange.lower, isoRange.upper)
     }
 
@@ -508,6 +566,21 @@ class CameraController(private val context: Context) {
                 return@post
             }
             if (!supportsManual) return@post
+            if (s.mode == ExposureMode.AUTO) {
+                // AUTO：露出量を動かし、プログラム線図で ISO とシャッター速度に振り分ける
+                val delta = err.coerceIn(-2f, 2f)
+                val e0 = autoExposureNs.toDouble() * autoIso
+                val factor = 2.0.pow((delta * 0.5f).coerceIn(-MAX_STEP_DOWN_EV, MAX_STEP_UP_EV).toDouble())
+                val (t, iso, lim) = programLine(if (abs(delta) < 0.1f) e0 else e0 * factor, s)
+                val atLimit = (lim < 0 && err < 0f) || (lim > 0 && err > 0f)
+                residualEv = if (atLimit) residualEv + (err.coerceIn(RESIDUAL_MIN_EV, RESIDUAL_MAX_EV) - residualEv) * 0.4f
+                    else residualEv * 0.7f
+                // ズームで tSafe が変わったときも振り分け直す。丸めの揺れ（1% 未満）では送り直さない
+                if (abs(t - autoExposureNs) > autoExposureNs / 100 || abs(iso - autoIso) > autoIso / 100) {
+                    autoExposureNs = t; autoIso = iso; updateRepeating()
+                }
+                return@post
+            }
             val shutterFixed = s.mode != ExposureMode.P
             // Tv では ISO を固定しても自動で動かす（固定した値は上限）。キヤノン機の Tv は絞りで合わせるが、スマホには絞りがない
             val isoFixed = s.mode == ExposureMode.P && s.iso != null
@@ -516,7 +589,7 @@ class CameraController(private val context: Context) {
 
             // 動かせる側（シャッター速度か ISO）が端に張り付いて、それ以上合わせられない分は、
             // アプリのゲインで補う（露出補正が効かない・明るさが追従しないのを防ぐ）
-            val maxT = minOf(exposureRange.upper, MAX_AUTO_SHUTTER_NS, if (s.video) s.frameNs else Long.MAX_VALUE)
+            val maxT = maxAutoShutterNs(s)
             val atLimit = if (isoFixed) {
                 (err < 0f && autoExposureNs <= exposureRange.lower) || (err > 0f && autoExposureNs >= maxT)
             } else {
@@ -962,8 +1035,12 @@ class CameraController(private val context: Context) {
         private const val MAX_STEP_UP_EV = 0.25f
         private const val MAX_STEP_DOWN_EV = 0.5f
         private const val RESIDUAL_MAX_EV = 2f
-        /** P・ISO固定でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
+        /** P・ISO固定・AUTO でシャッター速度を自動で決めるときの上限（手ぶれ対策） */
         private const val MAX_AUTO_SHUTTER_NS = 1_000_000_000L / 8
+        /** AUTO：写真でぶれない速さ（1× で 1/60 秒、ズームの倍率だけ速くする） */
+        private const val AUTO_HAND_HZ = 60.0
+        /** AUTO：シャッター速度と一緒に上げる ISO の上限（これより上は、シャッター速度を遅くしきれないときだけ） */
+        private const val AUTO_ISO_SOFT = 1600
 
         /** 端末の向き（OrientationEventListener の角度）を 0・90・180・270 に丸める */
         fun snapOrientation(deg: Int): Int = ((deg + 45) / 90 * 90) % 360
