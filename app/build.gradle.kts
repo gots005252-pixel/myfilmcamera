@@ -12,8 +12,8 @@ android {
         applicationId = "com.myfilmcamera"
         minSdk = 33          // Pixel 9a 前提。10bit出力やDynamicRangeProfilesを素直に使える
         targetSdk = 36
-        versionCode = 121
-        versionName = "0.55.0"
+        versionCode = 122
+        versionName = "0.56.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // ライブラリの他言語の文字列を入れない
         resourceConfigurations += listOf("ja", "en")
@@ -86,6 +86,8 @@ dependencies {
     // 使えない端末では ZXing（端末内で完結）
     implementation("com.google.android.gms:play-services-mlkit-barcode-scanning:18.3.1")
     implementation("com.google.zxing:core:3.5.3")
+    // 3D スキャン：位置・向き（VIO）と深度。Play 開発者サービス for AR を使う（任意）
+    implementation("com.google.ar:core:1.50.0")
 
     testImplementation("junit:junit:4.13.2")
 }

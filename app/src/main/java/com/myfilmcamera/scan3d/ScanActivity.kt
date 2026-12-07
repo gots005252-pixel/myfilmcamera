@@ -1,0 +1,277 @@
+package com.myfilmcamera.scan3d
+
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
+import android.opengl.GLSurfaceView
+import android.os.Bundle
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.google.ar.core.ArCoreApk
+import com.google.ar.core.Config
+import com.google.ar.core.Session
+import com.myfilmcamera.ui.keyFrame
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+
+/**
+ * 3D スキャンの画面（引継書「3D スキャン機能の仕様」）。ARCore にカメラを渡すので、撮影画面とは別の Activity にした。
+ * 撮影画面は onPause で Camera2 を閉じ、ここから戻ると元のモードのまま開き直す。
+ */
+class ScanActivity : ComponentActivity() {
+    private lateinit var engine: ScanEngine
+    private lateinit var glView: GLSurfaceView
+    private var session: Session? = null
+    private var installRequested = false
+    private var ui by mutableStateOf(ScanUi())
+    private var error by mutableStateOf<String?>(null)
+    private var levelDeg by mutableStateOf<Float?>(null)
+    private var displayDeg = 90
+
+    private val sensors = object : SensorEventListener {
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+        override fun onSensorChanged(e: SensorEvent) {
+            when (e.sensor.type) {
+                Sensor.TYPE_GYROSCOPE -> engine.omega = ScanGuide.omega(e.values[0], e.values[1], e.values[2])
+                Sensor.TYPE_GRAVITY -> {
+                    engine.gravity = floatArrayOf(e.values[0], e.values[1], e.values[2])
+                    // 撮影画面と同じ水準器（画面の座標での水平線の傾き）
+                    val ax = e.values[0]; val ay = e.values[1]
+                    val (r, u) = when (displayDeg) { 90 -> -ay to ax; 270 -> ay to -ax; 180 -> -ax to -ay; else -> ax to ay }
+                    levelDeg = if (hypot(r, u) < 3f) null else Math.toDegrees(atan2(r, u).toDouble()).toFloat()
+                }
+            }
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) { updateRotation() }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        engine = ScanEngine(applicationContext) { ui = it }
+        glView = GLSurfaceView(this).apply {
+            preserveEGLContextOnPause = true
+            setEGLContextClientVersion(3)
+            setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+            setRenderer(object : GLSurfaceView.Renderer {
+                override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) = engine.onSurfaceCreated()
+                override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) = engine.onSurfaceChanged(w, h)
+                override fun onDrawFrame(gl: GL10?) = engine.onDrawFrame()
+            })
+            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+        }
+        val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean { engine.onScale(d.scaleFactor); return true }
+        })
+        var downX = 0f; var downY = 0f; var downT = 0L; var multi = false
+        glView.setOnTouchListener { v, e ->
+            scale.onTouchEvent(e)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y; downT = e.eventTime; multi = false }
+                MotionEvent.ACTION_POINTER_DOWN -> multi = true
+                MotionEvent.ACTION_UP -> {
+                    if (!multi && hypot(e.x - downX, e.y - downY) < 24f && e.eventTime - downT < 400) {
+                        engine.onTap(e.x, e.y); v.performClick()
+                    }
+                }
+            }
+            true
+        }
+        setContent { Screen() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateRotation()
+        getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
+        if (session == null && !openSession()) return
+        try { session?.resume() } catch (e: Exception) { error = "カメラを開けません：${e.message}"; return }
+        glView.onResume()
+        getSystemService(SensorManager::class.java)?.let { sm ->
+            sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(sensors, it, SensorManager.SENSOR_DELAY_GAME) }
+            sm.getDefaultSensor(Sensor.TYPE_GRAVITY)?.let { sm.registerListener(sensors, it, SensorManager.SENSOR_DELAY_UI) }
+        }
+    }
+
+    override fun onPause() {
+        getSystemService(SensorManager::class.java)?.unregisterListener(sensors)
+        getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
+        glView.onPause()
+        session?.pause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        engine.release()
+        session?.close()
+        session = null
+        super.onDestroy()
+    }
+
+    private fun updateRotation() {
+        val r = display?.rotation ?: 1
+        displayDeg = r * 90
+        engine.setRotation(r)
+    }
+
+    /** ARCore の入れ込み・セッションの用意。続けられないときは false */
+    private fun openSession(): Boolean {
+        try {
+            when (ArCoreApk.getInstance().requestInstall(this, !installRequested)) {
+                ArCoreApk.InstallStatus.INSTALL_REQUESTED -> { installRequested = true; return false }
+                else -> {}
+            }
+            val s = Session(this)
+            val cfg = Config(s)
+            val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
+            cfg.depthMode = if (depthOk) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
+            cfg.focusMode = Config.FocusMode.AUTO
+            cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+            cfg.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
+            cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
+            s.configure(cfg)
+            session = s
+            engine.session = s
+            if (!depthOk) error = "この端末は ARCore の深度に対応していません"
+            return true
+        } catch (e: Exception) {
+            error = "ARCore を使えません：${e.javaClass.simpleName} ${e.message ?: ""}"
+            return false
+        }
+    }
+
+    // ------------------------------------------------------------ 画面
+
+    @androidx.compose.runtime.Composable
+    private fun Screen() {
+        Row(Modifier.fillMaxSize().background(Color.Black)) {
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                AndroidView({ glView }, Modifier.fillMaxSize())
+                Guide(Modifier.align(Alignment.TopStart).padding(8.dp))
+                levelDeg?.let { Level(it) }
+            }
+            Panel(Modifier.width(184.dp).fillMaxHeight())
+        }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun Guide(m: Modifier) {
+        val u = ui
+        val text = error ?: u.message ?: when (u.phase) {
+            ScanEngine.Phase.AIM -> if (!u.tracking) "端末をゆっくり動かして、まわりを見せてください" else "対象を置いた面をタップして、範囲の箱を置きます"
+            ScanEngine.Phase.READY -> "ピンチで箱の大きさ（${"%.2f".format(u.boxSize)} m）。開始で一周します"
+            ScanEngine.Phase.SCANNING -> when (u.verdict) {
+                ScanGuide.Verdict.NOT_TRACKING -> "追跡が外れました。少し戻ってください"
+                ScanGuide.Verdict.BLUR -> "ゆっくり"
+                ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
+                else -> "対象のまわりをゆっくり一周（使ったコマ ${u.keyframes}）"
+            }
+            ScanEngine.Phase.BUILDING -> "面を作っています…"
+            ScanEngine.Phase.PREVIEW -> "できました。保存するか破棄してください"
+            ScanEngine.Phase.SAVING -> "保存しています…"
+        }
+        Text(text, color = Color.White, fontSize = 15.sp,
+            modifier = m.background(Color(0x99000000), RoundedCornerShape(4.dp)).padding(horizontal = 10.dp, vertical = 6.dp))
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun Level(deg: Float) {
+        val ok = abs(deg) < 1f
+        Canvas(Modifier.fillMaxSize()) {
+            val c = Offset(size.width / 2, size.height / 2)
+            val len = size.width * 0.15f
+            val rad = Math.toRadians(deg.toDouble())
+            val dx = (kotlin.math.cos(rad) * len).toFloat(); val dy = (kotlin.math.sin(rad) * len).toFloat()
+            drawLine(if (ok) Color(0xFF3CC85A) else Color(0xCCFFFFFF), Offset(c.x - dx, c.y - dy), Offset(c.x + dx, c.y + dy), if (ok) 4f else 2.5f)
+        }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun Panel(m: Modifier) {
+        val u = ui
+        Column(m.background(Color(0xFF161616)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
+            Text("3D スキャン（物体）", color = Color(0xFFF2EEE6), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Coverage(u.coverage, Modifier.fillMaxWidth().height(60.dp))
+            val info = buildString {
+                append("コマ ${u.keyframes}　ボクセル ${u.voxels / 1000}k")
+                if (u.full) append("\n上限に達しました")
+                u.dimsMm?.let { append("\n幅 %.0f × 奥 %.0f × 高 %.0f mm".format(it[0], it[1], it[2])) }
+                if (u.triangles > 0) append("\n三角形 ${u.triangles / 1000}k")
+            }
+            Text(info, color = Color(0xFFA8A398), fontSize = 12.sp)
+            when (u.phase) {
+                ScanEngine.Phase.AIM, ScanEngine.Phase.READY ->
+                    Btn("開始", u.phase == ScanEngine.Phase.READY && error == null) { engine.start() }
+                ScanEngine.Phase.SCANNING -> {
+                    Btn("停止して面を作る", true) { engine.stop() }
+                    Btn("破棄", true) { engine.discard() }
+                }
+                ScanEngine.Phase.PREVIEW -> {
+                    Btn("保存", (u.triangles) > 0) { engine.save() }
+                    Btn("破棄", true) { engine.discard() }
+                }
+                else -> Btn("…", false) {}
+            }
+            Btn("戻る", u.phase != ScanEngine.Phase.SAVING && u.phase != ScanEngine.Phase.BUILDING) { finish() }
+        }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun Btn(label: String, enabled: Boolean, onClick: () -> Unit) {
+        Box(Modifier.fillMaxWidth().height(40.dp).keyFrame(false, enabled, 8.dp, onClick), contentAlignment = Alignment.Center) {
+            Text(label, color = if (enabled) Color(0xFFF2EEE6) else Color(0xFF666666), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    /** 方位 12 × 仰角 5 の升目。下が低い仰角。撮れた升は緑 */
+    @androidx.compose.runtime.Composable
+    private fun Coverage(cells: BooleanArray, m: Modifier) {
+        Canvas(m) {
+            val cw = size.width / ScanParams.COVER_AZ; val ch = size.height / ScanParams.COVER_EL
+            for (e in 0 until ScanParams.COVER_EL) for (a in 0 until ScanParams.COVER_AZ) {
+                val on = cells[e * ScanParams.COVER_AZ + a]
+                drawRect(if (on) Color(0xFF3CC85A) else Color(0xFF333333),
+                    Offset(a * cw + 1, size.height - (e + 1) * ch + 1), Size(cw - 2, ch - 2))
+            }
+        }
+    }
+}

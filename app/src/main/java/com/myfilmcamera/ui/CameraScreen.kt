@@ -164,6 +164,7 @@ fun CameraScreen(
     onScan: () -> Unit = {},
     onScanAction: (ScanAction) -> Unit = {},
     calibInfo: String? = null,
+    on3dScan: () -> Unit = {},
 ) {
     Row(Modifier.fillMaxSize().background(Color.Black)) {
         // 映像は操作部に寄せて置く（余った幅は左端に回す）
@@ -191,7 +192,7 @@ fun CameraScreen(
             onMode = onMode, onRec = onRec, onPlayback = onPlayback, onZoomSet = onZoomSet, onEvSet = onEvSet,
             onFuncSet = onFuncSet, onWheelStep = onWheelStep, onWheelDir = onWheelDir,
             onHalfPress = onHalfPress, onFullPress = onFullPress, onCancelPress = onCancelPress,
-            onMenu = onMenu,
+            onMenu = onMenu, on3dScan = on3dScan,
         )
     }
 }
@@ -583,6 +584,7 @@ private fun Panel(
     onFullPress: () -> Unit,
     onCancelPress: () -> Unit,
     onMenu: () -> Unit,
+    on3dScan: () -> Unit,
 ) {
     // 上下に余白を分け、操作は中央付近（親指が自然に届く高さ）に集める
     Column(
@@ -593,6 +595,7 @@ private fun Panel(
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             for (m in ExposureMode.entries)
                 Key(m.label, Modifier.weight(if (m == ExposureMode.AUTO) 1.3f else 1f).height(36.dp), selected = settings.mode == m, enabled = !recording) { onMode(m) }
+            Key("3D", Modifier.weight(1f).height(36.dp), selected = false, enabled = !recording, onClick = on3dScan)
             IconKey(Picto.PLAY, Modifier.weight(1f).height(36.dp), selected = false, enabled = !recording, onClick = onPlayback)
         }
         // 露出補正（タッチ・ドラッグ）
