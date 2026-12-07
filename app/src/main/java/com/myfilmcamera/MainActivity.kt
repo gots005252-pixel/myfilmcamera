@@ -492,7 +492,7 @@ class MainActivity : ComponentActivity() {
                         onPlayback = { openGallery() },
                         on3dScan = {
                             if (recording) showMessage("録画中は開けません")
-                            else startActivity(android.content.Intent(this, com.myfilmcamera.scan3d.ScanActivity::class.java))
+                            else startActivity(android.content.Intent(this@MainActivity, com.myfilmcamera.scan3d.ScanActivity::class.java))
                         },
                         onNega = {
                             applySettings(settings.copy(nega = !settings.nega))
