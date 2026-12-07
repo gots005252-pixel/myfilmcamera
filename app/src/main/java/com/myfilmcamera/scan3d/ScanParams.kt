@@ -1,0 +1,66 @@
+package com.myfilmcamera.scan3d
+
+/**
+ * 3D スキャンの定数（引継書「3D スキャン機能の仕様」）。値は実機で決め直す前提の初期値。
+ *
+ * 対象ごとに範囲の箱・ボクセル・深度の遠さを変える。v0.55 で使うのは OBJECT だけ。
+ * ROOM・GARDEN は、物体で精度を詰めたあとに広げるための置き場所（まだ画面から選べない）。
+ */
+enum class ScanTarget { OBJECT, ROOM, GARDEN }
+
+data class ScanParams(
+    val target: ScanTarget,
+    /** 範囲の箱の一辺 [m] の下限・上限・既定 */
+    val boxMinM: Float,
+    val boxMaxM: Float,
+    val boxDefaultM: Float,
+    /** ボクセル＝箱の一辺 ÷ VOXEL_DIV を、この範囲に収める [m] */
+    val voxelMinM: Float,
+    val voxelMaxM: Float,
+    /** 使う深度の範囲 [m]（近すぎ・遠すぎは誤差が大きい） */
+    val depthMinM: Float,
+    val depthMaxM: Float,
+    /** 前に使ったコマからこれ以上動くか回ったコマだけ使う */
+    val keyMinMoveM: Float,
+    val maxVoxels: Int,
+) {
+    fun voxelFor(boxM: Float): Float = (boxM / VOXEL_DIV).coerceIn(voxelMinM, voxelMaxM)
+    fun clampBox(boxM: Float): Float = boxM.coerceIn(boxMinM, boxMaxM)
+
+    companion object {
+        /** ぶれの上限 [px]。深度と色のずれをボクセル以下に抑える */
+        const val BLUR_MAX_PX = 2.0f
+        /** ARCore の上向きと重力センサーの食い違いの上限 [°]。水準器の誤差（約 0.5°）より十分大きい */
+        const val GRAVITY_MAX_DEG = 2.0f
+        const val KEY_MIN_ROT_DEG = 5.0f
+        const val VOXEL_DIV = 256f
+        /** 切り捨て幅（ボクセル数）。深度の揺れを吸収する */
+        const val TRUNC_VOXELS = 4f
+        /** 深度の確からしさ（0〜1）がこれ未満の画素は使わない */
+        const val CONF_MIN = 0.5f
+        /** 面への入射角の cos の下限（斜めから見た画素も少しは使う） */
+        const val COS_MIN = 0.2f
+        /** 1 ボクセルの重みの上限。古い観測に縛られすぎない */
+        const val WEIGHT_MAX = 64f
+        /** 隣の画素と深度がこれ以上違う画素は、物の縁の「浮いた点」として捨てる（割合と、ボクセル数の大きい方） */
+        const val EDGE_JUMP_RATIO = 0.03f
+        const val EDGE_JUMP_VOXELS = 3f
+        /** 三角形の数が全体のこの割合未満の塊は捨てる */
+        const val SMALL_PART_RATIO = 0.01f
+        /** 撮った方向の升目：方位 12 × 仰角 5 */
+        const val COVER_AZ = 12
+        const val COVER_EL = 5
+
+        val OBJECT = ScanParams(ScanTarget.OBJECT, boxMinM = 0.2f, boxMaxM = 1.5f, boxDefaultM = 0.6f,
+            voxelMinM = 0.004f, voxelMaxM = 0.008f, depthMinM = 0.15f, depthMaxM = 2.5f,
+            keyMinMoveM = 0.03f, maxVoxels = 2_000_000)
+        val ROOM = ScanParams(ScanTarget.ROOM, boxMinM = 1.5f, boxMaxM = 6f, boxDefaultM = 4f,
+            voxelMinM = 0.01f, voxelMaxM = 0.02f, depthMinM = 0.3f, depthMaxM = 5f,
+            keyMinMoveM = 0.05f, maxVoxels = 4_000_000)
+        val GARDEN = ScanParams(ScanTarget.GARDEN, boxMinM = 4f, boxMaxM = 20f, boxDefaultM = 10f,
+            voxelMinM = 0.02f, voxelMaxM = 0.05f, depthMinM = 0.5f, depthMaxM = 12f,
+            keyMinMoveM = 0.10f, maxVoxels = 4_000_000)
+
+        fun of(t: ScanTarget) = when (t) { ScanTarget.OBJECT -> OBJECT; ScanTarget.ROOM -> ROOM; ScanTarget.GARDEN -> GARDEN }
+    }
+}

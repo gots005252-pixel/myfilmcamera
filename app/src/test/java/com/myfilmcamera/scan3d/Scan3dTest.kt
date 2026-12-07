@@ -1,0 +1,222 @@
+package com.myfilmcamera.scan3d
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Random
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * 3D スキャンの純 Kotlin の部分を、合成した深度で確かめる。数値は注釈（println）にも出す。
+ * 深度は ARCore の深度に近い 160×120、焦点距離 130 px（横の画角 約 63°）。
+ */
+class Scan3dTest {
+    private val k = Intrinsics(130f, 130f, 80f, 60f, 160, 120)
+    private val center = floatArrayOf(0f, 0.2f, 0f)
+    private val r = 0.2f
+
+    /** 球を pose から見た深度（球に当たらない画素は 0）。noise は標準偏差 [m] */
+    private fun sphereDepth(pose: Pose, noise: Float = 0f, rnd: Random? = null, colorOut: IntArray? = null): FloatArray {
+        val d = FloatArray(k.width * k.height)
+        val o = pose.t; val dir = FloatArray(3)
+        for (v in 0 until k.height) for (u in 0 until k.width) {
+            val rx = (u + k.centerOffset - k.cx) / k.fx; val ry = (v + k.centerOffset - k.cy) / k.fy
+            pose.toWorld(rx, ry, 1f, dir)
+            val dx = dir[0] - o[0]; val dy = dir[1] - o[1]; val dz = dir[2] - o[2] // z=1 の点への向き
+            val ox = o[0] - center[0]; val oy = o[1] - center[1]; val oz = o[2] - center[2]
+            val a = dx * dx + dy * dy + dz * dz; val b = 2 * (ox * dx + oy * dy + oz * dz); val c = ox * ox + oy * oy + oz * oz - r * r
+            val disc = b * b - 4 * a * c
+            if (disc < 0) continue
+            val s = (-b - sqrt(disc)) / (2 * a) // z=1 で 1 なので s がそのまま z
+            if (s <= 0) continue
+            d[v * k.width + u] = s + if (rnd != null) (rnd.nextGaussian() * noise).toFloat() else 0f
+            if (colorOut != null) {
+                val py = o[1] + dy * s
+                colorOut[v * k.width + u] = if (py > center[1]) 0xD04020 else 0x2040D0 // 上半分は赤、下半分は青
+            }
+        }
+        return d
+    }
+
+    /** 球のまわり 2 段（高さ 0.2・0.5 m、半径 0.8 m）から 36 枚 */
+    private fun views(): List<Pose> {
+        val out = ArrayList<Pose>()
+        for ((h, n) in listOf(0.2f to 24, 0.55f to 12)) for (i in 0 until n) {
+            val a = 2 * PI * i / n
+            out += Pose.lookAt(floatArrayOf((0.8 * sin(a)).toFloat(), h, (0.8 * cos(a)).toFloat()), center)
+        }
+        return out
+    }
+
+    private fun meanRadialError(m: Mesh): Float {
+        var s = 0.0
+        for (v in 0 until m.vertexCount) {
+            val x = m.positions[v * 3] - center[0]; val y = m.positions[v * 3 + 1] - center[1]; val z = m.positions[v * 3 + 2] - center[2]
+            s += abs(sqrt(x * x + y * y + z * z) - r)
+        }
+        return (s / m.vertexCount).toFloat()
+    }
+
+    @Test fun sphereWithoutNoise() {
+        val t = Tsdf(ScanParams.OBJECT, center, 0.6f)
+        assertEquals(0.004f, t.voxel, 1e-6f) // 0.6/256 = 2.3 mm → 下限 4 mm
+        for (p in views()) t.integrate(sphereDepth(p), null, k, p)
+        val m = SurfaceNets.extract(t)
+        val err = meanRadialError(m)
+        println("sphere clean: voxels=${t.voxelCount} verts=${m.vertexCount} tris=${m.triangleCount} meanErr=${err * 1000} mm (voxel ${t.voxel * 1000} mm)")
+        assertTrue(m.triangleCount > 1000)
+        assertTrue("mean error $err", err < 0.5f * t.voxel)
+    }
+
+    @Test fun sphereWithNoiseAveragesOut() {
+        val rnd = Random(1)
+        val t = Tsdf(ScanParams.OBJECT, center, 0.6f)
+        for (p in views()) t.integrate(sphereDepth(p, 0.005f, rnd), null, k, p)
+        val err = meanRadialError(SurfaceNets.extract(t))
+        println("sphere noise 5 mm: meanErr=${err * 1000} mm")
+        assertTrue("mean error $err", err < 0.5f * t.voxel) // 5 mm の揺れでも積み上げで 2 mm 未満
+    }
+
+    @Test fun normalsPointOutAndColorsFollowSurface() {
+        val t = Tsdf(ScanParams.OBJECT, center, 0.6f)
+        for (p in views()) {
+            val col = IntArray(k.width * k.height)
+            val d = sphereDepth(p, colorOut = col)
+            t.integrate(d, null, k, p, col, k.width, k.height)
+        }
+        val m = SurfaceNets.extract(t)
+        var out = 0; var redTop = 0; var top = 0
+        for (v in 0 until m.vertexCount) {
+            val x = m.positions[v * 3] - center[0]; val y = m.positions[v * 3 + 1] - center[1]; val z = m.positions[v * 3 + 2] - center[2]
+            if (x * m.normals[v * 3] + y * m.normals[v * 3 + 1] + z * m.normals[v * 3 + 2] > 0) out++
+            if (y > 0.05f) { top++; if ((m.colors[v] shr 16) and 255 > 150) redTop++ }
+        }
+        // 三角形の向き：面の法線が外向き
+        var faceOut = 0
+        for (tIdx in 0 until m.triangleCount) {
+            val a = m.indices[tIdx * 3]; val b = m.indices[tIdx * 3 + 1]; val c = m.indices[tIdx * 3 + 2]
+            val p = m.positions
+            val ux = p[b * 3] - p[a * 3]; val uy = p[b * 3 + 1] - p[a * 3 + 1]; val uz = p[b * 3 + 2] - p[a * 3 + 2]
+            val vx = p[c * 3] - p[a * 3]; val vy = p[c * 3 + 1] - p[a * 3 + 1]; val vz = p[c * 3 + 2] - p[a * 3 + 2]
+            val fx = uy * vz - uz * vy; val fy = uz * vx - ux * vz; val fz = ux * vy - uy * vx
+            if (fx * (p[a * 3] - center[0]) + fy * (p[a * 3 + 1] - center[1]) + fz * (p[a * 3 + 2] - center[2]) > 0) faceOut++
+        }
+        println("normals out ${out}/${m.vertexCount}, faces out $faceOut/${m.triangleCount}, red on top $redTop/$top")
+        assertTrue(out > 0.99 * m.vertexCount)
+        assertTrue(faceOut > 0.99 * m.triangleCount)
+        assertTrue(redTop > 0.95 * top)
+    }
+
+    @Test fun flyingPixelsAtEdgesAreDropped() {
+        val t = Tsdf(ScanParams.OBJECT, center, 0.6f)
+        val p = views()[0]
+        val d = sphereDepth(p)
+        // 球の縁の外側に背景（2 m）を置く：縁の画素は飛びが大きいので重み 0
+        for (i in d.indices) if (d[i] == 0f) d[i] = 2.0f
+        val w = t.weightMap(d, null, k)
+        var edgeKept = 0
+        for (v in 1 until k.height - 1) for (u in 1 until k.width - 1) {
+            val i = v * k.width + u
+            val isEdge = (d[i] < 1.5f) && (d[i - 1] > 1.5f || d[i + 1] > 1.5f || d[i - k.width] > 1.5f || d[i + k.width] > 1.5f)
+            if (isEdge && w[i] > 0f) edgeKept++
+        }
+        assertEquals(0, edgeKept)
+    }
+
+    @Test fun onlyInsideBoxAndCapIsRespected() {
+        val small = ScanParams.OBJECT.copy(maxVoxels = 20 * Tsdf.N3)
+        val t = Tsdf(small, center, 0.6f)
+        for (p in views()) t.integrate(sphereDepth(p), null, k, p)
+        assertTrue(t.full)
+        assertTrue(t.voxelCount <= small.maxVoxels)
+        val far = Tsdf(ScanParams.OBJECT, floatArrayOf(3f, 0f, 3f), 0.3f) // 球は箱の外
+        for (p in views()) far.integrate(sphereDepth(p), null, k, p)
+        assertEquals(0, far.voxelCount)
+        assertFalse(far.full)
+    }
+
+    @Test fun blurLimitMatchesSpec() {
+        val w = ScanGuide.maxOmega(2f, 1f / 60, 500f)
+        println("max omega ${w} rad/s = ${w * 180 / PI} deg/s")
+        assertEquals(0.24f, w, 0.001f)
+        assertEquals(2f, ScanGuide.blurPx(w, 1f / 60, 500f), 1e-4f)
+    }
+
+    @Test fun gravityAngleAndKeyframes() {
+        val a = 1.0 * PI / 180
+        assertEquals(1f, ScanGuide.angleDeg(floatArrayOf(0f, 1f, 0f), floatArrayOf(0f, (9.81 * cos(a)).toFloat(), (9.81 * sin(a)).toFloat())), 0.01f)
+        val sel = ScanGuide.KeyframeSelector(ScanParams.OBJECT)
+        val p0 = Pose.lookAt(floatArrayOf(0f, 0.3f, 0.8f), center)
+        val near = Pose.lookAt(floatArrayOf(0.01f, 0.3f, 0.8f), center)
+        val moved = Pose.lookAt(floatArrayOf(0.05f, 0.3f, 0.8f), center)
+        assertEquals(ScanGuide.Verdict.NOT_TRACKING, sel.accept(p0, false, 0f, 0f))
+        assertEquals(ScanGuide.Verdict.BLUR, sel.accept(p0, true, 3f, 0f))
+        assertEquals(ScanGuide.Verdict.GRAVITY, sel.accept(p0, true, 1f, 3f))
+        assertEquals(ScanGuide.Verdict.OK, sel.accept(p0, true, 1f, 1f))
+        assertEquals(ScanGuide.Verdict.TOO_CLOSE, sel.accept(near, true, 1f, 1f))
+        assertEquals(ScanGuide.Verdict.OK, sel.accept(moved, true, 1f, 1f))
+        assertEquals(2, sel.accepted)
+    }
+
+    @Test fun coverageGrid() {
+        val cov = ScanGuide.Coverage(center)
+        // 方位の区切り（30° ごと）から 7.5° ずらして置く
+        for ((h, n) in listOf(0.2f to 24, 0.55f to 12)) for (i in 0 until n) {
+            val a = 2 * PI * i / n + PI / 24
+            cov.mark(floatArrayOf((0.8 * sin(a)).toFloat(), h, (0.8 * cos(a)).toFloat()))
+        }
+        println("coverage ${cov.filled()} / ${cov.cells.size}")
+        assertEquals(24, cov.filled()) // 2 段 × 12 方位
+        assertEquals(-1, cov.cell(floatArrayOf(0f, -1f, 0.2f))) // 真下から見上げる向きは数えない
+    }
+
+    @Test fun poseFromArCoreConvention() {
+        // ARCore の単位回転（カメラは −Z を向く）は、CV の約束では z が世界の −Z
+        val p = Pose.fromGl(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f))
+        val f = p.forward()
+        assertEquals(-1f, f[2], 1e-6f)
+        val o = FloatArray(3); p.toWorld(0f, -1f, 0f, o) // 画像の上（y 負）は世界の上
+        assertEquals(1f, o[1], 1e-6f)
+    }
+
+    @Test fun glbAndPlyAreWellFormed() {
+        val t = Tsdf(ScanParams.OBJECT, center, 0.6f)
+        for (p in views()) t.integrate(sphereDepth(p), null, k, p)
+        val m = SurfaceNets.extract(t)
+        val bytes = ScanExport.glbBytes(m, t.origin())
+        val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0x46546C67, b.getInt(0))
+        assertEquals(2, b.getInt(4))
+        assertEquals(bytes.size, b.getInt(8))
+        val jl = b.getInt(12)
+        assertEquals(0x4E4F534A, b.getInt(16))
+        assertEquals(0, jl % 4)
+        val json = String(bytes, 20, jl, Charsets.UTF_8)
+        val binLen = b.getInt(20 + jl)
+        assertEquals(0x004E4942, b.getInt(24 + jl))
+        assertEquals(bytes.size, 28 + jl + binLen)
+        assertTrue(json.contains("\"byteLength\":$binLen}"))
+        assertTrue(json.contains("\"count\":${m.vertexCount},\"type\":\"VEC3\",\"min\""))
+        // 原点は箱の底の中心：球の底（y = 0）が 0 付近
+        val minY = json.substringAfter("\"min\":[").substringBefore("]").split(",")[1].toFloat()
+        println("glb ${bytes.size} bytes, min y $minY")
+        assertTrue(abs(minY - 0.1f) < 0.04f) // 箱の底は 0.2−0.3=−0.1 → 球の底 0.0 は +0.1
+
+        val ply = ByteArrayOutputStream().also { ScanExport.writePly(m, t.origin(), it) }.toByteArray()
+        val head = String(ply, 0, 400, Charsets.US_ASCII)
+        val hl = head.indexOf("end_header\n") + "end_header\n".length
+        assertEquals(hl + m.vertexCount * 31, ply.size)
+
+        val meta = ScanExport.metaJson(ScanMeta("0.55.0", ScanTarget.OBJECT, center, t.boxSize, t.voxel, k, null,
+            listOf(FrameRecord(1L, views()[0], floatArrayOf(0f, 9.81f, 0f), 1f / 60, 0.5f, 0.3f))))
+        assertTrue(meta.contains("\"frames\": [\n    {\"i\": 0"))
+    }
+}

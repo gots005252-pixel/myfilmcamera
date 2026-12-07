@@ -1,0 +1,92 @@
+package com.myfilmcamera.scan3d
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.floor
+import kotlin.math.sqrt
+
+/**
+ * ジャイロと水準器を使う判定（Android に依らない）。
+ *  - ジャイロ：コマのぶれ量 [px] ＝ 角速度 × 露出時間 × 焦点距離[px]
+ *  - 水準器：ARCore の上向きと重力センサーの向きの食い違い [°]（追跡の乱れの手がかり）
+ *  - 両方：対象の中心から見た方位 × 仰角の升目（撮れていない方向を示す）
+ */
+object ScanGuide {
+    /** ぶれ量 [px]。小さな回転では像の動き ≈ 角度 × 焦点距離 */
+    fun blurPx(omegaRadS: Float, exposureS: Float, focalPx: Float) = abs(omegaRadS) * exposureS * focalPx
+
+    /** ぶれが maxPx に収まる角速度の上限 [rad/s] */
+    fun maxOmega(maxPx: Float, exposureS: Float, focalPx: Float) = maxPx / (exposureS * focalPx)
+
+    /** ジャイロ 3 軸の大きさ [rad/s] */
+    fun omega(gx: Float, gy: Float, gz: Float) = sqrt(gx * gx + gy * gy + gz * gz)
+
+    /**
+     * 2 つの向きの角度 [°]。
+     * arUp：ARCore の世界の +Y を、端末のセンサー座標（Frame.getAndroidSensorPose の逆回転）で表したもの。
+     * gravity：TYPE_GRAVITY の値（端末が静止していれば上向き、大きさ約 9.81）。
+     */
+    fun angleDeg(arUp: FloatArray, gravity: FloatArray): Float {
+        val la = len(arUp); val lb = len(gravity)
+        if (la <= 0f || lb <= 0f) return 180f
+        val c = (dot(arUp, gravity) / (la * lb)).coerceIn(-1f, 1f)
+        return (acos(c.toDouble()) * 180.0 / PI).toFloat()
+    }
+
+    enum class Verdict { OK, NOT_TRACKING, BLUR, GRAVITY, TOO_CLOSE }
+
+    /** 使うコマを選ぶ。accept で OK を返したコマを使い、次の比較の基準にする */
+    class KeyframeSelector(private val p: ScanParams) {
+        private var last: Pose? = null
+        var accepted = 0; private set
+
+        fun judge(pose: Pose, tracking: Boolean, blurPx: Float, gravityDeg: Float): Verdict {
+            if (!tracking) return Verdict.NOT_TRACKING
+            if (blurPx > ScanParams.BLUR_MAX_PX) return Verdict.BLUR
+            if (gravityDeg > ScanParams.GRAVITY_MAX_DEG) return Verdict.GRAVITY
+            val l = last ?: return Verdict.OK
+            val dx = pose.t[0] - l.t[0]; val dy = pose.t[1] - l.t[1]; val dz = pose.t[2] - l.t[2]
+            val move = sqrt(dx * dx + dy * dy + dz * dz)
+            val rot = angleDeg(pose.forward(), l.forward())
+            return if (move >= p.keyMinMoveM || rot >= ScanParams.KEY_MIN_ROT_DEG) Verdict.OK else Verdict.TOO_CLOSE
+        }
+
+        fun accept(pose: Pose, tracking: Boolean, blurPx: Float, gravityDeg: Float): Verdict {
+            val v = judge(pose, tracking, blurPx, gravityDeg)
+            if (v == Verdict.OK) { last = pose; accepted++ }
+            return v
+        }
+    }
+
+    /**
+     * 撮った方向の升目。方位は 12 区分（30°）、仰角は −30〜0・0〜20・20〜40・40〜60・60〜90° の 5 区分。
+     * −30° より下（下からのぞき込む向き）は数えない。
+     */
+    class Coverage(private val center: FloatArray) {
+        val cells = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
+        private val elEdges = floatArrayOf(-30f, 0f, 20f, 40f, 60f, 90.01f)
+
+        /** カメラの位置を記録し、升目の番号（範囲外は −1）を返す */
+        fun mark(camPos: FloatArray): Int {
+            val i = cell(camPos)
+            if (i >= 0) cells[i] = true
+            return i
+        }
+
+        fun cell(camPos: FloatArray): Int {
+            val x = camPos[0] - center[0]; val y = camPos[1] - center[1]; val z = camPos[2] - center[2]
+            val h = sqrt(x * x + z * z)
+            val el = (atan2(y.toDouble(), h.toDouble()) * 180.0 / PI).toFloat()
+            var e = -1
+            for (k in 0 until ScanParams.COVER_EL) if (el >= elEdges[k] && el < elEdges[k + 1]) { e = k; break }
+            if (e < 0) return -1
+            val az = atan2(x.toDouble(), z.toDouble()) // −π〜π
+            val a = floor((az + PI) / (2 * PI) * ScanParams.COVER_AZ).toInt().coerceIn(0, ScanParams.COVER_AZ - 1)
+            return e * ScanParams.COVER_AZ + a
+        }
+
+        fun filled() = cells.count { it }
+    }
+}
