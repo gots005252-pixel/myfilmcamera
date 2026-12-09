@@ -238,6 +238,7 @@ class ScanActivity : ComponentActivity() {
                 if (u.triangles > 0) append("\n三角形 ${u.triangles / 1000}k")
             }
             Text(info, color = Color(0xFFA8A398), fontSize = 12.sp)
+            if (u.diag.isNotEmpty()) Text(u.diag, color = Color(0xFF777777), fontSize = 10.sp, lineHeight = 12.sp)
             when (u.phase) {
                 ScanEngine.Phase.AIM, ScanEngine.Phase.READY ->
                     Btn("開始", u.phase == ScanEngine.Phase.READY && error == null) { engine.start() }
@@ -246,7 +247,7 @@ class ScanActivity : ComponentActivity() {
                     Btn("破棄", true) { engine.discard() }
                 }
                 ScanEngine.Phase.PREVIEW -> {
-                    Btn("保存", (u.triangles) > 0) { engine.save() }
+                    Btn(if (u.triangles > 0) "保存" else "記録だけ保存", true) { engine.save() }
                     Btn("破棄", true) { engine.discard() }
                 }
                 else -> Btn("…", false) {}

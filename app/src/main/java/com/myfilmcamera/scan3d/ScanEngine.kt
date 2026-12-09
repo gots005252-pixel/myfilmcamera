@@ -40,6 +40,8 @@ data class ScanUi(
     val dimsMm: FloatArray? = null,
     val triangles: Int = 0,
     val message: String? = null,
+    /** 診断の 1 行（コマがどこで捨てられたか） */
+    val diag: String = "",
 )
 
 /**
@@ -94,6 +96,12 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     @Volatile private var dims: FloatArray? = null
     @Volatile private var triangles = 0
     @Volatile private var message: String? = null
+    private val diag = ScanDiag()
+
+    // 直近のコマの記録（深度は映像より遅れて届くので、深度の時刻でこれを引く）
+    private class Seen(val ts: Long, val pose: Pose, val blur: Float, val gDeg: Float, val exposureS: Float, val gravity: FloatArray)
+    private val seen = ArrayDeque<Seen>()
+    private var lastDepthTs = 0L
 
     private val proj = FloatArray(16); private val view = FloatArray(16); private val mvp = FloatArray(16)
     private val camM = FloatArray(16)
@@ -123,6 +131,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             frames.clear(); clearJpegs(); mesh = null; dirty = false
             dims = null; triangles = 0
         }
+        diag.reset(); seen.clear(); lastDepthTs = 0L
         newPoints = null; pointsChanged = true
         push(true)
     }
@@ -132,13 +141,21 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         phase = Phase.BUILDING
         push(true)
         worker.execute {
-            val t = tsdf ?: return@execute
-            val m = SurfaceNets.extract(t)
-            mesh = m
-            publishPoints(m)
-            measure(m, t)
+            try {
+                val t = tsdf
+                if (t != null) {
+                    val t0 = System.nanoTime()
+                    val m = SurfaceNets.extract(t)
+                    diag.buildMs = (System.nanoTime() - t0) / 1_000_000
+                    mesh = m
+                    publishPoints(m)
+                    measure(m, t)
+                }
+                message = if ((mesh?.triangleCount ?: 0) == 0) "面ができませんでした（使ったコマ ${frames.size}）。保存すると記録だけ残せます" else null
+            } catch (e: Throwable) {
+                diag.error(e); message = "面を作れませんでした：${e.javaClass.simpleName}"
+            }
             phase = Phase.PREVIEW
-            message = if (m.triangleCount == 0) "面ができませんでした。もう少しゆっくり、近くから一周してください" else null
             push(true)
         }
     }
@@ -148,7 +165,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         phase = Phase.SAVING
         push(true)
         worker.execute {
-            val msg = try { "保存しました：" + store() } catch (e: Exception) { "保存できませんでした：${e.message}" }
+            val msg = try { "保存しました：" + store() } catch (e: Throwable) { diag.error(e); "保存できませんでした：${e.message}" }
             resetOnWorker()
             phase = Phase.READY
             message = msg
@@ -202,6 +219,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
         val cam = frame.camera
         tracking = cam.trackingState == TrackingState.TRACKING
+        if (phase == Phase.SCANNING) diag.glFrames++
         tap?.let { t -> tap = null; if (tracking) placeBox(frame, t[0], t[1]) }
 
         if (pointsChanged) { pointsChanged = false; gl.setPoints(newPoints) }
@@ -214,7 +232,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                 val scanning = phase == Phase.SCANNING
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
             }
-            if (phase == Phase.SCANNING) processFrame(frame, cam)
+            if (phase == Phase.SCANNING) try { processFrame(frame, cam) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
             verdict = ScanGuide.Verdict.NOT_TRACKING
         }
@@ -235,35 +253,53 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     }
 
     private fun processFrame(frame: Frame, cam: Camera) {
+        diag.tracking++
         val t = tsdf ?: return
-        val raw = try { frame.acquireRawDepthImage16Bits() } catch (e: Exception) { return }
+        // 1) 映像のコマごとに、姿勢・ぶれ・重力の食い違いを覚えておく
+        val exposureS = try { frame.imageMetadata.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME) / 1e9f } catch (e: Exception) { 1f / 30 }
+        val ki = cam.imageIntrinsics
+        val fl = ki.focalLength; val pp = ki.principalPoint; val dim = ki.imageDimensions
+        val imgK = Intrinsics(fl[0], fl[1], pp[0], pp[1], dim[0], dim[1])
+        // ぶれは積み上げに使う解像度で測る（色は CPU 画像を 2 画素ごと、深度はさらに粗い）
+        val blur = ScanGuide.blurPx(omega, exposureS, fl[0] / COLOR_STEP)
+        val g = gravity
+        val gRaw = if (g == null) 0f else ScanGuide.angleDeg(frame.androidSensorPose.inverse().rotateVector(floatArrayOf(0f, 1f, 0f)), g)
+        // 重力センサーの符号の約束が逆（下向き）でも同じ判定になるようにする。生の値は記録に残す
+        val gDeg = if (gRaw > 90f) 180f - gRaw else gRaw
+        diag.gravity(gRaw); diag.blur(blur); diag.exposure(exposureS)
+        cam.pose.toMatrix(camM, 0)
+        val rGl = floatArrayOf(camM[0], camM[4], camM[8], camM[1], camM[5], camM[9], camM[2], camM[6], camM[10])
+        val pose = Pose.fromGl(rGl, floatArrayOf(camM[12], camM[13], camM[14]))
+        seen.addLast(Seen(frame.timestamp, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3)))
+        while (seen.size > 60) seen.removeFirst()
+
+        // 2) 新しい深度が来ていれば、その深度を作ったコマの姿勢で使う
+        val raw = try { frame.acquireRawDepthImage16Bits() } catch (e: Exception) { diag.noDepth++; return }
         try {
-            if (raw.timestamp != frame.timestamp) return // 新しい深度がない
-            val exposureS = try { frame.imageMetadata.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME) / 1e9f } catch (e: Exception) { 1f / 30 }
-            val ki = cam.imageIntrinsics
-            val fl = ki.focalLength; val pp = ki.principalPoint; val dim = ki.imageDimensions
-            val imgK = Intrinsics(fl[0], fl[1], pp[0], pp[1], dim[0], dim[1])
-            val blur = ScanGuide.blurPx(omega, exposureS, fl[0])
-            val g = gravity
-            val gDeg = if (g == null) 0f else ScanGuide.angleDeg(frame.androidSensorPose.inverse().rotateVector(floatArrayOf(0f, 1f, 0f)), g)
-            cam.pose.toMatrix(camM, 0)
-            val rGl = floatArrayOf(camM[0], camM[4], camM[8], camM[1], camM[5], camM[9], camM[2], camM[6], camM[10])
-            val pose = Pose.fromGl(rGl, floatArrayOf(camM[12], camM[13], camM[14]))
-            val v = selector.judge(pose, true, blur, gDeg)
+            if (raw.timestamp == lastDepthTs) { diag.sameDepth++; return }
+            lastDepthTs = raw.timestamp
+            diag.depth++
+            diag.depthLag((frame.timestamp - raw.timestamp) / 1_000_000)
+            val e = seen.lastOrNull { it.ts == raw.timestamp } ?: run { diag.noPose++; return }
+            val v = selector.judge(e.pose, true, e.blur, e.gDeg)
             verdict = v
+            diag.verdict(v)
             if (v != ScanGuide.Verdict.OK) return
-            if (pending.get() >= 2) return // 積み上げが追いつかない間は使わない
-            selector.accept(pose, true, blur, gDeg)
+            if (pending.get() >= 2) { diag.busy++; return } // 積み上げが追いつかない間は使わない
+            selector.accept(e.pose, true, e.blur, e.gDeg)
 
             val dw = raw.width; val dh = raw.height
             val depth = depthMeters(raw)
-            val conf = try { frame.acquireRawDepthConfidenceImage().use { confidence(it, dw, dh) } } catch (e: Exception) { null }
-            val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (e: Exception) { null }
-            val rec = FrameRecord(frame.timestamp, pose, g?.copyOf() ?: FloatArray(3), exposureS, blur, gDeg)
+            val conf = try { frame.acquireRawDepthConfidenceImage().use { confidence(it, dw, dh) } } catch (x: Exception) { null }
+            // 色は今のコマの画像（深度のコマより少し新しい。ゆっくり動かす前提で差は小さい）
+            val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { null }
+            val rec = FrameRecord(e.ts, e.pose, e.gravity, e.exposureS, e.blur, e.gDeg)
             val dK = imgK.scaled(dw, dh)
             pending.incrementAndGet()
             worker.execute {
-                try { integrate(t, depth, conf, dK, pose, yuv, imgK, rec) } finally { pending.decrementAndGet() }
+                try { integrate(t, depth, conf, dK, e.pose, yuv, imgK, rec) }
+                catch (x: Throwable) { diag.error(x) }
+                finally { pending.decrementAndGet() }
             }
         } finally { raw.close() }
     }
@@ -273,11 +309,12 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private fun integrate(t: Tsdf, depth: FloatArray, conf: FloatArray?, dK: Intrinsics, pose: Pose,
                           yuv: Triple<ByteArray, Int, Int>?, imgK: Intrinsics, rec: FrameRecord) {
         if (tsdf !== t || phase != Phase.SCANNING) return
+        val t0 = System.nanoTime()
         depthK = dK; colorK = imgK
         if (yuv != null) {
             val (nv, w, h) = yuv
-            val rgb = nv21ToRgb(nv, w, h, 2)
-            t.integrate(depth, conf, dK, pose, rgb, w / 2, h / 2)
+            val rgb = nv21ToRgb(nv, w, h, COLOR_STEP)
+            t.integrate(depth, conf, dK, pose, rgb, w / COLOR_STEP, h / COLOR_STEP)
             if (jpegs.size < MAX_FRAMES) {
                 val f = File(context.cacheDir, "scan_%04d.jpg".format(frames.size))
                 runCatching { FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 90, it) } }
@@ -285,12 +322,16 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             }
         } else t.integrate(depth, conf, dK, pose)
         frames += rec
+        diag.integrated(frames.size, (System.nanoTime() - t0) / 1_000_000)
         coverage.mark(pose.t)
         dirty = true
         val now = System.currentTimeMillis()
         if (now - lastPreviewMs > PREVIEW_MS) {
             lastPreviewMs = now
+            val t1 = System.nanoTime()
             publishPoints(SurfaceNets.extract(t, removeSmallParts = false))
+            diag.previewMs = (System.nanoTime() - t1) / 1_000_000
+            lastPreviewMs = System.currentTimeMillis() // 取り出しにかかった時間のあとから数える
             dirty = false
         }
     }
@@ -327,12 +368,16 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     /** Documents/MyFilmCamera/Scan_<日時>/ に書く。戻り値は保存先 */
     private fun store(): String {
-        val m = mesh ?: error("メッシュがありません")
-        val t = tsdf ?: error("データがありません")
+        val m = mesh
+        val t = tsdf
         val dir = MediaFiles.DOC_DIR + "/Scan_" + MediaFiles.stamp() + "/"
+        write(dir, "diag.txt", "text/plain") { it.write(diag.report(version, t, m, frames.size).toByteArray(Charsets.UTF_8)) }
+        if (t == null) return dir
         val origin = t.origin()
-        write(dir, "model.glb", "model/gltf-binary") { ScanExport.writeGlb(m, origin, it, "MyFilmCamera $version") }
-        write(dir, "points.ply", "application/octet-stream") { ScanExport.writePly(m, origin, it) }
+        if (m != null && m.triangleCount > 0) {
+            write(dir, "model.glb", "model/gltf-binary") { ScanExport.writeGlb(m, origin, it, "MyFilmCamera $version") }
+            write(dir, "points.ply", "application/octet-stream") { ScanExport.writePly(m, origin, it) }
+        }
         val meta = ScanMeta(version, params.target, t.boxCenter, t.boxSize, t.voxel,
             depthK ?: Intrinsics(1f, 1f, 0f, 0f, 1, 1), colorK, frames.toList())
         write(dir, "scan.json", "application/json") { it.write(ScanExport.metaJson(meta).toByteArray(Charsets.UTF_8)) }
@@ -363,14 +408,16 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (!force && now - lastUiMs < 250) return
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
-            tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message)
+            tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, diag.line())
         main.post { onUi(ui) }
     }
 
     companion object {
         const val MAX_FRAMES = 400
         const val MAX_POINTS = 120_000
-        const val PREVIEW_MS = 1500L
+        const val PREVIEW_MS = 3000L
+        /** 色は CPU 画像（640×480）を 2 画素ごとに使う */
+        const val COLOR_STEP = 2
 
         /** 16 bit の深度 [mm] → [m]（0 は無効） */
         internal fun depthMeters(img: Image): FloatArray {
