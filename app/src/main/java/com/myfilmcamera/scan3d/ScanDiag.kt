@@ -20,7 +20,7 @@ class ScanDiag {
     @Volatile var lastError: String? = null
     @Volatile var errors = 0
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
-    private val lag = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
+    private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
 
     class Stat {
         var n = 0; var sum = 0.0; var min = Double.MAX_VALUE; var max = -Double.MAX_VALUE
@@ -36,11 +36,13 @@ class ScanDiag {
         synchronized(this) { lag.n = 0; lag.sum = 0.0; lag.min = Double.MAX_VALUE; lag.max = -Double.MAX_VALUE
             blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
             grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
+            matchS.n = 0; matchS.sum = 0.0; matchS.min = Double.MAX_VALUE; matchS.max = -Double.MAX_VALUE
             expo.n = 0; expo.sum = 0.0; expo.min = Double.MAX_VALUE; expo.max = -Double.MAX_VALUE }
     }
 
     fun verdict(v: ScanGuide.Verdict) { verdicts[v.ordinal]++ }
     fun depthLag(ms: Long) = synchronized(this) { lag.add(ms.toDouble()) }
+    fun match(ms: Float) = synchronized(this) { matchS.add(ms.toDouble()) }
     fun blur(px: Float) = synchronized(this) { blurS.add(px.toDouble()) }
     fun gravity(deg: Float) = synchronized(this) { grav.add(deg.toDouble()) }
     fun exposure(s: Float) = synchronized(this) { expo.add(s * 1000.0) }
@@ -63,6 +65,7 @@ class ScanDiag {
         append("glFrames $glFrames tracking $tracking\n")
         append("depth new $depth same $sameDepth notYet $noDepth noPose $noPose\n")
         append("depthLagMs ${synchronized(this@ScanDiag) { lag.toString() }}\n")
+        append("poseMatchMs ${synchronized(this@ScanDiag) { matchS.toString() }}\n")
         append("verdict ").append(ScanGuide.Verdict.entries.joinToString(" ") { "${it.name} ${verdicts[it.ordinal]}" }).append("\n")
         append("busy $busy used $used framesRecorded $frames\n")
         append("blurPx ${synchronized(this@ScanDiag) { blurS.toString() }}\n")

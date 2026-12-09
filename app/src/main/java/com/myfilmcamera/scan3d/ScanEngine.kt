@@ -280,7 +280,12 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             lastDepthTs = raw.timestamp
             diag.depth++
             diag.depthLag((frame.timestamp - raw.timestamp) / 1_000_000)
-            val e = seen.lastOrNull { it.ts == raw.timestamp } ?: run { diag.noPose++; return }
+            // 深度の時刻と映像の時刻は 1 ns 単位では一致しない（v0.56.1 の実機で 247 回すべて不一致）。
+            // 一番近いコマを選び、映像の間隔（約 33 ms）の半分より近ければ使う
+            val e = seen.minByOrNull { kotlin.math.abs(it.ts - raw.timestamp) } ?: run { diag.noPose++; return }
+            val dtMs = kotlin.math.abs(e.ts - raw.timestamp) / 1e6f
+            diag.match(dtMs)
+            if (dtMs > POSE_MATCH_MS) { diag.noPose++; return }
             val v = selector.judge(e.pose, true, e.blur, e.gDeg)
             verdict = v
             diag.verdict(v)
@@ -416,6 +421,8 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         const val MAX_FRAMES = 400
         const val MAX_POINTS = 120_000
         const val PREVIEW_MS = 3000L
+        /** 深度の時刻と姿勢のコマの時刻の差の上限 [ms] */
+        const val POSE_MATCH_MS = 12f
         /** 色は CPU 画像（640×480）を 2 画素ごとに使う */
         const val COLOR_STEP = 2
 
