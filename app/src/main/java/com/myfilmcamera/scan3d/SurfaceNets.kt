@@ -25,7 +25,8 @@ object SurfaceNets {
     /** 0 の点として扱う隅の重みの下限（1 回でも見えた隅） */
     private const val W_MIN = 1e-4f
 
-    fun extract(tsdf: Tsdf, removeSmallParts: Boolean = true): Mesh {
+    /** minWeight：これ未満の重みの隅は「見えていない」とみなす（1 回しか見えていない面を捨てるのに使う） */
+    fun extract(tsdf: Tsdf, removeSmallParts: Boolean = true, minWeight: Float = W_MIN): Mesh {
         val vox = tsdf.voxel
         val cellVertex = HashMap<Long, Int>()
         val pos = FloatList(); val nrm = FloatList(); val wts = FloatList(); val cols = IntList()
@@ -36,7 +37,7 @@ object SurfaceNets {
                 val ii = i + (n and 1); val jj = j + ((n shr 1) and 1); val kk = k + ((n shr 2) and 1)
                 val b = tsdf.find(ii, jj, kk) ?: return false
                 val l = tsdf.local(ii, jj, kk)
-                if (b.weight[l] < W_MIN) return false
+                if (b.weight[l] < minWeight) return false
                 cd[n] = b.dist[l]; cw[n] = b.weight[l]; cc[n] = b.color[l]
             }
             return true
@@ -97,14 +98,14 @@ object SurfaceNets {
         for ((key, b) in tsdf.blocks) {
             val bx = Tsdf.keyX(key) * Tsdf.N; val by = Tsdf.keyY(key) * Tsdf.N; val bz = Tsdf.keyZ(key) * Tsdf.N
             for (n in 0 until Tsdf.N3) {
-                if (b.weight[n] < W_MIN) continue
+                if (b.weight[n] < minWeight) continue
                 val i = bx + (n and 7); val j = by + ((n shr 3) and 7); val k = bz + (n shr 6)
                 val a = b.dist[n]
                 for (axis in 0 until 3) {
                     val ni = i + if (axis == 0) 1 else 0; val nj = j + if (axis == 1) 1 else 0; val nk = k + if (axis == 2) 1 else 0
                     val nb = tsdf.find(ni, nj, nk) ?: continue
                     val l = tsdf.local(ni, nj, nk)
-                    if (nb.weight[l] < W_MIN) continue
+                    if (nb.weight[l] < minWeight) continue
                     val c = nb.dist[l]
                     if ((a < 0f) == (c < 0f)) continue
                     when (axis) {

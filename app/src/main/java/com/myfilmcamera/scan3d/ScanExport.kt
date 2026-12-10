@@ -16,6 +16,9 @@ class FrameRecord(
     val gravityDeg: Float,
 )
 
+/** 保存した写真 1 枚（photos/NNNN.jpg）。姿勢はその写真自身のコマのもの */
+class PhotoRecord(val index: Int, val timeNs: Long, val pose: Pose, val exposureS: Float, val blurPx: Float)
+
 class ScanMeta(
     val appVersion: String,
     val target: ScanTarget,
@@ -25,6 +28,7 @@ class ScanMeta(
     val depthIntrinsics: Intrinsics,
     val colorIntrinsics: Intrinsics?,
     val frames: List<FrameRecord>,
+    val photos: List<PhotoRecord> = emptyList(),
 )
 
 /**
@@ -116,6 +120,13 @@ object ScanExport {
                 .append(", \"R\": ").append(arr(fr.pose.r)).append(", \"t\": ").append(arr(fr.pose.t))
                 .append(", \"gravity\": ").append(arr(fr.gravity)).append(", \"exposureS\": ").append(f(fr.exposureS))
                 .append(", \"blurPx\": ").append(f(fr.blurPx)).append(", \"gravityDeg\": ").append(f(fr.gravityDeg)).append("}")
+        }
+        s.append("\n  ],\n  \"photos\": [")
+        meta.photos.forEachIndexed { i, p ->
+            if (i > 0) s.append(",")
+            s.append("\n    {\"file\": \"photos/%04d.jpg\", \"timeNs\": ".format(p.index)).append(p.timeNs)
+                .append(", \"R\": ").append(arr(p.pose.r)).append(", \"t\": ").append(arr(p.pose.t))
+                .append(", \"exposureS\": ").append(f(p.exposureS)).append(", \"blurPx\": ").append(f(p.blurPx)).append("}")
         }
         s.append("\n  ]\n}\n")
         return s.toString()

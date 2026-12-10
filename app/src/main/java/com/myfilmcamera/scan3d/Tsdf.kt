@@ -47,7 +47,7 @@ class Tsdf(val params: ScanParams, val boxCenter: FloatArray, boxSizeM: Float) {
      * 戻り値：更新したボクセルの数。
      */
     fun integrate(depth: FloatArray, conf: FloatArray?, k: Intrinsics, pose: Pose,
-                  color: IntArray? = null, colorK: Intrinsics? = null): Int {
+                  color: IntArray? = null, colorK: Intrinsics? = null, colorPose: Pose? = null): Int {
         val w = k.width; val h = k.height
         require(depth.size >= w * h)
         val wmap = weightMap(depth, conf, k)
@@ -80,6 +80,7 @@ class Tsdf(val params: ScanParams, val boxCenter: FloatArray, boxSizeM: Float) {
         // 2) 触れたブロックのボクセルを、深度画像に投影して更新する
         var updated = 0
         val c = FloatArray(3)
+        val cc = FloatArray(3)
         for (key in touched) {
             val b = blocks[key] ?: continue
             val bx = keyX(key) * N; val by = keyY(key) * N; val bz = keyZ(key) * N
@@ -104,8 +105,11 @@ class Tsdf(val params: ScanParams, val boxCenter: FloatArray, boxSizeM: Float) {
                 b.weight[n] = min(W + ww, ScanParams.WEIGHT_MAX)
                 if (color != null && colorK != null && abs(sdf) < trunc * 0.5f) {
                     // 色は色の画像へ投影し直す（v0.56.3 までは深度の画素を縦横の比で拡大していた）
-                    val cu = floor(colorK.fx * c[0] / z + colorK.cx - colorK.centerOffset + 0.5f).toInt()
-                    val cv = floor(colorK.fy * c[1] / z + colorK.cy - colorK.centerOffset + 0.5f).toInt()
+                    // 色の画像は深度と別の時刻のコマのことがある（v0.58.1）。その姿勢で投影する
+                    if (colorPose != null) colorPose.toCam(i * voxel, j * voxel, kk * voxel, cc) else { cc[0] = c[0]; cc[1] = c[1]; cc[2] = c[2] }
+                    val cz = cc[2]
+                    val cu = if (cz > 0f) floor(colorK.fx * cc[0] / cz + colorK.cx - colorK.centerOffset + 0.5f).toInt() else -1
+                    val cv = if (cz > 0f) floor(colorK.fy * cc[1] / cz + colorK.cy - colorK.centerOffset + 0.5f).toInt() else -1
                     if (cu >= 0 && cv >= 0 && cu < colorK.width && cv < colorK.height)
                         b.color[n] = blend(b.color[n], W, color[cv * colorK.width + cu], ww)
                 }

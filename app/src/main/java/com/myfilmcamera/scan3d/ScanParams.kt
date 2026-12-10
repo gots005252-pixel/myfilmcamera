@@ -53,6 +53,13 @@ data class ScanParams(
         /** 隣の画素と深度がこれ以上違う画素は、物の縁の「浮いた点」として捨てる（割合と、ボクセル数の大きい方） */
         const val EDGE_JUMP_RATIO = 0.03f
         const val EDGE_JUMP_VOXELS = 3f
+        /**
+         * 面を取り出すときの重みの下限。重み＝確からしさ × 入射角の cos の和なので、1.5 はおおむね 2 回以上見えた所。
+         * v0.58.0 の実機（黒いスピーカー）で、1 回しか見えていない誤った面が箱の中を雲のように埋めていた
+         */
+        const val EXTRACT_MIN_WEIGHT = 1.5f
+        /** 写真を撮るときのぶれの上限 [px]（FHD の画素で）。端末がほぼ止まった瞬間だけ撮る */
+        const val PHOTO_BLUR_MAX_PX = 1.5f
         /** 三角形の数が全体のこの割合未満の塊は捨てる */
         const val SMALL_PART_RATIO = 0.01f
         /** 撮った方向の升目：方位 12 × 仰角 5 */

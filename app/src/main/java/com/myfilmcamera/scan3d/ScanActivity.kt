@@ -227,7 +227,7 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.NOT_TRACKING -> (u.lost ?: "追跡が外れました") + "。少し戻ってください"
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
-                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else "対象のまわりをゆっくり一周（使ったコマ ${u.keyframes}）"
+                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else "ゆっくり一周。ときどき止まると写真を撮ります（コマ ${u.keyframes}・写真 ${u.photos}）"
             }
             ScanEngine.Phase.BUILDING -> "面を作っています…"
             ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"

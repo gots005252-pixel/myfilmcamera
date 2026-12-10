@@ -50,6 +50,8 @@ data class ScanUi(
     val fast: Boolean = false,
     /** モデルを見ている（AR の映像ではなく） */
     val viewing: Boolean = false,
+    /** 撮った写真の枚数 */
+    val photos: Int = 0,
     /** 診断の 1 行（コマがどこで捨てられたか） */
     val diag: String = "",
 )
@@ -96,7 +98,12 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private val frames = ArrayList<FrameRecord>()
     // 保存する写真（コマの番号と一時ファイル）。間隔を空けて選ぶ（多視点ステレオ・色を貼る用）
     private val jpegs = ArrayList<Pair<Int, File>>()
+    private val photos = ArrayList<PhotoRecord>()
+    // 写真の判定は GL スレッドで（撮った枚数・最後の写真の姿勢）
     private var lastPhoto: Pose? = null
+    private val photoCount = AtomicInteger(0)
+    private val photoPending = AtomicInteger(0)
+    private var lastFrameTs = 0L
     private var depthK: Intrinsics? = null
     private var colorK: Intrinsics? = null
     private var mesh: Mesh? = null
@@ -115,7 +122,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private val diag = ScanDiag()
 
     // 直近のコマの記録（深度は映像より遅れて届くので、深度の時刻でこれを引く）
-    private class Seen(val ts: Long, val pose: Pose, val blur: Float, val gDeg: Float, val exposureS: Float, val gravity: FloatArray)
+    private class Seen(val ts: Long, val ar: com.google.ar.core.Pose, val pose: Pose, val blur: Float, val gDeg: Float, val exposureS: Float, val gravity: FloatArray)
     private val seen = ArrayDeque<Seen>()
     private var lastDepthTs = 0L
 
@@ -199,7 +206,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             frames.clear(); clearJpegs(); mesh = null; dirty = false
             dims = null; triangles = 0
         }
-        diag.reset(); seen.clear(); lastDepthTs = 0L
+        diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0)
         newPoints = null; pointsChanged = true
         push(true)
     }
@@ -213,7 +220,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                 val t = tsdf
                 if (t != null) {
                     val t0 = System.nanoTime()
-                    val m = SurfaceNets.extract(t)
+                    val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     diag.buildMs = (System.nanoTime() - t0) / 1_000_000
                     mesh = m
                     publishPoints(m)
@@ -262,7 +269,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         newPoints = null; pointsChanged = true
     }
 
-    private fun clearJpegs() { jpegs.forEach { it.second.delete() }; jpegs.clear(); lastPhoto = null }
+    private fun clearJpegs() { jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear() }
 
     private fun say(s: String) { message = s; push(true) }
 
@@ -408,11 +415,15 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         val gDeg = if (gRaw > 90f) 180f - gRaw else gRaw
         diag.gravity(gRaw); diag.blur(blur); diag.exposure(exposureS)
         // カメラの姿勢をアンカー基準に直す（地図の補正があってもアンカーと一緒に動く）
-        a.pose.inverse().compose(cam.pose).toMatrix(camM, 0)
-        val rGl = floatArrayOf(camM[0], camM[4], camM[8], camM[1], camM[5], camM[9], camM[2], camM[6], camM[10])
-        val pose = Pose.fromGl(rGl, floatArrayOf(camM[12], camM[13], camM[14]))
-        seen.addLast(Seen(frame.timestamp, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3)))
-        while (seen.size > 60) seen.removeFirst()
+        val rel = a.pose.inverse().compose(cam.pose)
+        val pose = toPose(rel)
+        val newCamFrame = frame.timestamp != lastFrameTs
+        lastFrameTs = frame.timestamp
+        if (newCamFrame) {
+            seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3)))
+            while (seen.size > 60) seen.removeFirst()
+            maybePhoto(frame, pose, exposureS, fl[0])
+        }
 
         // 2) 新しい深度が来ていれば、その深度を作ったコマの姿勢で使う
         val raw = try { frame.acquireRawDepthImage16Bits() } catch (e: Exception) { diag.noDepth++; return }
@@ -423,10 +434,8 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             diag.depthLag((frame.timestamp - raw.timestamp) / 1_000_000)
             // 深度の時刻と映像の時刻は 1 ns 単位では一致しない（v0.56.1 の実機で 247 回すべて不一致）。
             // 一番近いコマを選び、映像の間隔（約 33 ms）の半分より近ければ使う
-            val e = seen.minByOrNull { kotlin.math.abs(it.ts - raw.timestamp) } ?: run { diag.noPose++; return }
-            val dtMs = kotlin.math.abs(e.ts - raw.timestamp) / 1e6f
-            diag.match(dtMs)
-            if (dtMs > POSE_MATCH_MS) { diag.noPose++; return }
+            // v0.58.1：前後のコマの姿勢から深度の時刻の姿勢を補間する（いちばん近いコマでは最大 12 ms ずれていた）
+            val e = poseAt(raw.timestamp) ?: run { diag.noPose++; return }
             val v = selector.judge(e.pose, true, e.blur, e.gDeg)
             verdict = v
             diag.verdict(v)
@@ -437,8 +446,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             val dw = raw.width; val dh = raw.height
             val depth = depthMeters(raw)
             val conf = try { frame.acquireRawDepthConfidenceImage().use { confidence(it, dw, dh) } } catch (x: Exception) { null }
-            // 色は今のコマの画像（深度のコマより少し新しい。ゆっくり動かす前提で差は小さい）
+            // 色は今のコマの画像。深度より新しいので、今のコマの姿勢で投影する（v0.58.0 までは深度の姿勢で、色がずれていた）
             val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { null }
+            val colorPose = pose
             val rec = FrameRecord(e.ts, e.pose, e.gravity, e.exposureS, e.blur, e.gDeg)
             // 深度は縦横比が同じ画像の内部パラメータを縮めて使う。v0.56.3 の実機では深度 160×90（16:9）に
             // CPU 画像 640×480（4:3）のものを縦横別々に縮めていて、縦が 1.33 倍に伸び、点が違う所に出ていた
@@ -446,7 +456,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             diag.depthBase = "${dw}x${dh} from " + (if (dK.second) "texture ${texK.width}x${texK.height}" else "cpu ${imgK.width}x${imgK.height}")
             pending.incrementAndGet()
             worker.execute {
-                try { integrate(t, depth, conf, dK.first, e.pose, yuv, imgK, rec) }
+                try { integrate(t, depth, conf, dK.first, e.pose, yuv, imgK, rec, colorPose) }
                 catch (x: Throwable) { diag.error(x) }
                 finally { pending.decrementAndGet() }
             }
@@ -455,8 +465,57 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     // ------------------------------------------------------------ worker
 
+    private fun toPose(p: com.google.ar.core.Pose): Pose {
+        val m = FloatArray(16); p.toMatrix(m, 0)
+        return Pose.fromGl(floatArrayOf(m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]), floatArrayOf(m[12], m[13], m[14]))
+    }
+
+    /** ts の姿勢：前後のコマ（間が 100 ms 以内）から補間する。外れていれば null */
+    private fun poseAt(ts: Long): Seen? {
+        var before: Seen? = null; var after: Seen? = null
+        for (s in seen) {
+            if (s.ts <= ts && (before == null || s.ts > before.ts)) before = s
+            if (s.ts >= ts && (after == null || s.ts < after.ts)) after = s
+        }
+        val b = before; val a = after
+        if (b != null && b.ts == ts) { diag.match(0f); return b }
+        if (b == null || a == null || a.ts - b.ts > 100_000_000L) return null
+        val f = (ts - b.ts).toFloat() / (a.ts - b.ts)
+        val ar = com.google.ar.core.Pose.makeInterpolated(b.ar, a.ar, f)
+        diag.match(min(ts - b.ts, a.ts - ts) / 1e6f)
+        val n = if (f < 0.5f) b else a
+        return Seen(ts, ar, toPose(ar), n.blur, n.gDeg, n.exposureS, n.gravity)
+    }
+
+    /** 端末がほぼ止まった瞬間（FHD でぶれ 1.5 px 以下）に、前の写真から 5 cm か 8° 離れていれば写真を撮る */
+    private fun maybePhoto(frame: Frame, pose: Pose, exposureS: Float, focalPx: Float) {
+        if (photoCount.get() >= MAX_PHOTOS || photoPending.get() > 0) return
+        val blur = ScanGuide.blurPx(omega, exposureS, focalPx)
+        if (blur > ScanParams.PHOTO_BLUR_MAX_PX) return
+        val lp = lastPhoto
+        if (lp != null) {
+            val dx = pose.t[0] - lp.t[0]; val dy = pose.t[1] - lp.t[1]; val dz = pose.t[2] - lp.t[2]
+            if (kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) < PHOTO_MOVE_M && ScanGuide.angleDeg(pose.forward(), lp.forward()) < PHOTO_ROT_DEG) return
+        }
+        val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { return }
+        lastPhoto = pose
+        val idx = photoCount.getAndIncrement()
+        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur)
+        photoPending.incrementAndGet()
+        worker.execute {
+            try {
+                val (nv, w, h) = yuv
+                val t1 = System.nanoTime()
+                val f = File(context.cacheDir, "photo_%04d.jpg".format(idx))
+                FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 92, it) }
+                jpegs += idx to f; photos += rec
+                diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
+            } catch (x: Throwable) { diag.error(x) } finally { photoPending.decrementAndGet() }
+        }
+    }
+
     private fun integrate(t: Tsdf, depth: FloatArray, conf: FloatArray?, dK: Intrinsics, pose: Pose,
-                          yuv: Triple<ByteArray, Int, Int>?, imgK: Intrinsics, rec: FrameRecord) {
+                          yuv: Triple<ByteArray, Int, Int>?, imgK: Intrinsics, rec: FrameRecord, colorPose: Pose) {
         if (tsdf !== t || phase != Phase.SCANNING) return
         val t0 = System.nanoTime()
         depthK = dK; colorK = imgK
@@ -464,21 +523,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             val (nv, w, h) = yuv
             val step = colorStep(w)
             val rgb = nv21ToRgb(nv, w, h, step)
-            t.integrate(depth, conf, dK, pose, rgb, imgK.scaled(w / step, h / step))
-            // 写真は 5 cm か 8° ごと（FHD は 1 枚 約 0.4 MB なので、全部は残さない）
-            val lp = lastPhoto
-            val farEnough = lp == null || run {
-                val dx = pose.t[0] - lp.t[0]; val dy = pose.t[1] - lp.t[1]; val dz = pose.t[2] - lp.t[2]
-                kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) >= PHOTO_MOVE_M || ScanGuide.angleDeg(pose.forward(), lp.forward()) >= PHOTO_ROT_DEG
-            }
-            if (farEnough && jpegs.size < MAX_PHOTOS) {
-                val t1 = System.nanoTime()
-                val f = File(context.cacheDir, "scan_%04d.jpg".format(frames.size))
-                runCatching { FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 92, it) } }
-                jpegs += frames.size to f
-                lastPhoto = pose
-                diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
-            }
+            t.integrate(depth, conf, dK, pose, rgb, imgK.scaled(w / step, h / step), colorPose)
         } else t.integrate(depth, conf, dK, pose)
         frames += rec
         diag.integrated(frames.size, (System.nanoTime() - t0) / 1_000_000)
@@ -489,7 +534,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (now - lastPreviewMs > max(PREVIEW_MS, diag.previewMs * 6)) {
             lastPreviewMs = now
             val t1 = System.nanoTime()
-            publishPoints(SurfaceNets.extract(t, removeSmallParts = false))
+            publishPoints(SurfaceNets.extract(t, removeSmallParts = false, minWeight = ScanParams.EXTRACT_MIN_WEIGHT))
             diag.previewMs = (System.nanoTime() - t1) / 1_000_000
             lastPreviewMs = System.currentTimeMillis() // 取り出しにかかった時間のあとから数える
             dirty = false
@@ -539,11 +584,11 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             write(dir, "points.ply", "application/octet-stream") { ScanExport.writePly(m, origin, it) }
         }
         val meta = ScanMeta(version, params.target, t.boxCenter, t.boxSize, t.voxel,
-            depthK ?: Intrinsics(1f, 1f, 0f, 0f, 1, 1), colorK, frames.toList())
+            depthK ?: Intrinsics(1f, 1f, 0f, 0f, 1, 1), colorK, frames.toList(), photos.sortedBy { it.index })
         write(dir, "scan.json", "application/json") { it.write(ScanExport.metaJson(meta).toByteArray(Charsets.UTF_8)) }
-        // 名前の番号は scan.json の frames の i と同じ
+        // 名前の番号は scan.json の photos の file と同じ
         for ((i, f) in jpegs) if (f.exists())
-            write(dir + "frames/", "%04d.jpg".format(i), "image/jpeg") { out -> f.inputStream().use { it.copyTo(out) } }
+            write(dir + "photos/", "%04d.jpg".format(i), "image/jpeg") { out -> f.inputStream().use { it.copyTo(out) } }
         return dir
     }
 
@@ -570,7 +615,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
-            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, diag.line())
+            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photoCount.get(), diag.line())
         main.post { onUi(ui) }
     }
 
@@ -581,7 +626,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         const val MAX_POINTS = 120_000
         const val PREVIEW_MS = 800L
         /** 深度の時刻と姿勢のコマの時刻の差の上限 [ms] */
-        const val POSE_MATCH_MS = 12f
+        const val POSE_MATCH_MS = 12f // v0.58.1 から補間に変えたので使わない（記録のため残す）
         /** 積み上げの色は CPU 画像を横 480 画素前後に間引いて使う（640 → 1 画素おき、1920 → 4 画素おき） */
         fun colorStep(width: Int) = max(1, width / 480)
 
