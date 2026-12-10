@@ -159,7 +159,7 @@ class Scan3dTest {
         val moved = Pose.lookAt(floatArrayOf(0.05f, 0.3f, 0.8f), center)
         assertEquals(ScanGuide.Verdict.NOT_TRACKING, sel.accept(p0, false, 0f, 0f))
         assertEquals(ScanGuide.Verdict.BLUR, sel.accept(p0, true, 3f, 0f))
-        assertEquals(ScanGuide.Verdict.GRAVITY, sel.accept(p0, true, 1f, 3f))
+        assertEquals(ScanGuide.Verdict.GRAVITY, sel.accept(p0, true, 1f, 5f))
         assertEquals(ScanGuide.Verdict.OK, sel.accept(p0, true, 1f, 1f))
         assertEquals(ScanGuide.Verdict.TOO_CLOSE, sel.accept(near, true, 1f, 1f))
         assertEquals(ScanGuide.Verdict.OK, sel.accept(moved, true, 1f, 1f))

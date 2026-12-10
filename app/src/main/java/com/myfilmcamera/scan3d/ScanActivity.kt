@@ -197,8 +197,8 @@ class ScanActivity : ComponentActivity() {
     private fun Guide(m: Modifier) {
         val u = ui
         val text = error ?: u.message ?: when (u.phase) {
-            ScanEngine.Phase.AIM -> if (!u.tracking) "端末をゆっくり動かして、まわりを見せてください" else "対象を置いた面をタップして、範囲の箱を置きます"
-            ScanEngine.Phase.READY -> "ピンチで箱の大きさ（${"%.2f".format(u.boxSize)} m）。開始で一周します"
+            ScanEngine.Phase.AIM -> if (!u.tracking) "端末をゆっくり動かして、まわりを見せてください" else "対象をタップすると、その下の机に範囲の箱を置きます"
+            ScanEngine.Phase.READY -> "箱が物を囲むように、ピンチで大きさ（${"%.2f".format(u.boxSize)} m）。ずれたらタップし直し。開始で一周"
             ScanEngine.Phase.SCANNING -> when (u.verdict) {
                 ScanGuide.Verdict.NOT_TRACKING -> "追跡が外れました。少し戻ってください"
                 ScanGuide.Verdict.BLUR -> "ゆっくり"

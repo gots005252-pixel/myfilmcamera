@@ -30,8 +30,12 @@ data class ScanParams(
     companion object {
         /** ぶれの上限 [px]。深度と色のずれをボクセル以下に抑える */
         const val BLUR_MAX_PX = 2.0f
-        /** ARCore の上向きと重力センサーの食い違いの上限 [°]。水準器の誤差（約 0.5°）より十分大きい */
-        const val GRAVITY_MAX_DEG = 2.0f
+        /**
+         * ARCore の上向きと重力センサーの食い違いの上限 [°]。
+         * v0.56.2 の実機で平均 1.56°・最大 9.2°、2° では 400 コマ中 74 コマを捨てた。
+         * 重力センサーは動いている間に遅れて追いつくので 4° にする（追跡の破綻はもっと大きく食い違う）
+         */
+        const val GRAVITY_MAX_DEG = 4.0f
         const val KEY_MIN_ROT_DEG = 5.0f
         const val VOXEL_DIV = 256f
         /** 切り捨て幅（ボクセル数）。深度の揺れを吸収する */

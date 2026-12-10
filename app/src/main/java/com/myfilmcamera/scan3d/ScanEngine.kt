@@ -11,7 +11,9 @@ import android.opengl.Matrix
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import com.google.ar.core.Anchor
 import com.google.ar.core.Camera
+import com.google.ar.core.Plane
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.ImageMetadata
@@ -62,7 +64,10 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     @Volatile var phase = Phase.AIM; private set
     @Volatile var boxSize = params.boxDefaultM; private set
-    @Volatile private var boxBottom: FloatArray? = null // 箱の底の中心（机の面より少し下）
+    // 箱はアンカーに結びつける。ARCore が地図を補正すると世界の座標はずれるが、アンカーは物についてくる。
+    // 箱・積み上げ・書き出しの座標はすべてアンカー基準（原点＝タップした机の点、+Y 上、単位 m）
+    @Volatile private var anchor: Anchor? = null
+    @Volatile private var boxBottom: FloatArray? = null // 箱の底の中心（アンカー基準。机の面より少し下）
     private var tableY = 0f
 
     // センサー（主スレッドから書く）
@@ -105,6 +110,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     private val proj = FloatArray(16); private val view = FloatArray(16); private val mvp = FloatArray(16)
     private val camM = FloatArray(16)
+    private val anchorM = FloatArray(16); private val vm = FloatArray(16)
 
     // ------------------------------------------------------------ 主スレッドからの操作
 
@@ -179,6 +185,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     }
 
     fun release() {
+        anchor?.detach(); anchor = null
         worker.execute { clearJpegs() }
         worker.shutdown()
     }
@@ -223,18 +230,22 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         tap?.let { t -> tap = null; if (tracking) placeBox(frame, t[0], t[1]) }
 
         if (pointsChanged) { pointsChanged = false; gl.setPoints(newPoints) }
-        if (tracking) {
+        val a = anchor
+        if (tracking && a != null && a.trackingState == TrackingState.TRACKING) {
             cam.getProjectionMatrix(proj, 0, 0.05f, 20f)
             cam.getViewMatrix(view, 0)
-            Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+            a.pose.toMatrix(anchorM, 0)
+            Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
+            Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
             gl.drawPoints(mvp, 4f)
             boxBottom?.let {
                 val scanning = phase == Phase.SCANNING
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
             }
-            if (phase == Phase.SCANNING) try { processFrame(frame, cam) } catch (e: Throwable) { diag.error(e) }
+            if (phase == Phase.SCANNING) try { processFrame(frame, cam, a) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
             verdict = ScanGuide.Verdict.NOT_TRACKING
+            diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
         }
         push(false)
     }
@@ -242,17 +253,24 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private fun margin() = 2 * params.voxelFor(boxSize)
 
     private fun placeBox(frame: Frame, x: Float, y: Float) {
-        val hit = frame.hitTest(x, y).firstOrNull() ?: run { say("面が見つかりません。端末を少し動かしてからタップしてください"); return }
+        val hits = frame.hitTest(x, y)
+        // 物そのものをタップしても、箱の底は机の平面にそろえる（水平な平面の当たりを優先）
+        val hit = hits.firstOrNull { h -> (h.trackable as? Plane)?.let { it.type == Plane.Type.HORIZONTAL_UPWARD_FACING && it.isPoseInPolygon(h.hitPose) } == true }
+            ?: hits.firstOrNull() ?: run { say("面が見つかりません。端末を少し動かしてからタップしてください"); return }
         val p = hit.hitPose
-        tableY = p.ty()
+        val s = session ?: return
+        anchor?.detach()
+        // 向きは世界の軸のまま（+Y＝重力の逆）。位置だけアンカーに結びつける
+        anchor = s.createAnchor(com.google.ar.core.Pose.makeTranslation(p.tx(), p.ty(), p.tz()))
+        tableY = 0f
         // 机の面も箱に入れる（底を 2 ボクセル下げる）。大きさは机より上で測る
-        boxBottom = floatArrayOf(p.tx(), tableY - margin(), p.tz())
+        boxBottom = floatArrayOf(0f, -margin(), 0f)
         phase = Phase.READY
         message = null
         push(true)
     }
 
-    private fun processFrame(frame: Frame, cam: Camera) {
+    private fun processFrame(frame: Frame, cam: Camera, a: Anchor) {
         diag.tracking++
         val t = tsdf ?: return
         // 1) 映像のコマごとに、姿勢・ぶれ・重力の食い違いを覚えておく
@@ -267,7 +285,8 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         // 重力センサーの符号の約束が逆（下向き）でも同じ判定になるようにする。生の値は記録に残す
         val gDeg = if (gRaw > 90f) 180f - gRaw else gRaw
         diag.gravity(gRaw); diag.blur(blur); diag.exposure(exposureS)
-        cam.pose.toMatrix(camM, 0)
+        // カメラの姿勢をアンカー基準に直す（地図の補正があってもアンカーと一緒に動く）
+        a.pose.inverse().compose(cam.pose).toMatrix(camM, 0)
         val rGl = floatArrayOf(camM[0], camM[4], camM[8], camM[1], camM[5], camM[9], camM[2], camM[6], camM[10])
         val pose = Pose.fromGl(rGl, floatArrayOf(camM[12], camM[13], camM[14]))
         seen.addLast(Seen(frame.timestamp, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3)))
