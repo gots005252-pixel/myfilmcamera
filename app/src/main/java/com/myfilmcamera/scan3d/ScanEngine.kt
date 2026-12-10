@@ -225,7 +225,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                     mesh = m
                     publishPoints(m)
                     // 仕上げ：写真から細かい形を作り直す（失敗したら ARCore の深度の面のまま）
-                    var tm = t
+                    var tm: Tsdf = t
                     if (photos.size >= MIN_REFINE_PHOTOS) refine(t)?.let { r ->
                         if (r.mesh.triangleCount >= 1000) { m = r.mesh; tm = r.tsdf; tsdf = r.tsdf; mesh = m; publishPoints(m) }
                     }
