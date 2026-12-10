@@ -12,12 +12,10 @@ android {
         applicationId = "com.myfilmcamera"
         minSdk = 33          // Pixel 9a 前提。10bit出力やDynamicRangeProfilesを素直に使える
         targetSdk = 36
-        versionCode = 131
-        versionName = "0.60.0"
+        versionCode = 132
+        versionName = "0.61.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // ライブラリの他言語の文字列を入れない
-        resourceConfigurations += listOf("ja", "en")
-        // Pixel 9a（arm64）だけ。OpenCV・ARCore のほかの ABI のネイティブライブラリを入れない
+        // Pixel 9a（arm64）だけ。ARCore のほかの ABI のネイティブライブラリを入れない
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -44,6 +42,11 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    // ライブラリの他言語の文字列を入れない（v0.61.0：古い resourceConfigurations から置き換え）
+    androidResources {
+        localeFilters += listOf("ja", "en")
     }
 
     compileOptions {
@@ -90,8 +93,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     // 3D スキャン：位置・向き（VIO）と深度。Play 開発者サービス for AR を使う（任意）
     implementation("com.google.ar:core:1.50.0")
-    // 3D スキャンの仕上げ：写真の特徴点（SIFT）と照合（FLANN）
-    implementation("org.opencv:opencv:4.10.0")
+    // 3D スキャンの仕上げの特徴点・照合は Kotlin で書いた（v0.61.0 で OpenCV 21 MB を外した）
 
     testImplementation("junit:junit:4.13.2")
 }

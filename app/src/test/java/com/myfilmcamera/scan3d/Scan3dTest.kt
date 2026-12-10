@@ -219,4 +219,27 @@ class Scan3dTest {
             listOf(FrameRecord(1L, views()[0], floatArrayOf(0f, 9.81f, 0f), 1f / 60, 0.5f, 0.3f))))
         assertTrue(meta.contains("\"frames\": [\n    {\"i\": 0"))
     }
+
+    /** v0.61.0：Kotlin の SIFT と線の近くの照合。横に 2 cm 動いた写真（1 m 先の面）で、点が 10 px ずれて対応する */
+    @Test fun siftGuidedMatch() {
+        val w = 1280; val h = 720; val rnd = Random(3)
+        val blobs = List(600) { floatArrayOf(rnd.nextFloat() * (w + 40) - 20, rnd.nextFloat() * h, 2f + rnd.nextFloat() * 6f, rnd.nextFloat()) }
+        fun img(shift: Float) = IntArray(w * h) { p ->
+            val x = (p % w) + shift; val y = (p / w).toFloat()
+            var v = 0.5f
+            for (b in blobs) { val dx = x - b[0]; val dy = y - b[1]; if (abs(dx) < 4 * b[2] && abs(dy) < 4 * b[2]) v += (b[3] - 0.5f) * kotlin.math.exp(-(dx * dx + dy * dy) / (2 * b[2] * b[2])) }
+            val g = (v.coerceIn(0f, 1f) * 255).toInt(); (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+        }
+        val fa = ScanMatch.extract(img(0f), w, h); val fb = ScanMatch.extract(img(10f), w, h)
+        assertTrue("features ${fa.count}", fa.count > 300)
+        val id = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        val pairs = ScanMatch.match(listOf(fa, fb), listOf(0 to 1), listOf(id, id), listOf(floatArrayOf(0f, 0f, 0f), floatArrayOf(0.02f, 0f, 0f)),
+            doubleArrayOf(500.0, 500.0, 639.5, 359.5), listOf(floatArrayOf(0.5f, 1.5f), floatArrayOf(0.5f, 1.5f)), 2) { _, _ -> }
+        assertEquals(1, pairs.size)
+        val m = pairs[0].m
+        val dx = (0 until m.size / 2).map { fb.kp[m[it * 2 + 1] * 2] - fa.kp[m[it * 2] * 2] }.sorted()
+        assertTrue("matches ${dx.size}", dx.size > 200)
+        assertEquals(-10f, dx[dx.size / 2], 0.3f)
+        assertTrue("outliers", dx.count { abs(it + 10f) > 1.5f } < dx.size / 20)
+    }
 }

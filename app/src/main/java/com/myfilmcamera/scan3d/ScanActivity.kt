@@ -222,12 +222,13 @@ class ScanActivity : ComponentActivity() {
         val u = ui
         val text = error ?: u.message ?: when (u.phase) {
             ScanEngine.Phase.AIM -> if (!u.tracking) (u.lost ?: "端末をゆっくり動かして、まわりを見せてください") else "対象をタップすると、その下の机に範囲の箱を置きます"
-            ScanEngine.Phase.READY -> "箱が物を囲むように、ピンチで大きさ（${"%.2f".format(u.boxSize)} m）。ずれたらタップし直し。開始で一周"
+            ScanEngine.Phase.READY -> "箱は物にぴったり（壁やカーテンを入れない）。ピンチで大きさ（${"%.2f".format(u.boxSize)} m）。ずれたらタップし直し"
             ScanEngine.Phase.SCANNING -> when (u.verdict) {
                 ScanGuide.Verdict.NOT_TRACKING -> (u.lost ?: "追跡が外れました") + "。少し戻ってください"
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
-                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else "低い・目の高さ・斜め上の 3 周。ときどき止まると写真を撮ります（写真 ${u.photos}、80 枚以上が目安）"
+                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 20 && gapColumns(u.coverage) > 0) "升目の灰色の向きに写真がありません。その向きに回って、止まって撮ってください（写真 ${u.photos}）"
+                    else "低い・目の高さ・斜め上の 3 周。ときどき止まると写真を撮ります（写真 ${u.photos}、60〜80 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
             ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"
@@ -312,6 +313,10 @@ class ScanActivity : ComponentActivity() {
     }
 
     /** 方位 12 × 仰角 5 の升目。下が低い仰角。撮れた升は緑 */
+    /** 低い〜斜め上（−30〜40°）のどの段にも写真がない方位の列の数 */
+    private fun gapColumns(cells: BooleanArray): Int =
+        (0 until ScanParams.COVER_AZ).count { a -> (0..2).none { e -> cells[e * ScanParams.COVER_AZ + a] } }
+
     @androidx.compose.runtime.Composable
     private fun Coverage(cells: BooleanArray, m: Modifier) {
         Canvas(m) {

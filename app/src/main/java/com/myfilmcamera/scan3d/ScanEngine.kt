@@ -108,7 +108,6 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private var colorK: Intrinsics? = null
     private var mesh: Mesh? = null
     private var lastPreviewMs = 0L
-    private var dirty = false
 
     @Volatile private var newPoints: FloatArray? = null
     @Volatile private var pointsChanged = false
@@ -203,7 +202,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             tsdf = Tsdf(params, center, size)
             selector = ScanGuide.KeyframeSelector(params)
             coverage = ScanGuide.Coverage(center)
-            frames.clear(); clearJpegs(); mesh = null; dirty = false
+            frames.clear(); clearJpegs(); mesh = null
             dims = null; triangles = 0
         }
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0)
@@ -471,37 +470,46 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     // ------------------------------------------------------------ worker
 
     /**
-     * 仕上げ（v0.60.0）：写真の照合で姿勢・内部パラメータ・歪みを詰めてから（OpenCV＋ScanBA）、
-     * 歪みを取った写真で多視点ステレオ・積み上げ・穴埋め（ScanRefine）。最大 60 枚。
+     * 仕上げ（v0.60.0）：写真の照合で姿勢・内部パラメータ・歪みを詰めてから（v0.61.0：ScanSift＋線の近くの照合＋ScanBA、OpenCV なし）、
+     * 歪みを取った写真で多視点ステレオ・積み上げ・穴埋め（ScanRefine）。最大 80 枚。
      * 深度の一致が REFINE_MIN_KEPT 未満なら使わない（ARCore の深度の面のまま）。
      */
     private fun refine(t: Tsdf): ScanRefine.Result? {
         val ck = colorK ?: return null
-        val feats = ArrayList<ScanMatch.Features>()
         return try {
             val t0 = System.nanoTime()
-            if (!ScanMatch.init()) error("OpenCV を読み込めません")
-            val recs0 = photos.sortedBy { it.index }
-            val step = max(1, (recs0.size + MAX_REFINE_PHOTOS - 1) / MAX_REFINE_PHOTOS)
             val files = jpegs.toMap()
-            val recs = recs0.filterIndexed { n, r -> n % step == 0 && files[r.index] != null }
-            // 1) 特徴点
-            for ((i, rec) in recs.withIndex()) {
-                message = "仕上げ：特徴点 ${i + 1}/${recs.size}"; push(false)
-                feats += ScanMatch.extract(files[rec.index]!!.path) ?: error("写真を読めません")
-            }
-            val tF = System.nanoTime()
-            // 2) 照合
+            val all = photos.sortedBy { it.index }.filter { files[it.index] != null }
+            // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
+            val recs = if (all.size <= MAX_REFINE_PHOTOS) all
+                else List(MAX_REFINE_PHOTOS) { all[Math.round(it * (all.size - 1).toDouble() / (MAX_REFINE_PHOTOS - 1)).toInt()] }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+            // 1) 特徴点（並列。写真は 1 枚ずつ読んで捨てる）
+            val done = java.util.concurrent.atomic.AtomicInteger(0)
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
+            val feats = try {
+                recs.map { rec ->
+                    pool.submit<ScanMatch.Features> {
+                        val b = android.graphics.BitmapFactory.decodeFile(files[rec.index]!!.path) ?: error("写真を読めません")
+                        val w = b.width; val h = b.height
+                        val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
+                        val f = ScanMatch.extract(px, w, h)
+                        message = "仕上げ：特徴点 ${done.incrementAndGet()}/${recs.size}"; push(false)
+                        f
+                    }
+                }.map { it.get() }
+            } finally { pool.shutdown() }
+            val tF = System.nanoTime()
+            // 2) 照合（ARCore の姿勢と箱の奥行きから、線の近くだけを探す）
             val rot0 = recs.map { it.pose.r }; val pos0 = recs.map { it.pose.t }
-            val pairs = ScanMatch.match(feats, ScanBA.selectPairs(rot0), threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false) }
-            val tM = System.nanoTime()
-            // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
             val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
             val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
+            val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, t.boxCenter, t.boxSize) }
+            val pairs = ScanMatch.match(feats, ScanBA.selectPairs(rot0), rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false) }
+            val tM = System.nanoTime()
+            // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
             message = "仕上げ：姿勢の調整"; push(false)
             val ba = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false) }
-            feats.forEach { it.des.release() }; feats.clear()
             val tB = System.nanoTime()
             // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
             val imgs = ArrayList<ScanRefine.Img>()
@@ -520,12 +528,11 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
-            diag.refineLog = "imgs ${recs.size} pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+            diag.refineLog = "imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 ba.log + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {
-            feats.forEach { runCatching { it.des.release() } }
             diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}"; message = null; null
         }
     }
@@ -564,6 +571,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         }
         val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { return }
         lastPhoto = pose
+        coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
         val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur)
         photoPending.incrementAndGet()
@@ -592,8 +600,6 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         } else t.integrate(depth, conf, dK, pose)
         frames += rec
         diag.integrated(frames.size, (System.nanoTime() - t0) / 1_000_000)
-        coverage.mark(pose.t)
-        dirty = true
         val now = System.currentTimeMillis()
         // 取り出しが重くなったら間引く（積み上げを止めないよう、取り出しの 6 倍は空ける）
         if (now - lastPreviewMs > max(PREVIEW_MS, diag.previewMs * 6)) {
@@ -602,7 +608,6 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             publishPoints(SurfaceNets.extract(t, removeSmallParts = false, minWeight = ScanParams.EXTRACT_MIN_WEIGHT))
             diag.previewMs = (System.nanoTime() - t1) / 1_000_000
             lastPreviewMs = System.currentTimeMillis() // 取り出しにかかった時間のあとから数える
-            dirty = false
         }
     }
 
@@ -686,9 +691,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     companion object {
         const val MAX_PHOTOS = 200
-        /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚（メモリ：1 枚 約 3.7 MB）、横 640 画素に縮める */
+        /** 仕上げに使う写真：12 枚以上あれば行い、最大 80 枚を均等に（メモリ：1 枚 約 3.7 MB）、横 640 画素に縮める */
         const val MIN_REFINE_PHOTOS = 12
-        const val MAX_REFINE_PHOTOS = 60
+        const val MAX_REFINE_PHOTOS = 80
         const val REFINE_WIDTH = 640
         /** 仕上げの深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
         const val REFINE_MIN_KEPT = 0.15f
@@ -697,8 +702,6 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         const val PHOTO_ROT_DEG = 5f
         const val MAX_POINTS = 120_000
         const val PREVIEW_MS = 800L
-        /** 深度の時刻と姿勢のコマの時刻の差の上限 [ms] */
-        const val POSE_MATCH_MS = 12f // v0.58.1 から補間に変えたので使わない（記録のため残す）
         /** 積み上げの色は CPU 画像を横 480 画素前後に間引いて使う（640 → 1 画素おき、1920 → 4 画素おき） */
         fun colorStep(width: Int) = max(1, width / 480)
 
