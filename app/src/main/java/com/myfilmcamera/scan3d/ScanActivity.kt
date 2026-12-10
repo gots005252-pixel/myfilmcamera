@@ -60,6 +60,7 @@ class ScanActivity : ComponentActivity() {
     private var ui by mutableStateOf(ScanUi())
     private var error by mutableStateOf<String?>(null)
     private var levelDeg by mutableStateOf<Float?>(null)
+    private var library by mutableStateOf<List<ScanLibrary.Item>?>(null)
     private var displayDeg = 90
 
     private val sensors = object : SensorEventListener {
@@ -103,11 +104,17 @@ class ScanActivity : ComponentActivity() {
             override fun onScale(d: ScaleGestureDetector): Boolean { engine.onScale(d.scaleFactor); return true }
         })
         var downX = 0f; var downY = 0f; var downT = 0L; var multi = false
+        var lastX = 0f; var lastY = 0f
         glView.setOnTouchListener { v, e ->
             scale.onTouchEvent(e)
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y; downT = e.eventTime; multi = false }
+                MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y; downT = e.eventTime; multi = false; lastX = e.x; lastY = e.y }
                 MotionEvent.ACTION_POINTER_DOWN -> multi = true
+                MotionEvent.ACTION_MOVE -> {
+                    // モデルを見ているときは 1 本指で回す
+                    if (!multi && e.pointerCount == 1) engine.onDrag(e.x - lastX, e.y - lastY)
+                    lastX = e.x; lastY = e.y
+                }
                 MotionEvent.ACTION_UP -> {
                     if (!multi && hypot(e.x - downX, e.y - downY) < 24f && e.eventTime - downT < 400) {
                         engine.onTap(e.x, e.y); v.performClick()
@@ -203,10 +210,11 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.NOT_TRACKING -> (u.lost ?: "追跡が外れました") + "。少し戻ってください"
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
-                else -> "対象のまわりをゆっくり一周（使ったコマ ${u.keyframes}）"
+                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else "対象のまわりをゆっくり一周（使ったコマ ${u.keyframes}）"
             }
             ScanEngine.Phase.BUILDING -> "面を作っています…"
-            ScanEngine.Phase.PREVIEW -> "できました。保存するか破棄してください"
+            ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"
+            ScanEngine.Phase.VIEW -> "保存したモデル。1 本指で回す・ピンチで拡大"
             ScanEngine.Phase.SAVING -> "保存しています…"
         }
         Text(text, color = Color.White, fontSize = 15.sp,
@@ -231,6 +239,15 @@ class ScanActivity : ComponentActivity() {
         Column(m.background(Color(0xFF161616)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
             Text("3D スキャン（物体）", color = Color(0xFFF2EEE6), fontWeight = FontWeight.Bold, fontSize = 14.sp)
             Coverage(u.coverage, Modifier.fillMaxWidth().height(60.dp))
+            u.distM?.let { d ->
+                val p = engine.params
+                val ok = d >= p.bestDistMinM && d <= p.bestDistMaxM
+                val hint = if (d > p.bestDistMaxM) "近づくと細かくなる" else if (d < p.bestDistMinM) "近すぎ" else "ちょうどよい"
+                Text("距離 %.2f m（目安 %.2f〜%.2f）%s\n1 画素 約 %.1f mm".format(d, p.bestDistMinM, p.bestDistMaxM, hint, d / 117f * 1000),
+                    color = if (ok) Color(0xFF3CC85A) else Color(0xFFFFB04C), fontSize = 12.sp)
+            }
+            if (u.phase == ScanEngine.Phase.SCANNING)
+                Text(if (u.fast) "速さ：速すぎ" else "速さ：よい", color = if (u.fast) Color(0xFFE5483B) else Color(0xFF3CC85A), fontSize = 12.sp)
             val info = buildString {
                 append("コマ ${u.keyframes}　ボクセル ${u.voxels / 1000}k")
                 if (u.full) append("\n上限に達しました")
@@ -239,14 +256,28 @@ class ScanActivity : ComponentActivity() {
             }
             Text(info, color = Color(0xFFA8A398), fontSize = 12.sp)
             if (u.diag.isNotEmpty()) Text(u.diag, color = Color(0xFF777777), fontSize = 10.sp, lineHeight = 12.sp)
+            val lib = library
+            if (lib != null && (u.phase == ScanEngine.Phase.AIM || u.phase == ScanEngine.Phase.READY)) {
+                // 保存したスキャンの一覧（新しい順に 6 件）
+                if (lib.isEmpty()) Text("保存したスキャンはありません", color = Color(0xFFA8A398), fontSize = 12.sp)
+                for (it in lib.take(6)) Btn(it.name.removePrefix("Scan_"), true) { library = null; engine.openSaved(it.uri) }
+                Btn("一覧を閉じる", true) { library = null }
+                return@Column
+            }
             when (u.phase) {
-                ScanEngine.Phase.AIM, ScanEngine.Phase.READY ->
+                ScanEngine.Phase.AIM, ScanEngine.Phase.READY -> {
                     Btn("開始", u.phase == ScanEngine.Phase.READY && error == null) { engine.start() }
+                    Btn("保存したものを見る", true) {
+                        Thread { val l = runCatching { ScanLibrary.list(applicationContext) }.getOrDefault(emptyList()); runOnUiThread { library = l } }.start()
+                    }
+                }
+                ScanEngine.Phase.VIEW -> Btn("閉じる", true) { engine.closeView() }
                 ScanEngine.Phase.SCANNING -> {
                     Btn("停止して面を作る", true) { engine.stop() }
                     Btn("破棄", true) { engine.discard() }
                 }
                 ScanEngine.Phase.PREVIEW -> {
+                    if (u.triangles > 0) Btn(if (u.viewing) "AR で重ねる" else "モデルを見る", true) { engine.toggleView() }
                     Btn(if (u.triangles > 0) "保存" else "記録だけ保存", true) { engine.save() }
                     Btn("破棄", true) { engine.discard() }
                 }

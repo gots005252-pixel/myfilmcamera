@@ -44,6 +44,12 @@ data class ScanUi(
     val message: String? = null,
     /** 追跡が外れている理由（外れていなければ null） */
     val lost: String? = null,
+    /** 箱の中心までの距離 [m]（分からなければ null） */
+    val distM: Float? = null,
+    /** 動きが速い（追跡が切れやすい） */
+    val fast: Boolean = false,
+    /** モデルを見ている（AR の映像ではなく） */
+    val viewing: Boolean = false,
     /** 診断の 1 行（コマがどこで捨てられたか） */
     val diag: String = "",
 )
@@ -53,7 +59,7 @@ data class ScanUi(
  * 積み上げ・面の取り出し・保存・コマの記録はすべて同じスレッド（worker）で行うので、Tsdf に鍵は要らない。
  */
 class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Unit) {
-    enum class Phase { AIM, READY, SCANNING, BUILDING, PREVIEW, SAVING }
+    enum class Phase { AIM, READY, SCANNING, BUILDING, PREVIEW, SAVING, VIEW }
 
     val params = ScanParams.OBJECT
     private val version: String =
@@ -119,7 +125,58 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     fun onTap(x: Float, y: Float) { if (phase == Phase.AIM || phase == Phase.READY) tap = floatArrayOf(x, y) }
 
+    // ------------------------------------------------------------ モデルを見る（PREVIEW・VIEW）
+    @Volatile var viewing = false; private set
+    @Volatile private var viewMesh: Mesh? = null
+    @Volatile private var meshChanged = false
+    @Volatile private var yaw = 30f
+    @Volatile private var pitch = 25f
+    @Volatile private var zoom = 1f
+    private var viewCenter = floatArrayOf(0f, 0f, 0f)
+    private var viewRadius = 0.1f
+
+    private fun showModel(m: Mesh?) {
+        viewMesh = m; meshChanged = true
+        if (m != null && m.vertexCount > 0) {
+            val mn = FloatArray(3) { Float.MAX_VALUE }; val mx = FloatArray(3) { -Float.MAX_VALUE }
+            for (i in 0 until m.vertexCount) for (c in 0 until 3) { val v = m.positions[i * 3 + c]; if (v < mn[c]) mn[c] = v; if (v > mx[c]) mx[c] = v }
+            viewCenter = FloatArray(3) { (mn[it] + mx[it]) / 2 }
+            viewRadius = max(0.02f, kotlin.math.sqrt((mx[0] - mn[0]) * (mx[0] - mn[0]) + (mx[1] - mn[1]) * (mx[1] - mn[1]) + (mx[2] - mn[2]) * (mx[2] - mn[2])) / 2)
+            yaw = 30f; pitch = 25f; zoom = 1f
+        }
+    }
+
+    /** モデルと AR の映像を切り替える（PREVIEW のとき） */
+    fun toggleView() { if (phase == Phase.PREVIEW) { viewing = !viewing; push(true) } }
+
+    fun onDrag(dx: Float, dy: Float) {
+        if (!viewing) return
+        yaw -= dx * 0.4f
+        pitch = (pitch + dy * 0.4f).coerceIn(-85f, 85f)
+    }
+
+    /** 保存したスキャンを開いて見る */
+    fun openSaved(uri: android.net.Uri) {
+        if (phase != Phase.AIM && phase != Phase.READY) return
+        worker.execute {
+            try {
+                val m = ScanLibrary.load(context, uri)
+                showModel(m); viewing = true; phase = Phase.VIEW
+                dims = null; triangles = m.triangleCount; message = null
+            } catch (e: Throwable) { message = "開けませんでした：${e.message}" }
+            push(true)
+        }
+    }
+
+    fun closeView() {
+        if (phase != Phase.VIEW) return
+        viewing = false; showModel(null); triangles = 0
+        phase = if (boxBottom != null) Phase.READY else Phase.AIM
+        push(true)
+    }
+
     fun onScale(f: Float) {
+        if (viewing) { zoom = (zoom * f).coerceIn(0.3f, 6f); return }
         if (phase != Phase.AIM && phase != Phase.READY) return
         boxSize = params.clampBox(boxSize * f)
         boxBottom?.let { boxBottom = floatArrayOf(it[0], tableY - margin(), it[2]) }
@@ -159,6 +216,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                     mesh = m
                     publishPoints(m)
                     measure(m, t)
+                    showModel(m); viewing = m.triangleCount > 0
                 }
                 message = if ((mesh?.triangleCount ?: 0) == 0) "面ができませんでした（使ったコマ ${frames.size}）。保存すると記録だけ残せます" else null
             } catch (e: Throwable) {
@@ -176,6 +234,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         worker.execute {
             val msg = try { "保存しました：" + store() } catch (e: Throwable) { diag.error(e); "保存できませんでした：${e.message}" }
             resetOnWorker()
+            viewing = false; showModel(null)
             phase = Phase.READY
             message = msg
             push(true)
@@ -184,7 +243,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     fun discard() {
         if (phase != Phase.PREVIEW && phase != Phase.SCANNING) return
-        worker.execute { resetOnWorker(); phase = Phase.READY; message = "破棄しました"; push(true) }
+        worker.execute { resetOnWorker(); viewing = false; showModel(null); phase = Phase.READY; message = "破棄しました"; push(true) }
     }
 
     fun release() {
@@ -216,6 +275,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     }
 
     fun onDrawFrame() {
+        if (meshChanged) { meshChanged = false; gl.setMesh(viewMesh) }
+        if (viewing) { drawModel(); push(false); return }
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
         val s = session ?: return
         if (geometryDirty) { s.setDisplayGeometry(displayRotation, viewW, viewH); geometryDirty = false }
@@ -247,6 +309,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             cam.getViewMatrix(view, 0)
             a.pose.toMatrix(anchorM, 0)
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
+            updateMotion(frame, cam, a)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
             gl.drawPoints(mvp, 4f)
             boxBottom?.let {
@@ -259,6 +322,22 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
         }
         push(false)
+    }
+
+    private val mModel = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+
+    /** 指で回せるモデルの表示（視点は箱の中心のまわりを回る。光は視点から） */
+    private fun drawModel() {
+        GLES20.glClearColor(0.12f, 0.12f, 0.13f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        val c = viewCenter
+        val d = viewRadius * 2.8f / zoom
+        val yr = Math.toRadians(yaw.toDouble()); val pr = Math.toRadians(pitch.toDouble())
+        val ex = (kotlin.math.cos(pr) * kotlin.math.sin(yr)).toFloat(); val ey = kotlin.math.sin(pr).toFloat(); val ez = (kotlin.math.cos(pr) * kotlin.math.cos(yr)).toFloat()
+        Matrix.perspectiveM(proj, 0, 40f, viewW.toFloat() / max(1, viewH), d * 0.05f, d * 10f)
+        Matrix.setLookAtM(view, 0, c[0] + ex * d, c[1] + ey * d, c[2] + ez * d, c[0], c[1], c[2], 0f, 1f, 0f)
+        Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
+        gl.drawMesh(mvp, mModel, floatArrayOf(ex, ey, ez))
     }
 
     private fun margin() = 2 * params.voxelFor(boxSize)
@@ -279,6 +358,30 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         phase = Phase.READY
         message = null
         push(true)
+    }
+
+    // 距離と速さ（箱を置いたあと）
+    @Volatile private var distM: Float? = null
+    @Volatile private var fast = false
+    private var lastPos: FloatArray? = null
+    private var lastPosTs = 0L
+    private var fastUntil = 0L
+
+    private fun updateMotion(frame: Frame, cam: Camera, a: Anchor) {
+        val b = boxBottom ?: return
+        val rel = a.pose.inverse().compose(cam.pose)
+        val cx = rel.tx(); val cy = rel.ty() - (b[1] + boxSize / 2); val cz = rel.tz()
+        distM = kotlin.math.sqrt(cx * cx + cy * cy + cz * cz)
+        val p = floatArrayOf(rel.tx(), rel.ty(), rel.tz())
+        val lp = lastPos
+        val dt = (frame.timestamp - lastPosTs) / 1e9f
+        if (lp != null && dt > 0.01f && dt < 0.5f) {
+            val v = kotlin.math.sqrt((p[0] - lp[0]) * (p[0] - lp[0]) + (p[1] - lp[1]) * (p[1] - lp[1]) + (p[2] - lp[2]) * (p[2] - lp[2])) / dt
+            val now = System.currentTimeMillis()
+            if (v > ScanParams.FAST_SPEED || omega > ScanParams.FAST_OMEGA) fastUntil = now + 600
+            fast = now < fastUntil
+        }
+        lastPos = p; lastPosTs = frame.timestamp
     }
 
     private fun processFrame(frame: Frame, cam: Camera, a: Anchor) {
@@ -367,7 +470,8 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         coverage.mark(pose.t)
         dirty = true
         val now = System.currentTimeMillis()
-        if (now - lastPreviewMs > PREVIEW_MS) {
+        // 取り出しが重くなったら間引く（積み上げを止めないよう、取り出しの 6 倍は空ける）
+        if (now - lastPreviewMs > max(PREVIEW_MS, diag.previewMs * 6)) {
             lastPreviewMs = now
             val t1 = System.nanoTime()
             publishPoints(SurfaceNets.extract(t, removeSmallParts = false))
@@ -449,7 +553,8 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (!force && now - lastUiMs < 250) return
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
-            tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost, diag.line())
+            tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
+            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, diag.line())
         main.post { onUi(ui) }
     }
 

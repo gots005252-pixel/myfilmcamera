@@ -23,6 +23,9 @@ data class ScanParams(
     /** 前に使ったコマからこれ以上動くか回ったコマだけ使う */
     val keyMinMoveM: Float,
     val maxVoxels: Int,
+    /** 撮るときの距離の目安 [m]。深度は横 160 画素なので、1 画素の大きさ ≈ 距離 ÷ 117 */
+    val bestDistMinM: Float,
+    val bestDistMaxM: Float,
 ) {
     fun voxelFor(boxM: Float): Float = (boxM / VOXEL_DIV).coerceIn(voxelMinM, voxelMaxM)
     fun clampBox(boxM: Float): Float = boxM.coerceIn(boxMinM, boxMaxM)
@@ -57,14 +60,17 @@ data class ScanParams(
         const val COVER_EL = 5
 
         val OBJECT = ScanParams(ScanTarget.OBJECT, boxMinM = 0.2f, boxMaxM = 1.5f, boxDefaultM = 0.6f,
-            voxelMinM = 0.004f, voxelMaxM = 0.008f, depthMinM = 0.15f, depthMaxM = 2.5f,
-            keyMinMoveM = 0.015f, maxVoxels = 2_000_000)
+            voxelMinM = 0.003f, voxelMaxM = 0.008f, depthMinM = 0.15f, depthMaxM = 2.5f,
+            keyMinMoveM = 0.015f, maxVoxels = 2_000_000, bestDistMinM = 0.25f, bestDistMaxM = 0.40f)
         val ROOM = ScanParams(ScanTarget.ROOM, boxMinM = 1.5f, boxMaxM = 6f, boxDefaultM = 4f,
             voxelMinM = 0.01f, voxelMaxM = 0.02f, depthMinM = 0.3f, depthMaxM = 5f,
-            keyMinMoveM = 0.05f, maxVoxels = 4_000_000)
+            keyMinMoveM = 0.05f, maxVoxels = 4_000_000, bestDistMinM = 0.8f, bestDistMaxM = 2.5f)
         val GARDEN = ScanParams(ScanTarget.GARDEN, boxMinM = 4f, boxMaxM = 20f, boxDefaultM = 10f,
             voxelMinM = 0.02f, voxelMaxM = 0.05f, depthMinM = 0.5f, depthMaxM = 12f,
-            keyMinMoveM = 0.10f, maxVoxels = 4_000_000)
+            keyMinMoveM = 0.10f, maxVoxels = 4_000_000, bestDistMinM = 1.5f, bestDistMaxM = 5f)
+        /** 速さの目安：これを超えると追跡が切れやすい（角速度 [rad/s]・移動 [m/s]） */
+        const val FAST_OMEGA = 0.6f
+        const val FAST_SPEED = 0.30f
 
         fun of(t: ScanTarget) = when (t) { ScanTarget.OBJECT -> OBJECT; ScanTarget.ROOM -> ROOM; ScanTarget.GARDEN -> GARDEN }
     }

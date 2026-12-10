@@ -67,7 +67,7 @@ class Scan3dTest {
 
     @Test fun sphereWithoutNoise() {
         val t = Tsdf(ScanParams.OBJECT, center, 0.6f)
-        assertEquals(0.004f, t.voxel, 1e-6f) // 0.6/256 = 2.3 mm → 下限 4 mm
+        assertEquals(0.003f, t.voxel, 1e-6f) // 0.6/256 = 2.3 mm → 下限 3 mm
         for (p in views()) t.integrate(sphereDepth(p), null, k, p)
         val m = SurfaceNets.extract(t)
         val err = meanRadialError(m)
