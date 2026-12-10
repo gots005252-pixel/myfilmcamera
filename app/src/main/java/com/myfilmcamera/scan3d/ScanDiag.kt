@@ -21,6 +21,7 @@ class ScanDiag {
     @Volatile var errors = 0
     @Volatile var depthBase = "-"
     @Volatile var cameraConfigs = "-"
+    @Volatile var refineLog = "-"
     @Volatile var cameraChosen = "-"
     @Volatile var photos = 0
     @Volatile var photoMsSum = 0L
@@ -87,6 +88,7 @@ class ScanDiag {
         append("integrateMs avg ${if (used == 0) 0 else integrateMsSum / used} max $integrateMsMax previewMs $previewMs buildMs $buildMs\n")
         append("tsdf voxel ${t?.voxel} box ${t?.boxSize} voxels ${t?.voxelCount} full ${t?.full}\n")
         append("mesh verts ${m?.vertexCount} tris ${m?.triangleCount}\n")
+        append("refine:\n$refineLog\n")
         append("errors $errors last $lastError\n")
     }
 }

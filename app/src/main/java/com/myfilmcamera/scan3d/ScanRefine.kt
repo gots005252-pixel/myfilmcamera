@@ -1,0 +1,375 @@
+package com.myfilmcamera.scan3d
+
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * 仕上げ（v0.59.0）：撮り終えたあと、保存した写真から細かい形を作り直す。Android に依らない。
+ *
+ * 2026-12-10 に v0.58.0 の実機データ（黒いスピーカー、FHD 写真 168 枚）で作業環境で試した方式をそのまま移した：
+ *  1. 深度：写真ごとに近い写真（視線の角度 4〜30°、12° に近い順に 4 枚）と見比べる。逆数で等間隔の面を掃き、
+ *     7×7 の ZNCC の上位 2 枚の平均が最大の面（放物線で補間）。ZNCC 0.5 未満・模様のない所は捨てる
+ *  2. 一致検査：その点を近い写真の深度に投影し、1% 以内で一致するのが 2 枚以上なら残す（実験では 27% が残った）
+ *  3. 積み上げ：Tsdf（ボクセル＝箱 ÷ 160、2 mm 以上）。確からしさ＝ZNCC
+ *  4. 穴埋め：一致した深度の視線が通った所を「空き」、どの視線も通らず 1/3 以上のカメラから見える所を「中身」とし、
+ *     床に接した一番大きな塊だけ残す（スペースカービング）。ならした場を、積み上げで見えていない所だけに補う。
+ *     模様のない面（黒いスピーカーの側面）の穴が埋まる
+ * 実験の結果：作業環境の C で 1 枚 11 秒（960×540・128 面）。アプリでは 640×360・64 面・並列で数十秒の見込み。
+ */
+object ScanRefine {
+    /** 写真 1 枚（縮めた灰色・色・内部パラメータ・カメラ→世界の姿勢） */
+    class Img(val w: Int, val h: Int, val gray: FloatArray, val rgb: IntArray, val k: Intrinsics, val pose: Pose)
+
+    class Options(
+        val planes: Int = 64,
+        val radius: Int = 3,
+        val neighbors: Int = 4,
+        val nccMin: Float = 0.5f,
+        val consistRel: Float = 0.01f,
+        val consistMin: Int = 2,
+        val voxelMinM: Float = 0.002f,
+        val gridDiv: Int = 160,
+        val threads: Int = 4,
+    )
+
+    class Result(val tsdf: Tsdf, val mesh: Mesh, val log: String)
+
+    /** 視線の角度 4〜30° の写真を、12° に近い順に n 枚 */
+    fun neighbors(imgs: List<Img>, n: Int): List<IntArray> = imgs.indices.map { k ->
+        val fk = imgs[k].pose.forward()
+        imgs.indices.filter { it != k }.map { i -> i to ScanGuide.angleDeg(fk, imgs[i].pose.forward()) }
+            .filter { it.second > 4f && it.second < 30f && dist(imgs[it.first].pose.t, imgs[k].pose.t) > 1e-3f }
+            .sortedBy { abs(it.second - 12f) }.take(n).map { it.first }.toIntArray()
+    }
+
+    private fun dist(a: FloatArray, b: FloatArray): Float {
+        val x = a[0] - b[0]; val y = a[1] - b[1]; val z = a[2] - b[2]; return sqrt(x * x + y * y + z * z)
+    }
+
+    /** 箱の 8 隅の奥行きから、掃く範囲（少し広げる） */
+    fun depthRange(img: Img, center: FloatArray, size: Float): Pair<Float, Float> {
+        var lo = Float.MAX_VALUE; var hi = 0f
+        val c = FloatArray(3); val h = size / 2
+        for (a in -1..1 step 2) for (b in -1..1 step 2) for (e in -1..1 step 2) {
+            img.pose.toCam(center[0] + a * h, center[1] + b * h, center[2] + e * h, c)
+            lo = min(lo, c[2]); hi = max(hi, c[2])
+        }
+        return max(lo * 0.97f, 0.05f) to max(hi * 1.03f, 0.1f)
+    }
+
+    private fun integral(a: FloatArray, w: Int, h: Int, out: DoubleArray) {
+        val W1 = w + 1
+        for (x in 0..w) out[x] = 0.0
+        for (y in 1..h) {
+            out[y * W1] = 0.0
+            var row = 0.0
+            for (x in 1..w) { row += a[(y - 1) * w + x - 1]; out[y * W1 + x] = out[(y - 1) * W1 + x] + row }
+        }
+    }
+
+    private fun box(I: DoubleArray, W1: Int, x: Int, y: Int, r: Int): Double {
+        val x0 = x - r; val y0 = y - r; val x1 = x + r + 1; val y1 = y + r + 1
+        return I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]
+    }
+
+    /** 箱より奥が見えている画素の印（深度の配列に入れる負の値。積み上げ・一致検査では無効、削り出しでは視線が箱を素通りする） */
+    const val FAR = -1f
+
+    /** 1 枚の深度 [m] と確からしさ（ZNCC）。0 は無効、FAR は箱より奥 */
+    fun depthMap(ref: Img, nbs: List<Img>, zmin: Float, zmax: Float, o: Options): Pair<FloatArray, FloatArray> {
+        val w = ref.w; val h = ref.h; val n = w * h; val W1 = w + 1; val sz = (w + 1) * (h + 1)
+        val r = o.radius; val A = ((2 * r + 1) * (2 * r + 1)).toDouble()
+        val Ir = DoubleArray(sz); val Ir2 = DoubleArray(sz)
+        integral(ref.gray, w, h, Ir); integral(FloatArray(n) { ref.gray[it] * ref.gray[it] }, w, h, Ir2)
+        val warp = FloatArray(n); val sq = FloatArray(n); val prod = FloatArray(n)
+        val I1 = DoubleArray(sz); val I2 = DoubleArray(sz); val I3 = DoubleArray(sz)
+        val ncc = Array(nbs.size) { FloatArray(n) }
+        val cur = FloatArray(n); val prev = FloatArray(n) { -2f }
+        val bestC = FloatArray(n) { -3f }; val bestP = IntArray(n) { -1 }; val bestPrev = FloatArray(n); val bestNext = FloatArray(n) { -2f }
+        val k = ref.k
+        val rx = FloatArray(w) { (it + k.centerOffset - k.cx) / k.fx }; val ry = FloatArray(h) { (it + k.centerOffset - k.cy) / k.fy }
+        // 近い写真ごとの M・b（参照カメラの座標 → 近い写真のカメラの座標）
+        val Ms = nbs.map { nb ->
+            val Rr = ref.pose.r; val Rn = nb.pose.r
+            val M = FloatArray(9); for (i in 0 until 3) for (j in 0 until 3) { var s = 0f; for (l in 0 until 3) s += Rn[l * 3 + i] * Rr[l * 3 + j]; M[i * 3 + j] = s }
+            val d = floatArrayOf(ref.pose.t[0] - nb.pose.t[0], ref.pose.t[1] - nb.pose.t[1], ref.pose.t[2] - nb.pose.t[2])
+            val b = FloatArray(3) { i -> Rn[i] * d[0] + Rn[3 + i] * d[1] + Rn[6 + i] * d[2] }
+            M to b
+        }
+        for (p in 0 until o.planes) {
+            val inv = 1f / zmax + (1f / zmin - 1f / zmax) * p / (o.planes - 1)
+            val d = 1f / inv
+            for (q in nbs.indices) {
+                val nb = nbs[q]; val (M, b) = Ms[q]; val nk = nb.k; val g = nb.gray; val nw = nb.w; val nh = nb.h
+                for (y in 0 until h) {
+                    val yy = ry[y]
+                    for (x in 0 until w) {
+                        val xx = rx[x]
+                        val X = d * (M[0] * xx + M[1] * yy + M[2]) + b[0]
+                        val Y = d * (M[3] * xx + M[4] * yy + M[5]) + b[1]
+                        val Z = d * (M[6] * xx + M[7] * yy + M[8]) + b[2]
+                        var v = 0f
+                        if (Z > 1e-4f) {
+                            val u = nk.fx * X / Z + nk.cx - nk.centerOffset; val vv = nk.fy * Y / Z + nk.cy - nk.centerOffset
+                            val ui = floor(u).toInt(); val vi = floor(vv).toInt()
+                            if (ui >= 0 && vi >= 0 && ui < nw - 1 && vi < nh - 1) {
+                                val fu = u - ui; val fv = vv - vi; val s = vi * nw + ui
+                                v = (g[s] * (1 - fu) + g[s + 1] * fu) * (1 - fv) + (g[s + nw] * (1 - fu) + g[s + nw + 1] * fu) * fv
+                            }
+                        }
+                        val i = y * w + x
+                        warp[i] = v; sq[i] = v * v; prod[i] = v * ref.gray[i]
+                    }
+                }
+                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3)
+                val z = ncc[q]
+                for (y in 0 until h) for (x in 0 until w) {
+                    var value = -1f
+                    if (x >= r && y >= r && x < w - r && y < h - r) {
+                        val sa = box(Ir, W1, x, y, r); val sa2 = box(Ir2, W1, x, y, r)
+                        val sb = box(I1, W1, x, y, r); val sb2 = box(I2, W1, x, y, r); val sab = box(I3, W1, x, y, r)
+                        val va = sa2 - sa * sa / A; val vb = sb2 - sb * sb / A
+                        if (va > A * 16 && vb > A * 4) value = ((sab - sa * sb / A) / sqrt(va * vb)).toFloat()
+                    }
+                    z[y * w + x] = value
+                }
+            }
+            for (i in 0 until n) {
+                var m1 = -2f; var m2 = -2f
+                for (q in nbs.indices) { val v = ncc[q][i]; if (v > m1) { m2 = m1; m1 = v } else if (v > m2) m2 = v }
+                val c = if (nbs.size >= 2) (m1 + m2) / 2 else m1
+                cur[i] = c
+                if (bestP[i] == p - 1) bestNext[i] = c
+                if (c > bestC[i]) { bestC[i] = c; bestP[i] = p; bestPrev[i] = prev[i]; bestNext[i] = -2f }
+                prev[i] = c
+            }
+        }
+        val depth = FloatArray(n); val conf = FloatArray(n)
+        for (i in 0 until n) {
+            val bp = bestP[i]; val bc = bestC[i]
+            conf[i] = bc
+            if (bc >= o.nccMin && bp == o.planes - 1) { depth[i] = FAR; continue }
+            if (bc < o.nccMin || bp <= 0 || bp >= o.planes - 1) continue
+            val c0 = bestPrev[i]; val c2 = bestNext[i]; val den = c0 - 2 * bc + c2
+            val off = if (den < 0f) (0.5f * (c0 - c2) / den).coerceIn(-0.5f, 0.5f) else 0f
+            val inv = 1f / zmax + (1f / zmin - 1f / zmax) * (bp + off) / (o.planes - 1)
+            depth[i] = 1f / inv
+        }
+        return depth to conf
+    }
+
+    /** 一致検査：近い写真の深度と 1% 以内で一致するのが consistMin 枚以上の点だけ残す。残った割合を返す */
+    fun consistency(imgs: List<Img>, depths: List<FloatArray>, nbrs: List<IntArray>, o: Options): Pair<List<FloatArray>, Float> {
+        var tot = 0L; var kept = 0L
+        val c = FloatArray(3); val wp = FloatArray(3)
+        val out = imgs.indices.map { k ->
+            val im = imgs[k]; val d = depths[k]; val res = FloatArray(d.size)
+            for (y in 0 until im.h) for (x in 0 until im.w) {
+                val z = d[y * im.w + x]; if (z <= 0f) continue
+                tot++
+                im.pose.toWorld((x + im.k.centerOffset - im.k.cx) / im.k.fx * z, (y + im.k.centerOffset - im.k.cy) / im.k.fy * z, z, wp)
+                var agree = 0
+                for (q in nbrs[k]) {
+                    val nq = imgs[q]; nq.pose.toCam(wp[0], wp[1], wp[2], c)
+                    if (c[2] <= 1e-4f) continue
+                    val u = Math.round(nq.k.fx * c[0] / c[2] + nq.k.cx - nq.k.centerOffset); val v = Math.round(nq.k.fy * c[1] / c[2] + nq.k.cy - nq.k.centerOffset)
+                    if (u < 0 || v < 0 || u >= nq.w || v >= nq.h) continue
+                    val dq = depths[q][v * nq.w + u]
+                    if (dq > 0f && abs(dq - c[2]) < o.consistRel * c[2]) agree++
+                }
+                if (agree >= o.consistMin) { res[y * im.w + x] = z; kept++ }
+            }
+            res
+        }
+        return out to (if (tot == 0L) 0f else kept.toFloat() / tot)
+    }
+
+    /**
+     * スペースカービング。格子は tsdf と同じボクセル・同じ番号。戻り値は中身（1）の配列（x 速い順）。
+     * floorY より 6 mm 上から上だけ。床に接した（floorY + 1 cm 以内に入る）一番大きな塊だけ残す
+     */
+    fun carve(imgs: List<Img>, depths: List<FloatArray>, far: List<FloatArray>, voxel: Float, lo: IntArray, n: IntArray, floorY: Float): ByteArray {
+        val nx = n[0]; val ny = n[1]; val nz = n[2]; val nv = nx * ny * nz
+        val free = ShortArray(nv); val seen = ShortArray(nv)
+        val mark = BooleanArray(nv)
+        val c = FloatArray(3)
+        for ((k, im) in imgs.withIndex()) {
+            java.util.Arrays.fill(mark, false)
+            val d = depths[k]; val fd = far[k]; val R = im.pose.r; val C = im.pose.t
+            // 箱（格子）の範囲 [m]
+            val bmin = FloatArray(3) { (lo[it] - 0.5f) * voxel }; val bmax = FloatArray(3) { (lo[it] + n[it] - 0.5f) * voxel }
+            for (y in 0 until im.h) {
+                for (x in 0 until im.w) {
+                    val z = d[y * im.w + x]
+                    val isFar = fd[y * im.w + x] == FAR
+                    if (z > 0f || isFar) {
+                        val cx = (x + im.k.centerOffset - im.k.cx) / im.k.fx; val cy = (y + im.k.centerOffset - im.k.cy) / im.k.fy
+                        val rw0 = R[0] * cx + R[1] * cy + R[2]; val rw1 = R[3] * cx + R[4] * cy + R[5]; val rw2 = R[6] * cx + R[7] * cy + R[8]
+                        val L = sqrt(rw0 * rw0 + rw1 * rw1 + rw2 * rw2)
+                        val dir = floatArrayOf(rw0 / L, rw1 / L, rw2 / L)
+                        // 視線と箱の交わる区間だけ調べる
+                        var t0 = 0.05f; var t1 = if (isFar) 10f else z * L - 3 * voxel
+                        for (a in 0 until 3) {
+                            if (abs(dir[a]) < 1e-6f) { if (C[a] < bmin[a] || C[a] > bmax[a]) t1 = -1f; continue }
+                            var ta = (bmin[a] - C[a]) / dir[a]; var tb = (bmax[a] - C[a]) / dir[a]
+                            if (ta > tb) { val tmp = ta; ta = tb; tb = tmp }
+                            t0 = max(t0, ta); t1 = min(t1, tb)
+                        }
+                        var s = t0
+                        val end = t1
+                        while (s < end) {
+                            val ix = Math.round((C[0] + rw0 / L * s) / voxel) - lo[0]
+                            val iy = Math.round((C[1] + rw1 / L * s) / voxel) - lo[1]
+                            val iz = Math.round((C[2] + rw2 / L * s) / voxel) - lo[2]
+                            if (ix in 0 until nx && iy in 0 until ny && iz in 0 until nz) mark[(iz * ny + iy) * nx + ix] = true
+                            s += voxel * 0.7f
+                        }
+                    }
+                }
+            }
+            for (iz in 0 until nz) for (iy in 0 until ny) for (ix in 0 until nx) {
+                val id = (iz * ny + iy) * nx + ix
+                if (mark[id]) free[id]++
+                im.pose.toCam((ix + lo[0]) * voxel, (iy + lo[1]) * voxel, (iz + lo[2]) * voxel, c)
+                if (c[2] <= 0.05f) continue
+                val u = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; val v = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset
+                if (u >= 0 && v >= 0 && u < im.w && v < im.h) seen[id]++
+            }
+        }
+        val need = max(8, ceil(imgs.size / 3.0).toInt())
+        val occ = ByteArray(nv)
+        for (iz in 0 until nz) for (iy in 0 until ny) for (ix in 0 until nx) {
+            val id = (iz * ny + iy) * nx + ix
+            if (free[id] <= 1 && seen[id] >= need && (iy + lo[1]) * voxel > floorY + 0.006f) occ[id] = 1
+        }
+        return keepFloorComponent(occ, nx, ny, nz, ((floorY + 0.01f) / voxel).toInt() - lo[1])
+    }
+
+    /** 6 近傍でつながる塊のうち、y 番号 floorLayer 以下に入る一番大きなものだけ残す */
+    fun keepFloorComponent(occ: ByteArray, nx: Int, ny: Int, nz: Int, floorLayer: Int): ByteArray {
+        val nv = occ.size; val lab = IntArray(nv); var next = 0
+        val sizes = ArrayList<Int>(); val touch = ArrayList<Boolean>()
+        val queue = IntArray(nv)
+        for (s in 0 until nv) {
+            if (occ[s].toInt() == 0 || lab[s] != 0) continue
+            next++; var head = 0; var tail = 0; queue[tail++] = s; lab[s] = next; var size = 0; var t = false
+            while (head < tail) {
+                val id = queue[head++]; size++
+                val ix = id % nx; val iy = (id / nx) % ny; val iz = id / (nx * ny)
+                if (iy <= floorLayer) t = true
+                fun visit(j: Int) { if (occ[j].toInt() != 0 && lab[j] == 0) { lab[j] = next; queue[tail++] = j } }
+                if (ix > 0) visit(id - 1); if (ix < nx - 1) visit(id + 1)
+                if (iy > 0) visit(id - nx); if (iy < ny - 1) visit(id + nx)
+                if (iz > 0) visit(id - nx * ny); if (iz < nz - 1) visit(id + nx * ny)
+            }
+            sizes += size; touch += t
+        }
+        var best = -1
+        for (i in sizes.indices) if (touch[i] && (best < 0 || sizes[i] > sizes[best])) best = i
+        val out = ByteArray(nv)
+        if (best >= 0) for (i in 0 until nv) if (lab[i] == best + 1) out[i] = 1
+        return out
+    }
+
+    /** 中身の場をならし、積み上げで見えていない所だけに補う。色は遮られていない写真から取る。補ったボクセル数を返す */
+    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>): Int {
+        val nx = n[0]; val ny = n[1]; val nz = n[2]
+        var fld = FloatArray(occ.size) { if (occ[it].toInt() != 0) -1f else 1f }
+        repeat(2) {
+            val o = FloatArray(fld.size)
+            for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+                var s = 0f; var c = 0
+                for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) {
+                    val xx = x + dx; val yy = y + dy; val zz = z + dz
+                    if (xx < 0 || yy < 0 || zz < 0 || xx >= nx || yy >= ny || zz >= nz) continue
+                    s += fld[(zz * ny + yy) * nx + xx]; c++
+                }
+                o[(z * ny + y) * nx + x] = s / c
+            }
+            fld = o
+        }
+        var filled = 0
+        val c = FloatArray(3)
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+            val hv = fld[(z * ny + y) * nx + x]
+            if (abs(hv) > 0.95f) continue
+            val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
+            val key = Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))
+            val blk = t.blocks.getOrPut(key) { Tsdf.Block() }
+            val l = t.local(i, j, kk)
+            if (blk.weight[l] >= ScanParams.EXTRACT_MIN_WEIGHT) continue
+            blk.dist[l] = hv; blk.weight[l] = 2f
+            if (blk.color[l] == 0) {
+                // 遮られていない写真（その画素の深度が無いか、この点より奥）から色を平均（最大 3 枚）
+                var r = 0; var g = 0; var b = 0; var cnt = 0
+                for ((k, im) in imgs.withIndex()) {
+                    im.pose.toCam(i * t.voxel, j * t.voxel, kk * t.voxel, c)
+                    if (c[2] <= 0.05f) continue
+                    val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
+                    if (u < 0 || v < 0 || u >= im.w || v >= im.h) continue
+                    val dd = depths[k][v * im.w + u]
+                    if (dd > 0f && dd < c[2] - 3 * t.voxel) continue
+                    val px = im.rgb[v * im.w + u]; r += (px shr 16) and 255; g += (px shr 8) and 255; b += px and 255
+                    if (++cnt >= 3) break
+                }
+                blk.color[l] = Tsdf.SET or (if (cnt == 0) 0x808080 else ((r / cnt) shl 16) or ((g / cnt) shl 8) or (b / cnt))
+            }
+            filled++
+        }
+        return filled
+    }
+
+    /**
+     * 全体：写真から深度 → 一致検査 → 積み上げ → 穴埋め → 面。
+     * center・size は範囲の箱（アンカー基準）、floorY は机の面の高さ。progress は（段階、何枚目、全部）
+     */
+    fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
+            progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
+        val log = StringBuilder()
+        var t0 = System.nanoTime()
+        fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
+        val nbrs = neighbors(imgs, o.neighbors)
+        val pool = Executors.newFixedThreadPool(max(1, o.threads))
+        val done = java.util.concurrent.atomic.AtomicInteger(0)
+        val futs: List<Future<Pair<FloatArray, FloatArray>>> = imgs.indices.map { k ->
+            pool.submit<Pair<FloatArray, FloatArray>> {
+                val nb = nbrs[k]
+                val res = if (nb.size < 2) FloatArray(imgs[k].w * imgs[k].h) to FloatArray(imgs[k].w * imgs[k].h)
+                else { val (zl, zh) = depthRange(imgs[k], center, size); depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o) }
+                progress("深度", done.incrementAndGet(), imgs.size)
+                res
+            }
+        }
+        val raw = futs.map { it.get() }
+        pool.shutdown()
+        lap("depth ${imgs.size} imgs ${imgs[0].w}x${imgs[0].h} planes ${o.planes}")
+        progress("一致検査", 0, 1)
+        val (depths, keptRatio) = consistency(imgs, raw.map { it.first }, nbrs, o)
+        lap("consistency kept %.2f".format(keptRatio))
+
+        val p = ScanParams.OBJECT.copy(voxelMinM = max(o.voxelMinM, size / o.gridDiv), voxelMaxM = max(o.voxelMinM, size / o.gridDiv) * 4,
+            depthMaxM = 3f, maxVoxels = 8_000_000)
+        val t = Tsdf(p, center, size)
+        for ((k, im) in imgs.withIndex()) {
+            progress("積み上げ", k + 1, imgs.size)
+            val conf = FloatArray(raw[k].second.size) { raw[k].second[it].coerceIn(0f, 1f) }
+            t.integrate(depths[k], conf, im.k, im.pose, im.rgb, im.k)
+        }
+        lap("integrate voxel ${t.voxel} voxels ${t.voxelCount} full ${t.full}")
+        progress("穴埋め", 0, 1)
+        val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
+        val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
+        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths)
+        lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled")
+        progress("面", 0, 1)
+        val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+        lap("mesh verts ${m.vertexCount} tris ${m.triangleCount}")
+        return Result(t, m, log.toString())
+    }
+}

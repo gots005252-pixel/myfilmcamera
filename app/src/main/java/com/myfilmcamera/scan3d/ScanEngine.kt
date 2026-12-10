@@ -220,11 +220,16 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                 val t = tsdf
                 if (t != null) {
                     val t0 = System.nanoTime()
-                    val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+                    var m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     diag.buildMs = (System.nanoTime() - t0) / 1_000_000
                     mesh = m
                     publishPoints(m)
-                    measure(m, t)
+                    // 仕上げ：写真から細かい形を作り直す（失敗したら ARCore の深度の面のまま）
+                    var tm = t
+                    if (photos.size >= MIN_REFINE_PHOTOS) refine(t)?.let { r ->
+                        if (r.mesh.triangleCount >= 1000) { m = r.mesh; tm = r.tsdf; tsdf = r.tsdf; mesh = m; publishPoints(m) }
+                    }
+                    measure(m, tm)
                     showModel(m); viewing = m.triangleCount > 0
                 }
                 message = if ((mesh?.triangleCount ?: 0) == 0) "面ができませんでした（使ったコマ ${frames.size}）。保存すると記録だけ残せます" else null
@@ -465,6 +470,41 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     // ------------------------------------------------------------ worker
 
+    /** 仕上げ（ScanRefine）。写真を 640 幅に縮めて最大 60 枚使う。進み具合を画面に出す */
+    private fun refine(t: Tsdf): ScanRefine.Result? {
+        val ck = colorK ?: return null
+        return try {
+            val t0 = System.nanoTime()
+            val recs = photos.sortedBy { it.index }
+            val step = max(1, (recs.size + MAX_REFINE_PHOTOS - 1) / MAX_REFINE_PHOTOS)
+            val files = jpegs.toMap()
+            val imgs = ArrayList<ScanRefine.Img>()
+            for ((n, rec) in recs.withIndex()) {
+                if (n % step != 0) continue
+                val f = files[rec.index] ?: continue
+                message = "仕上げの準備：写真 ${imgs.size + 1}"; push(false)
+                val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
+                val b0 = android.graphics.BitmapFactory.decodeFile(f.path, opt) ?: continue
+                val w = REFINE_WIDTH; val h = Math.round(REFINE_WIDTH.toFloat() * b0.height / b0.width)
+                val b = android.graphics.Bitmap.createScaledBitmap(b0, w, h, true)
+                if (b !== b0) b0.recycle()
+                val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
+                val gray = FloatArray(w * h) { val c = px[it]; 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255) }
+                for (i in px.indices) px[i] = px[i] and 0xFFFFFF
+                imgs += ScanRefine.Img(w, h, gray, px, ck.scaled(w, h), rec.pose)
+            }
+            val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+            val r = ScanRefine.run(imgs, t.boxCenter, t.boxSize, tableY, ScanRefine.Options(threads = threads)) { s, i, n ->
+                message = if (n > 1) "仕上げ中：$s $i/$n" else "仕上げ中：$s"; push(false)
+            }
+            diag.refineLog = "imgs ${imgs.size} threads $threads total %.1f s\n".format((System.nanoTime() - t0) / 1e9) + r.log
+            message = null
+            r
+        } catch (e: Throwable) {
+            diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}"; message = null; null
+        }
+    }
+
     private fun toPose(p: com.google.ar.core.Pose): Pose {
         val m = FloatArray(16); p.toMatrix(m, 0)
         return Pose.fromGl(floatArrayOf(m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]), floatArrayOf(m[12], m[13], m[14]))
@@ -621,6 +661,10 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     companion object {
         const val MAX_PHOTOS = 200
+        /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚（メモリ：1 枚 約 3.7 MB）、横 640 画素に縮める */
+        const val MIN_REFINE_PHOTOS = 12
+        const val MAX_REFINE_PHOTOS = 60
+        const val REFINE_WIDTH = 640
         const val PHOTO_MOVE_M = 0.05f
         const val PHOTO_ROT_DEG = 8f
         const val MAX_POINTS = 120_000
