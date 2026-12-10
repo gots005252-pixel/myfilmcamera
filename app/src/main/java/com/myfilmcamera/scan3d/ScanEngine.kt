@@ -470,37 +470,62 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     // ------------------------------------------------------------ worker
 
-    /** 仕上げ（ScanRefine）。写真を 640 幅に縮めて最大 60 枚使う。進み具合を画面に出す */
+    /**
+     * 仕上げ（v0.60.0）：写真の照合で姿勢・内部パラメータ・歪みを詰めてから（OpenCV＋ScanBA）、
+     * 歪みを取った写真で多視点ステレオ・積み上げ・穴埋め（ScanRefine）。最大 60 枚。
+     * 深度の一致が REFINE_MIN_KEPT 未満なら使わない（ARCore の深度の面のまま）。
+     */
     private fun refine(t: Tsdf): ScanRefine.Result? {
         val ck = colorK ?: return null
+        val feats = ArrayList<ScanMatch.Features>()
         return try {
             val t0 = System.nanoTime()
-            val recs = photos.sortedBy { it.index }
-            val step = max(1, (recs.size + MAX_REFINE_PHOTOS - 1) / MAX_REFINE_PHOTOS)
+            if (!ScanMatch.init()) error("OpenCV を読み込めません")
+            val recs0 = photos.sortedBy { it.index }
+            val step = max(1, (recs0.size + MAX_REFINE_PHOTOS - 1) / MAX_REFINE_PHOTOS)
             val files = jpegs.toMap()
-            val imgs = ArrayList<ScanRefine.Img>()
-            for ((n, rec) in recs.withIndex()) {
-                if (n % step != 0) continue
-                val f = files[rec.index] ?: continue
-                message = "仕上げの準備：写真 ${imgs.size + 1}"; push(false)
-                val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
-                val b0 = android.graphics.BitmapFactory.decodeFile(f.path, opt) ?: continue
-                val w = REFINE_WIDTH; val h = Math.round(REFINE_WIDTH.toFloat() * b0.height / b0.width)
-                val b = android.graphics.Bitmap.createScaledBitmap(b0, w, h, true)
-                if (b !== b0) b0.recycle()
-                val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
-                val gray = FloatArray(w * h) { val c = px[it]; 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255) }
-                for (i in px.indices) px[i] = px[i] and 0xFFFFFF
-                imgs += ScanRefine.Img(w, h, gray, px, ck.scaled(w, h), rec.pose)
+            val recs = recs0.filterIndexed { n, r -> n % step == 0 && files[r.index] != null }
+            // 1) 特徴点
+            for ((i, rec) in recs.withIndex()) {
+                message = "仕上げ：特徴点 ${i + 1}/${recs.size}"; push(false)
+                feats += ScanMatch.extract(files[rec.index]!!.path) ?: error("写真を読めません")
             }
+            val tF = System.nanoTime()
+            // 2) 照合
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
-            val r = ScanRefine.run(imgs, t.boxCenter, t.boxSize, tableY, ScanRefine.Options(threads = threads)) { s, i, n ->
-                message = if (n > 1) "仕上げ中：$s $i/$n" else "仕上げ中：$s"; push(false)
+            val rot0 = recs.map { it.pose.r }; val pos0 = recs.map { it.pose.t }
+            val pairs = ScanMatch.match(feats, ScanBA.selectPairs(rot0), threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false) }
+            val tM = System.nanoTime()
+            // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
+            val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
+            val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
+            message = "仕上げ：姿勢の調整"; push(false)
+            val ba = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false) }
+            feats.forEach { it.des.release() }; feats.clear()
+            val tB = System.nanoTime()
+            // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
+            val imgs = ArrayList<ScanRefine.Img>()
+            for ((i, rec) in recs.withIndex()) {
+                message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false)
+                val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
+                val b = android.graphics.BitmapFactory.decodeFile(files[rec.index]!!.path, opt) ?: continue
+                val w = b.width; val h = b.height
+                val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
+                val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+                imgs += ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
+                    ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
             }
-            diag.refineLog = "imgs ${imgs.size} threads $threads total %.1f s\n".format((System.nanoTime() - t0) / 1e9) + r.log
+            // 5) 多視点ステレオ・積み上げ・穴埋め
+            val r = ScanRefine.run(imgs, t.boxCenter, t.boxSize, tableY, ScanRefine.Options(threads = threads)) { s, i, n ->
+                message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
+            }
+            fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
+            diag.refineLog = "imgs ${recs.size} pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+                ba.log + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
-            r
+            if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {
+            feats.forEach { runCatching { it.des.release() } }
             diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}"; message = null; null
         }
     }
@@ -665,8 +690,11 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         const val MIN_REFINE_PHOTOS = 12
         const val MAX_REFINE_PHOTOS = 60
         const val REFINE_WIDTH = 640
-        const val PHOTO_MOVE_M = 0.05f
-        const val PHOTO_ROT_DEG = 8f
+        /** 仕上げの深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
+        const val REFINE_MIN_KEPT = 0.15f
+        /** v0.60.0：写真を増やす（v0.59.0 は 38 枚で、まわりを埋めきれなかった） */
+        const val PHOTO_MOVE_M = 0.03f
+        const val PHOTO_ROT_DEG = 5f
         const val MAX_POINTS = 120_000
         const val PREVIEW_MS = 800L
         /** 深度の時刻と姿勢のコマの時刻の差の上限 [ms] */

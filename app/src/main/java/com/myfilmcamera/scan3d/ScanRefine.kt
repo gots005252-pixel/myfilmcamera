@@ -38,7 +38,7 @@ object ScanRefine {
         val threads: Int = 4,
     )
 
-    class Result(val tsdf: Tsdf, val mesh: Mesh, val log: String)
+    class Result(val tsdf: Tsdf, val mesh: Mesh, val log: String, val kept: Float)
 
     /** 視線の角度 4〜30° の写真を、12° に近い順に n 枚 */
     fun neighbors(imgs: List<Img>, n: Int): List<IntArray> = imgs.indices.map { k ->
@@ -76,6 +76,43 @@ object ScanRefine {
     private fun box(I: DoubleArray, W1: Int, x: Int, y: Int, r: Int): Double {
         val x0 = x - r; val y0 = y - r; val x1 = x + r + 1; val y1 = y + r + 1
         return I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]
+    }
+
+    /**
+     * 歪みを取って縮める：src（sw×sh、0xRRGGBB）を、内部パラメータ（OpenCV の約束、src の画素）と歪み k1・k2 から、
+     * 歪みのない ow×oh の画像にする（内部パラメータは ow/sw 倍）。双線形補間。戻り値の Img の内部パラメータはアプリの約束
+     */
+    fun undistortImg(src: IntArray, sw: Int, sh: Int, fx: Double, fy: Double, cx: Double, cy: Double, k1: Double, k2: Double,
+                     ow: Int, oh: Int, pose: Pose): Img {
+        val s = ow.toDouble() / sw
+        val ofx = fx * s; val ofy = fy * s; val ocx = (cx + 0.5) * s - 0.5; val ocy = (cy + 0.5) * s - 0.5
+        val rgb = IntArray(ow * oh); val gray = FloatArray(ow * oh)
+        for (y in 0 until oh) for (x in 0 until ow) {
+            // 出力の画素の中心 → 正規化座標 → 歪ませる → 元の画素
+            val xn = (x - ocx) / ofx; val yn = (y - ocy) / ofy
+            val r2 = xn * xn + yn * yn; val d = 1 + k1 * r2 + k2 * r2 * r2
+            // 縮小なので元の画像では (1/s) 画素の範囲を平均する：2×2 の点を取る
+            var rr = 0.0; var gg = 0.0; var bb = 0.0; var cnt = 0
+            val h = 0.25 / s
+            for (oy in 0..1) for (ox in 0..1) {
+                val u = fx * xn * d + cx + (ox - 0.5) * 2 * h; val v = fy * yn * d + cy + (oy - 0.5) * 2 * h
+                val ui = kotlin.math.floor(u).toInt(); val vi = kotlin.math.floor(v).toInt()
+                if (ui < 0 || vi < 0 || ui >= sw - 1 || vi >= sh - 1) continue
+                val fu = u - ui; val fv = v - vi; val i0 = vi * sw + ui
+                fun ch(c: Int, sh_: Int) = ((c shr sh_) and 255).toDouble()
+                for (sh_ in intArrayOf(16, 8, 0)) {
+                    val v00 = ch(src[i0], sh_); val v01 = ch(src[i0 + 1], sh_); val v10 = ch(src[i0 + sw], sh_); val v11 = ch(src[i0 + sw + 1], sh_)
+                    val vv = (v00 * (1 - fu) + v01 * fu) * (1 - fv) + (v10 * (1 - fu) + v11 * fu) * fv
+                    when (sh_) { 16 -> rr += vv; 8 -> gg += vv; else -> bb += vv }
+                }
+                cnt++
+            }
+            if (cnt == 0) continue
+            val r = (rr / cnt).toInt(); val g = (gg / cnt).toInt(); val b = (bb / cnt).toInt()
+            rgb[y * ow + x] = (r shl 16) or (g shl 8) or b
+            gray[y * ow + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+        }
+        return Img(ow, oh, gray, rgb, Intrinsics(ofx.toFloat(), ofy.toFloat(), (ocx + 0.5).toFloat(), (ocy + 0.5).toFloat(), ow, oh), pose)
     }
 
     /** 箱より奥が見えている画素の印（深度の配列に入れる負の値。積み上げ・一致検査では無効、削り出しでは視線が箱を素通りする） */
@@ -370,6 +407,6 @@ object ScanRefine {
         progress("面", 0, 1)
         val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount}")
-        return Result(t, m, log.toString())
+        return Result(t, m, log.toString(), keptRatio)
     }
 }
