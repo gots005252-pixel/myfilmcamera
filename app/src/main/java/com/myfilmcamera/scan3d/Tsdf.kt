@@ -43,11 +43,11 @@ class Tsdf(val params: ScanParams, val boxCenter: FloatArray, boxSizeM: Float) {
     /**
      * 1 コマを積む。
      * depth：深度 [m]（行優先、0 以下は無効）。conf：確からしさ 0〜1（null なら 1）。
-     * color：色（0xRRGGBB、別の解像度でもよい。縦横比は深度と同じ前提で拡大縮小して対応させる）。
+     * color：色（0xRRGGBB）。colorK はその画像の内部パラメータ（深度と同じカメラ・同じ姿勢。縦横比が違ってもよい）。
      * 戻り値：更新したボクセルの数。
      */
     fun integrate(depth: FloatArray, conf: FloatArray?, k: Intrinsics, pose: Pose,
-                  color: IntArray? = null, colorW: Int = 0, colorH: Int = 0): Int {
+                  color: IntArray? = null, colorK: Intrinsics? = null): Int {
         val w = k.width; val h = k.height
         require(depth.size >= w * h)
         val wmap = weightMap(depth, conf, k)
@@ -80,8 +80,6 @@ class Tsdf(val params: ScanParams, val boxCenter: FloatArray, boxSizeM: Float) {
         // 2) 触れたブロックのボクセルを、深度画像に投影して更新する
         var updated = 0
         val c = FloatArray(3)
-        val sxC = if (color != null) colorW.toFloat() / w else 0f
-        val syC = if (color != null) colorH.toFloat() / h else 0f
         for (key in touched) {
             val b = blocks[key] ?: continue
             val bx = keyX(key) * N; val by = keyY(key) * N; val bz = keyZ(key) * N
@@ -104,10 +102,12 @@ class Tsdf(val params: ScanParams, val boxCenter: FloatArray, boxSizeM: Float) {
                 val W = b.weight[n]
                 b.dist[n] = (b.dist[n] * W + t * ww) / (W + ww)
                 b.weight[n] = min(W + ww, ScanParams.WEIGHT_MAX)
-                if (color != null && abs(sdf) < trunc * 0.5f) {
-                    val cu = (u * sxC).toInt().coerceIn(0, colorW - 1)
-                    val cv = (v * syC).toInt().coerceIn(0, colorH - 1)
-                    b.color[n] = blend(b.color[n], W, color[cv * colorW + cu], ww)
+                if (color != null && colorK != null && abs(sdf) < trunc * 0.5f) {
+                    // 色は色の画像へ投影し直す（v0.56.3 までは深度の画素を縦横の比で拡大していた）
+                    val cu = floor(colorK.fx * c[0] / z + colorK.cx - colorK.centerOffset + 0.5f).toInt()
+                    val cv = floor(colorK.fy * c[1] / z + colorK.cy - colorK.centerOffset + 0.5f).toInt()
+                    if (cu >= 0 && cv >= 0 && cu < colorK.width && cv < colorK.height)
+                        b.color[n] = blend(b.color[n], W, color[cv * colorK.width + cu], ww)
                 }
                 updated++
             }

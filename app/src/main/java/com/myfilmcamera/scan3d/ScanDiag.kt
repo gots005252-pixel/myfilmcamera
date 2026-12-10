@@ -19,6 +19,9 @@ class ScanDiag {
     @Volatile var buildMs = 0L
     @Volatile var lastError: String? = null
     @Volatile var errors = 0
+    @Volatile var depthBase = "-"
+    private val lostBy = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    fun lost(reason: String) { lostBy.merge(reason, 1, Int::plus) }
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
     private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
 
@@ -32,7 +35,7 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0)
+        verdicts.fill(0); lostBy.clear(); depthBase = "-"
         synchronized(this) { lag.n = 0; lag.sum = 0.0; lag.min = Double.MAX_VALUE; lag.max = -Double.MAX_VALUE
             blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
             grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
@@ -62,7 +65,8 @@ class ScanDiag {
 
     fun report(version: String, t: Tsdf?, m: Mesh?, frames: Int): String = buildString {
         append("MyFilmCamera 3D scan diag\napp $version\n")
-        append("glFrames $glFrames tracking $tracking\n")
+        append("glFrames $glFrames tracking $tracking lost $lostBy\n")
+        append("depthIntrinsics $depthBase\n")
         append("depth new $depth same $sameDepth notYet $noDepth noPose $noPose\n")
         append("depthLagMs ${synchronized(this@ScanDiag) { lag.toString() }}\n")
         append("poseMatchMs ${synchronized(this@ScanDiag) { matchS.toString() }}\n")

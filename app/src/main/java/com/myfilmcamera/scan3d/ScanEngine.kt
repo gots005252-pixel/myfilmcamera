@@ -42,6 +42,8 @@ data class ScanUi(
     val dimsMm: FloatArray? = null,
     val triangles: Int = 0,
     val message: String? = null,
+    /** 追跡が外れている理由（外れていなければ null） */
+    val lost: String? = null,
     /** 診断の 1 行（コマがどこで捨てられたか） */
     val diag: String = "",
 )
@@ -97,6 +99,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     @Volatile private var pointsChanged = false
     private var verdict: ScanGuide.Verdict? = null
     private var tracking = false
+    @Volatile private var lost: String? = null
     private var lastUiMs = 0L
     @Volatile private var dims: FloatArray? = null
     @Volatile private var triangles = 0
@@ -226,6 +229,14 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
         val cam = frame.camera
         tracking = cam.trackingState == TrackingState.TRACKING
+        lost = if (tracking) null else when (cam.trackingFailureReason) {
+            com.google.ar.core.TrackingFailureReason.INSUFFICIENT_FEATURES -> "模様が足りません（新聞など模様のある紙を敷く）"
+            com.google.ar.core.TrackingFailureReason.EXCESSIVE_MOTION -> "動きが速すぎます"
+            com.google.ar.core.TrackingFailureReason.INSUFFICIENT_LIGHT -> "暗すぎます"
+            com.google.ar.core.TrackingFailureReason.CAMERA_UNAVAILABLE -> "カメラを使えません"
+            else -> "追跡が外れています"
+        }
+        if (phase == Phase.SCANNING && !tracking) diag.lost(cam.trackingFailureReason.name)
         if (phase == Phase.SCANNING) diag.glFrames++
         tap?.let { t -> tap = null; if (tracking) placeBox(frame, t[0], t[1]) }
 
@@ -278,6 +289,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         val ki = cam.imageIntrinsics
         val fl = ki.focalLength; val pp = ki.principalPoint; val dim = ki.imageDimensions
         val imgK = Intrinsics(fl[0], fl[1], pp[0], pp[1], dim[0], dim[1])
+        val kt = cam.textureIntrinsics
+        val tfl = kt.focalLength; val tpp = kt.principalPoint; val tdim = kt.imageDimensions
+        val texK = Intrinsics(tfl[0], tfl[1], tpp[0], tpp[1], tdim[0], tdim[1])
         // ぶれは積み上げに使う解像度で測る（色は CPU 画像を 2 画素ごと、深度はさらに粗い）
         val blur = ScanGuide.blurPx(omega, exposureS, fl[0] / COLOR_STEP)
         val g = gravity
@@ -318,10 +332,13 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             // 色は今のコマの画像（深度のコマより少し新しい。ゆっくり動かす前提で差は小さい）
             val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { null }
             val rec = FrameRecord(e.ts, e.pose, e.gravity, e.exposureS, e.blur, e.gDeg)
-            val dK = imgK.scaled(dw, dh)
+            // 深度は縦横比が同じ画像の内部パラメータを縮めて使う。v0.56.3 の実機では深度 160×90（16:9）に
+            // CPU 画像 640×480（4:3）のものを縦横別々に縮めていて、縦が 1.33 倍に伸び、点が違う所に出ていた
+            val dK = depthIntrinsics(dw, dh, texK, imgK)
+            diag.depthBase = "${dw}x${dh} from " + (if (dK.second) "texture ${texK.width}x${texK.height}" else "cpu ${imgK.width}x${imgK.height}")
             pending.incrementAndGet()
             worker.execute {
-                try { integrate(t, depth, conf, dK, e.pose, yuv, imgK, rec) }
+                try { integrate(t, depth, conf, dK.first, e.pose, yuv, imgK, rec) }
                 catch (x: Throwable) { diag.error(x) }
                 finally { pending.decrementAndGet() }
             }
@@ -338,7 +355,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (yuv != null) {
             val (nv, w, h) = yuv
             val rgb = nv21ToRgb(nv, w, h, COLOR_STEP)
-            t.integrate(depth, conf, dK, pose, rgb, w / COLOR_STEP, h / COLOR_STEP)
+            t.integrate(depth, conf, dK, pose, rgb, imgK.scaled(w / COLOR_STEP, h / COLOR_STEP))
             if (jpegs.size < MAX_FRAMES) {
                 val f = File(context.cacheDir, "scan_%04d.jpg".format(frames.size))
                 runCatching { FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 90, it) } }
@@ -432,18 +449,29 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (!force && now - lastUiMs < 250) return
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
-            tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, diag.line())
+            tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost, diag.line())
         main.post { onUi(ui) }
     }
 
     companion object {
         const val MAX_FRAMES = 400
         const val MAX_POINTS = 120_000
-        const val PREVIEW_MS = 3000L
+        const val PREVIEW_MS = 800L
         /** 深度の時刻と姿勢のコマの時刻の差の上限 [ms] */
         const val POSE_MATCH_MS = 12f
         /** 色は CPU 画像（640×480）を 2 画素ごとに使う */
         const val COLOR_STEP = 2
+
+        /** 深度画像と縦横比が同じ方の内部パラメータを深度の大きさに縮める（second＝テクスチャのものを使った） */
+        internal fun depthIntrinsics(dw: Int, dh: Int, tex: Intrinsics, cpu: Intrinsics): Pair<Intrinsics, Boolean> {
+            val a = dw.toFloat() / dh
+            fun near(k: Intrinsics) = kotlin.math.abs(k.width.toFloat() / k.height - a) < 0.02f * a
+            return when {
+                near(tex) -> tex.scaled(dw, dh) to true
+                near(cpu) -> cpu.scaled(dw, dh) to false
+                else -> tex.scaled(dw, dh) to true
+            }
+        }
 
         /** 16 bit の深度 [mm] → [m]（0 は無効） */
         internal fun depthMeters(img: Image): FloatArray {

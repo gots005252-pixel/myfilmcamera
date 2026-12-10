@@ -36,7 +36,8 @@ data class ScanParams(
          * 重力センサーは動いている間に遅れて追いつくので 4° にする（追跡の破綻はもっと大きく食い違う）
          */
         const val GRAVITY_MAX_DEG = 4.0f
-        const val KEY_MIN_ROT_DEG = 5.0f
+        /** v0.56.4：積み上げは 1 コマ 14 ms と速いので、間隔を 3 cm・5° から 1.5 cm・3° に詰めてコマを増やす */
+        const val KEY_MIN_ROT_DEG = 3.0f
         const val VOXEL_DIV = 256f
         /** 切り捨て幅（ボクセル数）。深度の揺れを吸収する */
         const val TRUNC_VOXELS = 4f
@@ -57,7 +58,7 @@ data class ScanParams(
 
         val OBJECT = ScanParams(ScanTarget.OBJECT, boxMinM = 0.2f, boxMaxM = 1.5f, boxDefaultM = 0.6f,
             voxelMinM = 0.004f, voxelMaxM = 0.008f, depthMinM = 0.15f, depthMaxM = 2.5f,
-            keyMinMoveM = 0.03f, maxVoxels = 2_000_000)
+            keyMinMoveM = 0.015f, maxVoxels = 2_000_000)
         val ROOM = ScanParams(ScanTarget.ROOM, boxMinM = 1.5f, boxMaxM = 6f, boxDefaultM = 4f,
             voxelMinM = 0.01f, voxelMaxM = 0.02f, depthMinM = 0.3f, depthMaxM = 5f,
             keyMinMoveM = 0.05f, maxVoxels = 4_000_000)

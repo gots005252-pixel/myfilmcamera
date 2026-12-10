@@ -90,7 +90,7 @@ class Scan3dTest {
         for (p in views()) {
             val col = IntArray(k.width * k.height)
             val d = sphereDepth(p, colorOut = col)
-            t.integrate(d, null, k, p, col, k.width, k.height)
+            t.integrate(d, null, k, p, col, k)
         }
         val m = SurfaceNets.extract(t)
         var out = 0; var redTop = 0; var top = 0
