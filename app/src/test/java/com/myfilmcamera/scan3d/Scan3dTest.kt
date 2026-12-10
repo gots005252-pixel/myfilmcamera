@@ -242,4 +242,22 @@ class Scan3dTest {
         assertEquals(-10f, dx[dx.size / 2], 0.3f)
         assertTrue("outliers", dx.count { abs(it + 10f) > 1.5f } < dx.size / 20)
     }
+
+    /** v0.62.0：深度の掃除（小島と縁）と、模様のない平らな面の穴の補完 */
+    @Test fun depthCleanAndFill() {
+        val w = 80; val h = 60
+        val d = FloatArray(w * h) { 0.5f }
+        for (y in 10..12) for (x in 10..12) d[y * w + x] = 0.3f          // 9 画素の小島（宙に浮いた点）
+        for (y in 30..34) for (x in 40..44) d[y * w + x] = 0f            // 穴
+        val removed = ScanRefine.cleanDepth(d, w, h, minPix = 20)
+        assertTrue("removed $removed", removed >= 9)
+        assertEquals(0f, d[11 * w + 11], 0f)
+        // 島のまわりの縁（3% 以上の段差）も消える。穴埋めのために島の所を戻す
+        for (i in d.indices) if (d[i] == 0f && !(i / w in 30..34 && i % w in 40..44)) d[i] = 0.5f
+        val k = Intrinsics(100f, 100f, 40f, 30f, w, h)
+        val img = ScanRefine.Img(w, h, FloatArray(w * h) { 100f }, IntArray(w * h) { 0x646464 }, k, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f)))
+        val filled = ScanRefine.fillDepth(img, emptyList(), d, FloatArray(w * h))
+        assertEquals(25, filled.count { it })
+        assertEquals(0.5f, d[32 * w + 42], 1e-4f)
+    }
 }

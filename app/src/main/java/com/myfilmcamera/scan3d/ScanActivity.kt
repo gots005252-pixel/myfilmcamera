@@ -227,7 +227,7 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.NOT_TRACKING -> (u.lost ?: "追跡が外れました") + "。少し戻ってください"
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
-                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 20 && gapColumns(u.coverage) > 0) "升目の灰色の向きに写真がありません。その向きに回って、止まって撮ってください（写真 ${u.photos}）"
+                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
                     else "低い・目の高さ・斜め上の 3 周。ときどき止まると写真を撮ります（写真 ${u.photos}、60〜80 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
@@ -313,9 +313,26 @@ class ScanActivity : ComponentActivity() {
     }
 
     /** 方位 12 × 仰角 5 の升目。下が低い仰角。撮れた升は緑 */
-    /** 低い〜斜め上（−30〜40°）のどの段にも写真がない方位の列の数 */
-    private fun gapColumns(cells: BooleanArray): Int =
-        (0 until ScanParams.COVER_AZ).count { a -> (0..2).none { e -> cells[e * ScanParams.COVER_AZ + a] } }
+    /**
+     * 赤い点（写真のない向き、低い 3 段）への道案内（v0.62.0）。いまの位置が赤なら「止まる」、
+     * そうでなければ一番近い赤い点へ「右へ／左へ ○°」「高く／低く」。赤がなければ null
+     */
+    private fun domeHint(u: ScanUi): String? {
+        val az = ScanParams.COVER_AZ
+        val miss = (0 until 3 * az).filter { !u.coverage[it] }
+        if (miss.isEmpty()) return null
+        val c = u.camCell
+        if (c < 0) return "赤い点の方向から物を撮ってください（あと ${miss.size} か所、写真 ${u.photos}）"
+        if (c in miss) return "いまの位置が赤い点です。ここで止まって撮ってください（あと ${miss.size} か所）"
+        val ca = c % az; val ce = c / az
+        val t = miss.minByOrNull { val da = Math.floorMod(it % az - ca + az / 2, az) - az / 2; da * da + (it / az - ce) * (it / az - ce) }!!
+        val da = Math.floorMod(t % az - ca + az / 2, az) - az / 2; val de = t / az - ce
+        val deg = 360 / az
+        val turn = when { da > 0 -> "右へ ${da * deg}° 回り"; da < 0 -> "左へ ${-da * deg}° 回り"; else -> "" }
+        val up = when { de > 0 -> "高く"; de < 0 -> "低く"; else -> "" }
+        val how = listOf(turn, up).filter { it.isNotEmpty() }.joinToString("、")
+        return "赤い点へ：${how}、止まって撮る（あと ${miss.size} か所、写真 ${u.photos}）"
+    }
 
     @androidx.compose.runtime.Composable
     private fun Coverage(cells: BooleanArray, m: Modifier) {

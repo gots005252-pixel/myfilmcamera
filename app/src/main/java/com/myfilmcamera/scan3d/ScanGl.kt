@@ -123,6 +123,31 @@ internal class ScanGl {
         draw(floats(d), n, GLES20.GL_LINES, mvp, 1f)
     }
 
+    /**
+     * 写真の向きの升目を、物のまわりの半球（半径 radius）に大きな点で描く（v0.62.0）。
+     * 緑＝写真あり、赤＝まだ（低い 3 段だけ。上の 2 段は灰）、白＝いまの位置。点の方向から撮れば埋まる
+     */
+    fun drawDome(mvp: FloatArray, center: FloatArray, radius: Float, cells: BooleanArray, camCell: Int, sizePx: Float) {
+        val az = ScanParams.COVER_AZ; val el = ScanParams.COVER_EL
+        val elMid = floatArrayOf(-15f, 10f, 30f, 50f, 75f)
+        val d = FloatArray(az * el * 6)
+        for (e in 0 until el) for (a in 0 until az) {
+            val i = e * az + a
+            val th = ((a + 0.5) / az * 2 * Math.PI - Math.PI); val ph = Math.toRadians(elMid[e].toDouble())
+            d[i * 6] = center[0] + (radius * kotlin.math.sin(th) * kotlin.math.cos(ph)).toFloat()
+            d[i * 6 + 1] = center[1] + (radius * kotlin.math.sin(ph)).toFloat()
+            d[i * 6 + 2] = center[2] + (radius * kotlin.math.cos(th) * kotlin.math.cos(ph)).toFloat()
+            val (r, g, b) = when {
+                i == camCell -> Triple(1f, 1f, 1f)
+                cells[i] -> Triple(0.24f, 0.85f, 0.35f)
+                e <= 2 -> Triple(1f, 0.2f, 0.2f)
+                else -> Triple(0.55f, 0.55f, 0.55f)
+            }
+            d[i * 6 + 3] = r; d[i * 6 + 4] = g; d[i * 6 + 5] = b
+        }
+        draw(floats(d), az * el, GLES20.GL_POINTS, mvp, sizePx)
+    }
+
     private fun draw(buf: FloatBuffer, count: Int, mode: Int, mvp: FloatArray, sizePx: Float) {
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glUseProgram(ovProg)
@@ -192,7 +217,7 @@ varying vec3 vCol;
 varying vec3 vNrm;
 void main() {
   float d = abs(dot(normalize(vNrm), normalize(uLight)));
-  gl_FragColor = vec4(vCol * (0.35 + 0.65 * d), 1.0);
+  gl_FragColor = vec4(vCol * (0.8 + 0.2 * d), 1.0);
 }
 """
         private const val OV_VS = """

@@ -64,7 +64,7 @@ object ScanGuide {
      * 撮った方向の升目。方位は 12 区分（30°）、仰角は −30〜0・0〜20・20〜40・40〜60・60〜90° の 5 区分。
      * −30° より下（下からのぞき込む向き）は数えない。
      */
-    class Coverage(private val center: FloatArray) {
+    class Coverage(val center: FloatArray) {
         val cells = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
         private val elEdges = floatArrayOf(-30f, 0f, 20f, 40f, 60f, 90.01f)
 

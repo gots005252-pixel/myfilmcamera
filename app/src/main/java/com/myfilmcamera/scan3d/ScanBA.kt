@@ -34,6 +34,10 @@ object ScanBA {
         val reproj: Double, val points: Int, val log: String,
     )
 
+    /** 視線の交わる角度の下限（v0.62.0 のクリーニング）。1° 未満は 0.46 m 先で奥行きが数 cm ぶれる */
+    const val MIN_ANGLE_DEG = 1.0
+    private val COS_MIN_ANGLE = kotlin.math.cos(Math.toRadians(MIN_ANGLE_DEG))
+
     val ROUNDS = doubleArrayOf(16.0, 10.0, 6.0, 4.0, 3.0, 2.5, 2.2, 2.0, 2.0, 2.0)
 
     /** 照合する組：写真ごとに視線の角度 2〜40° で 12° に近い順に 8 枚 */
@@ -190,8 +194,9 @@ object ScanBA {
         val P = DoubleArray(nt * 3); val good = arrayOfNulls<BooleanArray>(nt)
         val pr = DoubleArray(2); val un = DoubleArray(2)
         val kArr = { K.arr() }
+        var lowAngle = 0
         fun triangulate(thr: Double): Int {
-            var cnt = 0; val k = kArr()
+            var cnt = 0; lowAngle = 0; val k = kArr()
             for (ti in 0 until nt) {
                 val t = tracks[ti]; val m = t.size / 2
                 val A = DoubleArray(16)
@@ -216,6 +221,19 @@ object ScanBA {
                     val du = pr[0] - kp[im][f * 2]; val dv = pr[1] - kp[im][f * 2 + 1]
                     if (sqrt(du * du + dv * dv) < thr) { g[q] = true; ng++ }
                 }
+                // v0.62.0 クリーニング：視線の交わる角度が MIN_ANGLE_DEG 未満の点は奥行きが定まらないので捨てる
+                var maxCos = 1.0
+                if (ng >= 2) {
+                    val dirs = ArrayList<DoubleArray>()
+                    for (q in 0 until m) if (g[q]) {
+                        val Rm = R[t[q * 2]]; val tm = T[t[q * 2]]
+                        val cx = -(Rm[0] * tm[0] + Rm[3] * tm[1] + Rm[6] * tm[2]); val cy = -(Rm[1] * tm[0] + Rm[4] * tm[1] + Rm[7] * tm[2]); val cz = -(Rm[2] * tm[0] + Rm[5] * tm[1] + Rm[8] * tm[2])
+                        val dx = X - cx; val dy = Y - cy; val dz = Z - cz; val l = sqrt(dx * dx + dy * dy + dz * dz)
+                        dirs += doubleArrayOf(dx / l, dy / l, dz / l)
+                    }
+                    for (a in dirs.indices) for (b in a + 1 until dirs.size) maxCos = min(maxCos, dirs[a][0] * dirs[b][0] + dirs[a][1] * dirs[b][1] + dirs[a][2] * dirs[b][2])
+                }
+                if (ng >= 2 && maxCos > COS_MIN_ANGLE) { good[ti] = null; lowAngle++; continue }
                 if (ng >= 2) { P[ti * 3] = X; P[ti * 3 + 1] = Y; P[ti * 3 + 2] = Z; good[ti] = g; cnt++ } else good[ti] = null
             }
             return cnt
@@ -314,7 +332,7 @@ object ScanBA {
             for (i in 0 until n) refinePose(i, o[i])
             if (rnd >= 2) { refineIntrinsics(o) }
             o = obsOf(); rep = meanReproj(o)
-            log.append("round $rnd thr $thr points $npts reproj %.2f fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f\n".format(rep, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2))
+            log.append("round $rnd thr $thr points $npts lowAngle $lowAngle reproj %.2f fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f\n".format(rep, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2))
         }
 
         // 4) ARCore の位置に相似変換で合わせる（Horn の方法）

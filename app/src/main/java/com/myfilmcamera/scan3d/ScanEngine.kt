@@ -54,6 +54,8 @@ data class ScanUi(
     val photos: Int = 0,
     /** 診断の 1 行（コマがどこで捨てられたか） */
     val diag: String = "",
+    /** いまの端末の位置の升目（升目の外は −1） */
+    val camCell: Int = -1,
 )
 
 /**
@@ -77,6 +79,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     // 箱はアンカーに結びつける。ARCore が地図を補正すると世界の座標はずれるが、アンカーは物についてくる。
     // 箱・積み上げ・書き出しの座標はすべてアンカー基準（原点＝タップした机の点、+Y 上、単位 m）
     @Volatile private var anchor: Anchor? = null
+    @Volatile private var camCell = -1
     @Volatile private var boxBottom: FloatArray? = null // 箱の底の中心（アンカー基準。机の面より少し下）
     private var tableY = 0f
 
@@ -331,6 +334,11 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             boxBottom?.let {
                 val scanning = phase == Phase.SCANNING
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
+                if (scanning) {
+                    val cp = a.pose.inverse().compose(cam.pose)
+                    camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
+                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, coverage.cells, camCell, 22f)
+                }
             }
             if (phase == Phase.SCANNING) try { processFrame(frame, cam, a) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
@@ -471,7 +479,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     /**
      * 仕上げ（v0.60.0）：写真の照合で姿勢・内部パラメータ・歪みを詰めてから（v0.61.0：ScanSift＋線の近くの照合＋ScanBA、OpenCV なし）、
-     * 歪みを取った写真で多視点ステレオ・積み上げ・穴埋め（ScanRefine）。最大 80 枚。
+     * 歪みを取った写真で多視点ステレオ・積み上げ・穴埋め（ScanRefine）。最大 60 枚。
      * 深度の一致が REFINE_MIN_KEPT 未満なら使わない（ARCore の深度の面のまま）。
      */
     private fun refine(t: Tsdf): ScanRefine.Result? {
@@ -524,7 +532,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                     ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
             }
             // 5) 多視点ステレオ・積み上げ・穴埋め
-            val r = ScanRefine.run(imgs, t.boxCenter, t.boxSize, tableY, ScanRefine.Options(threads = threads)) { s, i, n ->
+            val r = ScanRefine.run(imgs, t.boxCenter, t.boxSize, tableY, ScanRefine.Options(threads = min(threads, 4))) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
@@ -685,16 +693,16 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
-            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photoCount.get(), diag.line())
+            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photoCount.get(), diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1)
         main.post { onUi(ui) }
     }
 
     companion object {
         const val MAX_PHOTOS = 200
-        /** 仕上げに使う写真：12 枚以上あれば行い、最大 80 枚を均等に（メモリ：1 枚 約 3.7 MB）、横 640 画素に縮める */
+        /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚を均等に、横 720 画素に（v0.62.0：640 から。メモリ：写真と深度で 1 枚 約 4 MB、深度の計算 1 本 約 27 MB） */
         const val MIN_REFINE_PHOTOS = 12
-        const val MAX_REFINE_PHOTOS = 80
-        const val REFINE_WIDTH = 640
+        const val MAX_REFINE_PHOTOS = 60
+        const val REFINE_WIDTH = 720
         /** 仕上げの深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
         const val REFINE_MIN_KEPT = 0.15f
         /** v0.60.0：写真を増やす（v0.59.0 は 38 枚で、まわりを埋めきれなかった） */

@@ -24,7 +24,12 @@ import kotlin.math.sqrt
  */
 object ScanRefine {
     /** 写真 1 枚（縮めた灰色・色・内部パラメータ・カメラ→世界の姿勢） */
-    class Img(val w: Int, val h: Int, val gray: FloatArray, val rgb: IntArray, val k: Intrinsics, val pose: Pose)
+    class Img(val w: Int, val h: Int, val gray: FloatArray, val rgb: IntArray, val k: Intrinsics, val pose: Pose) {
+        /** 光の反射（白飛び）の画素：どれかの色が SPEC_LEVEL 以上。見る向きで動くので深度の照合に使わない（v0.62.0） */
+        val spec = BooleanArray(w * h) { val c = rgb[it]; max(max((c shr 16) and 255, (c shr 8) and 255), c and 255) >= SPEC_LEVEL }
+    }
+
+    const val SPEC_LEVEL = 245
 
     class Options(
         val planes: Int = 64,
@@ -33,7 +38,7 @@ object ScanRefine {
         val nccMin: Float = 0.5f,
         val consistRel: Float = 0.01f,
         val consistMin: Int = 2,
-        val voxelMinM: Float = 0.002f,
+        val voxelMinM: Float = 0.0015f,
         val gridDiv: Int = 160,
         val threads: Int = 4,
     )
@@ -124,6 +129,8 @@ object ScanRefine {
         val r = o.radius; val A = ((2 * r + 1) * (2 * r + 1)).toDouble()
         val Ir = DoubleArray(sz); val Ir2 = DoubleArray(sz)
         integral(ref.gray, w, h, Ir); integral(FloatArray(n) { ref.gray[it] * ref.gray[it] }, w, h, Ir2)
+        val Is = DoubleArray(sz); integral(FloatArray(n) { if (ref.spec[it]) 1f else 0f }, w, h, Is)
+        val wspec = FloatArray(n); val I4 = DoubleArray(sz)
         val warp = FloatArray(n); val sq = FloatArray(n); val prod = FloatArray(n)
         val I1 = DoubleArray(sz); val I2 = DoubleArray(sz); val I3 = DoubleArray(sz)
         val ncc = Array(nbs.size) { FloatArray(n) }
@@ -151,24 +158,25 @@ object ScanRefine {
                         val X = d * (M[0] * xx + M[1] * yy + M[2]) + b[0]
                         val Y = d * (M[3] * xx + M[4] * yy + M[5]) + b[1]
                         val Z = d * (M[6] * xx + M[7] * yy + M[8]) + b[2]
-                        var v = 0f
+                        var v = 0f; var sp = 0f
                         if (Z > 1e-4f) {
                             val u = nk.fx * X / Z + nk.cx - nk.centerOffset; val vv = nk.fy * Y / Z + nk.cy - nk.centerOffset
                             val ui = floor(u).toInt(); val vi = floor(vv).toInt()
                             if (ui >= 0 && vi >= 0 && ui < nw - 1 && vi < nh - 1) {
                                 val fu = u - ui; val fv = vv - vi; val s = vi * nw + ui
                                 v = (g[s] * (1 - fu) + g[s + 1] * fu) * (1 - fv) + (g[s + nw] * (1 - fu) + g[s + nw + 1] * fu) * fv
+                                if (nb.spec[s] || nb.spec[s + 1] || nb.spec[s + nw] || nb.spec[s + nw + 1]) sp = 1f
                             }
                         }
                         val i = y * w + x
-                        warp[i] = v; sq[i] = v * v; prod[i] = v * ref.gray[i]
+                        warp[i] = v; sq[i] = v * v; prod[i] = v * ref.gray[i]; wspec[i] = sp
                     }
                 }
-                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3)
+                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3); integral(wspec, w, h, I4)
                 val z = ncc[q]
                 for (y in 0 until h) for (x in 0 until w) {
                     var value = -1f
-                    if (x >= r && y >= r && x < w - r && y < h - r) {
+                    if (x >= r && y >= r && x < w - r && y < h - r && box(Is, W1, x, y, r) < 0.5 && box(I4, W1, x, y, r) < 0.5) {
                         val sa = box(Ir, W1, x, y, r); val sa2 = box(Ir2, W1, x, y, r)
                         val sb = box(I1, W1, x, y, r); val sb2 = box(I2, W1, x, y, r); val sab = box(I3, W1, x, y, r)
                         val va = sa2 - sa * sa / A; val vb = sb2 - sb * sb / A
@@ -362,6 +370,210 @@ object ScanRefine {
         return filled
     }
 
+    // ------------------------------------------------------------ v0.62.0：掃除・補完・なめらかに・色の取り直し
+
+    /**
+     * 深度の掃除（誤った点のクリーニング）：
+     *  - 縁：上下左右の隣と 3% 以上違う画素（前と奥の混ざった画素）を捨てる
+     *  - 小島：隣と 1% 以内でつながる塊が minPix 画素未満なら捨てる（宙に浮いた点）
+     * 捨てた画素数を返す
+     */
+    fun cleanDepth(d: FloatArray, w: Int, h: Int, minPix: Int = 60): Int {
+        var removed = 0
+        val edge = BooleanArray(w * h)
+        for (y in 1 until h - 1) for (x in 1 until w - 1) {
+            val i = y * w + x; val z = d[i]; if (z <= 0f) continue
+            for (j in intArrayOf(i - 1, i + 1, i - w, i + w)) { val q = d[j]; if (q > 0f && abs(q - z) > 0.03f * z) { edge[i] = true; break } }
+        }
+        for (i in edge.indices) if (edge[i]) { d[i] = 0f; removed++ }
+        val lab = IntArray(w * h); val queue = IntArray(w * h); var next = 0
+        for (s0 in 0 until w * h) {
+            if (d[s0] <= 0f || lab[s0] != 0) continue
+            next++; var head = 0; var tail = 0; queue[tail++] = s0; lab[s0] = next
+            while (head < tail) {
+                val i = queue[head++]; val x = i % w; val y = i / w; val z = d[i]
+                fun visit(j: Int) { if (lab[j] == 0 && d[j] > 0f && abs(d[j] - z) < 0.01f * z) { lab[j] = next; queue[tail++] = j } }
+                if (x > 0) visit(i - 1); if (x < w - 1) visit(i + 1); if (y > 0) visit(i - w); if (y < h - 1) visit(i + w)
+            }
+            if (tail < minPix) for (q in 0 until tail) { d[queue[q]] = 0f; removed++ }
+        }
+        return removed
+    }
+
+    /** 画素 (x, y) を奥行き z の正面向きの面として近い写真に写し、7×7 の ZNCC。調べられなければ −1 */
+    fun nccAt(ref: Img, nb: Img, x: Int, y: Int, z: Float, r: Int = 3): Float {
+        if (x < r || y < r || x >= ref.w - r || y >= ref.h - r) return -1f
+        val k = ref.k; val nk = nb.k; val c = FloatArray(3); val wp = FloatArray(3)
+        var sa = 0.0; var sb = 0.0; var saa = 0.0; var sbb = 0.0; var sab = 0.0; var n = 0
+        for (dy in -r..r) for (dx in -r..r) {
+            val xx = x + dx; val yy = y + dy; val ia = yy * ref.w + xx
+            if (ref.spec[ia]) return -1f
+            ref.pose.toWorld((xx + k.centerOffset - k.cx) / k.fx * z, (yy + k.centerOffset - k.cy) / k.fy * z, z, wp)
+            nb.pose.toCam(wp[0], wp[1], wp[2], c); if (c[2] <= 1e-4f) return -1f
+            val u = nk.fx * c[0] / c[2] + nk.cx - nk.centerOffset; val v = nk.fy * c[1] / c[2] + nk.cy - nk.centerOffset
+            val ui = floor(u).toInt(); val vi = floor(v).toInt()
+            if (ui < 0 || vi < 0 || ui >= nb.w - 1 || vi >= nb.h - 1) return -1f
+            val fu = u - ui; val fv = v - vi; val s = vi * nb.w + ui; val g = nb.gray
+            if (nb.spec[s]) return -1f
+            val b = (g[s] * (1 - fu) + g[s + 1] * fu) * (1 - fv) + (g[s + nb.w] * (1 - fu) + g[s + nb.w + 1] * fu) * fv
+            val a = ref.gray[ia]
+            sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++
+        }
+        val va = saa - sa * sa / n; val vb = sbb - sb * sb / n
+        if (va < n * 16.0 || vb < n * 4.0) return -1f
+        return ((sab - sa * sb / n) / sqrt(va * vb)).toFloat()
+    }
+
+    /**
+     * 特徴の間の補完：深度のない画素を、まわりの確かな深度から色の近さで重み付けして埋める（2 回、半径 6・2 画素おき）。
+     * 4 方向のうち 3 方向以上に支えがある所だけ（外へは伸ばさない）。
+     * 模様のある所は近い写真との ZNCC（上位 2 枚の平均）が FILL_NCC 以上なら採る。
+     * 模様のない所（黒い面）は照合できないので、支えの深度のばらつきが 2% 以内（平らな面）なら採る。
+     * 戻り値：埋めた画素の印（確からしさを低くして積み上げるため）
+     */
+    const val FILL_NCC = 0.4f
+    fun fillDepth(ref: Img, nbs: List<Img>, d: FloatArray, far: FloatArray): BooleanArray {
+        val w = ref.w; val h = ref.h; val filled = BooleanArray(w * h)
+        val R = 6; val sigC = 12f; val sigS = 4f
+        repeat(2) {
+            val src = d.copyOf()
+            for (y in R until h - R) for (x in R until w - R) {
+                val i = y * w + x
+                if (src[i] > 0f || far[i] == FAR) continue
+                val gi = ref.gray[i]
+                var sw = 0.0; var sz = 0.0; var quad = 0; var zmin = Float.MAX_VALUE; var zmax = 0f; var cnt = 0
+                for (dy in -R..R step 2) for (dx in -R..R step 2) {
+                    val z = src[(y + dy) * w + x + dx]; if (z <= 0f) continue
+                    val dc = ref.gray[(y + dy) * w + x + dx] - gi
+                    val wt = kotlin.math.exp(-(dc * dc) / (2 * sigC * sigC) - (dx * dx + dy * dy) / (2 * sigS * sigS))
+                    sw += wt; sz += wt * z; cnt++
+                    quad = quad or (if (dx >= 0) 1 else 2).let { q -> if (dy >= 0) q else q shl 2 }
+                    zmin = min(zmin, z); zmax = max(zmax, z)
+                }
+                if (cnt < 6 || Integer.bitCount(quad) < 3 || sw < 1e-3) continue
+                val z = (sz / sw).toFloat()
+                // 模様があるか（7×7 の分散）
+                var sa = 0f; var saa = 0f
+                for (dy in -3..3) for (dx in -3..3) { val a = ref.gray[(y + dy) * w + x + dx]; sa += a; saa += a * a }
+                val textured = saa - sa * sa / 49f >= 49f * 16f
+                val ok = if (textured) {
+                    var m1 = -2f; var m2 = -2f
+                    for (nb in nbs) { val v = nccAt(ref, nb, x, y, z); if (v > m1) { m2 = m1; m1 = v } else if (v > m2) m2 = v }
+                    (if (nbs.size >= 2) (m1 + m2) / 2 else m1) >= FILL_NCC
+                } else zmax - zmin <= 0.02f * z
+                if (ok) { d[i] = z; filled[i] = true }
+            }
+        }
+        return filled
+    }
+
+    /** Taubin のなめらか化（縮まない）。λ 0.5・μ −0.53 を iters 回。法線は面から作り直し、元の向きに合わせる */
+    fun smoothMesh(m: Mesh, iters: Int = 4) {
+        val nv = m.vertexCount; if (nv == 0) return
+        val deg = IntArray(nv + 1); val idx = m.indices
+        for (t in 0 until idx.size / 3) for (e in 0 until 3) { deg[idx[t * 3 + e] + 1] += 2 }
+        for (i in 0 until nv) deg[i + 1] += deg[i]
+        val adj = IntArray(deg[nv]); val fill = deg.copyOf()
+        for (t in 0 until idx.size / 3) for (e in 0 until 3) {
+            val a = idx[t * 3 + e]; val b = idx[t * 3 + (e + 1) % 3]; val c = idx[t * 3 + (e + 2) % 3]
+            adj[fill[a]++] = b; adj[fill[a]++] = c
+        }
+        val p = m.positions; val tmp = FloatArray(p.size)
+        repeat(iters * 2) { it2 ->
+            val f = if (it2 % 2 == 0) 0.5f else -0.53f
+            for (v in 0 until nv) {
+                val a = deg[v]; val b = deg[v + 1]
+                if (b == a) { for (c in 0..2) tmp[v * 3 + c] = p[v * 3 + c]; continue }
+                for (c in 0..2) {
+                    var sum = 0f; for (q in a until b) sum += p[adj[q] * 3 + c]
+                    tmp[v * 3 + c] = p[v * 3 + c] + f * (sum / (b - a) - p[v * 3 + c])
+                }
+            }
+            System.arraycopy(tmp, 0, p, 0, p.size)
+        }
+        val nn = FloatArray(p.size)
+        for (t in 0 until idx.size / 3) {
+            val a = idx[t * 3]; val b = idx[t * 3 + 1]; val c = idx[t * 3 + 2]
+            val ux = p[b * 3] - p[a * 3]; val uy = p[b * 3 + 1] - p[a * 3 + 1]; val uz = p[b * 3 + 2] - p[a * 3 + 2]
+            val vx = p[c * 3] - p[a * 3]; val vy = p[c * 3 + 1] - p[a * 3 + 1]; val vz = p[c * 3 + 2] - p[a * 3 + 2]
+            val nx = uy * vz - uz * vy; val ny = uz * vx - ux * vz; val nz = ux * vy - uy * vx
+            for (v in intArrayOf(a, b, c)) { nn[v * 3] += nx; nn[v * 3 + 1] += ny; nn[v * 3 + 2] += nz }
+        }
+        val no = m.normals
+        for (v in 0 until nv) {
+            var x = nn[v * 3]; var y = nn[v * 3 + 1]; var z = nn[v * 3 + 2]; val l = sqrt(x * x + y * y + z * z)
+            if (l < 1e-12f) continue
+            x /= l; y /= l; z /= l
+            if (x * no[v * 3] + y * no[v * 3 + 1] + z * no[v * 3 + 2] < 0) { x = -x; y = -y; z = -z }
+            no[v * 3] = x; no[v * 3 + 1] = y; no[v * 3 + 2] = z
+        }
+    }
+
+    /**
+     * 色の取り直し（光の反射と床の色の混ざりへの対策）。頂点ごとに、
+     *  - 面そのものの奥行き（写真ごとに作る）で見えている（3×3 がすべて 1.2% 以内：縁で床や背景の画素を拾わない）
+     *  - 面が写真の方を向いている（cos 0.25 以上、重み cos²）
+     *  - 白飛びでない
+     * 写真の色を集め、明るい方 25%（反射）と暗い方 10%（影・遮り）を除いて重み付き平均。集まらなければ元の色。
+     * 取り直した頂点数を返す
+     */
+    fun recolor(m: Mesh, imgs: List<Img>, threads: Int): Int {
+        val nv = m.vertexCount; val p = m.positions; val no = m.normals
+        val pool = Executors.newFixedThreadPool(max(1, threads)); val chunk = (nv + 63) / 64
+        // 写真ごとに、面そのものの奥行き（頂点を 3×3 画素に置いた一番近い値）
+        val depths = imgs.map { im ->
+            pool.submit<FloatArray> {
+                val zb = FloatArray(im.w * im.h) { Float.MAX_VALUE }; val c = FloatArray(3)
+                for (v in 0 until nv) {
+                    im.pose.toCam(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], c); if (c[2] <= 0.05f) continue
+                    val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val vv = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
+                    for (dy in -1..1) for (dx in -1..1) {
+                        val x = u + dx; val y = vv + dy
+                        if (x < 0 || y < 0 || x >= im.w || y >= im.h) continue
+                        if (c[2] < zb[y * im.w + x]) zb[y * im.w + x] = c[2]
+                    }
+                }
+                zb
+            }
+        }.map { it.get() }
+        val cnt = java.util.concurrent.atomic.AtomicInteger(0)
+        (0 until 64).map { ci ->
+            pool.submit {
+                val c = FloatArray(3); val lum = FloatArray(imgs.size); val col = IntArray(imgs.size); val wt = FloatArray(imgs.size); val ord = arrayOfNulls<Int>(imgs.size)
+                for (v in ci * chunk until min(nv, (ci + 1) * chunk)) {
+                    val px = p[v * 3]; val py = p[v * 3 + 1]; val pz = p[v * 3 + 2]
+                    var n = 0
+                    for ((k, im) in imgs.withIndex()) {
+                        val C = im.pose.t
+                        var vx = C[0] - px; var vy = C[1] - py; var vz = C[2] - pz; val l = sqrt(vx * vx + vy * vy + vz * vz)
+                        vx /= l; vy /= l; vz /= l
+                        val cs = vx * no[v * 3] + vy * no[v * 3 + 1] + vz * no[v * 3 + 2]
+                        if (cs < 0.25f) continue
+                        im.pose.toCam(px, py, pz, c); if (c[2] <= 0.05f) continue
+                        val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val vv = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
+                        if (u < 1 || vv < 1 || u >= im.w - 1 || vv >= im.h - 1) continue
+                        val d = depths[k]; val tol = 0.012f * c[2]; var vis = true
+                        loop@ for (dy in -1..1) for (dx in -1..1) { val q = d[(vv + dy) * im.w + u + dx]; if (abs(q - c[2]) > tol) { vis = false; break@loop } }
+                        if (!vis) continue
+                        val i = vv * im.w + u; if (im.spec[i]) continue
+                        val rgb = im.rgb[i]
+                        col[n] = rgb; lum[n] = (((rgb shr 16) and 255) * 0.299f + ((rgb shr 8) and 255) * 0.587f + (rgb and 255) * 0.114f); wt[n] = cs * cs; ord[n] = n; n++
+                    }
+                    if (n == 0) continue
+                    val o = (0 until n).sortedBy { lum[it] }
+                    val lo = if (n >= 4) n / 10 else 0; val hi = if (n >= 4) n - n / 4 else n
+                    var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+                    for (q in lo until hi) { val j = o[q]; val cc = col[j]; val ww = wt[j]; sr += ww * ((cc shr 16) and 255); sg += ww * ((cc shr 8) and 255); sb += ww * (cc and 255); sw += ww }
+                    if (sw <= 0f) continue
+                    m.colors[v] = (0xFF shl 24) or ((sr / sw).toInt() shl 16) or ((sg / sw).toInt() shl 8) or (sb / sw).toInt()
+                    cnt.incrementAndGet()
+                }
+            }
+        }.forEach { it.get() }
+        pool.shutdown()
+        return cnt.get()
+    }
+
     /**
      * 全体：写真から深度 → 一致検査 → 積み上げ → 穴埋め → 面。
      * center・size は範囲の箱（アンカー基準）、floorY は机の面の高さ。progress は（段階、何枚目、全部）
@@ -374,13 +586,14 @@ object ScanRefine {
         val nbrs = neighbors(imgs, o.neighbors)
         val pool = Executors.newFixedThreadPool(max(1, o.threads))
         val done = java.util.concurrent.atomic.AtomicInteger(0)
-        val futs: List<Future<Pair<FloatArray, FloatArray>>> = imgs.indices.map { k ->
-            pool.submit<Pair<FloatArray, FloatArray>> {
+        // 確からしさは 0〜1 を 1 バイトに（メモリを減らす）
+        val futs: List<Future<Pair<FloatArray, ByteArray>>> = imgs.indices.map { k ->
+            pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(imgs[k].w * imgs[k].h) to FloatArray(imgs[k].w * imgs[k].h)
                 else { val (zl, zh) = depthRange(imgs[k], center, size); depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o) }
                 progress("深度", done.incrementAndGet(), imgs.size)
-                res
+                res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }
             }
         }
         val raw = futs.map { it.get() }
@@ -389,13 +602,28 @@ object ScanRefine {
         progress("一致検査", 0, 1)
         val (depths, keptRatio) = consistency(imgs, raw.map { it.first }, nbrs, o)
         lap("consistency kept %.2f".format(keptRatio))
+        // 掃除と補完（並列）
+        progress("掃除と補完", 0, 1)
+        val pool2 = Executors.newFixedThreadPool(max(1, o.threads))
+        val removed = java.util.concurrent.atomic.AtomicLong(0)
+        val fills = imgs.indices.map { k ->
+            pool2.submit<BooleanArray> {
+                removed.addAndGet(cleanDepth(depths[k], imgs[k].w, imgs[k].h).toLong())
+                val f = fillDepth(imgs[k], nbrs[k].map { imgs[it] }, depths[k], raw[k].first)
+                progress("掃除と補完", done.incrementAndGet() - imgs.size, imgs.size); f
+            }
+        }.map { it.get() }
+        pool2.shutdown()
+        val tot = imgs.sumOf { it.w * it.h }.toFloat()
+        val validRatio = depths.sumOf { d -> d.count { it > 0f } } / tot
+        lap("clean removed %.3f filled %.3f valid %.2f".format(removed.get() / tot, fills.sumOf { f -> f.count { it } } / tot, validRatio))
 
         val p = ScanParams.OBJECT.copy(voxelMinM = max(o.voxelMinM, size / o.gridDiv), voxelMaxM = max(o.voxelMinM, size / o.gridDiv) * 4,
             depthMaxM = 3f, maxVoxels = 8_000_000)
         val t = Tsdf(p, center, size)
         for ((k, im) in imgs.withIndex()) {
             progress("積み上げ", k + 1, imgs.size)
-            val conf = FloatArray(raw[k].second.size) { raw[k].second[it].coerceIn(0f, 1f) }
+            val conf = FloatArray(raw[k].second.size) { if (fills[k][it]) 0.35f else (raw[k].second[it].toInt() and 255) / 255f }
             t.integrate(depths[k], conf, im.k, im.pose, im.rgb, im.k)
         }
         lap("integrate voxel ${t.voxel} voxels ${t.voxelCount} full ${t.full}")
@@ -407,6 +635,10 @@ object ScanRefine {
         progress("面", 0, 1)
         val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount}")
+        progress("なめらかに・色", 0, 1)
+        smoothMesh(m)
+        val rc = recolor(m, imgs, o.threads)
+        lap("smooth + recolor %d/%d".format(rc, m.vertexCount))
         return Result(t, m, log.toString(), keptRatio)
     }
 }
