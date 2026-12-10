@@ -94,7 +94,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private var selector = ScanGuide.KeyframeSelector(params)
     private var coverage = ScanGuide.Coverage(floatArrayOf(0f, 0f, 0f))
     private val frames = ArrayList<FrameRecord>()
-    private val jpegs = ArrayList<File>()
+    // 保存する写真（コマの番号と一時ファイル）。間隔を空けて選ぶ（多視点ステレオ・色を貼る用）
+    private val jpegs = ArrayList<Pair<Int, File>>()
+    private var lastPhoto: Pose? = null
     private var depthK: Intrinsics? = null
     private var colorK: Intrinsics? = null
     private var mesh: Mesh? = null
@@ -246,6 +248,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         worker.execute { resetOnWorker(); viewing = false; showModel(null); phase = Phase.READY; message = "破棄しました"; push(true) }
     }
 
+    /** カメラの設定の一覧と選んだもの（diag.txt に書く） */
+    fun setCameraInfo(all: String, chosen: String) { diag.cameraConfigs = all; diag.cameraChosen = chosen }
+
     fun release() {
         anchor?.detach(); anchor = null
         worker.execute { clearJpegs() }
@@ -257,7 +262,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         newPoints = null; pointsChanged = true
     }
 
-    private fun clearJpegs() { jpegs.forEach { it.delete() }; jpegs.clear() }
+    private fun clearJpegs() { jpegs.forEach { it.second.delete() }; jpegs.clear(); lastPhoto = null }
 
     private fun say(s: String) { message = s; push(true) }
 
@@ -396,7 +401,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         val tfl = kt.focalLength; val tpp = kt.principalPoint; val tdim = kt.imageDimensions
         val texK = Intrinsics(tfl[0], tfl[1], tpp[0], tpp[1], tdim[0], tdim[1])
         // ぶれは積み上げに使う解像度で測る（色は CPU 画像を 2 画素ごと、深度はさらに粗い）
-        val blur = ScanGuide.blurPx(omega, exposureS, fl[0] / COLOR_STEP)
+        val blur = ScanGuide.blurPx(omega, exposureS, fl[0] / colorStep(dim[0]))
         val g = gravity
         val gRaw = if (g == null) 0f else ScanGuide.angleDeg(frame.androidSensorPose.inverse().rotateVector(floatArrayOf(0f, 1f, 0f)), g)
         // 重力センサーの符号の約束が逆（下向き）でも同じ判定になるようにする。生の値は記録に残す
@@ -457,12 +462,22 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         depthK = dK; colorK = imgK
         if (yuv != null) {
             val (nv, w, h) = yuv
-            val rgb = nv21ToRgb(nv, w, h, COLOR_STEP)
-            t.integrate(depth, conf, dK, pose, rgb, imgK.scaled(w / COLOR_STEP, h / COLOR_STEP))
-            if (jpegs.size < MAX_FRAMES) {
+            val step = colorStep(w)
+            val rgb = nv21ToRgb(nv, w, h, step)
+            t.integrate(depth, conf, dK, pose, rgb, imgK.scaled(w / step, h / step))
+            // 写真は 5 cm か 8° ごと（FHD は 1 枚 約 0.4 MB なので、全部は残さない）
+            val lp = lastPhoto
+            val farEnough = lp == null || run {
+                val dx = pose.t[0] - lp.t[0]; val dy = pose.t[1] - lp.t[1]; val dz = pose.t[2] - lp.t[2]
+                kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) >= PHOTO_MOVE_M || ScanGuide.angleDeg(pose.forward(), lp.forward()) >= PHOTO_ROT_DEG
+            }
+            if (farEnough && jpegs.size < MAX_PHOTOS) {
+                val t1 = System.nanoTime()
                 val f = File(context.cacheDir, "scan_%04d.jpg".format(frames.size))
-                runCatching { FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 90, it) } }
-                jpegs += f
+                runCatching { FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 92, it) } }
+                jpegs += frames.size to f
+                lastPhoto = pose
+                diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
             }
         } else t.integrate(depth, conf, dK, pose)
         frames += rec
@@ -526,7 +541,8 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         val meta = ScanMeta(version, params.target, t.boxCenter, t.boxSize, t.voxel,
             depthK ?: Intrinsics(1f, 1f, 0f, 0f, 1, 1), colorK, frames.toList())
         write(dir, "scan.json", "application/json") { it.write(ScanExport.metaJson(meta).toByteArray(Charsets.UTF_8)) }
-        for ((i, f) in jpegs.withIndex()) if (f.exists())
+        // 名前の番号は scan.json の frames の i と同じ
+        for ((i, f) in jpegs) if (f.exists())
             write(dir + "frames/", "%04d.jpg".format(i), "image/jpeg") { out -> f.inputStream().use { it.copyTo(out) } }
         return dir
     }
@@ -559,13 +575,31 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     }
 
     companion object {
-        const val MAX_FRAMES = 400
+        const val MAX_PHOTOS = 200
+        const val PHOTO_MOVE_M = 0.05f
+        const val PHOTO_ROT_DEG = 8f
         const val MAX_POINTS = 120_000
         const val PREVIEW_MS = 800L
         /** 深度の時刻と姿勢のコマの時刻の差の上限 [ms] */
         const val POSE_MATCH_MS = 12f
-        /** 色は CPU 画像（640×480）を 2 画素ごとに使う */
-        const val COLOR_STEP = 2
+        /** 積み上げの色は CPU 画像を横 480 画素前後に間引いて使う（640 → 1 画素おき、1920 → 4 画素おき） */
+        fun colorStep(width: Int) = max(1, width / 480)
+
+        /**
+         * ARCore のカメラの設定を選ぶ：CPU 画像が 1920×1080 以下でいちばん大きいもの（FHD があれば FHD）。
+         * 同じ大きさなら 30 fps を優先。戻り値は選んだ番号（無ければ −1）
+         */
+        fun pickConfig(sizes: List<Pair<Int, Int>>, fps: List<Int>): Int {
+            var best = -1
+            for (i in sizes.indices) {
+                val (w, h) = sizes[i]
+                if (w > 1920 || h > 1080) continue
+                if (best < 0) { best = i; continue }
+                val (bw, bh) = sizes[best]
+                if (w * h > bw * bh || (w * h == bw * bh && fps[i] == 30 && fps[best] != 30)) best = i
+            }
+            return best
+        }
 
         /** 深度画像と縦横比が同じ方の内部パラメータを深度の大きさに縮める（second＝テクスチャのものを使った） */
         internal fun depthIntrinsics(dw: Int, dh: Int, tex: Intrinsics, cpu: Intrinsics): Pair<Intrinsics, Boolean> {

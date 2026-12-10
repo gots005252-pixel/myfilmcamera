@@ -168,6 +168,7 @@ class ScanActivity : ComponentActivity() {
                 else -> {}
             }
             val s = Session(this)
+            chooseCameraConfig(s)
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
             cfg.depthMode = if (depthOk) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
@@ -183,6 +184,22 @@ class ScanActivity : ComponentActivity() {
         } catch (e: Exception) {
             error = "ARCore を使えません：${e.javaClass.simpleName} ${e.message ?: ""}"
             return false
+        }
+    }
+
+    /** CPU 画像の解像度がいちばん大きい設定（FHD まで）を選ぶ。一覧と結果は diag.txt に残す */
+    private fun chooseCameraConfig(s: Session) {
+        try {
+            val filter = com.google.ar.core.CameraConfigFilter(s)
+                .setFacingDirection(com.google.ar.core.CameraConfig.FacingDirection.BACK)
+            val list = s.getSupportedCameraConfigs(filter)
+            fun desc(c: com.google.ar.core.CameraConfig) =
+                "cpu ${c.imageSize.width}x${c.imageSize.height} tex ${c.textureSize.width}x${c.textureSize.height} fps ${c.fpsRange.lower}-${c.fpsRange.upper} depth ${c.depthSensorUsage}"
+            val i = ScanEngine.pickConfig(list.map { it.imageSize.width to it.imageSize.height }, list.map { it.fpsRange.upper })
+            if (i >= 0) s.cameraConfig = list[i]
+            engine.setCameraInfo(list.joinToString(" | ") { desc(it) }, if (i >= 0) desc(list[i]) else "default ${desc(s.cameraConfig)}")
+        } catch (e: Exception) {
+            engine.setCameraInfo("error ${e.javaClass.simpleName}: ${e.message}", "default")
         }
     }
 
