@@ -304,7 +304,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (phase != Phase.SCANNING) return
         phase = Phase.BUILDING
         push(true)
-        ScanWorkService.start(context, "3D モデルを仕上げています")
+        if (!ScanWorkService.start(context, "3D モデルを仕上げています")) diag.error(IllegalStateException("前面サービスを始められません"))
+        try { marker().writeText(java.text.SimpleDateFormat("HH:mm", java.util.Locale.JAPAN).format(java.util.Date())) } catch (e: Exception) {}
         worker.execute {
             try {
                 val t = tsdf
@@ -326,10 +327,33 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             } catch (e: Throwable) {
                 diag.error(e); message = "面を作れませんでした：${e.javaClass.simpleName}"
             }
-            phase = Phase.PREVIEW
-            push(true)
-            ScanWorkService.finish(context, if ((mesh?.triangleCount ?: 0) > 0) "3D モデルができました。タップして確認・保存" else (message ?: "処理が終わりました"), !visible)
+            if (!visible) {
+                // 裏で仕上がったときは自動で保存する（v0.63.3）。保存前の仕上がりをメモリに置いたままだと、アプリが終了されたときに失われる
+                val msg = try { "裏で仕上げたので自動で保存しました：" + store() } catch (e: Throwable) { diag.error(e); "自動の保存に失敗しました：${e.message}" }
+                resetOnWorker(); viewing = false; showModel(null)
+                phase = Phase.READY; message = msg
+                push(true)
+                ScanWorkService.finish(context, msg + "（「保存したものを見る」で開けます）", true)
+            } else {
+                phase = Phase.PREVIEW
+                push(true)
+                ScanWorkService.finish(context, "", false)
+            }
+            marker().delete()
         }
+    }
+
+    /** 仕上げの途中であることの印（アプリが途中で終了されたかを、次に開いたときに知るため） */
+    private fun marker() = java.io.File(context.filesDir, "scan_building.txt")
+
+    /** 前回の仕上げが途中で終わっていたら、その知らせ（印は消す） */
+    fun checkInterrupted() {
+        val f = marker()
+        if (!f.exists() || busy) return
+        val at = try { f.readText() } catch (e: Exception) { "" }
+        f.delete()
+        message = "前回の仕上げ（$at に開始）は途中で終わりました。アプリが終了されたためです。撮り直してください"
+        push(true)
     }
 
     fun save() {
@@ -337,9 +361,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         phase = Phase.SAVING
         push(true)
         ScanWorkService.start(context, "3D モデルを保存しています")
+        ScanWorkService.clearResult(context)
         worker.execute {
             val msg = try { "保存しました：" + store() } catch (e: Throwable) { diag.error(e); "保存できませんでした：${e.message}" }
-            ScanWorkService.finish(context, msg, !visible)
+            ScanWorkService.finish(context, msg, false)
             resetOnWorker()
             viewing = false; showModel(null)
             phase = Phase.READY

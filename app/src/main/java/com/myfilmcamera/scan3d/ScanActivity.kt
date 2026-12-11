@@ -93,6 +93,7 @@ class ScanActivity : ComponentActivity() {
         engine = kept?.takeIf { it.keep } ?: ScanEngine(applicationContext) {}
         engine.onUi = { ui = it }
         kept = engine
+        engine.checkInterrupted()
         ScanWorkService.clearResult(this)
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 31)

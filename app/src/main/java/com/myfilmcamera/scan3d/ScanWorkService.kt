@@ -54,15 +54,14 @@ class ScanWorkService : Service() {
                 .build()
         }
 
-        /** 処理を始めるとき（主スレッドでも作業スレッドでもよい） */
-        fun start(c: Context, text: String) {
+        /** 処理を始めるとき（主スレッドでも作業スレッドでもよい）。始められなければ false（処理そのものは続ける） */
+        fun start(c: Context, text: String): Boolean {
             c.getSystemService(NotificationManager::class.java).cancel(ID_DONE)
             running = true
-            try {
-                c.startForegroundService(Intent(c, ScanWorkService::class.java).putExtra(EXTRA_TEXT, text))
+            return try {
+                c.startForegroundService(Intent(c, ScanWorkService::class.java).putExtra(EXTRA_TEXT, text)); true
             } catch (e: Exception) {
-                // 前面サービスを始められない（通知が許可されていない等）ときも、処理そのものは続ける
-                running = false
+                running = false; false
             }
         }
 
