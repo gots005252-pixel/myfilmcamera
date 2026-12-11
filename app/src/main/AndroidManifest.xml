@@ -3,6 +3,10 @@
 
     <!-- カメラと、動画の音声。保存は MediaStore 経由なのでストレージ権限は不要 -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 3D スキャンの撮影後の処理を、アプリを切り替えても続ける（v0.63.2） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 撮影した写真・動画の閲覧（アプリを入れ直したあとも見えるように） -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -66,6 +70,15 @@
             android:name=".scan3d.ScanActivity"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
+            android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
+        <service
+            android:name=".scan3d.ScanWorkService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="3D スキャンの撮影後の処理（写真から 3D モデルを作る計算と保存）を、利用者がほかのアプリに切り替えても続ける" />
+        </service>
     </application>
 </manifest>

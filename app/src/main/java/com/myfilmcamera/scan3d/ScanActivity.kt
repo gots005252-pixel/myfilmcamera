@@ -89,7 +89,13 @@ class ScanActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        engine = ScanEngine(applicationContext) { ui = it }
+        // 処理中・保存前の仕上がりがあれば、前の画面の engine につなぎ直す（v0.63.2）
+        engine = kept?.takeIf { it.keep } ?: ScanEngine(applicationContext) {}
+        engine.onUi = { ui = it }
+        kept = engine
+        ScanWorkService.clearResult(this)
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 31)
         glView = GLSurfaceView(this).apply {
             preserveEGLContextOnPause = true
             setEGLContextClientVersion(3)
@@ -129,6 +135,9 @@ class ScanActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        engine.visible = true
+        ScanWorkService.clearResult(this)
+        engine.refreshUi()
         updateRotation()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
         if (session == null && !openSession()) return
@@ -141,6 +150,7 @@ class ScanActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        engine.visible = false
         getSystemService(SensorManager::class.java)?.unregisterListener(sensors)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         glView.onPause()
@@ -149,7 +159,8 @@ class ScanActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        engine.release()
+        // 処理中・保存前の仕上がりがあれば engine を残す（通知から開き直すとつながる）
+        if (engine.keep) engine.onUi = {} else { engine.release(); if (kept === engine) kept = null }
         session?.close()
         session = null
         super.onDestroy()
@@ -179,7 +190,7 @@ class ScanActivity : ComponentActivity() {
             cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
             s.configure(cfg)
             session = s
-            engine.session = s
+            engine.attachSession(s)
             if (!depthOk) error = "この端末は ARCore の深度に対応していません"
             return true
         } catch (e: Exception) {
@@ -351,5 +362,10 @@ class ScanActivity : ComponentActivity() {
                     Offset(a * cw + 1, size.height - (e + 1) * ch + 1), Size(cw - 2, ch - 2))
             }
         }
+    }
+
+    companion object {
+        /** 画面を閉じても残す engine（処理中・保存前の仕上がりがあるときだけ） */
+        @Volatile private var kept: ScanEngine? = null
     }
 }

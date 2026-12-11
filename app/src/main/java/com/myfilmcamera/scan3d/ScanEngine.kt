@@ -69,8 +69,24 @@ data class ScanUi(
  * 3D スキャンの本体。GL スレッドで ARCore のコマを受け、使うコマを選び、積み上げは専用のスレッド 1 本で行う。
  * 積み上げ・面の取り出し・保存・コマの記録はすべて同じスレッド（worker）で行うので、Tsdf に鍵は要らない。
  */
-class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Unit) {
+class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> Unit) {
     enum class Phase { AIM, READY, SCANNING, BUILDING, PREVIEW, SAVING, VIEW }
+
+    // ------------------------------------------------------------ 画面を閉じても処理を続ける（v0.63.2）
+    /** 撮影後の処理中（仕上げ・保存）。この間は画面が閉じられても engine を捨てない */
+    val busy get() = phase == Phase.BUILDING || phase == Phase.SAVING
+    /** 捨てると困る結果がある（処理中か、保存前の仕上がり） */
+    val keep get() = busy || phase == Phase.PREVIEW
+    /** 画面が前に出ているか（終わったときに通知を残すかどうか） */
+    @Volatile var visible = true
+
+    /** 画面を作り直したとき：新しい ARCore のセッションにつなぎ直す。古いアンカーは使えないので捨てる（モデルを見るのには要らない） */
+    /** 画面に今の状態を送り直す（つなぎ直したとき） */
+    fun refreshUi() = push(true)
+
+    fun attachSession(s: Session) {
+        if (session !== s) { anchor = null; session = s }
+    }
 
     val params = ScanParams.OBJECT
     private val version: String =
@@ -288,6 +304,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (phase != Phase.SCANNING) return
         phase = Phase.BUILDING
         push(true)
+        ScanWorkService.start(context, "3D モデルを仕上げています")
         worker.execute {
             try {
                 val t = tsdf
@@ -311,6 +328,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             }
             phase = Phase.PREVIEW
             push(true)
+            ScanWorkService.finish(context, if ((mesh?.triangleCount ?: 0) > 0) "3D モデルができました。タップして確認・保存" else (message ?: "処理が終わりました"), !visible)
         }
     }
 
@@ -318,8 +336,10 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         if (phase != Phase.PREVIEW) return
         phase = Phase.SAVING
         push(true)
+        ScanWorkService.start(context, "3D モデルを保存しています")
         worker.execute {
             val msg = try { "保存しました：" + store() } catch (e: Throwable) { diag.error(e); "保存できませんでした：${e.message}" }
+            ScanWorkService.finish(context, msg, !visible)
             resetOnWorker()
             viewing = false; showModel(null)
             phase = Phase.READY
@@ -355,6 +375,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     fun onSurfaceCreated() {
         gl.init()
+        meshChanged = true; pointsChanged = true // 画面を作り直したときに、作ったモデルと点を載せ直す
         session?.setCameraTextureName(gl.cameraTexture)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
     }
@@ -771,6 +792,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     private fun push(force: Boolean) {
         val now = System.currentTimeMillis()
         if (!force && now - lastUiMs < 250) return
+        if (phase == Phase.BUILDING) message?.let { ScanWorkService.progress(context, it) }
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
