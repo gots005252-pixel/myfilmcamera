@@ -36,6 +36,7 @@ class ScanDiag {
     }
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
     private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
+    private val isoS = Stat(); private val motionS = Stat()
 
     class Stat {
         var n = 0; var sum = 0.0; var min = Double.MAX_VALUE; var max = -Double.MAX_VALUE
@@ -52,7 +53,8 @@ class ScanDiag {
             blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
             grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
             matchS.n = 0; matchS.sum = 0.0; matchS.min = Double.MAX_VALUE; matchS.max = -Double.MAX_VALUE
-            expo.n = 0; expo.sum = 0.0; expo.min = Double.MAX_VALUE; expo.max = -Double.MAX_VALUE }
+            expo.n = 0; expo.sum = 0.0; expo.min = Double.MAX_VALUE; expo.max = -Double.MAX_VALUE
+            for (st in listOf(isoS, motionS)) { st.n = 0; st.sum = 0.0; st.min = Double.MAX_VALUE; st.max = -Double.MAX_VALUE } }
     }
 
     fun verdict(v: ScanGuide.Verdict) { verdicts[v.ordinal]++ }
@@ -61,6 +63,8 @@ class ScanDiag {
     fun blur(px: Float) = synchronized(this) { blurS.add(px.toDouble()) }
     fun gravity(deg: Float) = synchronized(this) { grav.add(deg.toDouble()) }
     fun exposure(s: Float) = synchronized(this) { expo.add(s * 1000.0) }
+    fun iso(v: Int) = synchronized(this) { isoS.add(v.toDouble()) }
+    fun motion(pxs: Float) = synchronized(this) { motionS.add(pxs.toDouble()) }
     fun integrated(count: Int, ms: Long) { used = count; integrateMsSum += ms; if (ms > integrateMsMax) integrateMsMax = ms }
     fun error(e: Throwable) { errors++; lastError = "${e.javaClass.simpleName}: ${e.message}" }
 
@@ -91,6 +95,8 @@ class ScanDiag {
         append("blurPx ${synchronized(this@ScanDiag) { blurS.toString() }}\n")
         append("gravityDegRaw ${synchronized(this@ScanDiag) { grav.toString() }}\n")
         append("exposureMs ${synchronized(this@ScanDiag) { expo.toString() }}\n")
+        append("iso ${synchronized(this@ScanDiag) { isoS.toString() }}\n")
+        append("motionPxPerS ${synchronized(this@ScanDiag) { motionS.toString() }}\n")
         append("integrateMs avg ${if (used == 0) 0 else integrateMsSum / used} max $integrateMsMax previewMs $previewMs buildMs $buildMs\n")
         append("tsdf voxel ${t?.voxel} box ${t?.boxSize} voxels ${t?.voxelCount} full ${t?.full}\n")
         append("mesh verts ${m?.vertexCount} tris ${m?.triangleCount}\n")

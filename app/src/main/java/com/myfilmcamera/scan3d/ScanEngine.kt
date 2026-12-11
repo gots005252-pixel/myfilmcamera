@@ -458,6 +458,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     // 距離と速さ（箱を置いたあと）
     @Volatile private var distM: Float? = null
+    @Volatile private var speedMps = 0f
     @Volatile private var fast = false
     private var lastPos: FloatArray? = null
     private var lastPosTs = 0L
@@ -473,6 +474,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         val dt = (frame.timestamp - lastPosTs) / 1e9f
         if (lp != null && dt > 0.01f && dt < 0.5f) {
             val v = kotlin.math.sqrt((p[0] - lp[0]) * (p[0] - lp[0]) + (p[1] - lp[1]) * (p[1] - lp[1]) + (p[2] - lp[2]) * (p[2] - lp[2])) / dt
+            speedMps = 0.6f * speedMps + 0.4f * v
             val now = System.currentTimeMillis()
             if (v > ScanParams.FAST_SPEED || omega > ScanParams.FAST_OMEGA) fastUntil = now + 600
             fast = now < fastUntil
@@ -498,6 +500,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         // 重力センサーの符号の約束が逆（下向き）でも同じ判定になるようにする。生の値は記録に残す
         val gDeg = if (gRaw > 90f) 180f - gRaw else gRaw
         diag.gravity(gRaw); diag.blur(blur); diag.exposure(exposureS)
+        // 評価用（v0.63.1）：感度と、像の流れる速さ [px/s、横 1920]（シャッター速度を決めるため）
+        try { diag.iso(frame.imageMetadata.getInt(ImageMetadata.SENSOR_SENSITIVITY)) } catch (e: Exception) {}
+        diag.motion((kotlin.math.abs(omega) + speedMps / (distM ?: 0.45f).coerceAtLeast(0.1f)) * fl[0] * 1920f / dim[0])
         // カメラの姿勢をアンカー基準に直す（地図の補正があってもアンカーと一緒に動く）
         val rel = a.pose.inverse().compose(cam.pose)
         val pose = toPose(rel)
@@ -645,7 +650,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
     /** 端末がほぼ止まった瞬間（FHD でぶれ 1.5 px 以下）に、前の写真から 5 cm か 8° 離れていれば写真を撮る */
     private fun maybePhoto(frame: Frame, pose: Pose, exposureS: Float, focalPx: Float) {
         if (photoCount.get() >= MAX_PHOTOS || photoPending.get() > 0) return
-        val blur = ScanGuide.blurPx(omega, exposureS, focalPx)
+        val blur = ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, exposureS, focalPx)
         if (blur > ScanParams.PHOTO_BLUR_MAX_PX) return
         val lp = lastPhoto
         if (lp != null) {

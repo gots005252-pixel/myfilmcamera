@@ -59,7 +59,8 @@ data class ScanParams(
          */
         const val EXTRACT_MIN_WEIGHT = 1.5f
         /** 写真を撮るときのぶれの上限 [px]（FHD の画素で）。端末がほぼ止まった瞬間だけ撮る */
-        const val PHOTO_BLUR_MAX_PX = 1.5f
+        /** 写真のぶれの上限 [px、横 1920]、回転と移動の両方（v0.63.1：模擬で、横 1280 で 1.6 px 以下なら照合の数がほぼ最大、3 px で約 6 割） */
+        const val PHOTO_BLUR_MAX_PX = 2.4f
         /** 三角形の数が全体のこの割合未満の塊は捨てる */
         const val SMALL_PART_RATIO = 0.01f
         /** 撮った方向の升目：方位 12 × 仰角 5 */

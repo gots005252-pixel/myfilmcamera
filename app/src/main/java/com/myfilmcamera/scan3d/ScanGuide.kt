@@ -17,6 +17,13 @@ object ScanGuide {
     /** ぶれ量 [px]。小さな回転では像の動き ≈ 角度 × 焦点距離 */
     fun blurPx(omegaRadS: Float, exposureS: Float, focalPx: Float) = abs(omegaRadS) * exposureS * focalPx
 
+    /**
+     * 回転と移動の両方のぶれ [px]（v0.63.1）。距離 distM の物を速さ speedMps で横切ると、像は speed / dist [rad/s] で流れる。
+     * v0.63.0 までは回転だけで、0.46 m 先を 0.18 m/s で動くと実際は約 11 px ぶれるのに 1.5 px と見積もっていた
+     */
+    fun blurPx(omegaRadS: Float, speedMps: Float, distM: Float, exposureS: Float, focalPx: Float) =
+        (abs(omegaRadS) + speedMps / distM.coerceAtLeast(0.1f)) * exposureS * focalPx
+
     /** ぶれが maxPx に収まる角速度の上限 [rad/s] */
     fun maxOmega(maxPx: Float, exposureS: Float, focalPx: Float) = maxPx / (exposureS * focalPx)
 
