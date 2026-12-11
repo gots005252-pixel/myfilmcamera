@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.viewinterop.AndroidView
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
@@ -67,7 +68,7 @@ class ScanActivity : ComponentActivity() {
         override fun onAccuracyChanged(s: Sensor?, a: Int) {}
         override fun onSensorChanged(e: SensorEvent) {
             when (e.sensor.type) {
-                Sensor.TYPE_GYROSCOPE -> engine.omega = ScanGuide.omega(e.values[0], e.values[1], e.values[2])
+                Sensor.TYPE_GYROSCOPE -> engine.onGyro(e.values[0], e.values[1], e.values[2], e.timestamp)
                 Sensor.TYPE_GRAVITY -> {
                     engine.gravity = floatArrayOf(e.values[0], e.values[1], e.values[2])
                     // 撮影画面と同じ水準器（画面の座標での水平線の傾き）
@@ -210,6 +211,11 @@ class ScanActivity : ComponentActivity() {
         Row(Modifier.fillMaxSize().background(Color.Black)) {
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 AndroidView({ glView }, Modifier.fillMaxSize())
+                // 追跡が外れたら、最後の写真を半透明で重ねる（同じ眺めに戻すと ARCore が位置を取り戻しやすい）
+                ui.lostThumb?.let { b ->
+                    androidx.compose.foundation.Image(b.asImageBitmap(), null, Modifier.fillMaxSize(),
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop, alpha = 0.45f)
+                }
                 Guide(Modifier.align(Alignment.TopStart).padding(8.dp))
                 levelDeg?.let { Level(it) }
             }
@@ -224,7 +230,8 @@ class ScanActivity : ComponentActivity() {
             ScanEngine.Phase.AIM -> if (!u.tracking) (u.lost ?: "端末をゆっくり動かして、まわりを見せてください") else "対象をタップすると、その下の机に範囲の箱を置きます"
             ScanEngine.Phase.READY -> "箱は物にぴったり（壁やカーテンを入れない）。ピンチで大きさ（${"%.2f".format(u.boxSize)} m）。ずれたらタップし直し"
             ScanEngine.Phase.SCANNING -> when (u.verdict) {
-                ScanGuide.Verdict.NOT_TRACKING -> (u.lost ?: "追跡が外れました") + "。少し戻ってください"
+                ScanGuide.Verdict.NOT_TRACKING -> if (u.settling) "戻りました。落ち着くまで止めてください"
+                    else (u.lost ?: "追跡が外れました") + "。半透明の写真と同じ眺めに戻してください（外れてから ${u.turnDeg.toInt()}° 回転）"
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
                 else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"

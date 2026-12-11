@@ -81,4 +81,14 @@ data class ScanParams(
 
         fun of(t: ScanTarget) = when (t) { ScanTarget.OBJECT -> OBJECT; ScanTarget.ROOM -> ROOM; ScanTarget.GARDEN -> GARDEN }
     }
+
+    // 追跡が外れたとき（v0.63.0）
+    /** 戻ってから姿勢が落ち着くまで、深度も写真も使わない時間 */
+    const val QUARANTINE_MS = 700L
+    /** 戻ったときの回転の食い違い（姿勢の差とジャイロの積分の角度の差）がこれを超えたら区切る */
+    const val SEG_ROT_DEG = 3f
+    /** 1.5 s 以内に戻ったのに位置がこれ以上跳んだら区切る */
+    const val SEG_MOVE_M = 0.05f
+    /** これより長く外れていたら、確かめようがないので区切る */
+    const val SEG_GAP_MS = 5000L
 }

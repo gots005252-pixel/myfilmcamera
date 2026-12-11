@@ -25,6 +25,7 @@ import java.io.FileOutputStream
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -56,6 +57,12 @@ data class ScanUi(
     val diag: String = "",
     /** いまの端末の位置の升目（升目の外は −1） */
     val camCell: Int = -1,
+    /** 追跡が外れている（または戻って落ち着くのを待っている）ときの、最後の写真（戻る目印） */
+    val lostThumb: android.graphics.Bitmap? = null,
+    /** 外れてから回った角度 [°]（ジャイロ） */
+    val turnDeg: Float = 0f,
+    /** 戻って、落ち着くのを待っている */
+    val settling: Boolean = false,
 )
 
 /**
@@ -85,6 +92,69 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
 
     // センサー（主スレッドから書く）
     @Volatile var omega = 0f
+
+    // ------------------------------------------------------------ 追跡が外れたとき（v0.63.0）
+    // 外れている間はジャイロで回転を積分し、戻ったら ARCore の姿勢の回転と比べる。角度は座標の向きによらないので
+    // 端末とカメラの軸の対応を考えずに比べられる。合わなければ「区切り」を増やし、仕上げは一番大きな区切りだけを使う
+    @Volatile private var lostSinceNs = 0L
+    @Volatile private var resumeAtNs = 0L
+    @Volatile private var segment = 0
+    @Volatile private var turnDeg = 0f
+    private var lastGoodRel: com.google.ar.core.Pose? = null
+    private val gq = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+    private var gyroTs = 0L
+    @Volatile private var lastThumb: android.graphics.Bitmap? = null
+
+    /** ジャイロの生の値（主スレッドから） */
+    fun onGyro(x: Float, y: Float, z: Float, tsNs: Long) {
+        omega = ScanGuide.omega(x, y, z)
+        val dt = if (gyroTs == 0L) 0.0 else (tsNs - gyroTs) / 1e9
+        gyroTs = tsNs
+        if (lostSinceNs == 0L || dt <= 0.0 || dt > 0.1) return
+        val wn = kotlin.math.sqrt((x * x + y * y + z * z).toDouble()); if (wn < 1e-9) return
+        val h = wn * dt / 2; val sn = kotlin.math.sin(h) / wn
+        val b0 = kotlin.math.cos(h); val b1 = x * sn; val b2 = y * sn; val b3 = z * sn
+        synchronized(gq) {
+            val a0 = gq[0]; val a1 = gq[1]; val a2 = gq[2]; val a3 = gq[3]
+            gq[0] = a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3
+            gq[1] = a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2
+            gq[2] = a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1
+            gq[3] = a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0
+            turnDeg = Math.toDegrees(2 * kotlin.math.acos(abs(gq[0]).coerceAtMost(1.0))).toFloat()
+        }
+    }
+
+    /** 走査中の追跡の見張り。true なら、このコマは使ってよい */
+    private fun watchTracking(cam: Camera, a: Anchor): Boolean {
+        val now = System.nanoTime()
+        if (!tracking) {
+            if (lostSinceNs == 0L) { synchronized(gq) { gq[0] = 1.0; gq[1] = 0.0; gq[2] = 0.0; gq[3] = 0.0 }; turnDeg = 0f; lostSinceNs = now }
+            return false
+        }
+        val rel = a.pose.inverse().compose(cam.pose)
+        if (lostSinceNs != 0L) {
+            val gapMs = (now - lostSinceNs) / 1_000_000
+            val lg = lastGoodRel
+            var newSeg = gapMs > ScanParams.SEG_GAP_MS
+            var poseDeg = 0f; var moveMm = 0f
+            if (lg != null) {
+                val q1 = lg.rotationQuaternion; val q2 = rel.rotationQuaternion
+                val dot = abs(q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3]).coerceAtMost(1f)
+                poseDeg = Math.toDegrees(2 * kotlin.math.acos(dot.toDouble())).toFloat()
+                val dx = rel.tx() - lg.tx(); val dy = rel.ty() - lg.ty(); val dz = rel.tz() - lg.tz()
+                val move = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz); moveMm = move * 1000
+                if (abs(poseDeg - turnDeg) > ScanParams.SEG_ROT_DEG) newSeg = true
+                if (gapMs < 1500 && move > ScanParams.SEG_MOVE_M) newSeg = true
+            }
+            if (newSeg && photoCount.get() > 0) segment++
+            diag.recovered(gapMs, poseDeg, turnDeg, moveMm, newSeg)
+            lostSinceNs = 0L; lastPhoto = null
+            resumeAtNs = now + ScanParams.QUARANTINE_MS * 1_000_000
+        }
+        if (now < resumeAtNs) return false
+        lastGoodRel = rel
+        return true
+    }
     @Volatile var gravity: FloatArray? = null
 
     // 画面
@@ -209,6 +279,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
             dims = null; triangles = 0
         }
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0)
+        segment = 0; lostSinceNs = 0L; resumeAtNs = 0L; lastGoodRel = null; lastThumb = null
         newPoints = null; pointsChanged = true
         push(true)
     }
@@ -340,8 +411,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, coverage.cells, camCell, 22f)
                 }
             }
-            if (phase == Phase.SCANNING) try { processFrame(frame, cam, a) } catch (e: Throwable) { diag.error(e) }
+            if (phase == Phase.SCANNING && watchTracking(cam, a)) try { processFrame(frame, cam, a) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
+            if (lostSinceNs == 0L) { synchronized(gq) { gq[0] = 1.0; gq[1] = 0.0; gq[2] = 0.0; gq[3] = 0.0 }; turnDeg = 0f; lostSinceNs = System.nanoTime() }
             verdict = ScanGuide.Verdict.NOT_TRACKING
             diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
         }
@@ -487,7 +559,10 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         return try {
             val t0 = System.nanoTime()
             val files = jpegs.toMap()
-            val all = photos.sortedBy { it.index }.filter { files[it.index] != null }
+            val got = photos.sortedBy { it.index }.filter { files[it.index] != null }
+            // 追跡が戻ったときに区切った場合は、一番大きな区切りだけ（区切りをまたぐと姿勢がずれている）
+            val bigSeg = got.groupingBy { it.segment }.eachCount().maxByOrNull { it.value }?.key ?: 0
+            val all = got.filter { it.segment == bigSeg }
             // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
             val recs = if (all.size <= MAX_REFINE_PHOTOS) all
                 else List(MAX_REFINE_PHOTOS) { all[Math.round(it * (all.size - 1).toDouble() / (MAX_REFINE_PHOTOS - 1)).toInt()] }
@@ -536,7 +611,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
-            diag.refineLog = "imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+            diag.refineLog = "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 ba.log + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
@@ -581,7 +656,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         lastPhoto = pose
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
-        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur)
+        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment)
         photoPending.incrementAndGet()
         worker.execute {
             try {
@@ -590,6 +665,7 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
                 val f = File(context.cacheDir, "photo_%04d.jpg".format(idx))
                 FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 92, it) }
                 jpegs += idx to f; photos += rec
+                lastThumb = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })
                 diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
             } catch (x: Throwable) { diag.error(x) } finally { photoPending.decrementAndGet() }
         }
@@ -693,7 +769,9 @@ class ScanEngine(private val context: Context, private val onUi: (ScanUi) -> Uni
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
-            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photoCount.get(), diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1)
+            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photoCount.get(), diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
+            lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null, turnDeg = turnDeg,
+            settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs)
         main.post { onUi(ui) }
     }
 

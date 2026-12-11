@@ -243,9 +243,11 @@ object ScanRefine {
         val nx = n[0]; val ny = n[1]; val nz = n[2]; val nv = nx * ny * nz
         val free = ShortArray(nv); val seen = ShortArray(nv)
         val mark = BooleanArray(nv)
+        // v0.62.1：深度の取れた視線だけで空けた回数。黒い面は「遠い」と判定されやすく、遠い視線は物を突き抜けて空けてしまう
+        val freeV = ShortArray(nv); val markV = BooleanArray(nv)
         val c = FloatArray(3)
         for ((k, im) in imgs.withIndex()) {
-            java.util.Arrays.fill(mark, false)
+            java.util.Arrays.fill(mark, false); java.util.Arrays.fill(markV, false)
             val d = depths[k]; val fd = far[k]; val R = im.pose.r; val C = im.pose.t
             // 箱（格子）の範囲 [m]
             val bmin = FloatArray(3) { (lo[it] - 0.5f) * voxel }; val bmax = FloatArray(3) { (lo[it] + n[it] - 0.5f) * voxel }
@@ -272,7 +274,7 @@ object ScanRefine {
                             val ix = Math.round((C[0] + rw0 / L * s) / voxel) - lo[0]
                             val iy = Math.round((C[1] + rw1 / L * s) / voxel) - lo[1]
                             val iz = Math.round((C[2] + rw2 / L * s) / voxel) - lo[2]
-                            if (ix in 0 until nx && iy in 0 until ny && iz in 0 until nz) mark[(iz * ny + iy) * nx + ix] = true
+                            if (ix in 0 until nx && iy in 0 until ny && iz in 0 until nz) { val q = (iz * ny + iy) * nx + ix; mark[q] = true; if (!isFar) markV[q] = true }
                             s += voxel * 0.7f
                         }
                     }
@@ -281,6 +283,7 @@ object ScanRefine {
             for (iz in 0 until nz) for (iy in 0 until ny) for (ix in 0 until nx) {
                 val id = (iz * ny + iy) * nx + ix
                 if (mark[id]) free[id]++
+                if (markV[id]) freeV[id]++
                 im.pose.toCam((ix + lo[0]) * voxel, (iy + lo[1]) * voxel, (iz + lo[2]) * voxel, c)
                 if (c[2] <= 0.05f) continue
                 val u = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; val v = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset
@@ -293,7 +296,11 @@ object ScanRefine {
             val id = (iz * ny + iy) * nx + ix
             if (free[id] <= 1 && seen[id] >= need && (iy + lo[1]) * voxel > floorY + 0.006f) occ[id] = 1
         }
-        return keepFloorComponent(occ, nx, ny, nz, ((floorY + 0.01f) / voxel).toInt() - lo[1])
+        val out = keepFloorComponent(occ, nx, ny, nz, ((floorY + 0.01f) / voxel).toInt() - lo[1])
+        // 2＝空けた視線が少ない（深度の取れた視線で写った回数の 1 割未満、遠い視線は数えない）。
+        // 黒い面の誤った深度や「遠い」判定が突き抜けた所。物の輪郭の内側でだけ中身とみなす（mergeCarve）
+        for (id in 0 until nv) if (out[id].toInt() == 0 && freeV[id] < max(3, seen[id] * FREE_HULL_PCT / 100) && seen[id] >= need && (id / nx % ny + lo[1]) * voxel > floorY + 0.006f) out[id] = 2
+        return out
     }
 
     /** 6 近傍でつながる塊のうち、y 番号 floorLayer 以下に入る一番大きなものだけ残す */
@@ -323,9 +330,80 @@ object ScanRefine {
     }
 
     /** 中身の場をならし、積み上げで見えていない所だけに補う。色は遮られていない写真から取る。補ったボクセル数を返す */
-    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>): Int {
+    /**
+     * 物の輪郭（v0.62.1）：確かめた面のうち床（y0 より下）を除いた、一番大きなつながり（26 近傍）を物とみなし、
+     * 高さの層ごとに（上下 3 層の点で）水平の凸包を作って、その内側を印す。黒い面のように深度の取れない面も、
+     * 縁が取れていれば凸包の内側として穴埋めできる。背景の切れ端は物とつながらないので凸包を広げない
+     */
+    fun sliceHull(seeds: BooleanArray, nx: Int, ny: Int, nz: Int, y0: Int): BooleanArray {
+        val lab = IntArray(seeds.size); val queue = IntArray(seeds.size); var best = 0; var bestSize = 0; var next = 0
+        for (s0 in seeds.indices) {
+            if (!seeds[s0] || lab[s0] != 0 || (s0 / nx) % ny < y0) continue
+            next++; var head = 0; var tail = 0; queue[tail++] = s0; lab[s0] = next
+            while (head < tail) {
+                val id = queue[head++]; val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny)
+                for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) {
+                    val xx = x + dx; val yy = y + dy; val zz = z + dz
+                    if (xx < 0 || yy < y0 || zz < 0 || xx >= nx || yy >= ny || zz >= nz) continue
+                    val q = (zz * ny + yy) * nx + xx
+                    if (seeds[q] && lab[q] == 0) { lab[q] = next; queue[tail++] = q }
+                }
+            }
+            if (tail > bestSize) { bestSize = tail; best = next }
+        }
+        val out = BooleanArray(seeds.size)
+        if (best == 0) return out
+        val layers = Array(ny) { ArrayList<Long>() }
+        for (id in seeds.indices) if (lab[id] == best) { val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny); layers[y] += (x.toLong() shl 32) or z.toLong() }
+        for (y in y0 until ny) {
+            val pts = ArrayList<Long>()
+            for (yy in max(y0, y - 3)..min(ny - 1, y + 3)) pts += layers[yy]
+            if (pts.size < 3) continue
+            val p = pts.distinct().sorted()
+            fun X(a: Long) = (a shr 32).toInt()
+            fun Z(a: Long) = (a and 0xFFFFFFFFL).toInt()
+            fun cross(o: Long, a: Long, b: Long) = (X(a) - X(o)).toLong() * (Z(b) - Z(o)) - (Z(a) - Z(o)).toLong() * (X(b) - X(o))
+            val h = ArrayList<Long>()
+            for (q in p) { while (h.size >= 2 && cross(h[h.size - 2], h[h.size - 1], q) <= 0) h.removeAt(h.size - 1); h += q }
+            val lower = h.size + 1
+            for (q in p.asReversed()) { while (h.size >= lower && cross(h[h.size - 2], h[h.size - 1], q) <= 0) h.removeAt(h.size - 1); h += q }
+            h.removeAt(h.size - 1)
+            if (h.size < 3) continue
+            val xs = h.map { X(it) }; val zs = h.map { Z(it) }
+            for (z in zs.minOrNull()!!..zs.maxOrNull()!!) for (x in xs.minOrNull()!!..xs.maxOrNull()!!) {
+                var inside = true
+                for (e in h.indices) {
+                    val a = h[e]; val b = h[(e + 1) % h.size]
+                    if ((X(b) - X(a)).toLong() * (z - Z(a)) - (Z(b) - Z(a)).toLong() * (x - X(a)) < 0) { inside = false; break }
+                }
+                if (inside) out[(z * ny + y) * nx + x] = true
+            }
+        }
+        return out
+    }
+
+    /** 輪郭の内側で空とみなす、深度の取れた視線で空いた割合 [%]（10 と 50 を比べ、10 の方がウーファーのくぼみが残り、床の板も出なかった） */
+    const val FREE_HULL_PCT = 10
+
+    /** 輪郭の内側で、写真の深度による「空」を上書きしてよい重みの上限 */
+    const val OVERRIDE_W = 6f
+
+    /** 穴埋めしてよい、確かめた面からの距離（ボクセル）。1.6 mm で約 13 mm */
+    const val NEAR_VOX = 8
+
+    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float): Int {
         val nx = n[0]; val ny = n[1]; val nz = n[2]
-        var fld = FloatArray(occ.size) { if (occ[it].toInt() != 0) -1f else 1f }
+        // 輪郭（凸包）は先に作る：中身は「1」か、輪郭の内側の「2」
+        val seeds0 = BooleanArray(occ.size)
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+            val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
+            val blk = t.blocks[Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))] ?: continue
+            val l = t.local(i, j, kk)
+            if (blk.weight[l] >= ScanParams.EXTRACT_MIN_WEIGHT && abs(blk.dist[l]) < 0.5f) seeds0[(z * ny + y) * nx + x] = true
+        }
+        val hull = sliceHull(seeds0, nx, ny, nz, max(0, ((floorY + 0.008f) / t.voxel).toInt() - lo[1]))
+        // 中身は輪郭の内側だけ。外の「見通せなかった空間」は物ではない（そこを中身にすると、その縁が幕になる）
+        var fld = FloatArray(occ.size) { if (hull[it] && occ[it].toInt() != 0) -1f else 1f }
         repeat(2) {
             val o = FloatArray(fld.size)
             for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
@@ -339,16 +417,49 @@ object ScanRefine {
             }
             fld = o
         }
+        // v0.62.1：穴埋めは、写真で確かめた面（重みのある面）から NEAR_VOX 以内だけ。
+        // それより遠い所は「見通せなかった空間」の縁で、物の面ではない（v0.62.0 まではここが斜めの幕になり、背景の色が付いていた）
+        val near = BooleanArray(occ.size)
+        val queue = IntArray(occ.size); var tail = 0
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+            val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
+            val blk = t.blocks[Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))] ?: continue
+            val l = t.local(i, j, kk)
+            if (blk.weight[l] >= ScanParams.EXTRACT_MIN_WEIGHT && abs(blk.dist[l]) < 0.5f) { val id = (z * ny + y) * nx + x; near[id] = true; queue[tail++] = id }
+        }
+        var head = 0
+        repeat(NEAR_VOX) {
+            val end = tail
+            while (head < end) {
+                val id = queue[head++]; val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny)
+                fun add(q: Int) { if (!near[q]) { near[q] = true; queue[tail++] = q } }
+                if (x > 0) add(id - 1); if (x < nx - 1) add(id + 1)
+                if (y > 0) add(id - nx); if (y < ny - 1) add(id + nx)
+                if (z > 0) add(id - nx * ny); if (z < nz - 1) add(id + nx * ny)
+            }
+        }
+        // 輪郭の外側 2 ボクセルにも「外」を書く（面は内と外の両方に重みがないと作られない）
+        val hullBand = hull.copyOf()
+        repeat(2) {
+            val src = hullBand.copyOf()
+            for (z in 1 until nz - 1) for (y in 1 until ny - 1) for (x in 1 until nx - 1) {
+                val id = (z * ny + y) * nx + x
+                if (!src[id] && (src[id - 1] || src[id + 1] || src[id - nx] || src[id + nx] || src[id - nx * ny] || src[id + nx * ny])) hullBand[id] = true
+            }
+        }
         var filled = 0
         val c = FloatArray(3)
         for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
             val hv = fld[(z * ny + y) * nx + x]
-            if (abs(hv) > 0.95f) continue
+            val id = (z * ny + y) * nx + x
+            if (abs(hv) > 0.95f || !(near[id] || hullBand[id])) continue
             val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
             val key = Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))
             val blk = t.blocks.getOrPut(key) { Tsdf.Block() }
             val l = t.local(i, j, kk)
-            if (blk.weight[l] >= ScanParams.EXTRACT_MIN_WEIGHT) continue
+            // 輪郭の内側では、弱い「空」（黒い面の誤った深度、重み OVERRIDE_W 未満）を上書きする
+            if (blk.weight[l] >= (if (hull[id]) OVERRIDE_W else ScanParams.EXTRACT_MIN_WEIGHT)) continue
+            if (blk.weight[l] >= ScanParams.EXTRACT_MIN_WEIGHT && !(hv < 0f && blk.dist[l] > 0f)) continue
             blk.dist[l] = hv; blk.weight[l] = 2f
             if (blk.color[l] == 0) {
                 // 遮られていない写真（その画素の深度が無いか、この点より奥）から色を平均（最大 3 枚）
@@ -630,7 +741,7 @@ object ScanRefine {
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
-        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths)
+        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled")
         progress("面", 0, 1)
         val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)

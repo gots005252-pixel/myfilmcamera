@@ -29,6 +29,11 @@ class ScanDiag {
     fun photo(ms: Long, w: Int, h: Int) { photos++; photoMsSum += ms; photoSize = "${w}x$h" }
     private val lostBy = java.util.concurrent.ConcurrentHashMap<String, Int>()
     fun lost(reason: String) { lostBy.merge(reason, 1, Int::plus) }
+    /** 追跡が戻った記録（v0.63.0）：外れていた時間、回転（姿勢の差とジャイロ）、移動、区切ったか */
+    private val recoveries = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    fun recovered(gapMs: Long, poseDeg: Float, gyroDeg: Float, moveMm: Float, newSegment: Boolean) {
+        if (recoveries.size < 30) recoveries += "gap ${gapMs}ms rot pose %.1f gyro %.1f move %.0fmm%s".format(poseDeg, gyroDeg, moveMm, if (newSegment) " NEW SEGMENT" else "")
+    }
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
     private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
 
@@ -42,7 +47,7 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
         synchronized(this) { lag.n = 0; lag.sum = 0.0; lag.min = Double.MAX_VALUE; lag.max = -Double.MAX_VALUE
             blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
             grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
@@ -73,6 +78,7 @@ class ScanDiag {
     fun report(version: String, t: Tsdf?, m: Mesh?, frames: Int): String = buildString {
         append("MyFilmCamera 3D scan diag\napp $version\n")
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
+        if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
         append("depthIntrinsics $depthBase\n")
         append("cameraChosen $cameraChosen\n")
         append("cameraConfigs $cameraConfigs\n")
