@@ -260,4 +260,18 @@ class Scan3dTest {
         assertEquals(25, filled.count { it })
         assertEquals(0.5f, d[32 * w + 42], 1e-4f)
     }
+
+    /** v0.64.0：輪郭の切り抜き（明るい背景に暗い四角、手がかりは少し大きい四角）で四角が取れる */
+    @Test fun silhouetteSegment() {
+        val w = 120; val h = 80
+        val rgb = IntArray(w * h) { val x = it % w; val y = it / w; if (x in 40..79 && y in 20..59) 0x202020 else 0xC09060 + ((x * 7 + y * 3) % 16) }
+        val k = Intrinsics(100f, 100f, 60f, 40f, w, h)
+        val im = ScanRefine.Img(w, h, FloatArray(w * h), rgb, k, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f)))
+        val init = ByteArray(w * h) { val x = it % w; val y = it / w; if (x in 34..85 && y in 14..65) 1 else 0 }
+        val seen = ByteArray(w * h) { val x = it % w; val y = it / w; if (x in 45..74 && y in 25..54) 1 else 0 }
+        val m = ScanSil.segment(im, init, seen)
+        var wrong = 0
+        for (i in m.indices) { val x = i % w; val y = i / w; val truth = x in 40..79 && y in 20..59; if ((m[i].toInt() == 1) != truth) wrong++ }
+        assertTrue("wrong $wrong", wrong < 60)
+    }
 }

@@ -391,7 +391,7 @@ object ScanRefine {
     /** 穴埋めしてよい、確かめた面からの距離（ボクセル）。1.6 mm で約 13 mm */
     const val NEAR_VOX = 8
 
-    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float): Int {
+    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float, threads: Int = 2): Int {
         val nx = n[0]; val ny = n[1]; val nz = n[2]
         // 輪郭（凸包）は先に作る：中身は「1」か、輪郭の内側の「2」
         val seeds0 = BooleanArray(occ.size)
@@ -403,7 +403,22 @@ object ScanRefine {
         }
         val hull = sliceHull(seeds0, nx, ny, nz, max(0, ((floorY + 0.008f) / t.voxel).toInt() - lo[1]))
         // 中身は輪郭の内側だけ。外の「見通せなかった空間」は物ではない（そこを中身にすると、その縁が幕になる）
-        var fld = FloatArray(occ.size) { if (hull[it] && occ[it].toInt() != 0) -1f else 1f }
+        val solid0 = BooleanArray(occ.size) { hull[it] && occ[it].toInt() != 0 }
+        // v0.64.0：静止画の輪郭で削る（物が全部写った写真が足りなければ使わない）
+        val seenObj = BooleanArray(occ.size) { seeds0[it] && hull[it] }
+        val solid = ScanSil.carve(solid0, seenObj, nx, ny, nz, lo, t.voxel, imgs, threads) ?: solid0
+        // 輪郭の外の、確かめた面（背景の切れ端・飛び出した雑音・物の根元に付いた床）を消す。床そのもの（floorY + 3 mm より下）は残す
+        ScanSil.lastVotes?.let { votes ->
+            val yMin = ((floorY + 0.003f) / t.voxel).toInt() - lo[1]
+            for (z in 0 until nz) for (y in max(0, yMin) until ny) for (x in 0 until nx) {
+                val id = (z * ny + y) * nx + x
+                if (votes[id] < ScanSil.VOTES) continue
+                val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
+                val blk = t.blocks[Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))] ?: continue
+                val l = t.local(i, j, kk); blk.weight[l] = 0f
+            }
+        }
+        var fld = FloatArray(occ.size) { if (solid[it]) -1f else 1f }
         repeat(2) {
             val o = FloatArray(fld.size)
             for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
@@ -741,8 +756,8 @@ object ScanRefine {
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
-        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY)
-        lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled")
+        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads)
+        lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         progress("面", 0, 1)
         val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount}")

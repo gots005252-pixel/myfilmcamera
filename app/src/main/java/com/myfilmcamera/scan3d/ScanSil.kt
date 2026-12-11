@@ -1,0 +1,175 @@
+package com.myfilmcamera.scan3d
+
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * 静止画の輪郭で形を削る（v0.64.0）。
+ * 1) 今の中身（ボクセル）を各写真に描いて、物のおおよその形（初めの手がかり）を作る
+ * 2) 深度で確かめた面を描いた所（穴を閉じて縮めた所）を物、手がかりを広げた外を背景として色の分布を取り、
+ *    その間の帯を色で物か背景かに分ける（物の側に寄せる：誤って背景にすると削りすぎるため）
+ * 3) 物が全部写った写真（輪郭が写真の縁に触れない）だけで、輪郭の外に写るボクセルを削る。2 枚以上で外なら削る
+ * 模様のない黒い面でも、背景との境目ははっきり写るので形が決まる。写真のない向きは削れない。
+ * 作業環境での検証（74 枚中 60 枚で作り、残り 14 枚と比べる）で、輪郭のずれが平均 10.6 px → 4.9 px（よく撮れた向きで 1〜2 px）
+ */
+object ScanSil {
+    const val ERODE = 4        // 物とみなす奥（手がかりを縮める画素数、横 720）
+    const val DILATE = 12      // 背景とみなす外（手がかりを広げる画素数）
+    const val FG_PRIOR = 0.5f // 物とみなす確からしさの下限（0.35・0.5・0.65 を比べ、0.35 は床の影まで物になった。偏らない 0.5）
+    const val VOTES = 2        // 輪郭の外に写った写真がこの枚数以上なら削る
+    const val MIN_FULL = 6     // 物が全部写った写真がこれより少なければ使わない
+
+    @Volatile var lastLog = ""
+
+    /** 中身（solid、x 速い順）を写真に描いた物の形（0/1） */
+    fun project(solid: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, im: ScanRefine.Img): ByteArray {
+        val m = ByteArray(im.w * im.h); val c = FloatArray(3)
+        val r = max(1, Math.round(voxel * im.k.fx / 0.4f / 2f)) // ボクセルの見かけの半径（0.4 m 先として）
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+            if (!solid[(z * ny + y) * nx + x]) continue
+            im.pose.toCam((x + lo[0]) * voxel, (y + lo[1]) * voxel, (z + lo[2]) * voxel, c)
+            if (c[2] <= 0.05f) continue
+            val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
+            for (dy in -r..r) for (dx in -r..r) {
+                val xx = u + dx; val yy = v + dy
+                if (xx >= 0 && yy >= 0 && xx < im.w && yy < im.h) m[yy * im.w + xx] = 1
+            }
+        }
+        return m
+    }
+
+    /** 正方形で広げる（d > 0）・縮める（d < 0）。行と列に分けて O(画素) */
+    fun morph(m: ByteArray, w: Int, h: Int, d: Int): ByteArray {
+        if (d == 0) return m.copyOf()
+        val grow = d > 0; val r = kotlin.math.abs(d)
+        val target: Byte = if (grow) 1 else 0
+        val tmp = ByteArray(m.size); val out = ByteArray(m.size)
+        for (y in 0 until h) {
+            var last = -1_000_000
+            val row = y * w
+            // 左から右、右から左で「近くに target があるか」
+            val near = BooleanArray(w)
+            for (x in 0 until w) { if (m[row + x] == target) last = x; if (x - last <= r) near[x] = true }
+            last = 1_000_000
+            for (x in w - 1 downTo 0) { if (m[row + x] == target) last = x; if (last - x <= r) near[x] = true }
+            for (x in 0 until w) tmp[row + x] = if (near[x]) target else (1 - target).toByte()
+        }
+        for (x in 0 until w) {
+            var last = -1_000_000
+            val near = BooleanArray(h)
+            for (y in 0 until h) { if (tmp[y * w + x] == target) last = y; if (y - last <= r) near[y] = true }
+            last = 1_000_000
+            for (y in h - 1 downTo 0) { if (tmp[y * w + x] == target) last = y; if (last - y <= r) near[y] = true }
+            for (y in 0 until h) out[y * w + x] = if (near[y]) target else (1 - target).toByte()
+        }
+        return out
+    }
+
+    /** 写真から物を切り抜く（0/1）。init は手がかり */
+    fun segment(im: ScanRefine.Img, init: ByteArray, seen: ByteArray): ByteArray {
+        val w = im.w; val h = im.h
+        // 物の奥：確かめた面を描いて穴を閉じ、少し縮めたもの（今の中身の余分な所を含めない）
+        val core = morph(morph(morph(seen, w, h, 6), w, h, -6 - ERODE), w, h, 0).also { for (i in it.indices) if (init[i].toInt() == 0) it[i] = 0 }
+        val outer = morph(init, w, h, DILATE)
+        val hf = FloatArray(4096); val hb = FloatArray(4096); var nf = 0; var nb = 0
+        fun bin(c: Int) = (((c shr 20) and 15) shl 8) or (((c shr 12) and 15) shl 4) or ((c shr 4) and 15)
+        for (i in 0 until w * h) {
+            if (core[i].toInt() == 1) { hf[bin(im.rgb[i])]++; nf++ } else if (outer[i].toInt() == 0) { hb[bin(im.rgb[i])]++; nb++ }
+        }
+        val out = ByteArray(w * h)
+        if (nf < 50 || nb < 50) { System.arraycopy(init, 0, out, 0, out.size); return out }
+        // 近い色の箱にもならす（3×3×3 の平均）
+        fun smooth(a: FloatArray): FloatArray {
+            val o = FloatArray(4096)
+            for (r in 0 until 16) for (g in 0 until 16) for (b in 0 until 16) {
+                var s = 0f
+                for (dr in -1..1) for (dg in -1..1) for (db in -1..1) {
+                    val rr = r + dr; val gg = g + dg; val bb = b + db
+                    if (rr in 0..15 && gg in 0..15 && bb in 0..15) s += a[(rr shl 8) or (gg shl 4) or bb]
+                }
+                o[(r shl 8) or (g shl 4) or b] = s
+            }
+            return o
+        }
+        val sf = smooth(hf); val sb = smooth(hb)
+        val pf = FloatArray(4096) { val a = (sf[it] + 0.1f) / nf; val b = (sb[it] + 0.1f) / nb; a / (a + b) }
+        val lab = ByteArray(w * h)
+        for (i in 0 until w * h) lab[i] = when {
+            core[i].toInt() == 1 -> 1
+            outer[i].toInt() == 0 -> 0
+            else -> if (pf[bin(im.rgb[i])] >= FG_PRIOR) 1 else 0
+        }
+        // 5×5 の多数決でならし、物の奥とつながる塊だけ残し、穴を埋める
+        val sm = ByteArray(w * h)
+        for (y in 0 until h) for (x in 0 until w) {
+            var s = 0; var n = 0
+            for (dy in -2..2) for (dx in -2..2) { val xx = x + dx; val yy = y + dy; if (xx in 0 until w && yy in 0 until h) { s += lab[yy * w + xx]; n++ } }
+            sm[y * w + x] = if (s * 2 > n) 1 else 0
+        }
+        for (i in 0 until w * h) if (core[i].toInt() == 1) sm[i] = 1
+        val keep = flood(sm, w, h, core, 1)
+        // 穴埋め：縁からつながる背景だけを背景に
+        val bgSeed = ByteArray(w * h)
+        for (x in 0 until w) { bgSeed[x] = 1; bgSeed[(h - 1) * w + x] = 1 }
+        for (y in 0 until h) { bgSeed[y * w] = 1; bgSeed[y * w + w - 1] = 1 }
+        val inv = ByteArray(w * h) { (1 - keep[it]).toByte() }
+        val bgReach = flood(inv, w, h, bgSeed, 1)
+        for (i in 0 until w * h) out[i] = if (bgReach[i].toInt() == 1) 0 else 1
+        return out
+    }
+
+    /** a の value の画素のうち、seed（1）からつながるものだけ 1 */
+    private fun flood(a: ByteArray, w: Int, h: Int, seed: ByteArray, value: Int): ByteArray {
+        val out = ByteArray(w * h); val q = IntArray(w * h); var tail = 0
+        for (i in 0 until w * h) if (seed[i].toInt() == 1 && a[i].toInt() == value) { out[i] = 1; q[tail++] = i }
+        var head = 0
+        while (head < tail) {
+            val i = q[head++]; val x = i % w; val y = i / w
+            fun visit(j: Int) { if (out[j].toInt() == 0 && a[j].toInt() == value) { out[j] = 1; q[tail++] = j } }
+            if (x > 0) visit(i - 1); if (x < w - 1) visit(i + 1); if (y > 0) visit(i - w); if (y < h - 1) visit(i + w)
+        }
+        return out
+    }
+
+    /**
+     * 輪郭による削り出し。solid（今の中身）を手がかりに切り抜き、物が全部写った写真で削る。
+     * 戻り値：残すボクセル（solid の内側だけ）。使える写真が MIN_FULL 枚未満なら null（使わない）
+     */
+    fun carve(solid: BooleanArray, seen: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, threads: Int): BooleanArray? {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        val masks = try {
+            imgs.map { im -> pool.submit<ByteArray?> {
+                val init = project(solid, nx, ny, nz, lo, voxel, im)
+                if (init.count { it.toInt() == 1 } < 300) return@submit null
+                // 物が写真の縁に触れていれば（全部は写っていない）使わない
+                var border = 0
+                for (x in 0 until im.w) { border += init[x] + init[(im.h - 1) * im.w + x] }
+                for (y in 0 until im.h) { border += init[y * im.w] + init[y * im.w + im.w - 1] }
+                if (border > 0) return@submit null
+                morph(segment(im, init, project(seen, nx, ny, nz, lo, voxel, im)), im.w, im.h, 2) // 2 画素の余裕
+            } }.map { it.get() }
+        } finally { pool.shutdown() }
+        val full = imgs.indices.filter { masks[it] != null }
+        if (full.size < MIN_FULL) { lastLog = "silhouette: full views ${full.size} < $MIN_FULL, not used"; lastVotes = null; return null }
+        // 格子のすべてのボクセルについて、輪郭の外に写った写真の数（確かめた面の飛び出しも消すため）
+        val votes = ByteArray(solid.size); val c = FloatArray(3)
+        for (k in full) {
+            val im = imgs[k]; val m = masks[k]!!
+            for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+                val id = (z * ny + y) * nx + x
+                im.pose.toCam((x + lo[0]) * voxel, (y + lo[1]) * voxel, (z + lo[2]) * voxel, c)
+                if (c[2] <= 0.05f) continue
+                val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
+                if (u < 0 || v < 0 || u >= im.w || v >= im.h) continue
+                if (m[v * im.w + u].toInt() == 0 && votes[id] < 100) votes[id]++
+            }
+        }
+        lastVotes = votes
+        val keep = BooleanArray(solid.size) { solid[it] && votes[it] < VOTES }
+        lastLog = "silhouette: full views ${full.size} solid ${solid.count { it }} kept ${keep.count { it }} outside ${votes.count { it >= VOTES }}"
+        return keep
+    }
+
+    /** 最後の削り出しの、ボクセルごとの「輪郭の外に写った写真の数」（mergeCarve が確かめた面の飛び出しを消すのに使う） */
+    @Volatile var lastVotes: ByteArray? = null
+}
