@@ -38,3 +38,26 @@ class ScanShutterTest {
         assertEquals(2f, e, 0.15f)
     }
 }
+
+class ScanTexturePackTest {
+    @Test fun skylineNoOverlapAndRotates() {
+        val r = java.util.Random(3)
+        val sizes = List(300) { (5 + r.nextInt(120)) to (5 + r.nextInt(40)) } + listOf(20 to 500)
+        val pl = ScanTexture.skyline(sizes, 1024, 1020)!!
+        val occ = BooleanArray(1024 * 1024)
+        var area = 0
+        for (i in sizes.indices) {
+            val (w0, h0) = sizes[i]; val rot = pl[i * 3 + 2] == 1
+            val w = if (rot) h0 else w0; val h = if (rot) w0 else h0
+            assertTrue(pl[i * 3] + w <= 1024 && pl[i * 3 + 1] + h <= 1020)
+            for (y in pl[i * 3 + 1] until pl[i * 3 + 1] + h) for (x in pl[i * 3] until pl[i * 3] + w) {
+                assertTrue("overlap", !occ[y * 1024 + x]); occ[y * 1024 + x] = true
+            }
+            area += w * h
+        }
+        // 500 の高さの切れ端は 1020 に収まるが、細長いので回してもよい。全体が入ること
+        assertTrue(area > 0)
+        // 入らないときは null
+        assertEquals(null, ScanTexture.skyline(listOf(2000 to 10), 1024, 1024)?.size)
+    }
+}

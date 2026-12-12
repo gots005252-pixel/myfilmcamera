@@ -12,14 +12,15 @@ import kotlin.math.sqrt
  * 減らした面に写真を貼る（v0.67.0）。
  * 1) 写真ごとに面を描いて（三角形の番号の奥行きバッファ）、見えている三角形を知る
  * 2) 三角形ごとに一番よい写真（写る面積 × 向きの cos、白飛びの多い写真は除く）を選び、隣と同じ写真になるようにならす
- * 3) 同じ写真のつながった三角形を「切れ端」にまとめ、写真から四角く切り出してアトラス（正方形）に棚詰めする
+ * 3) 同じ写真のつながった三角形を「切れ端」にまとめ、写真から四角く切り出してアトラス（正方形）に詰める
+ *    （v0.74.0：棚詰め → 90° 回転ありのスカイライン詰め、アトラスは最大 4096。手元で 2048 の 39% しか使っていなかった）
  * 色の段差（写真ごとの明るさの違い）は直さない。写真のない三角形は頂点色の平均で塗る
  */
 object ScanTexture {
     const val MIN_COS = 0.2f
     const val MIN_VISIBLE = 0.6f
     const val PAD = 2
-    const val MAX_ATLAS = 2048
+    const val MAX_ATLAS = 4096
     const val SMOOTH_ITERS = 4
 
     class Result(
@@ -139,7 +140,7 @@ object ScanTexture {
             charts += q.copyOf(tail); nc++
         }
         // 切れ端ごとの写真の四角
-        class Rect(val c: Int, val k: Int, val x0: Int, val y0: Int, val w: Int, val h: Int) { var ax = 0; var ay = 0 }
+        class Rect(val c: Int, val k: Int, val x0: Int, val y0: Int, val w: Int, val h: Int) { var ax = 0; var ay = 0; var rot = false }
         val rects = charts.mapIndexed { ci, ts ->
             val k = label[ts[0]]; val off = k * m.vertexCount * 2
             var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
@@ -152,19 +153,22 @@ object ScanTexture {
         val noTex = (0 until nt).filter { label[it] < 0 }
         val totalArea = rects.sumOf { it.w.toLong() * it.h } + 16
         val want = if (hi != null) max(1f, hiScale) else 1f
-        var size = 256; while (size < MAX_ATLAS && size.toLong() * size < totalArea * 1.4 * want * want) size *= 2
+        // 詰め方の効率（スカイライン＋回転で約 0.8）を見込んで大きさを決め、入らなければ大きく、最大でも入らなければ縮める
+        var size = 256; while (size < MAX_ATLAS && size.toLong() * size * PACK_EFF < totalArea * want * want) size *= 2
         var scale = want
-        fun pack(sc: Float): Boolean {
-            var x = 0; var y = 0; var rowH = 0
-            for (r in rects.sortedByDescending { it.h }) {
-                val rw = max(1, (r.w * sc).toInt() + 1); val rh = max(1, (r.h * sc).toInt() + 1)
-                if (x + rw > size) { x = 0; y += rowH; rowH = 0 }
-                if (rw > size || y + rh > size - 4) return false
-                r.ax = x; r.ay = y; x += rw; rowH = max(rowH, rh)
-            }
-            return true
+        fun pack(sc: Float): Boolean = skyline(rects.map { max(1, (it.w * sc).toInt() + 1) to max(1, (it.h * sc).toInt() + 1) }, size, size - 4)
+            ?.also { pl -> for (i in rects.indices) { rects[i].ax = pl[i * 3]; rects[i].ay = pl[i * 3 + 1]; rects[i].rot = pl[i * 3 + 2] == 1 } } != null
+        while (!pack(scale)) { if (size < MAX_ATLAS) size *= 2 else scale *= 0.95f }
+        // 記録用：切れ端の四角のうち三角形が占める割合、アトラスのうち四角が占める割合
+        val triPx = run {
+            var sum = 0.0
+            for (r in rects) { val off = r.k * m.vertexCount * 2
+                for (t in charts[r.c]) { val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
+                    sum += kotlin.math.abs((uvPx[off + b * 2] - uvPx[off + a * 2]) * (uvPx[off + c * 2 + 1] - uvPx[off + a * 2 + 1]) -
+                        (uvPx[off + c * 2] - uvPx[off + a * 2]) * (uvPx[off + b * 2 + 1] - uvPx[off + a * 2 + 1])) / 2 } }
+            sum
         }
-        while (!pack(scale)) scale *= 0.9f
+        val fillLog = "rectFill %.2f atlasFill %.2f".format(triPx / (totalArea - 16), totalArea * scale * scale / (size.toDouble() * size))
         // 明るさをそろえる：三角形の重心の色を、写っているすべての写真で見て中央値（明るさ順）を基準にし、
         // 切れ端ごとに「基準の和 ÷ 選んだ写真の和」を色ごとの倍率にする（0.6〜1.6）
         val gain = Array(charts.size) { floatArrayOf(1f, 1f, 1f) }
@@ -207,7 +211,8 @@ object ScanTexture {
             for (yy in 0 until rh) for (xx in 0 until rw) {
                 val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
                 val c = bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f)
-                atlas[(r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
+                // 回転した切れ端は縦横を入れ替えて置く（写真の x → アトラスの y）
+                atlas[if (r.rot) (r.ay + xx) * size + r.ax + yy else (r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
                     ((((c shr 8) and 255) * g[1]).toInt().coerceIn(0, 255) shl 8) or (((c and 255) * g[2]).toInt().coerceIn(0, 255))
             }
             }
@@ -228,8 +233,9 @@ object ScanTexture {
                 if (ci < 0) { uv += (size - 2f) / size; uv += (size - 2f) / size }
                 else {
                     val r = rects[ci]; val off = r.k * m.vertexCount * 2
-                    uv += (r.ax + (uvPx[off + v * 2] - r.x0 + 0.5f) * scale) / size
-                    uv += (r.ay + (uvPx[off + v * 2 + 1] - r.y0 + 0.5f) * scale) / size
+                    val du = (uvPx[off + v * 2] - r.x0 + 0.5f) * scale; val dv = (uvPx[off + v * 2 + 1] - r.y0 + 0.5f) * scale
+                    if (r.rot) { uv += (r.ax + dv) / size; uv += (r.ay + du) / size }
+                    else { uv += (r.ax + du) / size; uv += (r.ay + dv) / size }
                 }
                 pos.size / 3 - 1
             }
@@ -239,7 +245,7 @@ object ScanTexture {
         ScanSimplify.vertexNormals(mesh)
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
-        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f hi $hiUsed verts $nv\n".format(scale)
+        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(scale)
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
     }
 
@@ -271,6 +277,61 @@ object ScanTexture {
             val l0 = 1 - l1 - l2
             if (l0 >= -1e-4f && l1 >= -1e-4f && l2 >= -1e-4f) f(x, y, l0, l1, l2)
         }
+    }
+
+    /** 詰め方の効率の見込み（大きさを決めるときだけ使う） */
+    const val PACK_EFF = 0.8
+
+    /**
+     * スカイライン（下から積む）詰め、90° 回転あり（v0.74.0）。sizes は (幅, 高さ)。大きい順に、置いた上端が一番低くなる所へ置く。
+     * 戻り値は 1 つにつき (x, y, 回転なら 1)。入らなければ null
+     */
+    fun skyline(sizes: List<Pair<Int, Int>>, width: Int, height: Int): IntArray? {
+        val out = IntArray(sizes.size * 3)
+        // 空の上端の折れ線：x の昇順に (x, y, 幅)
+        val sx = ArrayList<Int>(); val sy = ArrayList<Int>(); val sw = ArrayList<Int>()
+        sx += 0; sy += 0; sw += width
+        val order = sizes.indices.sortedByDescending { max(sizes[it].first, sizes[it].second) * 4096L + min(sizes[it].first, sizes[it].second) }
+        for (i in order) {
+            val (w0, h0) = sizes[i]
+            var bestTop = Int.MAX_VALUE; var bestX = 0; var bestY = 0; var bestRot = false; var bestSeg = -1; var bestWaste = Int.MAX_VALUE
+            for (rot in booleanArrayOf(false, true)) {
+                val w = if (rot) h0 else w0; val h = if (rot) w0 else h0
+                if (rot && w0 == h0) continue
+                for (j in sx.indices) {
+                    val x = sx[j]; if (x + w > width) break
+                    var y = 0; var k = j; var covered = 0
+                    while (covered < w) { y = max(y, sy[k]); covered += if (k == j) sw[k] else sw[k]; k++; if (covered < w && k >= sx.size) { y = Int.MAX_VALUE; break } }
+                    if (y == Int.MAX_VALUE || y + h > height) continue
+                    // 下にできる隙間（無駄）が少なく、上端が低い所
+                    var waste = 0; var c2 = 0; k = j
+                    while (c2 < w) { val take = min(sw[k], w - c2); waste += (y - sy[k]) * take; c2 += take; k++ }
+                    val top = y + h
+                    if (top < bestTop || (top == bestTop && waste < bestWaste)) { bestTop = top; bestX = x; bestY = y; bestRot = rot; bestSeg = j; bestWaste = waste }
+                }
+            }
+            if (bestSeg < 0) return null
+            val w = if (bestRot) h0 else w0; val h = if (bestRot) w0 else h0
+            out[i * 3] = bestX; out[i * 3 + 1] = bestY; out[i * 3 + 2] = if (bestRot) 1 else 0
+            // 折れ線を更新：[bestX, bestX + w) を高さ bestY + h に
+            val nx = ArrayList<Int>(); val ny = ArrayList<Int>(); val nw = ArrayList<Int>()
+            fun add(x: Int, y: Int, ww: Int) {
+                if (ww <= 0) return
+                if (nx.isNotEmpty() && ny[ny.size - 1] == y && nx[nx.size - 1] + nw[nw.size - 1] == x) nw[nw.size - 1] += ww
+                else { nx += x; ny += y; nw += ww }
+            }
+            val e = bestX + w; var placed = false
+            for (j in sx.indices) {
+                val a = sx[j]; val b = sx[j] + sw[j]
+                if (b <= bestX || a >= e) { if (a >= e && !placed) { add(bestX, bestY + h, w); placed = true }; add(a, sy[j], sw[j]); continue }
+                if (a < bestX) add(a, sy[j], bestX - a)
+                if (!placed) { add(bestX, bestY + h, w); placed = true }
+                if (b > e) add(e, sy[j], b - e)
+            }
+            if (!placed) add(bestX, bestY + h, w)
+            sx.clear(); sy.clear(); sw.clear(); sx.addAll(nx); sy.addAll(ny); sw.addAll(nw)
+        }
+        return out
     }
 
     /** RGB の PNG（Android に依らない） */
