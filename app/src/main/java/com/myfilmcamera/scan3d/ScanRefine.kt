@@ -773,6 +773,7 @@ object ScanRefine {
      * center・size は範囲の箱（アンカー基準）、floorY は机の面の高さ。progress は（段階、何枚目、全部）
      */
     fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
+            texHiScale: Float = 1f, texHi: ((Int) -> Img?)? = null,
             progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
@@ -840,7 +841,7 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m)
             lap("simplify tris ${s.triangleCount}")
-            ScanTexture.run(s, imgs).also { log.append(it.log); lap("texture") }
+            ScanTexture.run(s, imgs, texHiScale, texHi).also { log.append(it.log); lap("texture") }
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
     }

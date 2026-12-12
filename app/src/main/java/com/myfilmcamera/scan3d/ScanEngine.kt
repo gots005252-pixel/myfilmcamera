@@ -663,7 +663,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
             val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
             val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, t.boxCenter, t.boxSize) }
-            val pairs = ScanMatch.match(feats, ScanBA.selectPairs(rot0), rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false) }
+            val sel = ScanBA.selectPairs(rot0)
+            val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false) }
+            // v0.72.0：ARCore の姿勢に頼らない照合も足す（撮影中に姿勢が飛んだり、物が動いたりした写真どうしをつなぐ）
+            val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> message = "仕上げ：照合（記述子）$i/$n"; push(false) }
+            val pairs = guided + free
             val tM = System.nanoTime()
             // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
             message = "仕上げ：姿勢の調整"; push(false)
@@ -692,7 +696,19 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val (bc, bs) = ScanFloor.grownBox(t.boxCenter, t.boxSize, floorY, FLOOR_MARGIN_M)
             if (fl != null) tableY = floorY
             // 6) 多視点ステレオ・積み上げ・穴埋め
-            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4))) { s, i, n ->
+            // v0.72.0：写真を貼るときは元の大きさの写真から（1 枚ずつ読んで歪みを取り、明るさをそろえる）。ラベルの文字が読めるくらいに
+            val hiW = ck.width
+            val texHi: (Int) -> ScanRefine.Img? = { i ->
+                val b = android.graphics.BitmapFactory.decodeFile(files[recs[i].index]!!.path)
+                if (b == null) null else {
+                    val w = b.width; val h = b.height
+                    val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
+                    val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+                    ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
+                        ba.k1, ba.k2, w, h, Pose(ba.rot[i], ba.pos[i])), gains, i)
+                }
+            }
+            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / REFINE_WIDTH, texHi) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)

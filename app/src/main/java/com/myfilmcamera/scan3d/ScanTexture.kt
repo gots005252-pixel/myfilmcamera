@@ -34,7 +34,11 @@ object ScanTexture {
         fun viewTex() = ViewTex(uvs, atlas, size, size)
     }
 
-    fun run(m: Mesh, imgs: List<ScanRefine.Img>): Result {
+    /**
+     * hi：写真 k を元の大きさ（歪み取り・明るさの補正済み）で返す。null なら imgs から貼る（v0.72.0）。
+     * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
+     */
+    fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null): Result {
         val nt = m.triangleCount; val ni = imgs.size; val p = m.positions; val F = m.indices
         // 三角形の法線と重心
         val tn = FloatArray(nt * 3); val tc = FloatArray(nt * 3)
@@ -147,8 +151,9 @@ object ScanTexture {
         // 写真のない三角形用の 4×4（灰色の平均）
         val noTex = (0 until nt).filter { label[it] < 0 }
         val totalArea = rects.sumOf { it.w.toLong() * it.h } + 16
-        var size = 256; while (size < MAX_ATLAS && size.toLong() * size < totalArea * 1.4) size *= 2
-        var scale = 1f
+        val want = if (hi != null) max(1f, hiScale) else 1f
+        var size = 256; while (size < MAX_ATLAS && size.toLong() * size < totalArea * 1.4 * want * want) size *= 2
+        var scale = want
         fun pack(sc: Float): Boolean {
             var x = 0; var y = 0; var rowH = 0
             for (r in rects.sortedByDescending { it.h }) {
@@ -190,14 +195,21 @@ object ScanTexture {
             }
         }
         val atlas = IntArray(size * size) { 0xFF808080.toInt() }
-        for (r in rects) {
-            val im = imgs[r.k]; val g = gain[r.c]
+        var hiUsed = 0
+        for ((k, rs) in rects.groupBy { it.k }) {
+            // 写真は 1 枚ずつ元の大きさで読み、その写真の切れ端を全部貼ってから捨てる
+            val src = if (hi != null && scale > 1.05f) runCatching { hi(k) }.getOrNull() else null
+            if (src != null) hiUsed++
+            val im = src ?: imgs[k]; val f = im.w.toFloat() / imgs[k].w
+            for (r in rs) {
+            val g = gain[r.c]
             val rw = max(1, (r.w * scale).toInt() + 1); val rh = max(1, (r.h * scale).toInt() + 1)
             for (yy in 0 until rh) for (xx in 0 until rw) {
                 val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
-                val c = bilinear(im, sx, sy)
+                val c = bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f)
                 atlas[(r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
                     ((((c shr 8) and 255) * g[1]).toInt().coerceIn(0, 255) shl 8) or (((c and 255) * g[2]).toInt().coerceIn(0, 255))
+            }
             }
         }
         // 灰色の場所（右下の 4×4）
@@ -227,7 +239,7 @@ object ScanTexture {
         ScanSimplify.vertexNormals(mesh)
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
-        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f verts $nv\n".format(scale)
+        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f hi $hiUsed verts $nv\n".format(scale)
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
     }
 

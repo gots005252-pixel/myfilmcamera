@@ -24,7 +24,7 @@ import kotlin.math.sqrt
  */
 object ScanBA {
     /** 照合 1 組：写真 a と b、特徴点の番号の組（ia0, ib0, ia1, ib1, …） */
-    class Pair(val a: Int, val b: Int, val m: IntArray)
+    class Pair(val a: Int, val b: Int, val m: IntArray, val free: Boolean = false)
 
     class Result(
         /** カメラ→世界の回転（行優先 3×3、CV の約束）とカメラの位置。ARCore の世界（アンカー基準）に合わせ済み */
@@ -40,6 +40,7 @@ object ScanBA {
     const val MIN_ANGLE_DEG = 1.0
     private val COS_MIN_ANGLE = kotlin.math.cos(Math.toRadians(MIN_ANGLE_DEG))
 
+    val COARSE = doubleArrayOf(200.0, 120.0, 80.0, 50.0, 30.0, 20.0)
     val ROUNDS = doubleArrayOf(16.0, 10.0, 6.0, 4.0, 3.0, 2.5, 2.2, 2.0, 2.0, 2.0)
 
     /** 照合する組：写真ごとに視線の角度 2〜40° で 12° に近い順に 8 枚 */
@@ -145,6 +146,8 @@ object ScanBA {
         // 1) エピポーラ線で絞る
         val kept = ArrayList<Pair>()
         for (p in pairs) {
+            // v0.72.0：記述子だけで照合して基礎行列で確かめた組は、ARCore の姿勢では絞らない（姿勢がずれた写真をつなぐため）
+            if (p.free) { kept += p; continue }
             val a = p.a; val b = p.b
             val Rr = mul3(R[b], DoubleArray(9) { val r = it / 3; val c = it % 3; R[a][c * 3 + r] })
             val tr = DoubleArray(3) { r -> T[b][r] - (Rr[r * 3] * T[a][0] + Rr[r * 3 + 1] * T[a][1] + Rr[r * 3 + 2] * T[a][2]) }
@@ -166,7 +169,7 @@ object ScanBA {
             }
             if (ok.size >= 30) kept += Pair(a, b, ok.toIntArray())
         }
-        log.append("pairs ${pairs.size} kept ${kept.size} matches ${kept.sumOf { it.m.size / 2 }}\n")
+        log.append("pairs ${pairs.size} kept ${kept.size} matches ${kept.sumOf { it.m.size / 2 }} (free ${kept.count { it.free }} pairs ${kept.filter { it.free }.sumOf { it.m.size / 2 }})\n")
 
         // 2) 同じ点の観測のまとまり
         val base = IntArray(n + 1); for (i in 0 until n) base[i + 1] = base[i] + kp[i].size / 2
@@ -327,12 +330,14 @@ object ScanBA {
             return if (c == 0) -1.0 else s / c
         }
         var npts = 0; var rep = -1.0
-        for ((rnd, thr) in ROUNDS.withIndex()) {
-            progress(rnd + 1, ROUNDS.size)
+        // v0.72.0：ARCore の姿勢に頼らない組があれば、粗いしきい値から始めて、ずれた写真のまとまりを引き寄せる
+        val rounds = if (pairs.any { it.free }) COARSE + ROUNDS else ROUNDS
+        for ((rnd, thr) in rounds.withIndex()) {
+            progress(rnd + 1, rounds.size)
             npts = triangulate(thr)
             var o = obsOf()
             for (i in 0 until n) refinePose(i, o[i])
-            if (rnd >= 2) { refineIntrinsics(o) }
+            if (thr <= ROUNDS[2]) { refineIntrinsics(o) }
             o = obsOf(); rep = meanReproj(o)
             log.append("round $rnd thr $thr points $npts lowAngle $lowAngle reproj %.2f fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f\n".format(rep, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2))
         }

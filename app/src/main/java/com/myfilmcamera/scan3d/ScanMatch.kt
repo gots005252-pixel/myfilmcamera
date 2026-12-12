@@ -77,6 +77,110 @@ object ScanMatch {
         return res
     }
 
+    // ---------------------------------------------------------------- v0.72.0：ARCore の姿勢に頼らない照合
+    /** 自由な照合の比率と、基礎行列の RANSAC のしきい値（作業の幅で px、Sampson 距離） */
+    const val FREE_RATIO = 0.8f
+    const val FREE_RANSAC_PX = 2.0
+    const val FREE_MIN = 40
+
+    /**
+     * 記述子だけで照合し（比率と両方向の一致）、基礎行列の RANSAC で残す。ARCore の姿勢がずれた写真どうし
+     * （追跡が戻ったあとの飛び、知らないうちのずれ）もつなげるため。戻り値の組は free = true
+     */
+    fun matchFree(f: List<Features>, pairs: List<kotlin.Pair<Int, Int>>, threads: Int, progress: (Int, Int) -> Unit = { _, _ -> }): List<ScanBA.Pair> {
+        val pool = Executors.newFixedThreadPool(max(1, threads))
+        val done = AtomicInteger(0)
+        val futs = pairs.map { (a, b) ->
+            pool.submit<ScanBA.Pair?> {
+                val m = mutual(f[a], f[b])
+                val keep = if (m.size / 2 >= FREE_MIN) ransacF(f[a].kp, f[b].kp, m, a * 7919L + b) else IntArray(0)
+                progress(done.incrementAndGet(), pairs.size)
+                if (keep.size / 2 >= FREE_MIN) ScanBA.Pair(a, b, keep, free = true) else null
+            }
+        }
+        val res = futs.mapNotNull { it.get() }
+        pool.shutdown()
+        return res
+    }
+
+    /** 全部の組の距離から、比率と両方向の一致を満たす組（ia, ib, …） */
+    private fun mutual(fa: Features, fb: Features): IntArray {
+        val na = fa.count; val nb = fb.count
+        val bestA = IntArray(na) { -1 }; val d1A = FloatArray(na) { Float.MAX_VALUE }; val d2A = FloatArray(na) { Float.MAX_VALUE }
+        val bestB = IntArray(nb) { -1 }; val d1B = FloatArray(nb) { Float.MAX_VALUE }; val d2B = FloatArray(nb) { Float.MAX_VALUE }
+        val da = fa.des; val db = fb.des
+        for (i in 0 until na) {
+            val oa = i * 128
+            for (j in 0 until nb) {
+                val ob = j * 128
+                var d = 0f
+                for (t in 0 until 128) { val e = da[oa + t] - db[ob + t]; d += e * e }
+                if (d < d1A[i]) { d2A[i] = d1A[i]; d1A[i] = d; bestA[i] = j } else if (d < d2A[i]) d2A[i] = d
+                if (d < d1B[j]) { d2B[j] = d1B[j]; d1B[j] = d; bestB[j] = i } else if (d < d2B[j]) d2B[j] = d
+            }
+        }
+        val r2 = FREE_RATIO * FREE_RATIO
+        val out = ArrayList<Int>()
+        for (i in 0 until na) {
+            val j = bestA[i]; if (j < 0 || bestB[j] != i) continue
+            if (d1A[i] < r2 * d2A[i] && d1B[j] < r2 * d2B[j]) { out += i; out += j }
+        }
+        return out.toIntArray()
+    }
+
+    /** 8 点法の基礎行列の RANSAC（Hartley の正規化）。Sampson 距離が FREE_RANSAC_PX 未満の組だけ返す */
+    fun ransacF(ka: FloatArray, kb: FloatArray, m: IntArray, seed: Long, iters: Int = 400): IntArray {
+        val n = m.size / 2
+        fun norm(k: FloatArray, off: Int): DoubleArray {
+            var mx = 0.0; var my = 0.0
+            for (q in 0 until n) { mx += k[m[q * 2 + off] * 2]; my += k[m[q * 2 + off] * 2 + 1] }
+            mx /= n; my /= n
+            var d = 0.0; for (q in 0 until n) { val x = k[m[q * 2 + off] * 2] - mx; val y = k[m[q * 2 + off] * 2 + 1] - my; d += sqrt(x * x + y * y) }
+            val s = sqrt(2.0) / max(1e-9, d / n)
+            return doubleArrayOf(s, -s * mx, -s * my)
+        }
+        val Ta = norm(ka, 0); val Tb = norm(kb, 1)
+        val xa = DoubleArray(n * 2) { val q = it / 2; if (it % 2 == 0) Ta[0] * ka[m[q * 2] * 2] + Ta[1] else Ta[0] * ka[m[q * 2] * 2 + 1] + Ta[2] }
+        val xb = DoubleArray(n * 2) { val q = it / 2; if (it % 2 == 0) Tb[0] * kb[m[q * 2 + 1] * 2] + Tb[1] else Tb[0] * kb[m[q * 2 + 1] * 2 + 1] + Tb[2] }
+        // しきい値は正規化した座標に直す（a と b の倍率の平均）
+        val thr = FREE_RANSAC_PX * (Ta[0] + Tb[0]) / 2; val thr2 = thr * thr
+        val rnd = java.util.Random(seed)
+        fun fit(idx: IntArray): DoubleArray? {
+            val A = DoubleArray(81)
+            for (q in idx) {
+                val x1 = xa[q * 2]; val y1 = xa[q * 2 + 1]; val x2 = xb[q * 2]; val y2 = xb[q * 2 + 1]
+                val r = doubleArrayOf(x2 * x1, x2 * y1, x2, y2 * x1, y2 * y1, y2, x1, y1, 1.0)
+                for (i in 0 until 9) for (j in 0 until 9) A[i * 9 + j] += r[i] * r[j]
+            }
+            val (ev, V) = ScanBA.jacobiEigen(A, 9)
+            var mi = 0; for (i in 1 until 9) if (ev[i] < ev[mi]) mi = i
+            return DoubleArray(9) { V[it * 9 + mi] }
+        }
+        fun sampson(F: DoubleArray, q: Int): Double {
+            val x1 = xa[q * 2]; val y1 = xa[q * 2 + 1]; val x2 = xb[q * 2]; val y2 = xb[q * 2 + 1]
+            val a0 = F[0] * x1 + F[1] * y1 + F[2]; val a1 = F[3] * x1 + F[4] * y1 + F[5]; val a2 = F[6] * x1 + F[7] * y1 + F[8]
+            val b0 = F[0] * x2 + F[3] * y2 + F[6]; val b1 = F[1] * x2 + F[4] * y2 + F[7]
+            val e = x2 * a0 + y2 * a1 + a2
+            return e * e / max(1e-18, a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1)
+        }
+        var best: BooleanArray? = null; var bestN = 0
+        val sample = IntArray(8)
+        repeat(iters) {
+            var c = 0
+            while (c < 8) { val r = rnd.nextInt(n); var dup = false; for (t in 0 until c) if (sample[t] == r) dup = true; if (!dup) sample[c++] = r }
+            val F = fit(sample) ?: return@repeat
+            val inl = BooleanArray(n); var k = 0
+            for (q in 0 until n) if (sampson(F, q) < thr2) { inl[q] = true; k++ }
+            if (k > bestN) { bestN = k; best = inl }
+        }
+        val b0 = best ?: return IntArray(0)
+        // 残った組で当て直して、もう一度選ぶ
+        val F = fit((0 until n).filter { b0[it] }.toIntArray()) ?: return IntArray(0)
+        val out = ArrayList<Int>()
+        for (q in 0 until n) if (sampson(F, q) < thr2) { out += m[q * 2]; out += m[q * 2 + 1] }
+        return out.toIntArray()
+    }
+
     /** 箱（中心 c、辺 size）が写る奥行きの範囲（近, 遠、m）。箱の 8 隅のカメラ座標の z の最小・最大 */
     fun zRange(rot: FloatArray, pos: FloatArray, c: FloatArray, size: Float): FloatArray {
         var lo = Float.MAX_VALUE; var hi = 0f; val h = size / 2
