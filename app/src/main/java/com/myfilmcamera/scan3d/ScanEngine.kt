@@ -191,6 +191,24 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // 写真の判定は GL スレッドで（撮った枚数・最後の写真の姿勢）
     private var lastPhoto: Pose? = null
     private val photoCount = AtomicInteger(0)
+    // v0.69.0：升目（−1〜59 を 0〜60 に）ごとの、残している写真の枚数と一番大きなぶれ。写真は worker で入れ替える
+    private val photoCell = HashMap<Int, Int>()
+    private val cellCount = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL + 1)
+    private val cellWorst = FloatArray(ScanParams.COVER_AZ * ScanParams.COVER_EL + 1)
+    @Volatile private var replaced = 0
+
+    /** worker で呼ぶ。升目の写真が PHOTO_PER_CELL 枚を超えたら、一番ぶれた 1 枚を消す */
+    private fun prune(slot: Int) {
+        val inCell = photos.filter { photoCell[it.index] == slot }
+        if (inCell.size > PHOTO_PER_CELL) {
+            val worst = inCell.maxByOrNull { it.blurPx }!!
+            photos.remove(worst); photoCell.remove(worst.index)
+            jpegs.firstOrNull { it.first == worst.index }?.let { it.second.delete(); jpegs.remove(it) }
+            replaced++
+        }
+        val rest = photos.filter { photoCell[it.index] == slot }
+        cellCount[slot] = rest.size; cellWorst[slot] = rest.maxOfOrNull { it.blurPx } ?: 0f
+    }
     private val photoPending = AtomicInteger(0)
     private var lastFrameTs = 0L
     private var depthK: Intrinsics? = null
@@ -393,7 +411,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = null; pointsChanged = true
     }
 
-    private fun clearJpegs() { jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear() }
+    private fun clearJpegs() { jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear(); photoCell.clear(); cellCount.fill(0); cellWorst.fill(0f); replaced = 0 }
 
     private fun say(s: String) { message = s; push(true) }
 
@@ -674,7 +692,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
-            diag.refineLog = "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+            diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" + "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 ba.log + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
@@ -707,12 +725,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     /** 端末がほぼ止まった瞬間（FHD でぶれ 1.5 px 以下）に、前の写真から 5 cm か 8° 離れていれば写真を撮る */
     private fun maybePhoto(frame: Frame, pose: Pose, exposureS: Float, focalPx: Float) {
-        if (photoCount.get() >= MAX_PHOTOS || photoPending.get() > 0) return
-        // 同じ向き（升目）は PHOTO_PER_CELL 枚まで（v0.68.0）
-        val cell = coverage.cell(pose.t)
-        if (cell >= 0 && coverage.counts[cell] >= PHOTO_PER_CELL) return
+        if (photos.size >= MAX_PHOTOS || photoPending.get() > 0) return
         val blur = ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, exposureS, focalPx)
         if (blur > ScanParams.PHOTO_BLUR_MAX_PX) return
+        // v0.69.0：同じ向き（升目）に PHOTO_PER_CELL 枚そろっていたら、一番ぶれた写真より十分鮮明なときだけ撮って入れ替える
+        val slot = coverage.cell(pose.t) + 1
+        if (cellCount[slot] >= PHOTO_PER_CELL && blur >= cellWorst[slot] * REPLACE_RATIO) return
         val lp = lastPhoto
         if (lp != null) {
             val dx = pose.t[0] - lp.t[0]; val dy = pose.t[1] - lp.t[1]; val dz = pose.t[2] - lp.t[2]
@@ -730,7 +748,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 val t1 = System.nanoTime()
                 val f = File(context.cacheDir, "photo_%04d.jpg".format(idx))
                 FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 92, it) }
-                jpegs += idx to f; photos += rec
+                jpegs += idx to f; photos += rec; photoCell[idx] = slot
+                prune(slot)
                 lastThumb = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })
                 diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
             } catch (x: Throwable) { diag.error(x) } finally { photoPending.decrementAndGet() }
@@ -838,16 +857,18 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         lastUiMs = now
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
-            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photoCount.get(), diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
+            if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photos.size, diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
             lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null, turnDeg = turnDeg,
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs)
         main.post { onUi(ui) }
     }
 
     companion object {
-        const val MAX_PHOTOS = 400 // 1 枚約 0.3 MB
-        /** 向きの升目（12×5）ごとの写真の上限（v0.68.0） */
+        const val MAX_PHOTOS = 400 // 残す枚数の安全上限（升目 61 × 6 = 366 なので通常は届かない。1 枚約 0.3 MB）
+        /** 向きの升目（12×5、−30° より下を 1 つ）ごとに残す写真（v0.69.0：上限で止めず、ぶれの小さい写真と入れ替える） */
         const val PHOTO_PER_CELL = 6
+        /** 入れ替えるのは、新しい写真のぶれが升目で一番ぶれた写真のこれ倍未満のとき */
+        const val REPLACE_RATIO = 0.8f
         /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚を均等に、横 720 画素に（v0.62.0：640 から。メモリ：写真と深度で 1 枚 約 4 MB、深度の計算 1 本 約 27 MB） */
         const val MIN_REFINE_PHOTOS = 12
         const val MAX_REFINE_PHOTOS = 60
