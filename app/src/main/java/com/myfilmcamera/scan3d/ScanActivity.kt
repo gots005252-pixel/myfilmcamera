@@ -63,6 +63,11 @@ class ScanActivity : ComponentActivity() {
     private var levelDeg by mutableStateOf<Float?>(null)
     private var library by mutableStateOf<List<ScanLibrary.Item>?>(null)
     private var displayDeg = 90
+    /** 速いシャッター（v0.73.0、ARCore の共有カメラ）。設定は scan3d の prefs、既定は入 */
+    private val prefs by lazy { getSharedPreferences("scan3d", MODE_PRIVATE) }
+    private var fastShutter = true
+    private var camera: ScanSharedCamera? = null
+    private var shutterText by mutableStateOf<String?>(null)
 
     private val sensors = object : SensorEventListener {
         override fun onAccuracyChanged(s: Sensor?, a: Int) {}
@@ -94,6 +99,8 @@ class ScanActivity : ComponentActivity() {
         engine.onUi = { ui = it }
         kept = engine
         engine.checkInterrupted()
+        fastShutter = prefs.getBoolean(KEY_FAST, true)
+        fallbackNote?.let { android.widget.Toast.makeText(this, it, android.widget.Toast.LENGTH_LONG).show(); fallbackNote = null }
         ScanWorkService.clearResult(this)
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 31)
@@ -142,7 +149,17 @@ class ScanActivity : ComponentActivity() {
         updateRotation()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
         if (session == null && !openSession()) return
-        try { session?.resume() } catch (e: Exception) { error = "カメラを開けません：${e.message}"; return }
+        val s = session ?: return
+        if (fastShutter) {
+            // 共有カメラ：カメラを開いて流し始めてから ARCore を再開する（ScanSharedCamera.onActive）
+            val c = camera ?: ScanSharedCamera(applicationContext, s, onFail = { why -> runOnUiThread { fallBack(why) } },
+                onInfo = { t -> runOnUiThread { shutterText = t } }).also { camera = it }
+            engine.onLuma = c::onLuma
+            engine.shutterInfo = c::summary
+            c.open()
+        } else {
+            try { s.resume() } catch (e: Exception) { error = "カメラを開けません：${e.message}"; return }
+        }
         glView.onResume()
         getSystemService(SensorManager::class.java)?.let { sm ->
             sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(sensors, it, SensorManager.SENSOR_DELAY_GAME) }
@@ -155,13 +172,15 @@ class ScanActivity : ComponentActivity() {
         getSystemService(SensorManager::class.java)?.unregisterListener(sensors)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         glView.onPause()
-        session?.pause()
+        if (fastShutter) camera?.close() else session?.pause()
         super.onPause()
     }
 
     override fun onDestroy() {
         // 処理中・保存前の仕上がりがあれば engine を残す（通知から開き直すとつながる）
         if (engine.keep) engine.onUi = {} else { engine.release(); if (kept === engine) kept = null }
+        engine.onLuma = null
+        camera?.release(); camera = null
         session?.close()
         session = null
         super.onDestroy()
@@ -180,7 +199,8 @@ class ScanActivity : ComponentActivity() {
                 ArCoreApk.InstallStatus.INSTALL_REQUESTED -> { installRequested = true; return false }
                 else -> {}
             }
-            val s = Session(this)
+            val s = if (fastShutter) Session(this, java.util.EnumSet.of(Session.Feature.SHARED_CAMERA)) else Session(this)
+            if (!fastShutter) engine.shutterInfo = { "auto (ARCore)" }
             chooseCameraConfig(s)
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
@@ -198,6 +218,19 @@ class ScanActivity : ComponentActivity() {
             error = "ARCore を使えません：${e.javaClass.simpleName} ${e.message ?: ""}"
             return false
         }
+    }
+
+    /** 速いシャッターを使えなかったとき：自動に戻して画面を作り直す（理由は作り直した画面に出す） */
+    private fun fallBack(why: String) {
+        if (!fastShutter || isFinishing) return
+        prefs.edit().putBoolean(KEY_FAST, false).apply()
+        fallbackNote = "速いシャッターを使えなかったので、自動に戻しました（$why）"
+        recreate()
+    }
+
+    private fun toggleShutter() {
+        prefs.edit().putBoolean(KEY_FAST, !fastShutter).apply()
+        recreate()
     }
 
     /** CPU 画像の解像度がいちばん大きい設定（FHD まで）を選ぶ。一覧と結果は diag.txt に残す */
@@ -247,6 +280,7 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
                 else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
+                    else if (fastShutter) "低い・目の高さ・斜め上の 3 周。止まらずに回っても写真を撮ります（写真 ${u.photos}、60〜80 枚が目安）"
                     else "低い・目の高さ・斜め上の 3 周。ときどき止まると写真を撮ります（写真 ${u.photos}、60〜80 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
@@ -283,6 +317,7 @@ class ScanActivity : ComponentActivity() {
                 Text("距離 %.2f m（目安 %.2f〜%.2f）%s\n1 画素 約 %.1f mm".format(d, p.bestDistMinM, p.bestDistMaxM, hint, d / 117f * 1000),
                     color = if (ok) Color(0xFF3CC85A) else Color(0xFFFFB04C), fontSize = 12.sp)
             }
+            if (fastShutter) shutterText?.let { Text(it, color = Color(0xFFA8A398), fontSize = 12.sp) }
             if (u.phase == ScanEngine.Phase.SCANNING)
                 Text(if (u.fast) "速さ：速すぎ" else "速さ：よい", color = if (u.fast) Color(0xFFE5483B) else Color(0xFF3CC85A), fontSize = 12.sp)
             val info = buildString {
@@ -304,6 +339,7 @@ class ScanActivity : ComponentActivity() {
             when (u.phase) {
                 ScanEngine.Phase.AIM, ScanEngine.Phase.READY -> {
                     Btn("開始", u.phase == ScanEngine.Phase.READY && error == null) { engine.start() }
+                    Btn(if (fastShutter) "シャッター：速い" else "シャッター：自動", true) { toggleShutter() }
                     Btn("保存したものを見る", true) {
                         Thread { val l = runCatching { ScanLibrary.list(applicationContext) }.getOrDefault(emptyList()); runOnUiThread { library = l } }.start()
                     }
@@ -368,5 +404,8 @@ class ScanActivity : ComponentActivity() {
     companion object {
         /** 画面を閉じても残す engine（処理中・保存前の仕上がりがあるときだけ） */
         @Volatile private var kept: ScanEngine? = null
+        private const val KEY_FAST = "fast_shutter"
+        /** 速いシャッターから戻したときの知らせ（作り直した画面に出す） */
+        private var fallbackNote: String? = null
     }
 }

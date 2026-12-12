@@ -23,6 +23,8 @@ class ScanDiag {
     @Volatile var cameraConfigs = "-"
     @Volatile var refineLog = "-"
     @Volatile var cameraChosen = "-"
+    /** シャッターの方式と今の値（v0.73.0） */
+    @Volatile var shutter = "-"
     @Volatile var photos = 0
     @Volatile var photoMsSum = 0L
     @Volatile var photoSize = "-"
@@ -85,6 +87,7 @@ class ScanDiag {
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
         append("depthIntrinsics $depthBase\n")
         append("cameraChosen $cameraChosen\n")
+        append("shutter $shutter\n")
         append("cameraConfigs $cameraConfigs\n")
         append("photos $photos size $photoSize avgMs ${if (photos == 0) 0 else photoMsSum / photos}\n")
         append("depth new $depth same $sameDepth notYet $noDepth noPose $noPose\n")

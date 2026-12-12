@@ -401,6 +401,23 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         worker.execute { resetOnWorker(); viewing = false; showModel(null); phase = Phase.READY; message = "破棄しました"; push(true) }
     }
 
+    /** 速いシャッター（v0.73.0）：明るさの送り先と、diag.txt に書く要約 */
+    @Volatile var onLuma: ((Float) -> Unit)? = null
+    @Volatile var shutterInfo: () -> String = { "auto (ARCore)" }
+    private var lastLumaTs = 0L
+    private var lumaCount = 0
+
+    /** CPU 画像の Y を 16 画素おきに平均する（8 bit） */
+    private fun meanLuma(frame: Frame): Float? = try {
+        frame.acquireCameraImage().use { img ->
+            val p = img.planes[0]; val buf = p.buffer; val rs = p.rowStride; val ps = p.pixelStride
+            var sum = 0L; var n = 0
+            var y = 8
+            while (y < img.height) { var x = 8; while (x < img.width) { sum += buf.get(y * rs + x * ps).toInt() and 0xff; n++; x += 16 }; y += 16 }
+            if (n == 0) null else sum.toFloat() / n
+        }
+    } catch (x: Exception) { null }
+
     /** カメラの設定の一覧と選んだもの（diag.txt に書く） */
     fun setCameraInfo(all: String, chosen: String) { diag.cameraConfigs = all; diag.cameraChosen = chosen }
 
@@ -447,6 +464,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 Coordinates2d.TEXTURE_NORMALIZED, gl.quadUv)
         if (frame.timestamp == 0L) return
         gl.drawBackground()
+        // v0.73.0：速いシャッターの明るさ合わせ用に、6 コマごとに画面の平均の明るさを送る
+        onLuma?.let { cb -> if (frame.timestamp != lastLumaTs && ++lumaCount % 6 == 0) meanLuma(frame)?.let(cb) }
+        lastLumaTs = frame.timestamp
 
         val cam = frame.camera
         tracking = cam.trackingState == TrackingState.TRACKING
@@ -835,6 +855,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val m = mesh
         val t = tsdf
         val dir = MediaFiles.DOC_DIR + "/Scan_" + MediaFiles.stamp() + "/"
+        diag.shutter = runCatching { shutterInfo() }.getOrDefault("?")
         write(dir, "diag.txt", "text/plain") { it.write(diag.report(version, t, m, frames.size).toByteArray(Charsets.UTF_8)) }
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
