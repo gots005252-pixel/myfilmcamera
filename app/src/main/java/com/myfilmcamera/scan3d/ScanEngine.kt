@@ -244,6 +244,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // ------------------------------------------------------------ モデルを見る（PREVIEW・VIEW）
     @Volatile var viewing = false; private set
     @Volatile private var viewMesh: Mesh? = null
+    @Volatile private var viewTex: ViewTex? = null
     @Volatile private var meshChanged = false
     @Volatile private var yaw = 30f
     @Volatile private var pitch = 25f
@@ -251,8 +252,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var viewCenter = floatArrayOf(0f, 0f, 0f)
     private var viewRadius = 0.1f
 
-    private fun showModel(m: Mesh?) {
-        viewMesh = m; meshChanged = true
+    private fun showModel(m: Mesh?, tex: ViewTex? = null) {
+        viewMesh = m; viewTex = tex; meshChanged = true
         if (m != null && m.vertexCount > 0) {
             val mn = FloatArray(3) { Float.MAX_VALUE }; val mx = FloatArray(3) { -Float.MAX_VALUE }
             for (i in 0 until m.vertexCount) for (c in 0 until 3) { val v = m.positions[i * 3 + c]; if (v < mn[c]) mn[c] = v; if (v > mx[c]) mx[c] = v }
@@ -276,8 +277,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (phase != Phase.AIM && phase != Phase.READY) return
         worker.execute {
             try {
-                val m = ScanLibrary.load(context, uri)
-                showModel(m); viewing = true; phase = Phase.VIEW
+                val (m, tex) = ScanLibrary.load(context, uri)
+                showModel(m, tex); viewing = true; phase = Phase.VIEW
                 dims = null; triangles = m.triangleCount; message = null
             } catch (e: Throwable) { message = "開けませんでした：${e.message}" }
             push(true)
@@ -340,7 +341,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         if (r.mesh.triangleCount >= 1000) { m = r.mesh; tm = r.tsdf; tsdf = r.tsdf; mesh = m; textured = r.textured; publishPoints(m) }
                     }
                     measure(m, tm)
-                    showModel(m); viewing = m.triangleCount > 0
+                    // v0.70.0：写真を貼った面があれば、それを見せる（保存する model.glb と同じ）
+                    val tx = textured
+                    if (tx != null && tx.triangleCount > 0) showModel(tx.viewMesh(), tx.viewTex()) else showModel(m)
+                    viewing = m.triangleCount > 0
                 }
                 message = if ((mesh?.triangleCount ?: 0) == 0) "面ができませんでした（使ったコマ ${frames.size}）。保存すると記録だけ残せます" else null
             } catch (e: Throwable) {
@@ -430,7 +434,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     fun onDrawFrame() {
-        if (meshChanged) { meshChanged = false; gl.setMesh(viewMesh) }
+        if (meshChanged) { meshChanged = false; gl.setMesh(viewMesh, viewTex) }
         if (viewing) { drawModel(); push(false); return }
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)

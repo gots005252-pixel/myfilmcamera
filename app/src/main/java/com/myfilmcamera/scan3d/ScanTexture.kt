@@ -29,6 +29,9 @@ object ScanTexture {
         val vertexCount get() = positions.size / 3
         val triangleCount get() = indices.size / 3
         fun png(): ByteArray = encodePng(atlas, size, size)
+        /** アプリの中で見る形（v0.70.0）：減らした面と、貼った写真 */
+        fun viewMesh() = Mesh(positions, normals, colors, FloatArray(vertexCount), indices)
+        fun viewTex() = ViewTex(uvs, atlas, size, size)
     }
 
     fun run(m: Mesh, imgs: List<ScanRefine.Img>): Result {
@@ -281,3 +284,6 @@ object ScanTexture {
         return out.toByteArray()
     }
 }
+
+/** アプリの中で見るテクスチャ（v0.70.0）。uvs は頂点ごとの (u, v)（glTF と同じく左上が原点）、rgb は 0xRRGGBB で上の行から */
+class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int)

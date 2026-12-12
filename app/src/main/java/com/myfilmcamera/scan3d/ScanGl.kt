@@ -20,9 +20,11 @@ internal class ScanGl {
     private var pointBuf: FloatBuffer? = null
     private var pointCount = 0
     private var meshProg = 0
-    private var meshVerts: FloatBuffer? = null   // 位置 3・法線 3・色 3
+    private var meshVerts: FloatBuffer? = null   // 位置 3・法線 3・色 3・テクスチャ座標 2
     private var meshIdx: java.nio.IntBuffer? = null
     private var meshCount = 0
+    private var texProg = 0
+    private var meshTex = 0          // 0 なら頂点色で描く
 
     fun init() {
         val t = IntArray(1)
@@ -36,17 +38,35 @@ internal class ScanGl {
         bgProg = program(BG_VS, BG_FS)
         ovProg = program(OV_VS, OV_FS)
         meshProg = program(MESH_VS, MESH_FS)
+        texProg = program(TEX_VS, TEX_FS)
+        meshTex = 0 // GL の文脈を作り直したら、前のテクスチャは無い
     }
 
     /** 見る画面のメッシュを差し替える（null で消す） */
-    fun setMesh(m: Mesh?) {
+    fun setMesh(m: Mesh?, tex: ViewTex? = null) {
+        if (meshTex != 0) { GLES20.glDeleteTextures(1, intArrayOf(meshTex), 0); meshTex = 0 }
         if (m == null || m.triangleCount == 0) { meshVerts = null; meshIdx = null; meshCount = 0; return }
         val n = m.vertexCount
-        val d = FloatArray(n * 9)
+        val d = FloatArray(n * 11)
+        val uv = tex?.uvs?.takeIf { it.size >= n * 2 }
         for (i in 0 until n) {
-            for (c in 0 until 3) { d[i * 9 + c] = m.positions[i * 3 + c]; d[i * 9 + 3 + c] = m.normals[i * 3 + c] }
+            for (c in 0 until 3) { d[i * 11 + c] = m.positions[i * 3 + c]; d[i * 11 + 3 + c] = m.normals[i * 3 + c] }
             val col = m.colors[i]
-            d[i * 9 + 6] = ((col shr 16) and 255) / 255f; d[i * 9 + 7] = ((col shr 8) and 255) / 255f; d[i * 9 + 8] = (col and 255) / 255f
+            d[i * 11 + 6] = ((col shr 16) and 255) / 255f; d[i * 11 + 7] = ((col shr 8) and 255) / 255f; d[i * 11 + 8] = (col and 255) / 255f
+            if (uv != null) { d[i * 11 + 9] = uv[i * 2]; d[i * 11 + 10] = uv[i * 2 + 1] }
+        }
+        if (uv != null && tex.w > 0 && tex.h > 0 && tex.rgb.size >= tex.w * tex.h) {
+            val px = ByteBuffer.allocateDirect(tex.w * tex.h * 4)
+            for (c in tex.rgb) { px.put((c shr 16).toByte()); px.put((c shr 8).toByte()); px.put(c.toByte()); px.put(-1) }
+            px.position(0)
+            val t = IntArray(1); GLES20.glGenTextures(1, t, 0); meshTex = t[0]
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, meshTex)
+            GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, tex.w, tex.h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         }
         meshVerts = floats(d)
         meshIdx = ByteBuffer.allocateDirect(m.indices.size * 4).order(ByteOrder.nativeOrder()).asIntBuffer().apply { put(m.indices); position(0) }
@@ -57,20 +77,26 @@ internal class ScanGl {
     fun drawMesh(mvp: FloatArray, model: FloatArray, eyeDir: FloatArray) {
         val v = meshVerts ?: return; val ib = meshIdx ?: return
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
-        GLES20.glUseProgram(meshProg)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(meshProg, "uMvp"), 1, false, mvp, 0)
-        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(meshProg, "uModel"), 1, false, model, 0)
-        GLES20.glUniform3f(GLES20.glGetUniformLocation(meshProg, "uLight"), eyeDir[0], eyeDir[1], eyeDir[2])
-        val aPos = GLES20.glGetAttribLocation(meshProg, "aPos")
-        val aNrm = GLES20.glGetAttribLocation(meshProg, "aNrm")
-        val aCol = GLES20.glGetAttribLocation(meshProg, "aCol")
-        v.position(0); GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 36, v)
-        v.position(3); GLES20.glVertexAttribPointer(aNrm, 3, GLES20.GL_FLOAT, false, 36, v)
-        v.position(6); GLES20.glVertexAttribPointer(aCol, 3, GLES20.GL_FLOAT, false, 36, v)
-        GLES20.glEnableVertexAttribArray(aPos); GLES20.glEnableVertexAttribArray(aNrm); GLES20.glEnableVertexAttribArray(aCol)
+        val prog = if (meshTex != 0) texProg else meshProg
+        GLES20.glUseProgram(prog)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uMvp"), 1, false, mvp, 0)
+        GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(prog, "uModel"), 1, false, model, 0)
+        GLES20.glUniform3f(GLES20.glGetUniformLocation(prog, "uLight"), eyeDir[0], eyeDir[1], eyeDir[2])
+        val aPos = GLES20.glGetAttribLocation(prog, "aPos")
+        val aNrm = GLES20.glGetAttribLocation(prog, "aNrm")
+        val aCol = GLES20.glGetAttribLocation(prog, "aCol")
+        val aUv = if (meshTex != 0) GLES20.glGetAttribLocation(prog, "aUv") else -1
+        val attrs = intArrayOf(aPos, aNrm, aCol)
+        for ((j, a) in attrs.withIndex()) if (a >= 0) { v.position(j * 3); GLES20.glVertexAttribPointer(a, 3, GLES20.GL_FLOAT, false, 44, v); GLES20.glEnableVertexAttribArray(a) }
+        if (aUv >= 0) {
+            v.position(9); GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 44, v); GLES20.glEnableVertexAttribArray(aUv)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0); GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, meshTex)
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uTex"), 0)
+        }
         ib.position(0)
         GLES20.glDrawElements(GLES20.GL_TRIANGLES, meshCount, GLES20.GL_UNSIGNED_INT, ib)
-        GLES20.glDisableVertexAttribArray(aPos); GLES20.glDisableVertexAttribArray(aNrm); GLES20.glDisableVertexAttribArray(aCol)
+        for (a in attrs) if (a >= 0) GLES20.glDisableVertexAttribArray(a)
+        if (aUv >= 0) GLES20.glDisableVertexAttribArray(aUv)
         v.position(0)
     }
 
@@ -218,6 +244,28 @@ varying vec3 vNrm;
 void main() {
   float d = abs(dot(normalize(vNrm), normalize(uLight)));
   gl_FragColor = vec4(vCol * (0.8 + 0.2 * d), 1.0);
+}
+"""
+        /** v0.70.0：写真を貼った面（保存した GLB と同じく照明は弱く、陰影は 0.8＋0.2） */
+        private const val TEX_VS = """
+uniform mat4 uMvp;
+uniform mat4 uModel;
+attribute vec3 aPos;
+attribute vec3 aNrm;
+attribute vec2 aUv;
+varying vec2 vUv;
+varying vec3 vNrm;
+void main() { vUv = aUv; vNrm = mat3(uModel) * aNrm; gl_Position = uMvp * vec4(aPos, 1.0); }
+"""
+        private const val TEX_FS = """
+precision mediump float;
+uniform vec3 uLight;
+uniform sampler2D uTex;
+varying vec2 vUv;
+varying vec3 vNrm;
+void main() {
+  float d = abs(dot(normalize(vNrm), normalize(uLight)));
+  gl_FragColor = vec4(texture2D(uTex, vUv).rgb * (0.8 + 0.2 * d), 1.0);
 }
 """
         private const val OV_VS = """

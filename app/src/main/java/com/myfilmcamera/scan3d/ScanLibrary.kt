@@ -30,7 +30,7 @@ object ScanLibrary {
         return out
     }
 
-    fun load(context: Context, uri: Uri): Mesh {
+    fun load(context: Context, uri: Uri): Pair<Mesh, ViewTex?> {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: error("開けません")
         return parseGlb(bytes)
     }
@@ -39,7 +39,7 @@ object ScanLibrary {
      * ScanExport.writeGlb が書いた形（POSITION・NORMAL・COLOR_0 が float VEC3、indices が uint32）を読む。
      * 色は線形で入っているので sRGB に戻す。
      */
-    fun parseGlb(bytes: ByteArray): Mesh {
+    fun parseGlb(bytes: ByteArray): Pair<Mesh, ViewTex?> {
         val b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         require(b.getInt(0) == 0x46546C67) { "GLB ではありません" }
         val jl = b.getInt(12)
@@ -49,9 +49,9 @@ object ScanLibrary {
         val acc = json.getJSONArray("accessors")
         val prim = json.getJSONArray("meshes").getJSONObject(0).getJSONArray("primitives").getJSONObject(0)
         val attrs = prim.getJSONObject("attributes")
-        fun floats(ai: Int): FloatArray {
+        fun floats(ai: Int, comps: Int = 3): FloatArray {
             val a = acc.getJSONObject(ai); val v = views.getJSONObject(a.getInt("bufferView"))
-            val n = a.getInt("count") * 3; val off = binStart + v.optInt("byteOffset", 0)
+            val n = a.getInt("count") * comps; val off = binStart + v.optInt("byteOffset", 0)
             return FloatArray(n) { b.getFloat(off + it * 4) }
         }
         val pos = floats(attrs.getInt("POSITION"))
@@ -67,6 +67,15 @@ object ScanLibrary {
         val ia = acc.getJSONObject(prim.getInt("indices")); val iv = views.getJSONObject(ia.getInt("bufferView"))
         val ioff = binStart + iv.optInt("byteOffset", 0)
         val idx = IntArray(ia.getInt("count")) { b.getInt(ioff + it * 4) }
-        return Mesh(pos, nrm, colors, FloatArray(nv), idx)
+        // v0.70.0：写真を貼った GLB（TEXCOORD_0＋PNG）ならテクスチャも読む。読めなければ頂点色で見せる
+        val tex = runCatching {
+            if (!attrs.has("TEXCOORD_0") || !json.has("images")) return@runCatching null
+            val uv = floats(attrs.getInt("TEXCOORD_0"), 2)
+            val iv2 = views.getJSONObject(json.getJSONArray("images").getJSONObject(0).getInt("bufferView"))
+            val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, binStart + iv2.optInt("byteOffset", 0), iv2.getInt("byteLength")) ?: return@runCatching null
+            val px = IntArray(bmp.width * bmp.height); bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+            val t = ViewTex(uv, px, bmp.width, bmp.height); bmp.recycle(); t
+        }.getOrNull()
+        return Mesh(pos, nrm, colors, FloatArray(nv), idx) to tex
     }
 }
