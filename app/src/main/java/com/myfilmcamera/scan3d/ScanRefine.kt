@@ -759,8 +759,10 @@ object ScanRefine {
         val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         progress("面", 0, 1)
-        val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
-        lap("mesh verts ${m.vertexCount} tris ${m.triangleCount}")
+        val m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+        // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
+        val m = ScanFloor.cut(m0, floorY + ScanFloor.CUT_ABOVE_M)
+        lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
         smoothMesh(m)
         val rc = recolor(m, imgs, o.threads)

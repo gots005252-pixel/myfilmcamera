@@ -657,13 +657,18 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 imgs += ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
                     ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
             }
-            // 5) 多視点ステレオ・積み上げ・穴埋め
-            val r = ScanRefine.run(imgs, t.boxCenter, t.boxSize, tableY, ScanRefine.Options(threads = min(threads, 4))) { s, i, n ->
+            // 5) 床の高さを調整の点から求め、箱の底を床より下まで広げる（v0.65.0：ARCore の平面は黒い物のまわりで数 cm 浮く）
+            val fl = ScanFloor.estimate(ba.xyz, t.boxCenter, t.boxSize, tableY)
+            val floorY = fl?.y ?: tableY
+            val (bc, bs) = ScanFloor.grownBox(t.boxCenter, t.boxSize, floorY, FLOOR_MARGIN_M)
+            if (fl != null) tableY = floorY
+            // 6) 多視点ステレオ・積み上げ・穴埋め
+            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4))) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
-                ba.log + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
+                ba.log + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {
@@ -783,7 +788,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val dir = MediaFiles.DOC_DIR + "/Scan_" + MediaFiles.stamp() + "/"
         write(dir, "diag.txt", "text/plain") { it.write(diag.report(version, t, m, frames.size).toByteArray(Charsets.UTF_8)) }
         if (t == null) return dir
-        val origin = t.origin()
+        // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
+        val origin = t.origin().also { it[1] = tableY }
         if (m != null && m.triangleCount > 0) {
             write(dir, "model.glb", "model/gltf-binary") { ScanExport.writeGlb(m, origin, it, "MyFilmCamera $version") }
             write(dir, "points.ply", "application/octet-stream") { ScanExport.writePly(m, origin, it) }
@@ -833,6 +839,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val MIN_REFINE_PHOTOS = 12
         const val MAX_REFINE_PHOTOS = 60
         const val REFINE_WIDTH = 720
+        /** 床より下に広げる箱の余白（v0.65.0） */
+        const val FLOOR_MARGIN_M = 0.006f
         /** 仕上げの深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
         const val REFINE_MIN_KEPT = 0.15f
         /** v0.60.0：写真を増やす（v0.59.0 は 38 枚で、まわりを埋めきれなかった） */

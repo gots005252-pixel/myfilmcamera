@@ -274,4 +274,19 @@ class Scan3dTest {
         for (i in m.indices) { val x = i % w; val y = i / w; val truth = x in 40..79 && y in 20..59; if ((m[i].toInt() == 1) != truth) wrong++ }
         assertTrue("wrong $wrong", wrong < 60)
     }
+
+    /** v0.65.0：床の点（模様が多く多い）と物の天面の点（少ない）が混じっても、床の高さを取る。箱は床より下まで広がる */
+    @Test fun floorFromPoints() {
+        val rnd = Random(3); val pts = ArrayList<Float>()
+        repeat(800) { val a = rnd.nextDouble() * 2 * PI; val r = 0.15 + rnd.nextDouble() * 0.3
+            pts += (r * cos(a)).toFloat(); pts += (-0.033 + rnd.nextGaussian() * 0.0015).toFloat(); pts += (r * sin(a)).toFloat() }
+        repeat(150) { pts += (rnd.nextFloat() - 0.5f) * 0.15f; pts += 0.14f + (rnd.nextGaussian() * 0.001).toFloat(); pts += (rnd.nextFloat() - 0.5f) * 0.15f }
+        val f = ScanFloor.estimate(pts.toFloatArray(), floatArrayOf(0f, 0.139f, 0f), 0.29f, 0f)!!
+        println(f.log)
+        assertEquals(-0.033f, f.y, 0.002f)
+        val (c, s) = ScanFloor.grownBox(floatArrayOf(0f, 0.139f, 0f), 0.29f, f.y, 0.006f)
+        assertEquals(f.y - 0.006f, c[1] - s / 2, 1e-4f)
+        assertEquals(0.139f + 0.145f, c[1] + s / 2, 1e-4f)
+        assertTrue(ScanFloor.estimate(FloatArray(30) { 0f }, floatArrayOf(0f, 0f, 0f), 0.29f, 0f) == null)
+    }
 }

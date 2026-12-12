@@ -32,6 +32,8 @@ object ScanBA {
         /** 作業の幅での内部パラメータ（OpenCV の約束）と歪み */
         val fx: Double, val fy: Double, val cx: Double, val cy: Double, val k1: Double, val k2: Double,
         val reproj: Double, val points: Int, val log: String,
+        /** 調整で残った 3D 点（x, y, z の並び、ARCore の世界に合わせ済み）。床の高さを求めるのに使う（v0.65.0） */
+        val xyz: FloatArray = FloatArray(0),
     )
 
     /** 視線の交わる角度の下限（v0.62.0 のクリーニング）。1° 未満は 0.46 m 先で奥行きが数 cm ぶれる */
@@ -368,7 +370,13 @@ object ScanBA {
             resid += sqrt(((c[0] - pos0[i][0]) * (c[0] - pos0[i][0]) + (c[1] - pos0[i][1]) * (c[1] - pos0[i][1]) + (c[2] - pos0[i][2]) * (c[2] - pos0[i][2])).toDouble())
         }
         log.append("align scale %.4f mean move from ARCore %.1f mm\n".format(s, resid / n * 1000))
-        return Result(rot, pos, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2, rep, npts, log.toString())
+        val xyz = FloatArray(npts * 3); var q = 0
+        for (ti in 0 until nt) {
+            if (good[ti] == null || q + 3 > xyz.size) continue
+            for (a in 0 until 3) xyz[q + a] = (s * (Rs[a * 3] * P[ti * 3] + Rs[a * 3 + 1] * P[ti * 3 + 1] + Rs[a * 3 + 2] * P[ti * 3 + 2]) + Tt[a]).toFloat()
+            q += 3
+        }
+        return Result(rot, pos, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2, rep, npts, log.toString(), xyz.copyOf(q))
     }
 
     /** 姿勢の 1 成分だけ eps 動かす（0〜2：回転、3〜5：並進） */
