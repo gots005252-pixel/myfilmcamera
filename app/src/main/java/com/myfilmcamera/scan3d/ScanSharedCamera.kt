@@ -18,8 +18,11 @@ import java.util.concurrent.TimeUnit
 /**
  * ARCore の共有カメラ（v0.73.0）。カメラを Camera2 で開いて ARCore に渡し、露出をアプリが決める（ScanShutter）。
  *
- * 流れ：開く → ARCore の面に流す（はじめ AUTO_MS は自動露出）→ 自動露出の露出量・ISO・明るさを覚える →
- * 手動の露出（シャッター 1/250 s を目標）に切り替え、明るさ（onLuma）を見て露出量を少しずつ合わせ続ける。
+ * 流れ（v0.74.1）：開く → ARCore は止めたまま AUTO_MS だけ自動露出で流し、露出量と ISO を覚える →
+ * シャッターを決めて撮影の設定を 1 回だけ送る → ARCore を再開する。
+ * ARCore が動いている間は setRepeatingRequest を呼んではいけない（SharedCamera の決まり。v0.73.0 は明るさ合わせで
+ * 送り直していて、AR の点が出なかった）。そのため、端末が対応していればシャッター優先の自動露出
+ * （CONTROL_AE_PRIORITY_MODE、Android 15）で明るさの変化を ISO で追わせ、対応していなければ手動の露出で固定する。
  * 手ぶれ補正（光学・電子）は切る（動くとレンズや画像が動き、姿勢の式が合わなくなる）。
  */
 class ScanSharedCamera(
@@ -45,6 +48,8 @@ class ScanSharedCamera(
     private var isoMin = 50; private var isoMax = 3200
     private var tMinDev = ScanShutter.MIN_S; private var tMaxDev = ScanShutter.MAX_S
 
+    /** シャッター優先の自動露出が使えるか */
+    private var tvPriority = false
     // 露出の状態（handler のスレッドだけで触る）
     private var startMs = 0L
     private var manual = false
@@ -69,8 +74,8 @@ class ScanSharedCamera(
     fun summary(): String {
         val p = plan
         return if (!manual || p == null) "fast (auto exposure yet) startup"
-        else "fast target 1/${(1f / ScanShutter.TARGET_S).toInt()} s, now 1/%.0f s ISO %d (cap %.0f, auto E %.2f ms·ISO/100, luma target %.0f, adjusts %d)"
-            .format(1f / p.timeS, p.iso, cap, e * 1000f / 100f, target, adjusts)
+        else "fast ${if (tvPriority) "tv-priority" else "manual-fixed"} set 1/%.0f s ISO %d, last 1/%.0f s ISO %d (cap %.0f, auto E %.2f ms·ISO/100)"
+            .format(1f / p.timeS, p.iso, if (shotT > 0f) 1f / shotT else 0f, shotIso, cap, e * 1000f / 100f)
     }
 
     @SuppressLint("MissingPermission")
@@ -78,6 +83,8 @@ class ScanSharedCamera(
         closing = false
         try {
             val ch = cm.getCameraCharacteristics(cameraId)
+            tvPriority = android.os.Build.VERSION.SDK_INT >= 35 &&
+                (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)?.contains(CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY) == true)
             ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoMin = it.lower; isoMax = it.upper }
             ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let {
                 tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f
@@ -119,14 +126,8 @@ class ScanSharedCamera(
                     repeat()
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) { if (!closing) onFail("カメラの設定に失敗") }
-                override fun onActive(s: CameraCaptureSession) {
-                    if (arActive || closing) return
-                    try {
-                        session.resume()
-                        arActive = true
-                        shared.setCaptureCallback(captured, handler)
-                    } catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
-                }
+                // ARCore は露出を決めてから再開する（resumeAr）
+                override fun onActive(s: CameraCaptureSession) { info() }
             }, handler), handler)
         } catch (x: Exception) {
             if (!closing) onFail("${x.javaClass.simpleName} ${x.message ?: ""}")
@@ -136,6 +137,15 @@ class ScanSharedCamera(
     private fun repeat() {
         val s = capture ?: return; val b = builder ?: return
         try { s.setRepeatingRequest(b.build(), captured, handler) } catch (x: Exception) { if (!closing) onFail("露出を送れません：${x.message}") }
+    }
+
+    private fun resumeAr() {
+        if (arActive || closing) return
+        try {
+            session.resume()
+            arActive = true
+            shared.setCaptureCallback(captured, handler)
+        } catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
     }
 
     private val captured = object : CameraCaptureSession.CaptureCallback() {
@@ -149,35 +159,30 @@ class ScanSharedCamera(
 
     private fun control(tS: Float, iso: Int) {
         val now = System.currentTimeMillis()
-        if (!manual) {
-            if (now - startMs < AUTO_SKIP_MS) return
-            autoE += tS * iso; autoIso += iso.toFloat()
-            val lumaFresh = luma > 0 && now - lumaAtMs < 500
-            val ready = now - startMs >= AUTO_MS && autoE.size >= 10
-            // 明るさが来なければ、長めに待ってから目標 128 で切り替える
-            if (!(ready && lumaFresh) && !(ready && now - startMs > AUTO_MS * 4)) return
-            e = median(autoE); cap = ScanShutter.isoCap(median(autoIso), isoMax)
-            target = if (lumaFresh) ScanShutter.lumaTarget(luma) else 128f
-            manual = true
-            apply(ScanShutter.split(e, isoMin, isoMax, cap, tMinDev, tMaxDev))
-            return
-        }
-        // 手動：明るさを見て合わせる（新しい明るさが来て、前に変えてから 250 ms 以上）
-        if (now - lastAdjustMs < 250 || luma <= 0 || lumaAtMs <= lastAdjustMs) return
-        val eMin = isoMin * tMinDev.coerceAtLeast(ScanShutter.MIN_S)
-        val eMax = isoMax * tMaxDev.coerceAtMost(ScanShutter.MAX_S)
-        val ne = ScanShutter.next(e, luma, target, eMin, eMax)
-        lastAdjustMs = now
-        if (ne != e) { e = ne; adjusts++; apply(ScanShutter.split(e, isoMin, isoMax, cap, tMinDev, tMaxDev)) }
-        else if (now - lastInfoMs > 500) info()
+        if (manual) { if (now - lastInfoMs > 500) info(); return } // ARCore が動いている間は何も送らない
+        if (now - startMs < AUTO_SKIP_MS) return
+        autoE += tS * iso; autoIso += iso.toFloat()
+        if (now - startMs < AUTO_MS || autoE.size < 10) return
+        e = median(autoE); cap = ScanShutter.isoCap(median(autoIso), isoMax)
+        manual = true
+        apply(ScanShutter.split(e, isoMin, isoMax, cap, tMinDev, tMaxDev))
+        // 新しい設定が効き始めてから ARCore を再開する
+        handler.postDelayed({ resumeAr() }, 200)
     }
 
     private fun apply(p: ScanShutter.Plan) {
         val b = builder ?: return
-        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
-        b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
-        b.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
+        if (tvPriority && android.os.Build.VERSION.SDK_INT >= 35) {
+            // シャッター優先：露出時間はこちらで決め、ISO はカメラが明るさに合わせる
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_PRIORITY_MODE, CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
+        } else {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
+        }
         plan = p
         repeat()
         info()
@@ -186,7 +191,7 @@ class ScanSharedCamera(
     private fun info() {
         lastInfoMs = System.currentTimeMillis()
         val t = shotT
-        onInfo(if (t > 0f) "シャッター 1/%.0f s  ISO %d".format(1f / t, shotIso) else "シャッター 調整中")
+        onInfo(if (!manual) "露出を測っています…" else if (t > 0f) "シャッター 1/%.0f s  ISO %d".format(1f / t, shotIso) else "シャッター 調整中")
     }
 
     /** ARCore を止めてからカメラを閉じる（閉じ終わるまで最大 1.5 s 待つ） */

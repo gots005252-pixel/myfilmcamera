@@ -154,7 +154,6 @@ class ScanActivity : ComponentActivity() {
             // 共有カメラ：カメラを開いて流し始めてから ARCore を再開する（ScanSharedCamera.onActive）
             val c = camera ?: ScanSharedCamera(applicationContext, s, onFail = { why -> runOnUiThread { fallBack(why) } },
                 onInfo = { t -> runOnUiThread { shutterText = t } }).also { camera = it }
-            engine.onLuma = c::onLuma
             engine.shutterInfo = c::summary
             c.open()
         } else {
