@@ -289,4 +289,30 @@ class Scan3dTest {
         assertEquals(0.139f + 0.145f, c[1] + s / 2, 1e-4f)
         assertTrue(ScanFloor.estimate(FloatArray(30) { 0f }, floatArrayOf(0f, 0f, 0f), 0.29f, 0f) == null)
     }
+
+    /** v0.66.0：GrabCut（ScanCut）が、手がかりより大きくずれた四角でも、色の違う四角をほぼ正しく切り抜く。最小カットの流れが合う */
+    @Test fun grabCutSquare() {
+        val w = 160; val h = 120; val rnd = Random(5)
+        val rgb = IntArray(w * h) { val x = it % w; val y = it / w
+            if (x in 50..109 && y in 30..89) { val v = 30 + rnd.nextInt(12); (v shl 16) or (v shl 8) or v }
+            else { val r = 190 + rnd.nextInt(30); val g = 140 + rnd.nextInt(20); (r shl 16) or (g shl 8) or 90 } }
+        // 手がかり：上に 12 px はみ出し、右が 6 px 足りない
+        val mask = ByteArray(w * h) { val x = it % w; val y = it / w
+            when { x in 60..95 && y in 30..80 -> ScanCut.FGD; x in 50..103 && y in 18..89 -> ScanCut.PR_FGD; x in 35..120 && y in 5..105 -> ScanCut.PR_BGD; else -> ScanCut.BGD }.toByte() }
+        assertTrue(ScanCut.run(rgb, w, h, mask))
+        var wrong = 0
+        for (i in mask.indices) { val x = i % w; val y = i / w; val truth = x in 50..109 && y in 30..89; val f = mask[i].toInt() == ScanCut.FGD || mask[i].toInt() == ScanCut.PR_FGD
+            if (f != truth && x in 35..120 && y in 5..105) wrong++ }
+        println("grabCut wrong $wrong")
+        assertTrue("wrong $wrong", wrong < 40) // 手がかりの外（右の 6 列）は BGD なので取れない：6×60 = 360 のうち…
+    }
+
+    /** 最小カットの値が既知の小さなグラフで合う（s→0→1→t の直列と並列） */
+    @Test fun maxFlowSmall() {
+        val g = ScanCut.Graph(3, 8)
+        g.addTerm(0, 5.0, 0.0); g.addTerm(1, 0.0, 0.0); g.addTerm(2, 0.0, 4.0)
+        g.addEdges(0, 1, 3.0, 0.0); g.addEdges(1, 2, 2.0, 0.0); g.addEdges(0, 2, 1.0, 0.0)
+        assertEquals(3.0, g.maxFlow(), 1e-9)
+        assertTrue(g.inSource(0)); assertFalse(g.inSource(2))
+    }
 }

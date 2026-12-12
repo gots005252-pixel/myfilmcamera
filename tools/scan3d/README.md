@@ -8,7 +8,7 @@ CP=$L/kotlin-compiler-embeddable-2.0.21.jar:$L/kotlin-stdlib-2.0.21.jar:$L/kotli
 S=app/src/main/java/com/myfilmcamera/scan3d
 java -cp $CP org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-reflect -no-stdlib -nowarn -module-name app \
   -cp $L/kotlin-stdlib-2.0.21.jar -d /tmp/s3d $S/Geometry.kt $S/Tsdf.kt $S/SurfaceNets.kt $S/ScanExport.kt $S/ScanParams.kt \
-  $S/ScanGuide.kt $S/ScanBA.kt $S/ScanRefine.kt $S/ScanSil.kt $S/ScanSift.kt $S/ScanMatch.kt $S/ScanFloor.kt tools/scan3d/Harness.kt
+  $S/ScanGuide.kt $S/ScanBA.kt $S/ScanRefine.kt $S/ScanSil.kt $S/ScanSift.kt $S/ScanMatch.kt $S/ScanFloor.kt $S/ScanCut.kt tools/scan3d/Harness.kt
 java -Xmx5g -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmcamera.scan3d.HarnessKt <Scan_dir> <out_dir> [floor|nofloor] [baonly]
 ```
 

@@ -172,4 +172,75 @@ object ScanSil {
 
     /** 最後の削り出しの、ボクセルごとの「輪郭の外に写った写真の数」（mergeCarve が確かめた面の飛び出しを消すのに使う） */
     @Volatile var lastVotes: ByteArray? = null
+
+    // ------------------------------------------------------------ v0.66.0：輪郭の交わり（visual hull）を形の土台にする
+
+    const val HULL_FG_FRAC = 0.1f // 確かな物・背景の幅＝手がかりの面積の平方根 × これ（6〜30 px、横 720）
+
+    /** GrabCut で物を切り抜く（0/1）。init は手がかり（物のおおよその形）。手がかりが写真の縁に触れていれば null */
+    fun cutMask(im: ScanRefine.Img, init: ByteArray): ByteArray? {
+        val w = im.w; val h = im.h
+        val area = init.count { it.toInt() == 1 }
+        if (area < 300) return null
+        for (x in 0 until w) if (init[x].toInt() == 1 || init[(h - 1) * w + x].toInt() == 1) return null
+        for (y in 0 until h) if (init[y * w].toInt() == 1 || init[y * w + w - 1].toInt() == 1) return null
+        val d = (kotlin.math.sqrt(area.toFloat()) * HULL_FG_FRAC).toInt().coerceIn(6, 30)
+        val outer = morph(init, w, h, d); val core = morph(init, w, h, -d)
+        val tri = ByteArray(w * h) { when { core[it].toInt() == 1 -> ScanCut.FGD; init[it].toInt() == 1 -> ScanCut.PR_FGD; outer[it].toInt() == 1 -> ScanCut.PR_BGD; else -> ScanCut.BGD }.toByte() }
+        if (!ScanCut.run(im.rgb, w, h, tri)) return null
+        val fg = ByteArray(w * h) { val t = tri[it].toInt(); if (t == ScanCut.FGD || t == ScanCut.PR_FGD) 1 else 0 }
+        // 一番大きな塊だけ残し、縁からつながらない背景（穴）を埋める
+        val keep = largest(fg, w, h)
+        val bgSeed = ByteArray(w * h)
+        for (x in 0 until w) { bgSeed[x] = 1; bgSeed[(h - 1) * w + x] = 1 }
+        for (y in 0 until h) { bgSeed[y * w] = 1; bgSeed[y * w + w - 1] = 1 }
+        val inv = ByteArray(w * h) { (1 - keep[it]).toByte() }
+        val bgReach = flood(inv, w, h, bgSeed, 1)
+        return ByteArray(w * h) { if (bgReach[it].toInt() == 1) 0 else 1 }
+    }
+
+    private fun largest(a: ByteArray, w: Int, h: Int): ByteArray {
+        val lab = IntArray(w * h); var nl = 0; var best = 0; var bestN = 0; val q = IntArray(w * h)
+        for (s in 0 until w * h) {
+            if (a[s].toInt() != 1 || lab[s] != 0) continue
+            nl++; var head = 0; var tail = 0; q[tail++] = s; lab[s] = nl
+            while (head < tail) {
+                val i = q[head++]; val x = i % w; val y = i / w
+                fun v(j: Int) { if (a[j].toInt() == 1 && lab[j] == 0) { lab[j] = nl; q[tail++] = j } }
+                if (x > 0) v(i - 1); if (x < w - 1) v(i + 1); if (y > 0) v(i - w); if (y < h - 1) v(i + w)
+            }
+            if (tail > bestN) { bestN = tail; best = nl }
+        }
+        return ByteArray(w * h) { if (lab[it] == best && best > 0) 1 else 0 }
+    }
+
+    /**
+     * 輪郭の交わり：格子のボクセルのうち、物が全部写った写真の MIN_FULL 枚以上に写り、輪郭の外に写ったのが VOTES 枚未満のもの。
+     * yMin より下（床）は含めない。使える写真が MIN_FULL 枚未満なら null
+     */
+    fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, yMin: Int, threads: Int): BooleanArray? {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        val masks = try {
+            imgs.map { im -> pool.submit<ByteArray?> { cutMask(im, project(init, nx, ny, nz, lo, voxel, im)) } }.map { it.get() }
+        } finally { pool.shutdown() }
+        val full = imgs.indices.filter { masks[it] != null }
+        if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
+        val out = ByteArray(nx * ny * nz); val inImg = ByteArray(nx * ny * nz); val c = FloatArray(3)
+        for (k in full) {
+            val im = imgs[k]; val m = masks[k]!!
+            for (z in 0 until nz) for (y in max(0, yMin) until ny) for (x in 0 until nx) {
+                val id = (z * ny + y) * nx + x
+                if (out[id] >= VOTES) continue
+                im.pose.toCam((x + lo[0]) * voxel, (y + lo[1]) * voxel, (z + lo[2]) * voxel, c)
+                if (c[2] <= 0.05f) continue
+                val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
+                if (u < 0 || v < 0 || u >= im.w || v >= im.h) continue
+                if (inImg[id] < 100) inImg[id]++
+                if (m[v * im.w + u].toInt() == 0) out[id]++
+            }
+        }
+        val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
+        lastLog = "hull: full views ${full.size} init ${init.count { it }} kept ${keep.count { it }}"
+        return keep
+    }
 }
