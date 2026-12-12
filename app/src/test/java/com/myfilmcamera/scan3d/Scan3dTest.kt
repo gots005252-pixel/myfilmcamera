@@ -334,6 +334,10 @@ class Scan3dTest {
         for (v in 0 until s.vertexCount) { val r = sqrt(s.positions[v * 3] * s.positions[v * 3] + s.positions[v * 3 + 1] * s.positions[v * 3 + 1] + s.positions[v * 3 + 2] * s.positions[v * 3 + 2]); assertEquals(0.1f, r, 0.005f) }
         val png = ScanTexture.encodePng(IntArray(16) { 0xFF0000 }, 4, 4)
         assertEquals(0x89.toByte(), png[0]); assertEquals('P'.code.toByte(), png[1])
-        val img = javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(png)); assertEquals(0xFF0000, img.getRGB(2, 2) and 0xFFFFFF)
+        // IDAT を戻すと、各行が「0（フィルタなし）, FF 00 00 ×4」
+        val bb = ByteBuffer.wrap(png); var o = 8; var raw = ByteArray(0)
+        while (o < png.size) { val len = bb.getInt(o); val type = String(png, o + 4, 4); if (type == "IDAT") raw = png.copyOfRange(o + 8, o + 8 + len); o += 12 + len }
+        val inf = java.util.zip.Inflater(); inf.setInput(raw); val out = ByteArray(13 * 4); assertEquals(52, inf.inflate(out))
+        assertEquals(0, out[0].toInt()); assertEquals(0xFF.toByte(), out[1]); assertEquals(0, out[2].toInt())
     }
 }
