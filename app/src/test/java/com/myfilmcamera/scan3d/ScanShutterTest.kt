@@ -61,3 +61,26 @@ class ScanTexturePackTest {
         assertEquals(null, ScanTexture.skyline(listOf(2000 to 10), 1024, 1024)?.size)
     }
 }
+
+class ScanStillTest {
+    private fun rotY(deg: Float): FloatArray { val a = Math.toRadians(deg.toDouble()); val c = Math.cos(a).toFloat(); val s = Math.sin(a).toFloat()
+        return floatArrayOf(c, 0f, s, 0f, 1f, 0f, -s, 0f, c) }
+    @Test fun transferIdentityAndShift() {
+        val arC = Pose(rotY(10f), floatArrayOf(0.1f, 0.2f, 0.3f)); val arS = Pose(rotY(14f), floatArrayOf(0.12f, 0.2f, 0.31f))
+        val same = ScanStill.transfer(arC, arC, arS)
+        for (i in 0 until 9) assertEquals(arS.r[i], same.r[i], 1e-5f)
+        for (i in 0 until 3) assertEquals(arS.t[i], same.t[i], 1e-5f)
+        // 調整で世界全体が 1 cm ずれ 2° 回ったら、静止画も同じだけ
+        val g = rotY(2f); val gt = floatArrayOf(0.01f, 0f, 0f)
+        fun apply(p: Pose): Pose { val r = FloatArray(9); for (i in 0 until 3) for (j in 0 until 3) r[i*3+j] = g[i*3]*p.r[j] + g[i*3+1]*p.r[3+j] + g[i*3+2]*p.r[6+j]
+            val t = FloatArray(3) { i -> g[i*3]*p.t[0] + g[i*3+1]*p.t[1] + g[i*3+2]*p.t[2] + gt[i] }; return Pose(r, t) }
+        val out = ScanStill.transfer(apply(arC), arC, arS); val want = apply(arS)
+        for (i in 0 until 9) assertEquals(want.r[i], out.r[i], 1e-5f)
+        for (i in 0 until 3) assertEquals(want.t[i], out.t[i], 1e-5f)
+    }
+    @Test fun exposureForDarkObject() {
+        assertEquals(16f, ScanStill.exposure(1f, 10f), 1e-3f)          // とても暗い → +4 EV で頭打ち
+        assertEquals(1f, ScanStill.exposure(1f, 100f), 1e-3f)
+        assertEquals(Math.pow(100.0 / 31, 2.2).toFloat(), ScanStill.exposure(1f, 31f), 1e-2f) // 今朝の物の明るさ 31 → 約 13 倍
+    }
+}

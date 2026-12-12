@@ -190,6 +190,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val photos = ArrayList<PhotoRecord>()
     // 写真の判定は GL スレッドで（撮った枚数・最後の写真の姿勢）
     private var lastPhoto: Pose? = null
+    /** 静止画で撮るときのプレビューのぶれの緩め（v0.75.0） */
+    private val STILL_BLUR_RELAX = 1.6f
+    @Volatile private var lastObjLuma = -1f
     private val photoCount = AtomicInteger(0)
     // v0.69.0：升目（−1〜59 を 0〜60 に）ごとの、残している写真の枚数と一番大きなぶれ。写真は worker で入れ替える
     private val photoCell = HashMap<Int, Int>()
@@ -204,6 +207,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val worst = inCell.maxByOrNull { it.blurPx }!!
             photos.remove(worst); photoCell.remove(worst.index)
             jpegs.firstOrNull { it.first == worst.index }?.let { it.second.delete(); jpegs.remove(it) }
+            stills.remove(worst.index)?.s?.file?.delete()
             replaced++
         }
         val rest = photos.filter { photoCell[it.index] == slot }
@@ -403,6 +407,29 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     /** 速いシャッター（v0.73.0）：明るさの送り先と、diag.txt に書く要約 */
     @Volatile var onLuma: ((Float) -> Unit)? = null
+    /**
+     * v0.75.0：写真を静止画でも撮る（共有カメラのとき）。stillTaker(番号, 露出量) が false なら撮れない（前の 1 枚が届く前など）。
+     * 届いた静止画は onStill で受け、GL のスレッドでその時刻の姿勢を前後のコマから補間して持つ
+     */
+    @Volatile var stillTaker: ((Int, Float) -> Boolean)? = null
+    @Volatile var stillBusy: () -> Boolean = { false }
+    private class StillRec(val s: ScanSharedCamera.Still, val pose: Pose)
+    private val stills = java.util.concurrent.ConcurrentHashMap<Int, StillRec>()
+    private val stillQueue = java.util.concurrent.ConcurrentLinkedQueue<ScanSharedCamera.Still>()
+    private var stillsNoPose = 0
+    /** 仕上げで使った写真の番号（静止画の書き出し用） */
+    @Volatile private var usedIdx: List<Int> = emptyList()
+    fun onStill(s: ScanSharedCamera.Still) { stillQueue.add(s) }
+    private fun resolveStills(newest: Long) {
+        while (true) {
+            val s = stillQueue.peek() ?: return
+            if (s.ts > newest) return // 後ろのコマがまだ
+            stillQueue.poll()
+            val p = poseAt(s.ts)
+            if (p != null) stills[s.index] = StillRec(s, p.pose)
+            else { stillsNoPose++; if (p == null) s.file.delete() }
+        }
+    }
     @Volatile var shutterInfo: () -> String = { "auto (ARCore)" }
     private var lastLumaTs = 0L
     private var lumaCount = 0
@@ -432,7 +459,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = null; pointsChanged = true
     }
 
-    private fun clearJpegs() { jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear(); photoCell.clear(); cellCount.fill(0); cellWorst.fill(0f); replaced = 0 }
+    private fun clearJpegs() { stills.values.forEach { it.s.file.delete() }; stills.clear(); stillQueue.clear(); stillsNoPose = 0; usedIdx = emptyList()
+        context.cacheDir.listFiles { f -> f.name.startsWith("still_") }?.forEach { it.delete() }
+        jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear(); photoCell.clear(); cellCount.fill(0); cellWorst.fill(0f); replaced = 0 }
 
     private fun say(s: String) { message = s; push(true) }
 
@@ -600,6 +629,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (newCamFrame) {
             seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3)))
             while (seen.size > 60) seen.removeFirst()
+            resolveStills(frame.timestamp)
             maybePhoto(frame, pose, exposureS, fl[0])
         }
 
@@ -656,7 +686,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val got = photos.sortedBy { it.index }.filter { files[it.index] != null }
             // 追跡が戻ったときに区切った場合は、一番大きな区切りだけ（区切りをまたぐと姿勢がずれている）
             val bigSeg = got.groupingBy { it.segment }.eachCount().maxByOrNull { it.value }?.key ?: 0
-            val all = got.filter { it.segment == bigSeg }
+            val all0 = got.filter { it.segment == bigSeg }
+            // v0.75.0：静止画がそろっていれば（8 割以上）、静止画のある写真だけを使い、色・輪郭・深度は静止画から取る
+            val withStill = all0.filter { stills[it.index] != null }
+            val useStill = stillTaker != null && withStill.size >= max(8, (all0.size * 0.8f).toInt())
+            val all = if (useStill) withStill else all0
             // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
             // 向きの升目が偏らないように選ぶ（v0.68.0）
             val cov = ScanGuide.Coverage(t.boxCenter)
@@ -696,16 +730,24 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
             val imgs = ArrayList<ScanRefine.Img>()
             val cols = ArrayList<FloatArray>()
+            usedIdx = recs.map { it.index }
+            // 写真 i の姿勢：静止画なら、CPU 画像の調整分を静止画の ARCore の姿勢に当てる（撮った時刻が少し違う）
+            fun poseOf(i: Int): Pose {
+                val b = Pose(ba.rot[i], ba.pos[i])
+                return if (useStill) ScanStill.transfer(b, recs[i].pose, stills[recs[i].index]!!.pose) else b
+            }
+            fun fileOf(i: Int): File = if (useStill) stills[recs[i].index]!!.s.file else files[recs[i].index]!!
             for ((i, rec) in recs.withIndex()) {
                 message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false)
-                val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
-                val b = android.graphics.BitmapFactory.decodeFile(files[rec.index]!!.path, opt) ?: continue
+                val sw = if (useStill) stills[rec.index]!!.s.w else ck.width
+                val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = max(1, sw / 1000) }
+                val b = android.graphics.BitmapFactory.decodeFile(fileOf(i).path, opt) ?: continue
                 val w = b.width; val h = b.height
                 val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
                 val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
                 cols += ScanPhoto.sample(px, w, h, feats[i].kp, ScanMatch.WORK_WIDTH)
                 imgs += ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                    ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
+                    ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), poseOf(i))
             }
             // 写真ごとの明るさ・色をそろえる（v0.68.0：自動露出が変わっても色の取り直しと貼り付けがずれない）
             val gains = ScanPhoto.gains(imgs.size, pairs, cols)
@@ -717,22 +759,26 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (fl != null) tableY = floorY
             // 6) 多視点ステレオ・積み上げ・穴埋め
             // v0.72.0：写真を貼るときは元の大きさの写真から（1 枚ずつ読んで歪みを取り、明るさをそろえる）。ラベルの文字が読めるくらいに
-            val hiW = ck.width
+            val hiW = if (useStill) stills[recs[0].index]!!.s.w else ck.width
             val texHi: (Int) -> ScanRefine.Img? = { i ->
-                val b = android.graphics.BitmapFactory.decodeFile(files[recs[i].index]!!.path)
+                // 静止画（約 940 万画素）は 1 枚で 110 MB ほど使うので、ヒープの空きが足りなければ半分の大きさで読む
+                val rt = Runtime.getRuntime(); val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
+                val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = if (useStill && free < 240L shl 20) 2 else 1 }
+                val b = try { android.graphics.BitmapFactory.decodeFile(fileOf(i).path, opt) } catch (x: OutOfMemoryError) { null }
                 if (b == null) null else {
                     val w = b.width; val h = b.height
                     val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
                     val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
                     ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                        ba.k1, ba.k2, w, h, Pose(ba.rot[i], ba.pos[i])), gains, i)
+                        ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
                 }
             }
             val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / REFINE_WIDTH, texHi) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
-            diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" + "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+            diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
+                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 ba.log + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
@@ -766,8 +812,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 端末がほぼ止まった瞬間（FHD でぶれ 1.5 px 以下）に、前の写真から 5 cm か 8° 離れていれば写真を撮る */
     private fun maybePhoto(frame: Frame, pose: Pose, exposureS: Float, focalPx: Float) {
         if (photos.size >= MAX_PHOTOS || photoPending.get() > 0) return
+        val taker = stillTaker
+        if (taker != null && stillBusy()) return
         val blur = ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, exposureS, focalPx)
-        if (blur > ScanParams.PHOTO_BLUR_MAX_PX) return
+        // 静止画で撮るときは、色と輪郭は静止画（1/250 s）から取るので、プレビューのぶれは特徴点に効く分だけ緩める
+        if (blur > ScanParams.PHOTO_BLUR_MAX_PX * (if (taker != null) STILL_BLUR_RELAX else 1f)) return
         // v0.69.0：同じ向き（升目）に PHOTO_PER_CELL 枚そろっていたら、一番ぶれた写真より十分鮮明なときだけ撮って入れ替える
         val slot = coverage.cell(pose.t) + 1
         if (cellCount[slot] >= PHOTO_PER_CELL && blur >= cellWorst[slot] * REPLACE_RATIO) return
@@ -781,6 +830,19 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
         val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment)
+        if (taker != null) {
+            // 静止画の露出：物（箱の写る範囲の中央）の明るさを目標に、プレビューの露出量から決める（逆光・明暗差の対策）
+            val iso = try { frame.imageMetadata.getInt(ImageMetadata.SENSOR_SENSITIVITY) } catch (x: Exception) { 100 }
+            val t = tsdf
+            val ii = frame.camera.imageIntrinsics
+            val f = ii.focalLength; val pp = ii.principalPoint; val dims = ii.imageDimensions
+            val (nv, w, h) = yuv
+            val sx = w.toFloat() / dims[0]
+            val yObj = if (t != null) ScanStill.objectLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
+            val e = if (yObj > 0) ScanStill.exposure(exposureS * iso, yObj) else exposureS * iso
+            lastObjLuma = yObj
+            taker(idx, e)
+        }
         photoPending.incrementAndGet()
         worker.execute {
             try {
@@ -871,6 +933,19 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         // 名前の番号は scan.json の photos の file と同じ
         for ((i, f) in jpegs) if (f.exists())
             write(dir + "photos/", "%04d.jpg".format(i), "image/jpeg") { out -> f.inputStream().use { it.copyTo(out) } }
+        // v0.75.0：仕上げで使った静止画と、その姿勢（ARCore、アンカー基準）。番号は photos と同じ
+        val used = usedIdx.mapNotNull { stills[it] }.filter { it.s.file.exists() }
+        if (used.isNotEmpty()) {
+            fun arr(a: FloatArray) = a.joinToString(", ", "[", "]") { "%.6f".format(java.util.Locale.US, it) }
+            val js = StringBuilder("{\n  \"stills\": [")
+            used.forEachIndexed { n, st -> val x = st.s
+                js.append(if (n == 0) "\n" else ",\n").append("    {\"file\": \"stills/%04d.jpg\", \"photo\": %d, \"timeNs\": %d, \"w\": %d, \"h\": %d, \"exposureS\": %.6f, \"iso\": %d, \"focusDiopter\": %.3f, \"R\": %s, \"t\": %s}"
+                    .format(java.util.Locale.US, x.index, x.index, x.ts, x.w, x.h, x.exposureS, x.iso, x.focusDiopter, arr(st.pose.r), arr(st.pose.t)))
+            }
+            js.append("\n  ]\n}\n")
+            write(dir, "stills.json", "application/json") { it.write(js.toString().toByteArray(Charsets.UTF_8)) }
+            for (st in used) write(dir + "stills/", "%04d.jpg".format(st.s.index), "image/jpeg") { out -> st.s.file.inputStream().use { it.copyTo(out) } }
+        }
         return dir
     }
 

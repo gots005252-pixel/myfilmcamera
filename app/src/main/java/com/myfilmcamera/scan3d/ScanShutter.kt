@@ -62,3 +62,57 @@ object ScanShutter {
         return (e * 2f.pow(ev)).coerceIn(eMin, eMax)
     }
 }
+
+/** 静止画の露出と姿勢（v0.75.0、Android に依存しない） */
+object ScanStill {
+    /** 物の明るさの目標（8 bit の Y の中央値） */
+    const val TARGET_LUMA = 100f
+    /** プレビューからの露出の倍率の範囲（−2 EV〜＋4 EV） */
+    const val RATIO_MIN = 0.25f
+    const val RATIO_MAX = 16f
+
+    /** プレビューの露出量 eFrame（露出時間 × ISO）と物の明るさ yObj から、静止画の露出量 */
+    fun exposure(eFrame: Float, yObj: Float): Float {
+        val r = Math.pow((TARGET_LUMA / yObj.coerceAtLeast(4f)).toDouble(), 2.2).toFloat().coerceIn(RATIO_MIN, RATIO_MAX)
+        return eFrame * r
+    }
+
+    /**
+     * 物の明るさ：箱の 8 隅を写した範囲の、中央の半分（縦横とも）の Y の中央値。y は w×h の Y（NV21 の先頭）。
+     * 箱が写っていなければ -1
+     */
+    fun objectLuma(y: ByteArray, w: Int, h: Int, pose: Pose, fx: Float, fy: Float, cx: Float, cy: Float, center: FloatArray, size: Float): Float {
+        var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+        val c = FloatArray(3); val hs = size / 2
+        for (i in 0 until 8) {
+            pose.toCam(center[0] + if (i and 1 == 0) -hs else hs, center[1] + if (i and 2 == 0) -hs else hs, center[2] + if (i and 4 == 0) -hs else hs, c)
+            if (c[2] <= 0.05f) return -1f
+            val u = fx * c[0] / c[2] + cx; val v = fy * c[1] / c[2] + cy
+            x0 = minOf(x0, u); x1 = maxOf(x1, u); y0 = minOf(y0, v); y1 = maxOf(y1, v)
+        }
+        val qx = (x1 - x0) / 4; val qy = (y1 - y0) / 4
+        val ax = (x0 + qx).toInt().coerceIn(0, w - 1); val bx = (x1 - qx).toInt().coerceIn(0, w - 1)
+        val ay = (y0 + qy).toInt().coerceIn(0, h - 1); val by = (y1 - qy).toInt().coerceIn(0, h - 1)
+        if (bx - ax < 4 || by - ay < 4) return -1f
+        val hist = IntArray(256); var n = 0
+        var yy = ay; while (yy <= by) { var xx = ax; while (xx <= bx) { hist[y[yy * w + xx].toInt() and 255]++; n++; xx += 4 }; yy += 4 }
+        var acc = 0; for (i in 0 until 256) { acc += hist[i]; if (acc * 2 >= n) return i.toFloat() }
+        return -1f
+    }
+
+    /**
+     * 静止画の姿勢：同じ写真の CPU 画像の姿勢を調整で直した分（baC と arC の差）を、静止画の ARCore の姿勢 arS にも当てる。
+     * R' = Rb Rc^T Rs、t' = Rb Rc^T (ts − tc) + tb
+     */
+    fun transfer(baC: Pose, arC: Pose, arS: Pose): Pose {
+        val a = baC.r; val c = arC.r; val s = arS.r
+        // m = Rb Rc^T
+        val m = FloatArray(9)
+        for (i in 0 until 3) for (j in 0 until 3) m[i * 3 + j] = a[i * 3] * c[j * 3] + a[i * 3 + 1] * c[j * 3 + 1] + a[i * 3 + 2] * c[j * 3 + 2]
+        val r = FloatArray(9)
+        for (i in 0 until 3) for (j in 0 until 3) r[i * 3 + j] = m[i * 3] * s[j] + m[i * 3 + 1] * s[3 + j] + m[i * 3 + 2] * s[6 + j]
+        val d = floatArrayOf(arS.t[0] - arC.t[0], arS.t[1] - arC.t[1], arS.t[2] - arC.t[2])
+        val t = FloatArray(3) { i -> m[i * 3] * d[0] + m[i * 3 + 1] * d[1] + m[i * 3 + 2] * d[2] + baC.t[i] }
+        return Pose(r, t)
+    }
+}

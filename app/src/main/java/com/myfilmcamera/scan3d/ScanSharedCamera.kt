@@ -2,35 +2,46 @@ package com.myfilmcamera.scan3d
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Size
 import com.google.ar.core.Session
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 /**
- * ARCore の共有カメラ（v0.73.0）。カメラを Camera2 で開いて ARCore に渡し、露出をアプリが決める（ScanShutter）。
+ * ARCore の共有カメラ（v0.75.0：写真だけ静止画で撮る）。
  *
- * 流れ（v0.74.1）：開く → ARCore は止めたまま AUTO_MS だけ自動露出で流し、露出量と ISO を覚える →
- * シャッターを決めて撮影の設定を 1 回だけ送る → ARCore を再開する。
- * ARCore が動いている間は setRepeatingRequest を呼んではいけない（SharedCamera の決まり。v0.73.0 は明るさ合わせで
- * 送り直していて、AR の点が出なかった）。そのため、端末が対応していればシャッター優先の自動露出
- * （CONTROL_AE_PRIORITY_MODE、Android 15）で明るさの変化を ISO で追わせ、対応していなければ手動の露出で固定する。
- * 手ぶれ補正（光学・電子）は切る（動くとレンズや画像が動き、姿勢の式が合わなくなる）。
+ * プレビュー（ARCore の流れ）は自動露出のまま追跡に使う。ARCore が動いている間は setRepeatingRequest を
+ * 呼んではいけない（v0.73〜0.74 は露出を送り直して ARCore に上書きされ、効いていなかった）。写真は capture() の 1 枚撮りで、
+ * 自前の ImageReader（JPEG、16:9 でいちばん大きい）へ。露出は物（箱の写る範囲）に合わせて engine が決め、シャッターは
+ * 1/250 s を目標にする。ピントは静止画向き（CONTINUOUS_PICTURE）。手ぶれ補正（光学・電子）は切る。
  */
 class ScanSharedCamera(
     context: Context,
     private val session: Session,
+    private val dir: File,
     private val onFail: (String) -> Unit,
     private val onInfo: (String) -> Unit,
 ) {
+    /** 届いた静止画（ts はセンサーの時刻＝ARCore のコマの時刻と同じ物差し） */
+    class Still(val index: Int, val ts: Long, val file: File, val w: Int, val h: Int, val exposureS: Float, val iso: Int, val focusDiopter: Float)
+
+    @Volatile var onStill: ((Still) -> Unit)? = null
+
     private val cm = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("scan3d-cam").apply { start() }
     private val handler = Handler(thread.looper)
@@ -39,43 +50,29 @@ class ScanSharedCamera(
 
     private var device: CameraDevice? = null
     private var capture: CameraCaptureSession? = null
-    private var builder: CaptureRequest.Builder? = null
+    private var reader: ImageReader? = null
     @Volatile private var arActive = false
     @Volatile private var closing = false
     private var closed: CountDownLatch? = null
 
-    // 端末の範囲
     private var isoMin = 50; private var isoMax = 3200
     private var tMinDev = ScanShutter.MIN_S; private var tMaxDev = ScanShutter.MAX_S
+    @Volatile var stillSize: Size? = null; private set
 
-    /** シャッター優先の自動露出が使えるか */
-    private var tvPriority = false
-    // 露出の状態（handler のスレッドだけで触る）
-    private var startMs = 0L
-    private var manual = false
-    private val autoE = ArrayList<Float>()
-    private val autoIso = ArrayList<Float>()
-    private var e = 0f
-    private var cap = 0f
-    private var target = 128f
-    private var plan: ScanShutter.Plan? = null
-    private var adjusts = 0
-    @Volatile private var luma = -1f
-    @Volatile private var lumaAtMs = 0L
-    private var lastAdjustMs = 0L
-    private var lastInfoMs = 0L
-    @Volatile private var shotT = 0f
-    @Volatile private var shotIso = 0
+    // 撮った静止画：Image と結果はどちらが先に届くか決まっていないので、センサーの時刻で組にする
+    private class Meta(val index: Int, val exposureS: Float, val iso: Int, val focus: Float)
+    private val metaByTs = ConcurrentHashMap<Long, Meta>()
+    private val imageByTs = ConcurrentHashMap<Long, ByteArray>()
+    @Volatile var stillsTaken = 0; private set
+    @Volatile var stillsSaved = 0; private set
+    @Volatile var stillsFailed = 0; private set
+    @Volatile private var lastPlan: ScanShutter.Plan? = null
+    @Volatile private var busySinceMs = 0L
 
-    /** 画面の平均の明るさ（8 bit の Y）。engine が数コマごとに送る */
-    fun onLuma(y: Float) { luma = y; lumaAtMs = System.currentTimeMillis() }
-
-    /** diag.txt に書く要約 */
     fun summary(): String {
-        val p = plan
-        return if (!manual || p == null) "fast (auto exposure yet) startup"
-        else "fast ${if (tvPriority) "tv-priority" else "manual-fixed"} set 1/%.0f s ISO %d, last 1/%.0f s ISO %d (cap %.0f, auto E %.2f ms·ISO/100)"
-            .format(1f / p.timeS, p.iso, if (shotT > 0f) 1f / shotT else 0f, shotIso, cap, e * 1000f / 100f)
+        val s = stillSize; val p = lastPlan
+        return "still ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
+            (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax"
     }
 
     @SuppressLint("MissingPermission")
@@ -83,20 +80,30 @@ class ScanSharedCamera(
         closing = false
         try {
             val ch = cm.getCameraCharacteristics(cameraId)
-            tvPriority = android.os.Build.VERSION.SDK_INT >= 35 &&
-                (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_PRIORITY_MODES)?.contains(CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY) == true)
             ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoMin = it.lower; isoMax = it.upper }
-            ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let {
-                tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f
+            ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f }
+            // 16:9（プレビューの CPU 画像と同じ切り取り）でいちばん大きい JPEG
+            val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
+            val size = sizes.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= MAX_STILL_W }
+                .maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+            stillSize = size
+            if (reader == null) {
+                reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 3).apply {
+                    setOnImageAvailableListener({ r ->
+                        val img = try { r.acquireNextImage() } catch (x: Exception) { null }
+                        if (img != null) try {
+                            val buf = img.planes[0].buffer; val b = ByteArray(buf.remaining()); buf.get(b)
+                            imageByTs[img.timestamp] = b; pair(img.timestamp)
+                        } finally { img.close() }
+                    }, handler)
+                }
             }
+            shared.setAppSurfaces(cameraId, listOf(reader!!.surface))
             val latch = CountDownLatch(1); closed = latch
             val cb = shared.createARDeviceStateCallback(object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) { device = d; if (closing) d.close() else createSession(d) }
                 override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
-                override fun onError(d: CameraDevice, err: Int) {
-                    d.close(); device = null
-                    if (!closing) onFail("カメラの誤り $err")
-                }
+                override fun onError(d: CameraDevice, err: Int) { d.close(); device = null; if (!closing) onFail("カメラの誤り $err") }
                 override fun onClosed(d: CameraDevice) { latch.countDown() }
             }, handler)
             cm.openCamera(cameraId, cb, handler)
@@ -108,96 +115,101 @@ class ScanSharedCamera(
 
     private fun createSession(d: CameraDevice) {
         try {
-            val surfaces = ArrayList(shared.arCoreSurfaces)
+            val ar = ArrayList(shared.arCoreSurfaces)
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-            for (s in surfaces) b.addTarget(s)
-            b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            for (s in ar) b.addTarget(s)
+            common(b)
             b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
-            builder = b
-            manual = false; autoE.clear(); autoIso.clear(); plan = null
+            val all = ArrayList(ar); reader?.let { all += it.surface }
             @Suppress("DEPRECATION")
-            d.createCaptureSession(surfaces, shared.createARSessionStateCallback(object : CameraCaptureSession.StateCallback() {
+            d.createCaptureSession(all, shared.createARSessionStateCallback(object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     capture = s
-                    startMs = System.currentTimeMillis()
-                    repeat()
+                    try { s.setRepeatingRequest(b.build(), null, handler) } catch (x: Exception) { if (!closing) onFail("プレビューを始められません：${x.message}") }
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) { if (!closing) onFail("カメラの設定に失敗") }
-                // ARCore は露出を決めてから再開する（resumeAr）
-                override fun onActive(s: CameraCaptureSession) { info() }
+                override fun onActive(s: CameraCaptureSession) {
+                    if (arActive || closing) return
+                    try { session.resume(); arActive = true; onInfo("写真：静止画 ${stillSize?.width}×${stillSize?.height}") }
+                    catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
+                }
             }, handler), handler)
         } catch (x: Exception) {
             if (!closing) onFail("${x.javaClass.simpleName} ${x.message ?: ""}")
         }
     }
 
-    private fun repeat() {
-        val s = capture ?: return; val b = builder ?: return
-        try { s.setRepeatingRequest(b.build(), captured, handler) } catch (x: Exception) { if (!closing) onFail("露出を送れません：${x.message}") }
+    /** プレビューと静止画で同じにする設定：静止画向きのピント、手ぶれ補正は切る */
+    private fun common(b: CaptureRequest.Builder) {
+        b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
     }
 
-    private fun resumeAr() {
-        if (arActive || closing) return
+    /** 前の 1 枚がまだ届いていない（2 s を過ぎたら諦める） */
+    val busy: Boolean get() = busySinceMs != 0L && System.currentTimeMillis() - busySinceMs < 2000
+
+    /**
+     * 静止画を 1 枚撮る。exposure は欲しい露出量（露出時間 [s] × ISO）。ARCore が動いていて、前の 1 枚が届いていれば撮る
+     * （戻り値 false なら撮っていない）
+     */
+    fun takeStill(index: Int, exposure: Float): Boolean {
+        val d = device ?: return false; val s = capture ?: return false; val r = reader ?: return false
+        if (!arActive || closing || busy) return false
+        val cap = kotlin.math.min(STILL_ISO_MAX, isoMax).toFloat()
+        val p = ScanShutter.split(exposure, isoMin, isoMax, cap, tMinDev, tMaxDev)
+        busySinceMs = System.currentTimeMillis()
+        handler.post {
+            try {
+                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                b.addTarget(r.surface)
+                common(b)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
+                b.set(CaptureRequest.SENSOR_FRAME_DURATION, kotlin.math.max(33_333_333L, (p.timeS * 1e9).toLong()))
+                b.set(CaptureRequest.JPEG_QUALITY, 92.toByte())
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+                lastPlan = p
+                s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(cs: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
+                        val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                        val t = (res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: (p.timeS * 1e9).toLong()) / 1e9f
+                        val iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: p.iso
+                        val focus = res.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f
+                        metaByTs[ts] = Meta(index, t, iso, focus); pair(ts)
+                    }
+                    override fun onCaptureFailed(cs: CameraCaptureSession, req: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                        stillsFailed++; busySinceMs = 0L
+                    }
+                }, handler)
+                stillsTaken++
+            } catch (x: Exception) { stillsFailed++; busySinceMs = 0L }
+        }
+        return true
+    }
+
+    /** 画像と結果がそろったら保存する（handler のスレッド） */
+    private fun pair(ts: Long) {
+        val m = metaByTs[ts] ?: return; val b = imageByTs[ts] ?: return
+        metaByTs.remove(ts); imageByTs.remove(ts)
+        busySinceMs = 0L
         try {
-            session.resume()
-            arActive = true
-            shared.setCaptureCallback(captured, handler)
-        } catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
-    }
-
-    private val captured = object : CameraCaptureSession.CaptureCallback() {
-        override fun onCaptureCompleted(s: CameraCaptureSession, req: CaptureRequest, r: TotalCaptureResult) {
-            val tNs = r.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
-            val iso = r.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: return
-            shotT = tNs / 1e9f; shotIso = iso
-            control(tNs / 1e9f, iso)
-        }
-    }
-
-    private fun control(tS: Float, iso: Int) {
-        val now = System.currentTimeMillis()
-        if (manual) { if (now - lastInfoMs > 500) info(); return } // ARCore が動いている間は何も送らない
-        if (now - startMs < AUTO_SKIP_MS) return
-        autoE += tS * iso; autoIso += iso.toFloat()
-        if (now - startMs < AUTO_MS || autoE.size < 10) return
-        e = median(autoE); cap = ScanShutter.isoCap(median(autoIso), isoMax)
-        manual = true
-        apply(ScanShutter.split(e, isoMin, isoMax, cap, tMinDev, tMaxDev))
-        // 新しい設定が効き始めてから ARCore を再開する
-        handler.postDelayed({ resumeAr() }, 200)
-    }
-
-    private fun apply(p: ScanShutter.Plan) {
-        val b = builder ?: return
-        if (tvPriority && android.os.Build.VERSION.SDK_INT >= 35) {
-            // シャッター優先：露出時間はこちらで決め、ISO はカメラが明るさに合わせる
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            b.set(CaptureRequest.CONTROL_AE_PRIORITY_MODE, CameraMetadata.CONTROL_AE_PRIORITY_MODE_SENSOR_EXPOSURE_TIME_PRIORITY)
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
-        } else {
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
-            b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
-            b.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
-        }
-        plan = p
-        repeat()
-        info()
-    }
-
-    private fun info() {
-        lastInfoMs = System.currentTimeMillis()
-        val t = shotT
-        onInfo(if (!manual) "露出を測っています…" else if (t > 0f) "シャッター 1/%.0f s  ISO %d".format(1f / t, shotIso) else "シャッター 調整中")
+            val f = File(dir, "still_%04d.jpg".format(m.index))
+            f.writeBytes(b)
+            stillsSaved++
+            val sz = stillSize ?: Size(0, 0)
+            onStill?.invoke(Still(m.index, ts, f, sz.width, sz.height, m.exposureS, m.iso, m.focus))
+            onInfo("写真：静止画 1/%.0f s ISO %d".format(1f / m.exposureS, m.iso))
+        } catch (x: Exception) { stillsFailed++ }
     }
 
     /** ARCore を止めてからカメラを閉じる（閉じ終わるまで最大 1.5 s 待つ） */
     fun close() {
         closing = true
-        if (arActive) { try { session.pause() } catch (x: Exception) {} ; arActive = false }
+        if (arActive) { try { session.pause() } catch (x: Exception) {}; arActive = false }
         handler.post {
             try { capture?.close() } catch (x: Exception) {}
             capture = null
@@ -205,16 +217,15 @@ class ScanSharedCamera(
             device = null
         }
         closed?.await(1500, TimeUnit.MILLISECONDS)
+        busySinceMs = 0L
     }
 
-    fun release() { thread.quitSafely() }
-
-    private fun median(a: List<Float>): Float = a.sorted()[a.size / 2]
+    fun release() { try { reader?.close() } catch (x: Exception) {}; reader = null; thread.quitSafely() }
 
     companion object {
-        /** 開いた直後は自動露出が落ち着かないので使わない */
-        const val AUTO_SKIP_MS = 600L
-        /** 自動露出で測る時間 */
-        const val AUTO_MS = 1500L
+        /** 静止画の幅の上限（4080×2296 なら約 940 万画素） */
+        const val MAX_STILL_W = 4096
+        /** 静止画の ISO の上限（これを超える暗さではシャッターを遅くする） */
+        const val STILL_ISO_MAX = 3200
     }
 }
