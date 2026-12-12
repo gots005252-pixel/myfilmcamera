@@ -1,0 +1,283 @@
+package com.myfilmcamera.scan3d
+
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * 減らした面に写真を貼る（v0.67.0）。
+ * 1) 写真ごとに面を描いて（三角形の番号の奥行きバッファ）、見えている三角形を知る
+ * 2) 三角形ごとに一番よい写真（写る面積 × 向きの cos、白飛びの多い写真は除く）を選び、隣と同じ写真になるようにならす
+ * 3) 同じ写真のつながった三角形を「切れ端」にまとめ、写真から四角く切り出してアトラス（正方形）に棚詰めする
+ * 色の段差（写真ごとの明るさの違い）は直さない。写真のない三角形は頂点色の平均で塗る
+ */
+object ScanTexture {
+    const val MIN_COS = 0.2f
+    const val MIN_VISIBLE = 0.6f
+    const val PAD = 2
+    const val MAX_ATLAS = 2048
+    const val SMOOTH_ITERS = 4
+
+    class Result(
+        val positions: FloatArray, val normals: FloatArray, val uvs: FloatArray, val colors: IntArray, val indices: IntArray,
+        val atlas: IntArray, val size: Int, val log: String,
+    ) {
+        val vertexCount get() = positions.size / 3
+        val triangleCount get() = indices.size / 3
+        fun png(): ByteArray = encodePng(atlas, size, size)
+    }
+
+    fun run(m: Mesh, imgs: List<ScanRefine.Img>): Result {
+        val nt = m.triangleCount; val ni = imgs.size; val p = m.positions; val F = m.indices
+        // 三角形の法線と重心
+        val tn = FloatArray(nt * 3); val tc = FloatArray(nt * 3)
+        for (t in 0 until nt) {
+            val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
+            val ux = p[b * 3] - p[a * 3]; val uy = p[b * 3 + 1] - p[a * 3 + 1]; val uz = p[b * 3 + 2] - p[a * 3 + 2]
+            val vx = p[c * 3] - p[a * 3]; val vy = p[c * 3 + 1] - p[a * 3 + 1]; val vz = p[c * 3 + 2] - p[a * 3 + 2]
+            var nx = uy * vz - uz * vy; var ny = uz * vx - ux * vz; var nz = ux * vy - uy * vx
+            val l = sqrt(nx * nx + ny * ny + nz * nz); if (l > 0) { nx /= l; ny /= l; nz /= l }
+            tn[t * 3] = nx; tn[t * 3 + 1] = ny; tn[t * 3 + 2] = nz
+            for (k in 0..2) tc[t * 3 + k] = (p[a * 3 + k] + p[b * 3 + k] + p[c * 3 + k]) / 3
+        }
+        // 面の向きが外向きか（重心から見て法線が外を向くか）。SurfaceNets の向きに依らないよう、全体の重心で決める
+        val cx = (0 until nt).map { tc[it * 3] }.average().toFloat(); val cy = (0 until nt).map { tc[it * 3 + 1] }.average().toFloat(); val cz = (0 until nt).map { tc[it * 3 + 2] }.average().toFloat()
+        var outward = 0
+        for (t in 0 until nt) if ((tc[t * 3] - cx) * tn[t * 3] + (tc[t * 3 + 1] - cy) * tn[t * 3 + 1] + (tc[t * 3 + 2] - cz) * tn[t * 3 + 2] > 0) outward++
+        val sgn = if (outward * 2 >= nt) 1f else -1f
+
+        // 1)・2) 写真ごとの得点
+        val score = FloatArray(nt * ni)
+        val uvPx = FloatArray(ni * m.vertexCount * 2)
+        val c3 = FloatArray(3)
+        for ((k, im) in imgs.withIndex()) {
+            val w = im.w; val h = im.h
+            val z = FloatArray(m.vertexCount); val off = k * m.vertexCount * 2
+            for (v in 0 until m.vertexCount) {
+                im.pose.toCam(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], c3)
+                z[v] = c3[2]
+                uvPx[off + v * 2] = if (c3[2] > 0.05f) im.k.fx * c3[0] / c3[2] + im.k.cx - im.k.centerOffset else -1e6f
+                uvPx[off + v * 2 + 1] = if (c3[2] > 0.05f) im.k.fy * c3[1] / c3[2] + im.k.cy - im.k.centerOffset else -1e6f
+            }
+            val id = IntArray(w * h) { -1 }; val zb = FloatArray(w * h) { Float.MAX_VALUE }
+            val cnt = IntArray(nt); val spec = IntArray(nt); val area = FloatArray(nt)
+            for (t in 0 until nt) {
+                val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
+                if (z[a] <= 0.05f || z[b] <= 0.05f || z[c] <= 0.05f) continue
+                raster(uvPx, off, a, b, c, w, h) { x, y, l0, l1, l2 ->
+                    val zz = l0 * z[a] + l1 * z[b] + l2 * z[c]; val i = y * w + x
+                    if (zz < zb[i]) { zb[i] = zz; id[i] = t }
+                }
+            }
+            for (i in 0 until w * h) { val t = id[i]; if (t >= 0) { cnt[t]++; if (im.spec[i]) spec[t]++ } }
+            val C = im.pose.t
+            for (t in 0 until nt) {
+                val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
+                if (z[a] <= 0.05f || z[b] <= 0.05f || z[c] <= 0.05f) continue
+                var inside = true
+                for (v in intArrayOf(a, b, c)) { val u = uvPx[off + v * 2]; val vv = uvPx[off + v * 2 + 1]; if (u < PAD || vv < PAD || u > w - 1 - PAD || vv > h - 1 - PAD) inside = false }
+                if (!inside) continue
+                val ar = kotlin.math.abs((uvPx[off + b * 2] - uvPx[off + a * 2]) * (uvPx[off + c * 2 + 1] - uvPx[off + a * 2 + 1]) -
+                    (uvPx[off + c * 2] - uvPx[off + a * 2]) * (uvPx[off + b * 2 + 1] - uvPx[off + a * 2 + 1])) / 2
+                area[t] = ar
+                var dx = C[0] - tc[t * 3]; var dy = C[1] - tc[t * 3 + 1]; var dz = C[2] - tc[t * 3 + 2]
+                val l = sqrt(dx * dx + dy * dy + dz * dz); dx /= l; dy /= l; dz /= l
+                val cs = sgn * (dx * tn[t * 3] + dy * tn[t * 3 + 1] + dz * tn[t * 3 + 2])
+                if (cs < MIN_COS) continue
+                val vis = if (ar < 1f) 1f else min(1f, cnt[t] / ar)
+                if (vis < MIN_VISIBLE || (cnt[t] > 0 && spec[t] * 3 > cnt[t])) continue
+                score[t * ni + k] = max(ar, 0.5f) * cs * cs
+            }
+        }
+        // 隣（辺を共有する三角形）
+        val nb = IntArray(nt * 3) { -1 }
+        run {
+            val e = HashMap<Long, Int>()
+            for (t in 0 until nt) for (k in 0..2) {
+                val a = F[t * 3 + k]; val b = F[t * 3 + (k + 1) % 3]
+                val key = if (a < b) (a.toLong() shl 32) or b.toLong() else (b.toLong() shl 32) or a.toLong()
+                val o = e.remove(key)
+                if (o == null) e[key] = t * 3 + k else { nb[t * 3 + k] = o / 3; nb[o] = t }
+            }
+        }
+        val label = IntArray(nt) { t -> var bk = -1; var bs = 0f; for (k in 0 until ni) if (score[t * ni + k] > bs) { bs = score[t * ni + k]; bk = k }; bk }
+        repeat(SMOOTH_ITERS) {
+            val nl = label.copyOf()
+            for (t in 0 until nt) {
+                val best = label[t]; if (best < 0) continue
+                val bs = score[t * ni + best]
+                var pick = best; var pv = bs * (1 + 0.6f * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == best })
+                for (q in 0..2) {
+                    val o = nb[t * 3 + q]; if (o < 0) continue
+                    val k = label[o]; if (k < 0 || k == pick) continue
+                    val s = score[t * ni + k]; if (s <= 0f) continue
+                    val v = s * (1 + 0.6f * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == k })
+                    if (v > pv) { pv = v; pick = k }
+                }
+                nl[t] = pick
+            }
+            System.arraycopy(nl, 0, label, 0, nt)
+        }
+        // 3) 切れ端（同じ写真のつながり）
+        val chart = IntArray(nt) { -1 }; var nc = 0; val q = IntArray(nt)
+        val charts = ArrayList<IntArray>()
+        for (s in 0 until nt) {
+            if (chart[s] >= 0 || label[s] < 0) continue
+            var head = 0; var tail = 0; q[tail++] = s; chart[s] = nc
+            while (head < tail) { val t = q[head++]; for (k in 0..2) { val o = nb[t * 3 + k]; if (o >= 0 && chart[o] < 0 && label[o] == label[s]) { chart[o] = nc; q[tail++] = o } } }
+            charts += q.copyOf(tail); nc++
+        }
+        // 切れ端ごとの写真の四角
+        class Rect(val c: Int, val k: Int, val x0: Int, val y0: Int, val w: Int, val h: Int) { var ax = 0; var ay = 0 }
+        val rects = charts.mapIndexed { ci, ts ->
+            val k = label[ts[0]]; val off = k * m.vertexCount * 2
+            var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+            for (t in ts) for (j in 0..2) { val v = F[t * 3 + j]; x0 = min(x0, uvPx[off + v * 2]); x1 = max(x1, uvPx[off + v * 2]); y0 = min(y0, uvPx[off + v * 2 + 1]); y1 = max(y1, uvPx[off + v * 2 + 1]) }
+            val ix0 = (x0.toInt() - PAD).coerceAtLeast(0); val iy0 = (y0.toInt() - PAD).coerceAtLeast(0)
+            val ix1 = (x1.toInt() + 1 + PAD).coerceAtMost(imgs[k].w - 1); val iy1 = (y1.toInt() + 1 + PAD).coerceAtMost(imgs[k].h - 1)
+            Rect(ci, k, ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
+        }
+        // 写真のない三角形用の 4×4（灰色の平均）
+        val noTex = (0 until nt).filter { label[it] < 0 }
+        val totalArea = rects.sumOf { it.w.toLong() * it.h } + 16
+        var size = 256; while (size < MAX_ATLAS && size.toLong() * size < totalArea * 1.4) size *= 2
+        var scale = 1f
+        fun pack(sc: Float): Boolean {
+            var x = 0; var y = 0; var rowH = 0
+            for (r in rects.sortedByDescending { it.h }) {
+                val rw = max(1, (r.w * sc).toInt() + 1); val rh = max(1, (r.h * sc).toInt() + 1)
+                if (x + rw > size) { x = 0; y += rowH; rowH = 0 }
+                if (rw > size || y + rh > size - 4) return false
+                r.ax = x; r.ay = y; x += rw; rowH = max(rowH, rh)
+            }
+            return true
+        }
+        while (!pack(scale)) scale *= 0.9f
+        // 明るさをそろえる：三角形の重心の色を、写っているすべての写真で見て中央値（明るさ順）を基準にし、
+        // 切れ端ごとに「基準の和 ÷ 選んだ写真の和」を色ごとの倍率にする（0.6〜1.6）
+        val gain = Array(charts.size) { floatArrayOf(1f, 1f, 1f) }
+        run {
+            val ref = FloatArray(nt * 3); val own = FloatArray(nt * 3); val okT = BooleanArray(nt)
+            val cs = IntArray(ni); val ls = FloatArray(ni)
+            for (t in 0 until nt) {
+                if (label[t] < 0) continue
+                var n = 0
+                for (k in 0 until ni) {
+                    if (score[t * ni + k] <= 0f) continue
+                    val off = k * m.vertexCount * 2; val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
+                    val u = (uvPx[off + a * 2] + uvPx[off + b * 2] + uvPx[off + c * 2]) / 3; val v = (uvPx[off + a * 2 + 1] + uvPx[off + b * 2 + 1] + uvPx[off + c * 2 + 1]) / 3
+                    val col = bilinear(imgs[k], u, v); cs[n] = col
+                    ls[n] = ((col shr 16) and 255) * 0.299f + ((col shr 8) and 255) * 0.587f + (col and 255) * 0.114f
+                    if (k == label[t]) for (ch in 0..2) own[t * 3 + ch] = ((col shr (16 - 8 * ch)) and 255).toFloat()
+                    n++
+                }
+                if (n < 2) continue
+                val ord = (0 until n).sortedBy { ls[it] }; val med = cs[ord[n / 2]]
+                for (ch in 0..2) ref[t * 3 + ch] = ((med shr (16 - 8 * ch)) and 255).toFloat()
+                okT[t] = true
+            }
+            for ((ci, ts) in charts.withIndex()) {
+                val sr = FloatArray(3); val so = FloatArray(3)
+                for (t in ts) if (okT[t]) for (ch in 0..2) { sr[ch] += ref[t * 3 + ch]; so[ch] += own[t * 3 + ch] }
+                for (ch in 0..2) if (so[ch] > 1f && sr[ch] > 1f) gain[ci][ch] = (sr[ch] / so[ch]).coerceIn(0.6f, 1.6f)
+            }
+        }
+        val atlas = IntArray(size * size) { 0xFF808080.toInt() }
+        for (r in rects) {
+            val im = imgs[r.k]; val g = gain[r.c]
+            val rw = max(1, (r.w * scale).toInt() + 1); val rh = max(1, (r.h * scale).toInt() + 1)
+            for (yy in 0 until rh) for (xx in 0 until rw) {
+                val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
+                val c = bilinear(im, sx, sy)
+                atlas[(r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
+                    ((((c shr 8) and 255) * g[1]).toInt().coerceIn(0, 255) shl 8) or (((c and 255) * g[2]).toInt().coerceIn(0, 255))
+            }
+        }
+        // 灰色の場所（右下の 4×4）
+        var gr = 0L; var gg = 0L; var gb = 0L; var gn = 0
+        for (t in noTex) for (j in 0..2) { val c = m.colors[F[t * 3 + j]]; gr += (c shr 16) and 255; gg += (c shr 8) and 255; gb += c and 255; gn++ }
+        val gray = if (gn == 0) 0x808080 else ((gr / gn).toInt() shl 16) or ((gg / gn).toInt() shl 8) or (gb / gn).toInt()
+        for (yy in size - 4 until size) for (xx in size - 4 until size) atlas[yy * size + xx] = gray or (0xFF shl 24)
+        // 頂点を（頂点, 切れ端）ごとに作り直す
+        val vmap = HashMap<Long, Int>()
+        val pos = ArrayList<Float>(); val uv = ArrayList<Float>(); val idx = IntArray(nt * 3)
+        for (t in 0 until nt) for (j in 0..2) {
+            val v = F[t * 3 + j]; val ci = chart[t]
+            val key = (v.toLong() shl 32) or (ci + 1).toLong()
+            idx[t * 3 + j] = vmap.getOrPut(key) {
+                for (a in 0..2) pos += p[v * 3 + a]
+                if (ci < 0) { uv += (size - 2f) / size; uv += (size - 2f) / size }
+                else {
+                    val r = rects[ci]; val off = r.k * m.vertexCount * 2
+                    uv += (r.ax + (uvPx[off + v * 2] - r.x0 + 0.5f) * scale) / size
+                    uv += (r.ay + (uvPx[off + v * 2 + 1] - r.y0 + 0.5f) * scale) / size
+                }
+                pos.size / 3 - 1
+            }
+        }
+        val P = pos.toFloatArray(); val UV = uv.toFloatArray(); val nv = P.size / 3
+        val mesh = Mesh(P, FloatArray(nv * 3), IntArray(nv), FloatArray(nv), idx)
+        ScanSimplify.vertexNormals(mesh)
+        // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
+        val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
+        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f verts $nv\n".format(scale)
+        return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
+    }
+
+    private fun bilinear(im: ScanRefine.Img, x: Float, y: Float): Int {
+        val x0 = x.toInt().coerceIn(0, im.w - 1); val y0 = y.toInt().coerceIn(0, im.h - 1)
+        val x1 = min(x0 + 1, im.w - 1); val y1 = min(y0 + 1, im.h - 1)
+        val fx = (x - x0).coerceIn(0f, 1f); val fy = (y - y0).coerceIn(0f, 1f)
+        fun ch(c: Int, s: Int) = (c shr s) and 255
+        var out = 0xFF shl 24
+        for (s in intArrayOf(16, 8, 0)) {
+            val a = ch(im.rgb[y0 * im.w + x0], s) * (1 - fx) + ch(im.rgb[y0 * im.w + x1], s) * fx
+            val b = ch(im.rgb[y1 * im.w + x0], s) * (1 - fx) + ch(im.rgb[y1 * im.w + x1], s) * fx
+            out = out or ((a * (1 - fy) + b * fy + 0.5f).toInt().coerceIn(0, 255) shl s)
+        }
+        return out
+    }
+
+    /** 三角形の内側の画素（中心）ごとに重心座標を渡す */
+    private inline fun raster(uv: FloatArray, off: Int, a: Int, b: Int, c: Int, w: Int, h: Int, f: (Int, Int, Float, Float, Float) -> Unit) {
+        val ax = uv[off + a * 2]; val ay = uv[off + a * 2 + 1]; val bx = uv[off + b * 2]; val by = uv[off + b * 2 + 1]; val cx = uv[off + c * 2]; val cy = uv[off + c * 2 + 1]
+        val d = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay); if (kotlin.math.abs(d) < 1e-6f) return
+        val x0 = max(0, kotlin.math.floor(min(ax, min(bx, cx))).toInt()); val x1 = min(w - 1, kotlin.math.ceil(max(ax, max(bx, cx))).toInt())
+        val y0 = max(0, kotlin.math.floor(min(ay, min(by, cy))).toInt()); val y1 = min(h - 1, kotlin.math.ceil(max(ay, max(by, cy))).toInt())
+        if (x1 - x0 > w || y1 - y0 > h) return
+        for (y in y0..y1) for (x in x0..x1) {
+            val px = x.toFloat(); val py = y.toFloat()
+            val l1 = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) / d
+            val l2 = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) / d
+            val l0 = 1 - l1 - l2
+            if (l0 >= -1e-4f && l1 >= -1e-4f && l2 >= -1e-4f) f(x, y, l0, l1, l2)
+        }
+    }
+
+    /** RGB の PNG（Android に依らない） */
+    fun encodePng(px: IntArray, w: Int, h: Int): ByteArray {
+        val raw = ByteArray((w * 3 + 1) * h)
+        var o = 0
+        for (y in 0 until h) { raw[o++] = 0; for (x in 0 until w) { val c = px[y * w + x]; raw[o++] = (c shr 16).toByte(); raw[o++] = (c shr 8).toByte(); raw[o++] = c.toByte() } }
+        val def = Deflater(6); def.setInput(raw); def.finish()
+        val z = ByteArrayOutputStream(); val buf = ByteArray(65536)
+        while (!def.finished()) { val n = def.deflate(buf); z.write(buf, 0, n) }
+        def.end()
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 13, 10, 26, 10))
+        fun chunk(type: String, data: ByteArray) {
+            out.write(ByteBuffer.allocate(4).putInt(data.size).array())
+            val t = type.toByteArray(Charsets.US_ASCII); out.write(t); out.write(data)
+            val crc = CRC32(); crc.update(t); crc.update(data)
+            out.write(ByteBuffer.allocate(4).putInt(crc.value.toInt()).array())
+        }
+        chunk("IHDR", ByteBuffer.allocate(13).putInt(w).putInt(h).put(8).put(2).put(0).put(0).put(0).array())
+        chunk("IDAT", z.toByteArray())
+        chunk("IEND", ByteArray(0))
+        return out.toByteArray()
+    }
+}

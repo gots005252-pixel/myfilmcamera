@@ -62,6 +62,7 @@ fun main(args: Array<String>) {
     print(r.log)
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
     File(out, "model.ply").outputStream().use { ScanExport.writePly(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
+    r.textured?.let { tx -> File(out, "textured.glb").outputStream().use { ScanExport.writeTexturedGlb(tx, floatArrayOf(0f, 0f, 0f), it) }; File(out, "atlas.png").writeBytes(tx.png()) }
     System.err.println("total %.0f s".format((System.nanoTime() - t0) / 1e9))
 }
 object ScanEngineConst { const val MAX = 60 }

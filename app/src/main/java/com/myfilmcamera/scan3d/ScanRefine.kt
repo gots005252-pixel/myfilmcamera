@@ -43,7 +43,7 @@ object ScanRefine {
         val threads: Int = 4,
     )
 
-    class Result(val tsdf: Tsdf, val mesh: Mesh, val log: String, val kept: Float)
+    class Result(val tsdf: Tsdf, val mesh: Mesh, val log: String, val kept: Float, val textured: ScanTexture.Result? = null)
 
     /** 視線の角度 4〜30° の写真を、12° に近い順に n 枚 */
     fun neighbors(imgs: List<Img>, n: Int): List<IntArray> = imgs.indices.map { k ->
@@ -807,6 +807,13 @@ object ScanRefine {
         smoothMesh(m)
         val rc = recolor(m, imgs, o.threads)
         lap("smooth + recolor %d/%d".format(rc, m.vertexCount))
-        return Result(t, m, log.toString(), keptRatio)
+        // v0.67.0：三角形を減らして写真を貼る（1990 年代の CG 程度）。失敗しても細かい面は残す
+        progress("写真を貼る", 0, 1)
+        val tex = try {
+            val s = ScanSimplify.run(m)
+            lap("simplify tris ${s.triangleCount}")
+            ScanTexture.run(s, imgs).also { log.append(it.log); lap("texture") }
+        } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
+        return Result(t, m, log.toString(), keptRatio, tex)
     }
 }

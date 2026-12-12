@@ -84,6 +84,52 @@ object ScanExport {
         out.write(bh.array()); out.write(bb)
     }
 
+    /**
+     * テクスチャを貼った GLB（v0.67.0）。POSITION・NORMAL・TEXCOORD_0、色は PNG のテクスチャ（照明を当てない材質）。
+     * アプリの中で見る用の頂点色は _COLOR（glTF の約束で他のビューアは無視する。COLOR_0 にするとテクスチャに掛け算される）
+     */
+    fun writeTexturedGlb(r: ScanTexture.Result, origin: FloatArray, out: OutputStream, generator: String = "MyFilmCamera") {
+        val nv = r.vertexCount; val png = r.png()
+        val posBytes = nv * 12; val nrmBytes = nv * 12; val colBytes = nv * 12; val uvBytes = nv * 8; val idxBytes = r.indices.size * 4
+        val imgOff = posBytes + nrmBytes + colBytes + uvBytes + idxBytes
+        val imgPad = (4 - png.size % 4) % 4
+        val bin = ByteBuffer.allocate(imgOff + png.size + imgPad).order(ByteOrder.LITTLE_ENDIAN)
+        val mn = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE); val mx = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+        for (v in 0 until nv) for (c in 0 until 3) { val x = r.positions[v * 3 + c] - origin[c]; bin.putFloat(x); if (x < mn[c]) mn[c] = x; if (x > mx[c]) mx[c] = x }
+        if (nv == 0) { mn.fill(0f); mx.fill(0f) }
+        for (x in r.normals) bin.putFloat(x)
+        for (v in 0 until nv) { val c = r.colors[v]; bin.putFloat(srgbToLinear((c shr 16) and 255)); bin.putFloat(srgbToLinear((c shr 8) and 255)); bin.putFloat(srgbToLinear(c and 255)) }
+        for (x in r.uvs) bin.putFloat(x)
+        for (i in r.indices) bin.putInt(i)
+        bin.put(png); repeat(imgPad) { bin.put(0) }
+        val json = """{"asset":{"version":"2.0","generator":${q(generator)}},""" +
+            """"extensionsUsed":["KHR_materials_unlit"],"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],""" +
+            """"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}],""" +
+            """"samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}],"images":[{"bufferView":5,"mimeType":"image/png"}],"textures":[{"sampler":0,"source":0}],""" +
+            """"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"_COLOR":2,"TEXCOORD_0":3},"indices":4,"material":0,"mode":4}]}],""" +
+            """"buffers":[{"byteLength":${bin.capacity()}}],""" +
+            """"bufferViews":[""" +
+            """{"buffer":0,"byteOffset":0,"byteLength":$posBytes,"target":34962},""" +
+            """{"buffer":0,"byteOffset":$posBytes,"byteLength":$nrmBytes,"target":34962},""" +
+            """{"buffer":0,"byteOffset":${posBytes + nrmBytes},"byteLength":$colBytes,"target":34962},""" +
+            """{"buffer":0,"byteOffset":${posBytes + nrmBytes + colBytes},"byteLength":$uvBytes,"target":34962},""" +
+            """{"buffer":0,"byteOffset":${posBytes + nrmBytes + colBytes + uvBytes},"byteLength":$idxBytes,"target":34963},""" +
+            """{"buffer":0,"byteOffset":$imgOff,"byteLength":${png.size}}],""" +
+            """"accessors":[""" +
+            """{"bufferView":0,"componentType":5126,"count":$nv,"type":"VEC3","min":[${f(mn[0])},${f(mn[1])},${f(mn[2])}],"max":[${f(mx[0])},${f(mx[1])},${f(mx[2])}]},""" +
+            """{"bufferView":1,"componentType":5126,"count":$nv,"type":"VEC3"},""" +
+            """{"bufferView":2,"componentType":5126,"count":$nv,"type":"VEC3"},""" +
+            """{"bufferView":3,"componentType":5126,"count":$nv,"type":"VEC2"},""" +
+            """{"bufferView":4,"componentType":5125,"count":${r.indices.size},"type":"SCALAR"}]}"""
+        var jb = json.toByteArray(Charsets.UTF_8)
+        jb = jb + ByteArray((4 - jb.size % 4) % 4) { 0x20 }
+        val bb = bin.array()
+        val head = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+        head.putInt(0x46546C67).putInt(2).putInt(12 + 8 + jb.size + 8 + bb.size).putInt(jb.size).putInt(0x4E4F534A)
+        out.write(head.array()); out.write(jb)
+        out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(bb.size).putInt(0x004E4942).array()); out.write(bb)
+    }
+
     fun writePly(m: Mesh, origin: FloatArray, out: OutputStream) {
         val nv = m.vertexCount
         val header = "ply\nformat binary_little_endian 1.0\ncomment MyFilmCamera 3D scan, meters, +Y up\n" +

@@ -58,8 +58,9 @@ object ScanLibrary {
         val nrm = if (attrs.has("NORMAL")) floats(attrs.getInt("NORMAL")) else FloatArray(pos.size)
         val nv = pos.size / 3
         val colors = IntArray(nv) { 0x808080 }
-        if (attrs.has("COLOR_0")) {
-            val c = floats(attrs.getInt("COLOR_0"))
+        val colKey = if (attrs.has("COLOR_0")) "COLOR_0" else "_COLOR" // v0.67.0 のテクスチャ付きは _COLOR
+        if (attrs.has(colKey)) {
+            val c = floats(attrs.getInt(colKey))
             fun s(x: Float) = ((if (x <= 0.0031308f) x * 12.92f else 1.055f * x.toDouble().pow(1 / 2.4).toFloat() - 0.055f) * 255 + 0.5f).toInt().coerceIn(0, 255)
             for (i in 0 until nv) colors[i] = (s(c[i * 3]) shl 16) or (s(c[i * 3 + 1]) shl 8) or s(c[i * 3 + 2])
         }

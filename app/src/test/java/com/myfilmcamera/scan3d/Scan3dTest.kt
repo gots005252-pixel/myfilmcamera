@@ -315,4 +315,25 @@ class Scan3dTest {
         assertEquals(3.0, g.maxFlow(), 1e-9)
         assertTrue(g.inSource(0)); assertFalse(g.inSource(2))
     }
+
+    /** v0.67.0：球の面を 500 三角形に減らしても、頂点が球の上に残る（半径の誤差 5% 以内）。PNG の頭が正しい */
+    @Test fun simplifySphereAndPng() {
+        val n = 40; val pos = ArrayList<Float>(); val idx = ArrayList<Int>()
+        for (i in 0..n) for (j in 0 until n) { val th = PI * i / n; val ph = 2 * PI * j / n
+            pos += (sin(th) * cos(ph)).toFloat() * 0.1f; pos += cos(th).toFloat() * 0.1f; pos += (sin(th) * sin(ph)).toFloat() * 0.1f }
+        // 極は同じ点が並ぶので、帯の四角形を 2 枚に分ける（縮約で極は自然に縮む）
+        for (i in 0 until n) for (j in 0 until n) { val a = i * n + j; val b = i * n + (j + 1) % n; val c = (i + 1) * n + j; val d = (i + 1) * n + (j + 1) % n
+            if (i > 0) { idx += a; idx += c; idx += b }; if (i < n - 1) { idx += b; idx += c; idx += d } }
+        val nv = pos.size / 3
+        // 極の重複点を 1 つにまとめる
+        val remap = IntArray(nv) { when { it < n -> 0; it >= n * n -> n * n; else -> it } }
+        val m = Mesh(pos.toFloatArray(), FloatArray(nv * 3), IntArray(nv), FloatArray(nv), idx.map { remap[it] }.toIntArray())
+        val s = ScanSimplify.run(m, 500)
+        println("simplify ${m.triangleCount} -> ${s.triangleCount}")
+        assertTrue(s.triangleCount <= 520)
+        for (v in 0 until s.vertexCount) { val r = sqrt(s.positions[v * 3] * s.positions[v * 3] + s.positions[v * 3 + 1] * s.positions[v * 3 + 1] + s.positions[v * 3 + 2] * s.positions[v * 3 + 2]); assertEquals(0.1f, r, 0.005f) }
+        val png = ScanTexture.encodePng(IntArray(16) { 0xFF0000 }, 4, 4)
+        assertEquals(0x89.toByte(), png[0]); assertEquals('P'.code.toByte(), png[1])
+        val img = javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(png)); assertEquals(0xFF0000, img.getRGB(2, 2) and 0xFFFFFF)
+    }
 }

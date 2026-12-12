@@ -196,6 +196,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var depthK: Intrinsics? = null
     private var colorK: Intrinsics? = null
     private var mesh: Mesh? = null
+    @Volatile private var textured: ScanTexture.Result? = null // v0.67.0：保存する GLB（減らした面＋写真）
     private var lastPreviewMs = 0L
 
     @Volatile private var newPoints: FloatArray? = null
@@ -318,7 +319,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     // 仕上げ：写真から細かい形を作り直す（失敗したら ARCore の深度の面のまま）
                     var tm: Tsdf = t
                     if (photos.size >= MIN_REFINE_PHOTOS) refine(t)?.let { r ->
-                        if (r.mesh.triangleCount >= 1000) { m = r.mesh; tm = r.tsdf; tsdf = r.tsdf; mesh = m; publishPoints(m) }
+                        if (r.mesh.triangleCount >= 1000) { m = r.mesh; tm = r.tsdf; tsdf = r.tsdf; mesh = m; textured = r.textured; publishPoints(m) }
                     }
                     measure(m, tm)
                     showModel(m); viewing = m.triangleCount > 0
@@ -388,7 +389,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     private fun resetOnWorker() {
-        tsdf = null; mesh = null; frames.clear(); clearJpegs(); dims = null; triangles = 0
+        tsdf = null; mesh = null; textured = null; frames.clear(); clearJpegs(); dims = null; triangles = 0
         newPoints = null; pointsChanged = true
     }
 
@@ -791,7 +792,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
         val origin = t.origin().also { it[1] = tableY }
         if (m != null && m.triangleCount > 0) {
-            write(dir, "model.glb", "model/gltf-binary") { ScanExport.writeGlb(m, origin, it, "MyFilmCamera $version") }
+            val tx = textured
+            write(dir, "model.glb", "model/gltf-binary") { if (tx != null) ScanExport.writeTexturedGlb(tx, origin, it, "MyFilmCamera $version") else ScanExport.writeGlb(m, origin, it, "MyFilmCamera $version") }
             write(dir, "points.ply", "application/octet-stream") { ScanExport.writePly(m, origin, it) }
         }
         val meta = ScanMeta(version, params.target, t.boxCenter, t.boxSize, t.voxel,
