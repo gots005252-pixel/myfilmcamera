@@ -124,7 +124,35 @@ object ScanRefine {
     const val FAR = -1f
 
     /** 1 枚の深度 [m] と確からしさ（ZNCC）。0 は無効、FAR は箱より奥 */
-    fun depthMap(ref: Img, nbs: List<Img>, zmin: Float, zmax: Float, o: Options): Pair<FloatArray, FloatArray> {
+    /**
+     * v0.70.0：箱が写る範囲（＋ZNCC の窓の分）だけで深度を測る。箱の外の画素の視線は箱を通らず、形にも空きの判定にも使われない。
+     * 範囲の中の画素の値は、全体で測ったときと同じ。範囲の外は深度 0・確からしさ −1
+     */
+    fun depthMap(ref: Img, nbs: List<Img>, zmin: Float, zmax: Float, o: Options, center: FloatArray, size: Float): Pair<FloatArray, FloatArray> {
+        val k = ref.k; val c = FloatArray(3); val hs = size / 2
+        var u0 = Float.MAX_VALUE; var v0 = Float.MAX_VALUE; var u1 = -Float.MAX_VALUE; var v1 = -Float.MAX_VALUE
+        for (a in -1..1 step 2) for (b in -1..1 step 2) for (e in -1..1 step 2) {
+            ref.pose.toCam(center[0] + a * hs, center[1] + b * hs, center[2] + e * hs, c)
+            if (c[2] <= 0.05f) return depthMapAll(ref, nbs, zmin, zmax, o)
+            val u = k.fx * c[0] / c[2] + k.cx - k.centerOffset; val v = k.fy * c[1] / c[2] + k.cy - k.centerOffset
+            u0 = min(u0, u); u1 = max(u1, u); v0 = min(v0, v); v1 = max(v1, v)
+        }
+        val m = o.radius + 3
+        val x0 = max(0, floor(u0).toInt() - m); val y0 = max(0, floor(v0).toInt() - m)
+        val x1 = min(ref.w - 1, floor(u1).toInt() + 1 + m); val y1 = min(ref.h - 1, floor(v1).toInt() + 1 + m)
+        val cw = x1 - x0 + 1; val ch = y1 - y0 + 1
+        if (cw <= 2 * o.radius + 2 || ch <= 2 * o.radius + 2) return FloatArray(ref.w * ref.h) to FloatArray(ref.w * ref.h) { -1f }
+        if (cw * ch > 0.85f * ref.w * ref.h) return depthMapAll(ref, nbs, zmin, zmax, o)
+        val g = FloatArray(cw * ch); val rgb = IntArray(cw * ch)
+        for (y in 0 until ch) for (x in 0 until cw) { val i = (y + y0) * ref.w + x + x0; g[y * cw + x] = ref.gray[i]; rgb[y * cw + x] = ref.rgb[i] }
+        val sub = Img(cw, ch, g, rgb, Intrinsics(k.fx, k.fy, k.cx - x0, k.cy - y0, cw, ch, k.centerOffset), ref.pose)
+        val (d, cf) = depthMapAll(sub, nbs, zmin, zmax, o)
+        val depth = FloatArray(ref.w * ref.h); val conf = FloatArray(ref.w * ref.h) { -1f }
+        for (y in 0 until ch) for (x in 0 until cw) { val i = (y + y0) * ref.w + x + x0; depth[i] = d[y * cw + x]; conf[i] = cf[y * cw + x] }
+        return depth to conf
+    }
+
+    fun depthMapAll(ref: Img, nbs: List<Img>, zmin: Float, zmax: Float, o: Options): Pair<FloatArray, FloatArray> {
         val w = ref.w; val h = ref.h; val n = w * h; val W1 = w + 1; val sz = (w + 1) * (h + 1)
         val r = o.radius; val A = ((2 * r + 1) * (2 * r + 1)).toDouble()
         val Ir = DoubleArray(sz); val Ir2 = DoubleArray(sz)
@@ -757,7 +785,7 @@ object ScanRefine {
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(imgs[k].w * imgs[k].h) to FloatArray(imgs[k].w * imgs[k].h)
-                else { val (zl, zh) = depthRange(imgs[k], center, size); depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o) }
+                else { val (zl, zh) = depthRange(imgs[k], center, size); depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o, center, size) }
                 progress("深度", done.incrementAndGet(), imgs.size)
                 res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }
             }

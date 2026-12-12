@@ -52,9 +52,10 @@ object ScanSimplify {
         val pq = PriorityQueue<Cand>(edgeCount.size) { p, q -> p.cost.compareTo(q.cost) }
         fun evalErr(q: DoubleArray, x: Double, y: Double, z: Double) =
             q[0] * x * x + 2 * q[1] * x * y + 2 * q[2] * x * z + 2 * q[3] * x + q[4] * y * y + 2 * q[5] * y * z + 2 * q[6] * y + q[7] * z * z + 2 * q[8] * z + q[9]
+        val q = DoubleArray(10)
         fun push(a: Int, b: Int) {
             if (locked[a] || locked[b]) return
-            val q = DoubleArray(10) { Q[a * 10 + it] + Q[b * 10 + it] }
+            for (i in 0 until 10) q[i] = Q[a * 10 + i] + Q[b * 10 + i]
             // 最適な位置：3×3 を解く。解けなければ両端と中点のうち小さい方
             val A = doubleArrayOf(q[0], q[1], q[2], q[1], q[4], q[5], q[2], q[5], q[7])
             val det = A[0] * (A[4] * A[8] - A[5] * A[7]) - A[1] * (A[3] * A[8] - A[5] * A[6]) + A[2] * (A[3] * A[7] - A[4] * A[6])
@@ -71,8 +72,8 @@ object ScanSimplify {
                 if (dd > 2 * elen + 1e-6) { bx = mx; by = my; bz = mz }
                 best = evalErr(q, bx, by, bz)
             } else { bx = mx; by = my; bz = mz; best = evalErr(q, bx, by, bz) }
-            for (c in arrayOf(doubleArrayOf(P[a * 3], P[a * 3 + 1], P[a * 3 + 2]), doubleArrayOf(P[b * 3], P[b * 3 + 1], P[b * 3 + 2]))) {
-                val e = evalErr(q, c[0], c[1], c[2]); if (e < best) { best = e; bx = c[0]; by = c[1]; bz = c[2] }
+            for (v in intArrayOf(a, b)) {
+                val e = evalErr(q, P[v * 3], P[v * 3 + 1], P[v * 3 + 2]); if (e < best) { best = e; bx = P[v * 3]; by = P[v * 3 + 1]; bz = P[v * 3 + 2] }
             }
             pq += Cand(a, b, best, bx, by, bz, stamp[a], stamp[b])
         }
@@ -80,15 +81,26 @@ object ScanSimplify {
 
         var live = nt
         val n0 = DoubleArray(3); val n1 = DoubleArray(3)
+        // v0.70.0：縮めたあとに入れ直すのは、縮めた頂点の辺と、近くで断った辺だけ（ほかの辺の誤差と位置は変わらない）。
+        // v0.69.0 までは 2 つ先の頂点の辺まで全部入れ直していて、実機で 34 s かかった
+        val rej = arrayOfNulls<IntArrayList>(nv)
+        fun reject(a: Int, b: Int) { (rej[a] ?: IntArrayList().also { rej[a] = it }).add(b) }
+        val mark = IntArray(nv); var gen = 0
+        val nbs = IntArrayList()
         while (live > target && pq.isNotEmpty()) {
             val c = pq.poll()
             val a = c.a; val b = c.b
             if (!vAlive[a] || !vAlive[b] || stamp[a] != c.sa || stamp[b] != c.sb) continue
             // 共有する隣の頂点が 2 つでなければ（つながりが壊れる）縮めない
-            val na = HashSet<Int>(); for (t in vf[a]) if (alive[t]) for (k in 0..2) na += F[t * 3 + k]
-            var shared = 0; val nbB = HashSet<Int>(); for (t in vf[b]) if (alive[t]) for (k in 0..2) nbB += F[t * 3 + k]
-            for (v in nbB) if (v != a && v != b && v in na) shared++
-            if (shared != 2) continue
+            gen++
+            for (t in vf[a]) if (alive[t]) for (k in 0..2) mark[F[t * 3 + k]] = gen
+            gen++
+            var shared = 0
+            for (t in vf[b]) if (alive[t]) for (k in 0..2) { val v = F[t * 3 + k]
+                if (mark[v] == gen - 1 && v != a && v != b) shared++
+                if (mark[v] == gen - 1 || mark[v] == gen) mark[v] = gen + 1 }
+            gen++
+            if (shared != 2) { reject(a, b); continue }
             // 裏返りの検査（a または b の面で、両方を含まないもの）
             var flip = false
             for (v in intArrayOf(a, b)) for (t in vf[v]) {
@@ -103,7 +115,7 @@ object ScanSimplify {
                 P[v * 3] = ox; P[v * 3 + 1] = oy; P[v * 3 + 2] = oz
                 if (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2] < 0.2 || ar < 1e-12) { flip = true; break }
             }
-            if (flip) continue
+            if (flip) { reject(a, b); continue }
             // b を a に縮める
             P[a * 3] = c.x; P[a * 3 + 1] = c.y; P[a * 3 + 2] = c.z
             for (i in 0 until 10) Q[a * 10 + i] += Q[b * 10 + i]
@@ -116,15 +128,15 @@ object ScanSimplify {
             }
             vAlive[b] = false; vf[b].clear()
             vf[a].removeAll { !alive[it] }
+            rej[b]?.let { r -> (rej[a] ?: IntArrayList().also { rej[a] = it }).addAll(r) }; rej[b] = null
             stamp[a]++
-            val nbs = HashSet<Int>(); for (t in vf[a]) for (k in 0..2) nbs += F[t * 3 + k]
-            nbs.remove(a)
-            for (v in nbs) { stamp[v]++ }
-            // 隣の頂点の辺を入れ直す（その頂点の古い候補はすべて無効になったので、その頂点の全部の辺）
-            val done = HashSet<Long>()
-            for (v in nbs + a) for (t in vf[v]) if (alive[t]) for (k in 0..2) {
-                val p = F[t * 3 + k]; val q = F[t * 3 + (k + 1) % 3]
-                if (done.add(key(p, q))) push(p, q)
+            gen++; nbs.clear()
+            for (t in vf[a]) for (k in 0..2) { val v = F[t * 3 + k]; if (v != a && mark[v] != gen) { mark[v] = gen; nbs.add(v); push(a, v) } }
+            // 近くで断った辺（つながりや裏返りの条件が変わったかもしれない）をもう一度
+            for (j in -1 until nbs.size) {
+                val v = if (j < 0) a else nbs[j]
+                val r = rej[v] ?: continue; rej[v] = null
+                for (i in 0 until r.size) { val w = r[i]; if (vAlive[w] && w != v && !(v == a && mark[w] == gen)) push(v, w) }
             }
         }
         // 詰め直し
@@ -153,4 +165,13 @@ object ScanSimplify {
             if (l > 0) { nn[v * 3] /= l; nn[v * 3 + 1] /= l; nn[v * 3 + 2] /= l }
         }
     }
+}
+
+/** 箱に入れない Int の可変長配列 */
+class IntArrayList {
+    var a = IntArray(8); var size = 0
+    fun add(v: Int) { if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
+    fun addAll(o: IntArrayList) { for (i in 0 until o.size) add(o.a[i]) }
+    fun clear() { size = 0 }
+    operator fun get(i: Int) = a[i]
 }
