@@ -340,4 +340,28 @@ class Scan3dTest {
         val inf = java.util.zip.Inflater(); inf.setInput(raw); val out = ByteArray(13 * 4); assertEquals(52, inf.inflate(out))
         assertEquals(0, out[0].toInt()); assertEquals(0xFF.toByte(), out[1]); assertEquals(0, out[2].toInt())
     }
+
+    /** v0.68.0：写真の選び方は升目が偏らない（1 つの升目に 100 枚、他の 5 升目に 2 枚ずつ → 10 枚選ぶと 6 升目すべてから） */
+    @Test fun balancedSelection() {
+        val cells = IntArray(110) { if (it < 100) 3 else 10 + (it - 100) / 2 }
+        val blur = FloatArray(110) { (it % 7).toFloat() }
+        val sel = ScanGuide.selectBalanced(cells, blur, 10)
+        assertEquals(10, sel.size)
+        assertEquals(6, sel.map { cells[it] }.distinct().size)
+        assertEquals(0f, blur[sel.first { cells[it] == 3 }], 0f) // 升目の中ではぶれの小さい方から
+    }
+
+    /** v0.68.0：露出の違う 3 枚（×1、×1.5、×0.6）の明るさの倍率を、照合した点の色から求める */
+    @Test fun photometricGains() {
+        val rnd = Random(9); val n = 200
+        val base = FloatArray(n * 3) { 40f + rnd.nextFloat() * 120f }
+        val f = floatArrayOf(1f, 1.5f, 0.6f)
+        val col = f.map { k -> FloatArray(n * 3) { (base[it] * k).coerceAtMost(239f) } }
+        val m = IntArray(n * 2) { it / 2 }
+        val pairs = listOf(ScanBA.Pair(0, 1, m), ScanBA.Pair(1, 2, m), ScanBA.Pair(0, 2, m))
+        val g = ScanPhoto.gains(3, pairs, col)
+        val ratio01 = kotlin.math.exp(g[1 * 3] - g[0]); val ratio02 = kotlin.math.exp(g[2 * 3] - g[0])
+        println("gain ratios %.3f %.3f".format(ratio01, ratio02))
+        assertEquals(1.5f, ratio01, 0.05f); assertEquals(0.6f, ratio02, 0.03f)
+    }
 }

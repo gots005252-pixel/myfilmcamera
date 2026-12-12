@@ -31,7 +31,10 @@ fun main(args: Array<String>) {
     }.toList()
     val all = ph
     val N = ScanEngineConst.MAX
-    val recs = if (all.size <= N) all else List(N) { all[Math.round(it * (all.size - 1).toDouble() / (N - 1)).toInt()] }
+    val blurs = Regex("\"blurPx\":\\s*([-0-9.eE]+)").findAll(js.substring(js.indexOf("\"photos\""))).map { it.groupValues[1].toFloat() }.toList()
+    val cov = ScanGuide.Coverage(center)
+    val recs = if (args.getOrNull(4) == "uniform") (if (all.size <= N) all else List(N) { all[Math.round(it * (all.size - 1).toDouble() / (N - 1)).toInt()] })
+        else ScanGuide.selectBalanced(IntArray(all.size) { cov.cell(all[it].second.t) }, FloatArray(all.size) { blurs.getOrElse(it) { 0f } }, N).map { all[it] }
     val threads = 2
     val t0 = System.nanoTime()
     val feats = recs.map { val (px, w, h) = readPx(File(dir, it.first), false); ScanMatch.extract(px, w, h) }
@@ -52,12 +55,16 @@ fun main(args: Array<String>) {
         if (fl != null) { floorY = fl.y; val (c2, s2) = ScanFloor.grownBox(center, size, floorY, 0.006f); center = c2; size = s2; println("box center ${c2.toList()} size $s2") }
     }
     if (args.getOrNull(3) == "baonly") return
-    val imgs = recs.indices.map { i ->
+    val cols = ArrayList<FloatArray>()
+    val imgs0 = recs.indices.map { i ->
         val (px, w, h) = readPx(File(dir, recs[i].first), true)
         val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+        cols += ScanPhoto.sample(px, w, h, feats[i].kp, ScanMatch.WORK_WIDTH)
         ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
             ba.k1, ba.k2, 720, Math.round(720f * h / w), Pose(ba.rot[i], ba.pos[i]))
     }
+    val gains = ScanPhoto.gains(imgs0.size, pairs, cols); print(ScanPhoto.log(gains))
+    val imgs = if (args.getOrNull(5) == "nogain") imgs0 else imgs0.indices.map { ScanPhoto.apply(imgs0[it], gains, it) }
     val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = threads))
     print(r.log)
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }

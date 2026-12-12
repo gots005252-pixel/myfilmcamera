@@ -616,8 +616,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val bigSeg = got.groupingBy { it.segment }.eachCount().maxByOrNull { it.value }?.key ?: 0
             val all = got.filter { it.segment == bigSeg }
             // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
-            val recs = if (all.size <= MAX_REFINE_PHOTOS) all
-                else List(MAX_REFINE_PHOTOS) { all[Math.round(it * (all.size - 1).toDouble() / (MAX_REFINE_PHOTOS - 1)).toInt()] }
+            // 向きの升目が偏らないように選ぶ（v0.68.0）
+            val cov = ScanGuide.Coverage(t.boxCenter)
+            val recs = ScanGuide.selectBalanced(IntArray(all.size) { cov.cell(all[it].pose.t) }, FloatArray(all.size) { all[it].blurPx }, MAX_REFINE_PHOTOS).map { all[it] }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
             // 1) 特徴点（並列。写真は 1 枚ずつ読んで捨てる）
             val done = java.util.concurrent.atomic.AtomicInteger(0)
@@ -648,6 +649,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val tB = System.nanoTime()
             // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
             val imgs = ArrayList<ScanRefine.Img>()
+            val cols = ArrayList<FloatArray>()
             for ((i, rec) in recs.withIndex()) {
                 message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false)
                 val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
@@ -655,9 +657,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 val w = b.width; val h = b.height
                 val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
                 val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+                cols += ScanPhoto.sample(px, w, h, feats[i].kp, ScanMatch.WORK_WIDTH)
                 imgs += ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
                     ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
             }
+            // 写真ごとの明るさ・色をそろえる（v0.68.0：自動露出が変わっても色の取り直しと貼り付けがずれない）
+            val gains = ScanPhoto.gains(imgs.size, pairs, cols)
+            for (i in imgs.indices) imgs[i] = ScanPhoto.apply(imgs[i], gains, i)
             // 5) 床の高さを調整の点から求め、箱の底を床より下まで広げる（v0.65.0：ARCore の平面は黒い物のまわりで数 cm 浮く）
             val fl = ScanFloor.estimate(ba.xyz, t.boxCenter, t.boxSize, tableY)
             val floorY = fl?.y ?: tableY
@@ -669,7 +675,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
-                ba.log + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
+                ba.log + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {
@@ -702,6 +708,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 端末がほぼ止まった瞬間（FHD でぶれ 1.5 px 以下）に、前の写真から 5 cm か 8° 離れていれば写真を撮る */
     private fun maybePhoto(frame: Frame, pose: Pose, exposureS: Float, focalPx: Float) {
         if (photoCount.get() >= MAX_PHOTOS || photoPending.get() > 0) return
+        // 同じ向き（升目）は PHOTO_PER_CELL 枚まで（v0.68.0）
+        val cell = coverage.cell(pose.t)
+        if (cell >= 0 && coverage.counts[cell] >= PHOTO_PER_CELL) return
         val blur = ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, exposureS, focalPx)
         if (blur > ScanParams.PHOTO_BLUR_MAX_PX) return
         val lp = lastPhoto
@@ -836,7 +845,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     companion object {
-        const val MAX_PHOTOS = 200
+        const val MAX_PHOTOS = 400 // 1 枚約 0.3 MB
+        /** 向きの升目（12×5）ごとの写真の上限（v0.68.0） */
+        const val PHOTO_PER_CELL = 6
         /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚を均等に、横 720 画素に（v0.62.0：640 から。メモリ：写真と深度で 1 枚 約 4 MB、深度の計算 1 本 約 27 MB） */
         const val MIN_REFINE_PHOTOS = 12
         const val MAX_REFINE_PHOTOS = 60

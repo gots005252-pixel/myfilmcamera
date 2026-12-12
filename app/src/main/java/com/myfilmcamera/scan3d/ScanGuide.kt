@@ -73,12 +73,14 @@ object ScanGuide {
      */
     class Coverage(val center: FloatArray) {
         val cells = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
+        /** 升目ごとの写真の枚数（v0.68.0：同じ向きばかり撮って上限に達し、回り込んだ向きが撮れなかった） */
+        val counts = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
         private val elEdges = floatArrayOf(-30f, 0f, 20f, 40f, 60f, 90.01f)
 
         /** カメラの位置を記録し、升目の番号（範囲外は −1）を返す */
         fun mark(camPos: FloatArray): Int {
             val i = cell(camPos)
-            if (i >= 0) cells[i] = true
+            if (i >= 0) { cells[i] = true; counts[i]++ }
             return i
         }
 
@@ -95,5 +97,22 @@ object ScanGuide {
         }
 
         fun filled() = cells.count { it }
+    }
+
+    /**
+     * 仕上げに使う写真を、向きの升目が偏らないように n 枚選ぶ（v0.68.0。それまでは番号順に均等で、
+     * 長く撮った向きばかり選ばれた）。升目ごとにぶれの小さい順に並べ、升目を順に 1 枚ずつ取る。戻り値は元の並びの番号（昇順）
+     */
+    fun selectBalanced(cells: IntArray, blur: FloatArray, n: Int): IntArray {
+        if (cells.size <= n) return IntArray(cells.size) { it }
+        val groups = cells.indices.groupBy { cells[it] }.mapValues { (_, v) -> v.sortedBy { blur[it] }.toMutableList() }
+        val keys = groups.keys.sorted()
+        val out = ArrayList<Int>()
+        while (out.size < n) {
+            var took = false
+            for (k in keys) { val g = groups[k]!!; if (g.isNotEmpty() && out.size < n) { out += g.removeAt(0); took = true } }
+            if (!took) break
+        }
+        return out.sorted().toIntArray()
     }
 }

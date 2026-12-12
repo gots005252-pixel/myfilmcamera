@@ -175,6 +175,13 @@ object ScanSil {
 
     // ------------------------------------------------------------ v0.66.0：輪郭の交わり（visual hull）を形の土台にする
 
+    /**
+     * 誤った切り抜きを外す（v0.68.0：黒い荷物の隣で物が欠けた）。まず削る条件を強めた（欠けの出ない）交わりを作り、
+     * それを写真に描いた形の HULL_MIN_COVER 未満しか覆わない切り抜きを外して作り直す
+     */
+    const val HULL_MIN_COVER = 0.8f
+    const val ROBUST_VOTES = 3
+    const val ROBUST_FRAC = 0.15f
     const val HULL_FG_FRAC = 0.1f // 確かな物・背景の幅＝手がかりの面積の平方根 × これ（6〜30 px、横 720）
 
     /** GrabCut で物を切り抜く（0/1）。init は手がかり（物のおおよその形）。手がかりが写真の縁に触れていれば null */
@@ -221,16 +228,18 @@ object ScanSil {
     fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, yMin: Int, threads: Int): BooleanArray? {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         val masks = try {
-            imgs.map { im -> pool.submit<ByteArray?> { cutMask(im, project(init, nx, ny, nz, lo, voxel, im)) } }.map { it.get() }
+            imgs.map { im -> pool.submit<ByteArray?> {
+                cutMask(im, project(init, nx, ny, nz, lo, voxel, im))
+            } }.map { it.get() }
         } finally { pool.shutdown() }
         val full = imgs.indices.filter { masks[it] != null }
         if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
+        fun votes(use: List<Int>): Pair<ByteArray, ByteArray> {
         val out = ByteArray(nx * ny * nz); val inImg = ByteArray(nx * ny * nz); val c = FloatArray(3)
-        for (k in full) {
+        for (k in use) {
             val im = imgs[k]; val m = masks[k]!!
             for (z in 0 until nz) for (y in max(0, yMin) until ny) for (x in 0 until nx) {
                 val id = (z * ny + y) * nx + x
-                if (out[id] >= VOTES) continue
                 im.pose.toCam((x + lo[0]) * voxel, (y + lo[1]) * voxel, (z + lo[2]) * voxel, c)
                 if (c[2] <= 0.05f) continue
                 val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
@@ -239,8 +248,27 @@ object ScanSil {
                 if (m[v * im.w + u].toInt() == 0) out[id]++
             }
         }
+        return out to inImg
+        }
+        // 1) 強めた条件の交わり 2) それと合わない切り抜きを外す 3) 残りで作り直す
+        val (o1, i1) = votes(full)
+        val robust = BooleanArray(o1.size) { (it / nx) % ny >= yMin && i1[it] >= MIN_FULL && (o1[it] < ROBUST_VOTES || o1[it] < ROBUST_FRAC * i1[it]) }
+        val good = full.filter { k ->
+            val pr = project(robust, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]!!
+            var a = 0; var both = 0
+            for (i in pr.indices) if (pr[i].toInt() == 1) { a++; if (m[i].toInt() == 1) both++ }
+            a == 0 || both >= HULL_MIN_COVER * a
+        }
+        if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
+        val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
-        lastLog = "hull: full views ${full.size} init ${init.count { it }} kept ${keep.count { it }}"
+        lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
         return keep
+    }
+
+    private fun touchesBorder(m: ByteArray, w: Int, h: Int): Boolean {
+        for (x in 0 until w) if (m[x].toInt() == 1 || m[(h - 1) * w + x].toInt() == 1) return true
+        for (y in 0 until h) if (m[y * w].toInt() == 1 || m[y * w + w - 1].toInt() == 1) return true
+        return false
     }
 }
