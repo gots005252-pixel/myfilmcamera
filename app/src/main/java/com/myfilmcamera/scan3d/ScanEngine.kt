@@ -437,6 +437,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val stills = java.util.concurrent.ConcurrentHashMap<Int, StillRec>()
     private val stillQueue = java.util.concurrent.ConcurrentLinkedQueue<ScanSharedCamera.Still>()
     private var stillsNoPose = 0
+    private var stillsOld = 0
+    private var stillsGap = 0
+    private var stillDelayN = 0
+    private var stillDelaySum = 0.0
+    private var stillDelayMax = 0.0
     @Volatile private var stillTsNote = ""
     /** 仕上げで使った写真の番号（静止画の書き出し用） */
     @Volatile private var usedIdx: List<Int> = emptyList()
@@ -446,10 +451,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val s = stillQueue.peek() ?: return
             if (s.ts > newest) return // 後ろのコマがまだ
             stillQueue.poll()
-            seen.lastOrNull()?.let { stillTsNote = "stillTs-camTs %.0f ms, camTs-arTs %.0f ms".format((s.ts - it.camTs) / 1e6, (it.camTs - it.ts) / 1e6) }
-            val p = poseAt(s.ts, cam = true)
+            seen.lastOrNull()?.let { val d = (it.camTs - s.ts) / 1e6; stillDelayN++; stillDelaySum += d; stillDelayMax = max(stillDelayMax, d) }
+            // 理由を数える（v0.76.7）：古すぎ（前のコマが消えた）・新しすぎ・前後の間が広い
+            val first = seen.firstOrNull()?.camTs
+            if (first == null || s.ts < first) { stillsOld++ }
+            val p = poseAt(s.ts, cam = true, maxGapNs = STILL_MAX_GAP_NS, edgeNs = STILL_EDGE_NS)
             if (p != null) stills[s.index] = StillRec(s, p.pose)
-            else { stillsNoPose++; if (p == null) s.file.delete() }
+            else { stillsNoPose++; if (first != null && s.ts >= first) stillsGap++; s.file.delete() }
+            stillTsNote = "(old $stillsOld gap $stillsGap) delay avg %.0f max %.0f ms, camTs-arTs %.0f ms".format(stillDelaySum / max(1, stillDelayN), stillDelayMax, seen.lastOrNull()?.let { (it.camTs - it.ts) / 1e6 } ?: 0.0)
         }
     }
     @Volatile var shutterInfo: () -> String = { "auto (ARCore)" }
@@ -481,7 +490,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = null; pointsChanged = true
     }
 
-    private fun clearJpegs() { stills.values.forEach { it.s.file.delete() }; stills.clear(); stillQueue.clear(); stillsNoPose = 0; usedIdx = emptyList()
+    private fun clearJpegs() { stills.values.forEach { it.s.file.delete() }; stills.clear(); stillQueue.clear(); stillsNoPose = 0; stillsOld = 0; stillsGap = 0; stillDelayN = 0; stillDelaySum = 0.0; stillDelayMax = 0.0; usedIdx = emptyList()
         context.cacheDir.listFiles { f -> f.name.startsWith("still_") }?.forEach { it.delete() }
         jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear(); photoCell.clear(); cellCount.fill(0); cellWorst.fill(0f); replaced = 0 }
 
@@ -655,7 +664,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         lastFrameTs = frame.timestamp
         if (newCamFrame) {
             seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3), frame.androidCameraTimestamp))
-            while (seen.size > 60) seen.removeFirst()
+            // v0.76.7：静止画は JPEG にしてから届くので数秒遅れる。60 コマ（2 秒）では前のコマが消えていた → 20 秒分持つ
+            while (seen.size > 600) seen.removeFirst()
             resolveStills(frame.androidCameraTimestamp)
             maybePhoto(frame, pose, exposureS, fl[0])
         }
@@ -821,7 +831,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     /** ts の姿勢：前後のコマ（間が 100 ms 以内）から補間する。外れていれば null */
-    private fun poseAt(ts: Long, cam: Boolean = false): Seen? {
+    private fun poseAt(ts: Long, cam: Boolean = false, maxGapNs: Long = 100_000_000L, edgeNs: Long = 0L): Seen? {
         fun t(s: Seen) = if (cam) s.camTs else s.ts
         var before: Seen? = null; var after: Seen? = null
         for (s in seen) {
@@ -830,7 +840,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
         val b = before; val a = after
         if (b != null && t(b) == ts) { diag.match(0f); return b }
-        if (b == null || a == null || t(a) - t(b) > 100_000_000L) return null
+        // 片側しかなくても、すぐ近く（edgeNs 以内）ならそのコマを使う（静止画を撮る間はプレビューのコマが抜けることがある）
+        if (b == null || a == null) {
+            val n = b ?: a ?: return null
+            return if (kotlin.math.abs(t(n) - ts) <= edgeNs) { diag.match(kotlin.math.abs(t(n) - ts) / 1e6f); n } else null
+        }
+        if (t(a) - t(b) > maxGapNs) return null
         val f = (ts - t(b)).toFloat() / (t(a) - t(b))
         val ar = com.google.ar.core.Pose.makeInterpolated(b.ar, a.ar, f)
         diag.match(min(ts - t(b), t(a) - ts) / 1e6f)
@@ -1009,6 +1024,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     companion object {
+        /** v0.76.7：静止画の姿勢の補間で許す前後のコマの間（撮る間プレビューが抜ける）と、片側だけのときに許すずれ */
+        const val STILL_MAX_GAP_NS = 400_000_000L
+        const val STILL_EDGE_NS = 60_000_000L
         const val MAX_PHOTOS = 400 // 残す枚数の安全上限（升目 61 × 6 = 366 なので通常は届かない。1 枚約 0.3 MB）
         /** 向きの升目（12×5、−30° より下を 1 つ）ごとに残す写真（v0.69.0：上限で止めず、ぶれの小さい写真と入れ替える） */
         const val PHOTO_PER_CELL = 6
