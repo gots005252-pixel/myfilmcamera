@@ -234,17 +234,6 @@ object ScanSil {
                 cutMask(im, project(init, nx, ny, nz, lo, voxel, im), project(prior, nx, ny, nz, lo, voxel, im))
             } }.map { it.get() }
         } finally { pool.shutdown() }
-        val dbg = System.getProperty("s3d.debug")
-        if (dbg != null) {
-            fun hist(a: BooleanArray): String { val h = IntArray(ny); for (i in a.indices) if (a[i]) h[(i / nx) % ny]++; return h.toList().chunked(8).map { it.sum() }.joinToString(",") }
-            System.err.println("DBG yMin $yMin lo1 ${lo[1]} ny $ny voxel $voxel init-y(8-layer bins) ${hist(init)}")
-            for (k in imgs.indices) {
-                val pr = project(init, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]
-                val im = java.awt.image.BufferedImage(imgs[k].w, imgs[k].h, java.awt.image.BufferedImage.TYPE_INT_RGB)
-                for (i in pr.indices) { val c = imgs[k].rgb[i]; val r = if (m != null && m[i].toInt() == 1) 255 else ((c shr 16) and 255) / 2; val g = if (pr[i].toInt() == 1) 255 else ((c shr 8) and 255) / 2; im.setRGB(i % imgs[k].w, i / imgs[k].w, (r shl 16) or (g shl 8) or ((c and 255) / 2)) }
-                javax.imageio.ImageIO.write(im, "png", java.io.File(dbg, "mask_%03d.png".format(k)))
-            }
-        }
         val full = imgs.indices.filter { masks[it] != null }
         if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
         fun votes(use: List<Int>): Pair<ByteArray, ByteArray> {
@@ -275,7 +264,6 @@ object ScanSil {
         if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
-        if (dbg != null) { val h = IntArray(ny); for (i in keep.indices) if (keep[i]) h[(i / nx) % ny]++; System.err.println("DBG keep-y ${h.toList().chunked(8).map { it.sum() }.joinToString(",")} rejected ${full - good}") }
         lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
         return keep
     }
