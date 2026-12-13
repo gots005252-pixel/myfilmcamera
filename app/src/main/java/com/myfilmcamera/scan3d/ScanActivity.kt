@@ -182,6 +182,11 @@ class ScanActivity : ComponentActivity() {
             engine.stillTaker = c::takeStill
             engine.stillBusy = { c.busy }
             c.open()
+            // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
+            val n0 = engine.camFrames
+            uiHandler.postDelayed({
+                if (resumed && fastShutter && engine.camFrames - n0 < 10) fallBack("5 秒たってもカメラのコマが来ない")
+            }, 5000)
         } else {
             try { s.resume() } catch (e: Exception) { error = "カメラを開けません：${e.message}"; return }
         }

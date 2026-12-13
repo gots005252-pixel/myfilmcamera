@@ -498,6 +498,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         GLES20.glViewport(0, 0, w, h)
     }
 
+    /** v0.76.3：カメラのコマが届いた数（共有カメラでコマが来ない＝ファインダーが黒いのを見張る） */
+    @Volatile var camFrames = 0L
+    private var camTsSeen = 0L
+
     fun onDrawFrame() {
         if (meshChanged) { meshChanged = false; gl.setMesh(viewMesh, viewTex) }
         if (viewing) { drawModel(); push(false); return }
@@ -511,6 +515,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             frame.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, gl.quadNdc,
                 Coordinates2d.TEXTURE_NORMALIZED, gl.quadUv)
         if (frame.timestamp == 0L) return
+        if (frame.timestamp != camTsSeen) { camTsSeen = frame.timestamp; camFrames++ }
         gl.drawBackground()
         // v0.73.0：速いシャッターの明るさ合わせ用に、6 コマごとに画面の平均の明るさを送る
         onLuma?.let { cb -> if (frame.timestamp != lastLumaTs && ++lumaCount % 6 == 0) meanLuma(frame)?.let(cb) }
