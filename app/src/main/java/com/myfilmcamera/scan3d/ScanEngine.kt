@@ -233,7 +233,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val diag = ScanDiag()
 
     // 直近のコマの記録（深度は映像より遅れて届くので、深度の時刻でこれを引く）
-    private class Seen(val ts: Long, val ar: com.google.ar.core.Pose, val pose: Pose, val blur: Float, val gDeg: Float, val exposureS: Float, val gravity: FloatArray)
+    /** camTs：カメラ（camera2）の時刻。静止画は camera2 の時刻で届き、ARCore の frame.timestamp とは基準が違う（v0.76.6） */
+    private class Seen(val ts: Long, val ar: com.google.ar.core.Pose, val pose: Pose, val blur: Float, val gDeg: Float, val exposureS: Float, val gravity: FloatArray, val camTs: Long = ts)
     private val seen = ArrayDeque<Seen>()
     private var lastDepthTs = 0L
 
@@ -436,6 +437,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val stills = java.util.concurrent.ConcurrentHashMap<Int, StillRec>()
     private val stillQueue = java.util.concurrent.ConcurrentLinkedQueue<ScanSharedCamera.Still>()
     private var stillsNoPose = 0
+    @Volatile private var stillTsNote = ""
     /** 仕上げで使った写真の番号（静止画の書き出し用） */
     @Volatile private var usedIdx: List<Int> = emptyList()
     fun onStill(s: ScanSharedCamera.Still) { stillQueue.add(s) }
@@ -444,7 +446,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val s = stillQueue.peek() ?: return
             if (s.ts > newest) return // 後ろのコマがまだ
             stillQueue.poll()
-            val p = poseAt(s.ts)
+            seen.lastOrNull()?.let { stillTsNote = "stillTs-camTs %.0f ms, camTs-arTs %.0f ms".format((s.ts - it.camTs) / 1e6, (it.camTs - it.ts) / 1e6) }
+            val p = poseAt(s.ts, cam = true)
             if (p != null) stills[s.index] = StillRec(s, p.pose)
             else { stillsNoPose++; if (p == null) s.file.delete() }
         }
@@ -651,9 +654,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val newCamFrame = frame.timestamp != lastFrameTs
         lastFrameTs = frame.timestamp
         if (newCamFrame) {
-            seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3)))
+            seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3), frame.androidCameraTimestamp))
             while (seen.size > 60) seen.removeFirst()
-            resolveStills(frame.timestamp)
+            resolveStills(frame.androidCameraTimestamp)
             maybePhoto(frame, pose, exposureS, fl[0])
         }
 
@@ -802,7 +805,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
-                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 ba.log + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
@@ -818,18 +821,19 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     /** ts の姿勢：前後のコマ（間が 100 ms 以内）から補間する。外れていれば null */
-    private fun poseAt(ts: Long): Seen? {
+    private fun poseAt(ts: Long, cam: Boolean = false): Seen? {
+        fun t(s: Seen) = if (cam) s.camTs else s.ts
         var before: Seen? = null; var after: Seen? = null
         for (s in seen) {
-            if (s.ts <= ts && (before == null || s.ts > before.ts)) before = s
-            if (s.ts >= ts && (after == null || s.ts < after.ts)) after = s
+            if (t(s) <= ts && (before == null || t(s) > t(before))) before = s
+            if (t(s) >= ts && (after == null || t(s) < t(after))) after = s
         }
         val b = before; val a = after
-        if (b != null && b.ts == ts) { diag.match(0f); return b }
-        if (b == null || a == null || a.ts - b.ts > 100_000_000L) return null
-        val f = (ts - b.ts).toFloat() / (a.ts - b.ts)
+        if (b != null && t(b) == ts) { diag.match(0f); return b }
+        if (b == null || a == null || t(a) - t(b) > 100_000_000L) return null
+        val f = (ts - t(b)).toFloat() / (t(a) - t(b))
         val ar = com.google.ar.core.Pose.makeInterpolated(b.ar, a.ar, f)
-        diag.match(min(ts - b.ts, a.ts - ts) / 1e6f)
+        diag.match(min(ts - t(b), t(a) - ts) / 1e6f)
         val n = if (f < 0.5f) b else a
         return Seen(ts, ar, toPose(ar), n.blur, n.gDeg, n.exposureS, n.gravity)
     }
