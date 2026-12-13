@@ -439,6 +439,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var stillsNoPose = 0
     private var stillsOld = 0
     private var stillsGap = 0
+    private var stillGapN = 0
+    private var stillGapSum = 0.0
+    private var stillGapMax = 0.0
+    private var stillNearSum = 0.0
     private var stillDelayN = 0
     private var stillDelaySum = 0.0
     private var stillDelayMax = 0.0
@@ -455,10 +459,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // 理由を数える（v0.76.7）：古すぎ（前のコマが消えた）・新しすぎ・前後の間が広い
             val first = seen.firstOrNull()?.camTs
             if (first == null || s.ts < first) { stillsOld++ }
+            // v0.76.8：v0.76.7 実機で gap 173/173。撮る間プレビューが止まる（センサーの切り替え）とみて、前後の間と一番近いコマまでの距離を測る
+            var gb = Long.MIN_VALUE; var ga = Long.MAX_VALUE
+            for (q in seen) { if (q.camTs <= s.ts && q.camTs > gb) gb = q.camTs; if (q.camTs >= s.ts && q.camTs < ga) ga = q.camTs }
+            if (gb != Long.MIN_VALUE && ga != Long.MAX_VALUE) { val g = (ga - gb) / 1e6; stillGapN++; stillGapSum += g; stillGapMax = max(stillGapMax, g); stillNearSum += min(s.ts - gb, ga - s.ts) / 1e6 }
             val p = poseAt(s.ts, cam = true, maxGapNs = STILL_MAX_GAP_NS, edgeNs = STILL_EDGE_NS)
             if (p != null) stills[s.index] = StillRec(s, p.pose)
             else { stillsNoPose++; if (first != null && s.ts >= first) stillsGap++; s.file.delete() }
-            stillTsNote = "(old $stillsOld gap $stillsGap) delay avg %.0f max %.0f ms, camTs-arTs %.0f ms".format(stillDelaySum / max(1, stillDelayN), stillDelayMax, seen.lastOrNull()?.let { (it.camTs - it.ts) / 1e6 } ?: 0.0)
+            stillTsNote = "(old $stillsOld gap $stillsGap) frameGap avg %.0f max %.0f near avg %.0f ms".format(stillGapSum / max(1, stillGapN), stillGapMax, stillNearSum / max(1, stillGapN)) + " delay avg %.0f max %.0f ms, camTs-arTs %.0f ms".format(stillDelaySum / max(1, stillDelayN), stillDelayMax, seen.lastOrNull()?.let { (it.camTs - it.ts) / 1e6 } ?: 0.0)
         }
     }
     @Volatile var shutterInfo: () -> String = { "auto (ARCore)" }
@@ -490,7 +498,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = null; pointsChanged = true
     }
 
-    private fun clearJpegs() { stills.values.forEach { it.s.file.delete() }; stills.clear(); stillQueue.clear(); stillsNoPose = 0; stillsOld = 0; stillsGap = 0; stillDelayN = 0; stillDelaySum = 0.0; stillDelayMax = 0.0; usedIdx = emptyList()
+    private fun clearJpegs() { stills.values.forEach { it.s.file.delete() }; stills.clear(); stillQueue.clear(); stillsNoPose = 0; stillsOld = 0; stillsGap = 0; stillGapN = 0; stillGapSum = 0.0; stillGapMax = 0.0; stillNearSum = 0.0; stillDelayN = 0; stillDelaySum = 0.0; stillDelayMax = 0.0; usedIdx = emptyList()
         context.cacheDir.listFiles { f -> f.name.startsWith("still_") }?.forEach { it.delete() }
         jpegs.forEach { it.second.delete() }; jpegs.clear(); photos.clear(); photoCell.clear(); cellCount.fill(0); cellWorst.fill(0f); replaced = 0 }
 
@@ -730,8 +738,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val all = if (useStill) withStill else all0
             // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
             // 向きの升目が偏らないように選ぶ（v0.68.0）
-            val cov = ScanGuide.Coverage(t.boxCenter)
-            val recs = ScanGuide.selectBalanced(IntArray(all.size) { cov.cell(all[it].pose.t) }, FloatArray(all.size) { all[it].blurPx }, MAX_REFINE_PHOTOS).map { all[it] }
+            // v0.76.8：バックテスト（取り置きの写真に模型を重ねて測る、tools/scan3d/backtest.py）で、撮った順に等間隔で選ぶ方が
+            // 升目で偏りなく選ぶより良かった（2 つのスキャンで色の差 −0.8/−5.5、模様の相関 +0.07/+0.30、輪郭 +0.4/−2.6 px）
+            val byIdx = all.sortedBy { it.index }
+            val recs = if (byIdx.size <= MAX_REFINE_PHOTOS) byIdx
+                else List(MAX_REFINE_PHOTOS) { byIdx[Math.round(it * (byIdx.size - 1).toDouble() / (MAX_REFINE_PHOTOS - 1)).toInt()] }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
             // 1) 特徴点（並列。写真は 1 枚ずつ読んで捨てる）
             val done = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1025,7 +1036,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     companion object {
         /** v0.76.7：静止画の姿勢の補間で許す前後のコマの間（撮る間プレビューが抜ける）と、片側だけのときに許すずれ */
-        const val STILL_MAX_GAP_NS = 400_000_000L
+        const val STILL_MAX_GAP_NS = 1_500_000_000L
         const val STILL_EDGE_NS = 60_000_000L
         const val MAX_PHOTOS = 400 // 残す枚数の安全上限（升目 61 × 6 = 366 なので通常は届かない。1 枚約 0.3 MB）
         /** 向きの升目（12×5、−30° より下を 1 つ）ごとに残す写真（v0.69.0：上限で止めず、ぶれの小さい写真と入れ替える） */

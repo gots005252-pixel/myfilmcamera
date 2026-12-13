@@ -13,3 +13,15 @@ java -Xmx5g -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmcamera.scan3d.Har
 ```
 
 出力：textured.glb・atlas.png（v0.67.0 の保存形式）、model.glb・model.ply（世界の座標のまま）、ba.bin（調整の 3D 点、float32 の x,y,z）、poses.txt（調整後の姿勢）。2 コアで約 2 分。
+
+## バックテスト（v0.76.8）
+
+仕上げに使わなかった写真（取り置き）に、できた模型を描いて重ね、ずれを測る。Harness の出力ごとに：
+
+```
+python3 -I tools/scan3d/backtest.py <Scan_dir> <out_dir> 40 [--save] [--also=<比べる別の出力>...]
+```
+
+指標（中央値）：edge_px（輪郭と写真のエッジの距離 px@960）、dE_raw / dE_gain（色の差、明るさ合わせ前後）、ncc（模様の相関）、crush / clip（黒つぶれ・白とびの割合）。
+比べるときは --also で互いの使用写真を外し、同じ取り置きで測る。--save で 写真｜模型｜重ね の画像を out_dir/backtest/ に出す。
+Harness の 5 番目の引数は既定が uniform（撮った順に等間隔、アプリと同じ）、balanced で旧方式。

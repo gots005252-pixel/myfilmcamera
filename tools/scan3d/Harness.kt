@@ -36,7 +36,7 @@ fun main(args: Array<String>) {
     val N = ScanEngineConst.MAX
     val blurs = Regex("\"blurPx\":\\s*([-0-9.eE]+)").findAll(js.substring(js.indexOf("\"photos\""))).map { it.groupValues[1].toFloat() }.toList().let { b -> keepIdx.map { b.getOrElse(it) { 0f } } }
     val cov = ScanGuide.Coverage(center)
-    val recs = if (args.getOrNull(4) == "uniform") (if (all.size <= N) all else List(N) { all[Math.round(it * (all.size - 1).toDouble() / (N - 1)).toInt()] })
+    val recs = if (args.getOrNull(4) != "balanced") (if (all.size <= N) all else List(N) { all[Math.round(it * (all.size - 1).toDouble() / (N - 1)).toInt()] })
         else ScanGuide.selectBalanced(IntArray(all.size) { cov.cell(all[it].second.t) }, FloatArray(all.size) { blurs.getOrElse(it) { 0f } }, N).map { all[it] }
     val threads = 2
     val t0 = System.nanoTime()
