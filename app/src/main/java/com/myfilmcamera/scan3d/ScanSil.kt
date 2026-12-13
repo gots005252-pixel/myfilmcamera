@@ -185,15 +185,16 @@ object ScanSil {
     const val HULL_FG_FRAC = 0.1f // 確かな物・背景の幅＝手がかりの面積の平方根 × これ（6〜30 px、横 720）
 
     /** GrabCut で物を切り抜く（0/1）。init は手がかり（物のおおよその形）。手がかりが写真の縁に触れていれば null */
-    fun cutMask(im: ScanRefine.Img, init: ByteArray): ByteArray? {
+    fun cutMask(im: ScanRefine.Img, init: ByteArray, prior: ByteArray = init): ByteArray? {
         val w = im.w; val h = im.h
         val area = init.count { it.toInt() == 1 }
         if (area < 300) return null
         for (x in 0 until w) if (init[x].toInt() == 1 || init[(h - 1) * w + x].toInt() == 1) return null
         for (y in 0 until h) if (init[y * w].toInt() == 1 || init[y * w + w - 1].toInt() == 1) return null
         val d = (kotlin.math.sqrt(area.toFloat()) * HULL_FG_FRAC).toInt().coerceIn(6, 30)
-        val outer = morph(init, w, h, d); val core = morph(init, w, h, -d)
-        val tri = ByteArray(w * h) { when { core[it].toInt() == 1 -> ScanCut.FGD; init[it].toInt() == 1 -> ScanCut.PR_FGD; outer[it].toInt() == 1 -> ScanCut.PR_BGD; else -> ScanCut.BGD }.toByte() }
+        // v0.76.0：確かな物は手がかり（深度）の芯だけ。物かもしれない範囲は床まで伸ばした prior（黒い面は深度が出ず、手がかりの下が欠ける）
+        val outer = morph(prior, w, h, d); val core = morph(init, w, h, -d)
+        val tri = ByteArray(w * h) { when { core[it].toInt() == 1 -> ScanCut.FGD; init[it].toInt() == 1 || prior[it].toInt() == 1 -> ScanCut.PR_FGD; outer[it].toInt() == 1 -> ScanCut.PR_BGD; else -> ScanCut.BGD }.toByte() }
         if (!ScanCut.run(im.rgb, w, h, tri)) return null
         val fg = ByteArray(w * h) { val t = tri[it].toInt(); if (t == ScanCut.FGD || t == ScanCut.PR_FGD) 1 else 0 }
         // 一番大きな塊だけ残し、縁からつながらない背景（穴）を埋める
@@ -227,11 +228,23 @@ object ScanSil {
      */
     fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, yMin: Int, threads: Int): BooleanArray? {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        val prior = columnFill(init, nx, ny, nz, max(0, yMin))
         val masks = try {
             imgs.map { im -> pool.submit<ByteArray?> {
-                cutMask(im, project(init, nx, ny, nz, lo, voxel, im))
+                cutMask(im, project(init, nx, ny, nz, lo, voxel, im), project(prior, nx, ny, nz, lo, voxel, im))
             } }.map { it.get() }
         } finally { pool.shutdown() }
+        val dbg = System.getProperty("s3d.debug")
+        if (dbg != null) {
+            fun hist(a: BooleanArray): String { val h = IntArray(ny); for (i in a.indices) if (a[i]) h[(i / nx) % ny]++; return h.toList().chunked(8).map { it.sum() }.joinToString(",") }
+            System.err.println("DBG yMin $yMin lo1 ${lo[1]} ny $ny voxel $voxel init-y(8-layer bins) ${hist(init)}")
+            for (k in imgs.indices) {
+                val pr = project(init, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]
+                val im = java.awt.image.BufferedImage(imgs[k].w, imgs[k].h, java.awt.image.BufferedImage.TYPE_INT_RGB)
+                for (i in pr.indices) { val c = imgs[k].rgb[i]; val r = if (m != null && m[i].toInt() == 1) 255 else ((c shr 16) and 255) / 2; val g = if (pr[i].toInt() == 1) 255 else ((c shr 8) and 255) / 2; im.setRGB(i % imgs[k].w, i / imgs[k].w, (r shl 16) or (g shl 8) or ((c and 255) / 2)) }
+                javax.imageio.ImageIO.write(im, "png", java.io.File(dbg, "mask_%03d.png".format(k)))
+            }
+        }
         val full = imgs.indices.filter { masks[it] != null }
         if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
         fun votes(use: List<Int>): Pair<ByteArray, ByteArray> {
@@ -262,8 +275,33 @@ object ScanSil {
         if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
+        if (dbg != null) { val h = IntArray(ny); for (i in keep.indices) if (keep[i]) h[(i / nx) % ny]++; System.err.println("DBG keep-y ${h.toList().chunked(8).map { it.sum() }.joinToString(",")} rejected ${full - good}") }
         lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
         return keep
+    }
+
+    const val PRIOR_GROW = 2 // 床まで伸ばす足跡を横に広げるボクセル数
+
+    /**
+     * 床に置いた物の「物かもしれない」範囲：手がかりの足跡（真上から見た形を PRIOR_GROW だけ広げる）の各列を、
+     * 床（yMin）からその列（と近く）の一番高い手がかりまで埋める。深度の出ない黒い面の下側を補う
+     */
+    fun columnFill(init: BooleanArray, nx: Int, ny: Int, nz: Int, yMin: Int): BooleanArray {
+        val top = IntArray(nx * nz) { -1 }
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) if (init[(z * ny + y) * nx + x] && y > top[z * nx + x]) top[z * nx + x] = y
+        val g = IntArray(nx * nz) { -1 }
+        for (z in 0 until nz) for (x in 0 until nx) {
+            var t = -1
+            for (dz in -PRIOR_GROW..PRIOR_GROW) for (dx in -PRIOR_GROW..PRIOR_GROW) {
+                val xx = x + dx; val zz = z + dz
+                if (xx in 0 until nx && zz in 0 until nz) t = max(t, top[zz * nx + xx])
+            }
+            g[z * nx + x] = t
+        }
+        val out = BooleanArray(init.size)
+        for (z in 0 until nz) for (x in 0 until nx) { val t = g[z * nx + x]; for (y in max(0, yMin)..t) out[(z * ny + y) * nx + x] = true }
+        for (i in init.indices) if (init[i]) out[i] = true
+        return out
     }
 
     private fun touchesBorder(m: ByteArray, w: Int, h: Int): Boolean {
