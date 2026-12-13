@@ -1,4 +1,4 @@
-# HANDOFF（3D スキャン）— v0.76.6 2026-12-13
+# HANDOFF（3D スキャン）— v0.76.7 2026-12-13
 （旧い長い版は git の履歴。詳しい引継書：https://claude.ai/artifact/2c3WdZC1xWtQoW1ZWnKgmq）
 作業は main に直接 push → CI（build.yml）→ release debug-latest の APK を gh api で取り、チャットにファイルで添付
 
@@ -8,7 +8,8 @@
 - 手元の再現：tools/scan3d/Harness.kt（README に手順、2 コアで約 2 分）。debug は -Ds3d.debug=<dir>
 - 動く（実機）：撮影、形（v0.76.0 で下半分欠けを解消、黒い面でも箱になる）、パネルのボタン固定・停止/破棄の 2 度押し・仕上げ中止（v0.76.1）、
   「速い」でカメラが動く・落ちない（v0.76.5、静止画 YUV 3840×2160 を 291 枚撮り失敗 0）
-- 動かない：撮った静止画が仕上げに 1 枚も使われない（diag: stills not used 0/161 noPose 291）。v0.76.6 で修正したが実機未確認
+- 動かない：静止画が仕上げに使われない。v0.76.6 実機（Scan_20261213_181335）でも not used 0/123 noPose 189、stillTs-camTs −333 ms・camTs-arTs −12 ms（時刻の基準は同じと判明）
+  → v0.76.7：コマ履歴 seen を 60→600、静止画の補間は前後の間 400 ms・片側 60 ms まで許す。diag に (old/gap) と遅れ avg/max。実機未確認
 
 ## 決定事項（理由）
 - 黒い面は深度が出ない → 形は輪郭の交わりで決め、輪郭の「物かもしれない」は床まで伸ばす（ScanSil.columnFill）
@@ -28,6 +29,6 @@
 
 ## 次の一手
 1. v0.76.6 で「速い」で同じ物を撮り zip を受け取る。diag の stills used/not used を見る（used なら黒つぶれが減ったかを Harness で確認）
-2. not used なら stillTs-camTs・camTs-arTs の値から、ScanEngine.resolveStills / poseAt(cam=true) の突き合わせを直す
+2. not used なら diag の old（履歴より古い→遅れ max を見て seen を延ばす）/ gap（撮る間プレビューが抜ける→STILL_MAX_GAP_NS）で原因を切り分ける
 3. used でも黒い面が残るときだけ、露出違いの追加撮影（静止画 1 枚ごとに −1〜2 EV の 2 枚目）を ScanSharedCamera.takeStill に足す。停止（メモリ）に注意：1 枚ずつ変換・保存
 4. 撮影者の影：ScanPhoto の倍率を、写真ごとの全体 1 つから「床の見える部分で局所に」へ（要検討）
