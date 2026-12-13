@@ -179,7 +179,8 @@ class ScanActivity : ComponentActivity() {
             engine.shutterInfo = c::summary
             // v0.75.0：写真を静止画で撮る（露出は物に合わせる）
             c.onStill = engine::onStill
-            engine.stillTaker = c::takeStill
+            val stillOn = STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)] > 0
+            engine.stillTaker = if (stillOn) c::takeStill else null
             engine.stillBusy = { c.busy }
             c.open()
             // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
@@ -264,7 +265,8 @@ class ScanActivity : ComponentActivity() {
         val tier = prefs.getInt(KEY_STILL_TIER, 0)
         if (tier + 1 < STILL_TIERS.size) {
             prefs.edit().putInt(KEY_STILL_TIER, tier + 1).apply()
-            fallbackNote = "静止画を横 ${STILL_TIERS[tier + 1]} 以下にして開き直しました（$why）"
+            val next = STILL_TIERS[tier + 1]
+            fallbackNote = if (next > 0) "静止画を横 $next 以下にして開き直しました（$why）" else "静止画なしで開き直しました（$why）"
         } else {
             prefs.edit().putBoolean(KEY_FAST, false).putInt(KEY_STILL_TIER, 0).apply()
             fallbackNote = "静止画で撮れなかったので、シャッターを自動に戻しました（$why）"
@@ -468,9 +470,9 @@ class ScanActivity : ComponentActivity() {
         /** 画面を閉じても残す engine（処理中・保存前の仕上がりがあるときだけ） */
         @Volatile private var kept: ScanEngine? = null
         private const val KEY_FAST = "fast_shutter"
-        private const val KEY_STILL_TIER = "still_tier"
+        private const val KEY_STILL_TIER = "still_tier2" // v0.76.4：段の意味が変わったので前の値は使わない
         /** 静止画の幅の上限の段（4K 相当 → 2.5K → FHD） */
-        private val STILL_TIERS = intArrayOf(4096, 2688, 1920)
+        private val STILL_TIERS = intArrayOf(4096, 1920, 0) // v0.76.4：YUV 4K 相当 → YUV FHD → 静止画なし
         /** 速いシャッターから戻したときの知らせ（作り直した画面に出す） */
         private var fallbackNote: String? = null
     }

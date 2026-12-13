@@ -34,6 +34,7 @@ class ScanSharedCamera(
     context: Context,
     private val session: Session,
     private val dir: File,
+    /** 静止画の幅の上限。0 なら静止画を撮らない（v0.74.1 と同じく ARCore の流れだけ） */
     private val maxStillW: Int,
     private val onFail: (String) -> Unit,
     private val onInfo: (String) -> Unit,
@@ -72,7 +73,8 @@ class ScanSharedCamera(
 
     fun summary(): String {
         val s = stillSize; val p = lastPlan
-        return "still ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
+        if (reader == null && maxStillW == 0) return "still none (shared camera, ARCore AE)"
+        return "still yuv ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
             (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax"
     }
 
@@ -83,23 +85,24 @@ class ScanSharedCamera(
             val ch = cm.getCameraCharacteristics(cameraId)
             ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoMin = it.lower; isoMax = it.upper }
             ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f }
-            // 16:9（プレビューの CPU 画像と同じ切り取り）でいちばん大きい JPEG
-            val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
-            val size = sizes.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= maxStillW }
-                .maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
-            stillSize = size
-            if (reader == null) {
-                reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 3).apply {
-                    setOnImageAvailableListener({ r ->
-                        val img = try { r.acquireNextImage() } catch (x: Exception) { null }
-                        if (img != null) try {
-                            val buf = img.planes[0].buffer; val b = ByteArray(buf.remaining()); buf.get(b)
-                            imageByTs[img.timestamp] = b; pair(img.timestamp)
-                        } finally { img.close() }
-                    }, handler)
+            // v0.76.4：JPEG を足すと Pixel 9a はカメラの誤り 4（大きさによらない）。ARCore の見本と同じ YUV で受け、アプリで JPEG にする
+            if (maxStillW > 0) {
+                val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+                val size = sizes.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= maxStillW }
+                    .maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+                stillSize = size
+                if (reader == null) {
+                    reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2).apply {
+                        setOnImageAvailableListener({ r ->
+                            val img = try { r.acquireNextImage() } catch (x: Exception) { null }
+                            if (img != null) try {
+                                imageByTs[img.timestamp] = toJpeg(img); pair(img.timestamp)
+                            } catch (x: Exception) { stillsFailed++; busySinceMs = 0L } finally { img.close() }
+                        }, handler)
+                    }
                 }
+                shared.setAppSurfaces(cameraId, listOf(reader!!.surface))
             }
-            shared.setAppSurfaces(cameraId, listOf(reader!!.surface))
             val latch = CountDownLatch(1); closed = latch
             val cb = shared.createARDeviceStateCallback(object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) { device = d; if (closing) d.close() else createSession(d) }
@@ -131,7 +134,7 @@ class ScanSharedCamera(
                 override fun onConfigureFailed(s: CameraCaptureSession) { if (!closing) onFail("カメラの設定に失敗") }
                 override fun onActive(s: CameraCaptureSession) {
                     if (arActive || closing) return
-                    try { session.resume(); arActive = true; onInfo("写真：静止画 ${stillSize?.width}×${stillSize?.height}") }
+                    try { session.resume(); arActive = true; onInfo(if (reader != null) "写真：静止画（YUV）${stillSize?.width}×${stillSize?.height}" else "写真：静止画なし（ARCore の露出）") }
                     catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
                 }
             }, handler), handler)
@@ -156,7 +159,7 @@ class ScanSharedCamera(
      * （戻り値 false なら撮っていない）
      */
     fun takeStill(index: Int, exposure: Float): Boolean {
-        val d = device ?: return false; val s = capture ?: return false; val r = reader ?: return false
+        val d = device ?: return false; val s = capture ?: return false; val r = reader ?: return false // 静止画なしの段では撮らない
         if (!arActive || closing || busy) return false
         val cap = kotlin.math.min(STILL_ISO_MAX, isoMax).toFloat()
         val p = ScanShutter.split(exposure, isoMin, isoMax, cap, tMinDev, tMaxDev)
@@ -170,7 +173,6 @@ class ScanSharedCamera(
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
                 b.set(CaptureRequest.SENSOR_FRAME_DURATION, kotlin.math.max(33_333_333L, (p.timeS * 1e9).toLong()))
-                b.set(CaptureRequest.JPEG_QUALITY, 92.toByte())
                 b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
                 lastPlan = p
@@ -190,6 +192,21 @@ class ScanSharedCamera(
             } catch (x: Exception) { stillsFailed++; busySinceMs = 0L }
         }
         return true
+    }
+
+    /** YUV_420_888 → NV21 → JPEG（品質 92）。行の幅・画素の間隔は機種ごとに違うので 1 画素ずつ読む */
+    private fun toJpeg(img: android.media.Image): ByteArray {
+        val w = img.width; val h = img.height
+        val nv = ByteArray(w * h * 3 / 2)
+        val y = img.planes[0]; val yb = y.buffer; val yr = y.rowStride; val yp = y.pixelStride
+        var o = 0
+        for (r in 0 until h) { val base = r * yr; if (yp == 1) { yb.position(base); yb.get(nv, o, w); o += w } else for (c in 0 until w) nv[o++] = yb.get(base + c * yp) }
+        val u = img.planes[1]; val v = img.planes[2]; val ub = u.buffer; val vb = v.buffer
+        val ur = u.rowStride; val up = u.pixelStride; val vr = v.rowStride; val vp = v.pixelStride
+        for (r in 0 until h / 2) for (c in 0 until w / 2) { nv[o++] = vb.get(r * vr + c * vp); nv[o++] = ub.get(r * ur + c * up) }
+        val out = java.io.ByteArrayOutputStream(w * h / 4)
+        android.graphics.YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(android.graphics.Rect(0, 0, w, h), 92, out)
+        return out.toByteArray()
     }
 
     /** 画像と結果がそろったら保存する（handler のスレッド） */
