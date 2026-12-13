@@ -324,8 +324,16 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         push(true)
     }
 
+    /** v0.76.1：仕上げの中止。次の区切り（進み具合を出すところ）で止め、撮影に戻る */
+    class BuildCancelled : RuntimeException("cancelled")
+    @Volatile private var cancelBuild = false
+    val cancelling get() = cancelBuild && phase == Phase.BUILDING
+    fun cancelBuild() { if (phase == Phase.BUILDING) { cancelBuild = true; message = "中止しています…"; push(true) } }
+    private fun checkCancel() { if (cancelBuild) throw BuildCancelled() }
+
     fun stop() {
         if (phase != Phase.SCANNING) return
+        cancelBuild = false
         phase = Phase.BUILDING
         push(true)
         if (!ScanWorkService.start(context, "3D モデルを仕上げています")) diag.error(IllegalStateException("前面サービスを始められません"))
@@ -341,6 +349,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     publishPoints(m)
                     // 仕上げ：写真から細かい形を作り直す（失敗したら ARCore の深度の面のまま）
                     var tm: Tsdf = t
+                    checkCancel()
                     if (photos.size >= MIN_REFINE_PHOTOS) refine(t)?.let { r ->
                         if (r.mesh.triangleCount >= 1000) { m = r.mesh; tm = r.tsdf; tsdf = r.tsdf; mesh = m; textured = r.textured; publishPoints(m) }
                     }
@@ -351,9 +360,19 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     viewing = m.triangleCount > 0
                 }
                 message = if ((mesh?.triangleCount ?: 0) == 0) "面ができませんでした（使ったコマ ${frames.size}）。保存すると記録だけ残せます" else null
+            } catch (e: BuildCancelled) {
+                // 撮影に戻る。TSDF と写真は仕上げで置き換わる前のまま（置き換えは仕上げが成功したときだけ）
+                cancelBuild = false
+                viewing = false; showModel(null); textured = null
+                phase = Phase.SCANNING; message = "仕上げを中止しました。続けて撮れます"
+                push(true)
+                ScanWorkService.finish(context, "", false)
+                marker().delete()
+                return@execute
             } catch (e: Throwable) {
                 diag.error(e); message = "面を作れませんでした：${e.javaClass.simpleName}"
             }
+            cancelBuild = false // 仕上げ後に押された中止は無視（形はもう置き換わっている）
             if (!visible) {
                 // 裏で仕上がったときは自動で保存する（v0.63.3）。保存前の仕上がりをメモリに置いたままだと、アプリが終了されたときに失われる
                 val msg = try { "裏で仕上げたので自動で保存しました：" + store() } catch (e: Throwable) { diag.error(e); "自動の保存に失敗しました：${e.message}" }
@@ -706,7 +725,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         val w = b.width; val h = b.height
                         val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
                         val f = ScanMatch.extract(px, w, h)
-                        message = "仕上げ：特徴点 ${done.incrementAndGet()}/${recs.size}"; push(false)
+                        message = "仕上げ：特徴点 ${done.incrementAndGet()}/${recs.size}"; push(false); checkCancel()
                         f
                     }
                 }.map { it.get() }
@@ -718,14 +737,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
             val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, t.boxCenter, t.boxSize) }
             val sel = ScanBA.selectPairs(rot0)
-            val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false) }
+            val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false); checkCancel() }
             // v0.72.0：ARCore の姿勢に頼らない照合も足す（撮影中に姿勢が飛んだり、物が動いたりした写真どうしをつなぐ）
-            val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> message = "仕上げ：照合（記述子）$i/$n"; push(false) }
+            val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> message = "仕上げ：照合（記述子）$i/$n"; push(false); checkCancel() }
             val pairs = guided + free
             val tM = System.nanoTime()
             // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
-            message = "仕上げ：姿勢の調整"; push(false)
-            val ba = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false) }
+            message = "仕上げ：姿勢の調整"; push(false); checkCancel()
+            val ba = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false); checkCancel() }
             val tB = System.nanoTime()
             // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
             val imgs = ArrayList<ScanRefine.Img>()
@@ -738,7 +757,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             fun fileOf(i: Int): File = if (useStill) stills[recs[i].index]!!.s.file else files[recs[i].index]!!
             for ((i, rec) in recs.withIndex()) {
-                message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false)
+                message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false); checkCancel()
                 val sw = if (useStill) stills[rec.index]!!.s.w else ck.width
                 val opt = android.graphics.BitmapFactory.Options().apply { inSampleSize = max(1, sw / 1000) }
                 val b = android.graphics.BitmapFactory.decodeFile(fileOf(i).path, opt) ?: continue
@@ -774,7 +793,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 }
             }
             val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / REFINE_WIDTH, texHi) { s, i, n ->
-                message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false)
+                message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
@@ -783,6 +802,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {
+            if (cancelBuild || e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
             diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}"; message = null; null
         }
     }

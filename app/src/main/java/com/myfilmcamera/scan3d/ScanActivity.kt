@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -311,57 +313,73 @@ class ScanActivity : ComponentActivity() {
     @androidx.compose.runtime.Composable
     private fun Panel(m: Modifier) {
         val u = ui
-        Column(m.background(Color(0xFF161616)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically)) {
-            Text("3D スキャン（物体）", color = Color(0xFFF2EEE6), fontWeight = FontWeight.Bold, fontSize = 14.sp)
-            Coverage(u.coverage, Modifier.fillMaxWidth().height(60.dp))
-            u.distM?.let { d ->
-                val p = engine.params
-                val ok = d >= p.bestDistMinM && d <= p.bestDistMaxM
-                val hint = if (d > p.bestDistMaxM) "近づくと細かくなる" else if (d < p.bestDistMinM) "近すぎ" else "ちょうどよい"
-                Text("距離 %.2f m（目安 %.2f〜%.2f）%s\n1 画素 約 %.1f mm".format(d, p.bestDistMinM, p.bestDistMaxM, hint, d / 117f * 1000),
-                    color = if (ok) Color(0xFF3CC85A) else Color(0xFFFFB04C), fontSize = 12.sp)
+        // v0.76.1：情報は上でスクロール、ボタンは下に固定（診断の文字が長いとボタンが画面の外に押し出されていた）
+        Column(m.background(Color(0xFF161616)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("3D スキャン（物体）", color = Color(0xFFF2EEE6), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Coverage(u.coverage, Modifier.fillMaxWidth().height(60.dp))
+                u.distM?.let { d ->
+                    val p = engine.params
+                    val ok = d >= p.bestDistMinM && d <= p.bestDistMaxM
+                    val hint = if (d > p.bestDistMaxM) "近づくと細かくなる" else if (d < p.bestDistMinM) "近すぎ" else "ちょうどよい"
+                    Text("距離 %.2f m（目安 %.2f〜%.2f）%s\n1 画素 約 %.1f mm".format(d, p.bestDistMinM, p.bestDistMaxM, hint, d / 117f * 1000),
+                        color = if (ok) Color(0xFF3CC85A) else Color(0xFFFFB04C), fontSize = 12.sp)
+                }
+                Text(if (fastShutter) "シャッター：速い（静止画）" else "シャッター：自動（プレビュー）", color = Color(0xFFF2EEE6), fontSize = 12.sp)
+                if (fastShutter) shutterText?.let { Text(it, color = Color(0xFFA8A398), fontSize = 12.sp) }
+                if (u.phase == ScanEngine.Phase.SCANNING)
+                    Text(if (u.fast) "速さ：速すぎ" else "速さ：よい", color = if (u.fast) Color(0xFFE5483B) else Color(0xFF3CC85A), fontSize = 12.sp)
+                val info = buildString {
+                    append("コマ ${u.keyframes}　ボクセル ${u.voxels / 1000}k")
+                    if (u.full) append("\n上限に達しました")
+                    u.dimsMm?.let { append("\n幅 %.0f × 奥 %.0f × 高 %.0f mm".format(it[0], it[1], it[2])) }
+                    if (u.triangles > 0) append("\n三角形 ${u.triangles / 1000}k")
+                }
+                Text(info, color = Color(0xFFA8A398), fontSize = 12.sp)
+                if (u.diag.isNotEmpty()) Text(u.diag, color = Color(0xFF777777), fontSize = 10.sp, lineHeight = 12.sp)
+                val lib = library
+                if (lib != null && (u.phase == ScanEngine.Phase.AIM || u.phase == ScanEngine.Phase.READY)) {
+                    // 保存したスキャンの一覧（新しい順に 6 件）
+                    if (lib.isEmpty()) Text("保存したスキャンはありません", color = Color(0xFFA8A398), fontSize = 12.sp)
+                    for (it in lib.take(6)) Btn(it.name.removePrefix("Scan_"), true) { library = null; engine.openSaved(it.uri) }
+                }
             }
-            if (fastShutter) shutterText?.let { Text(it, color = Color(0xFFA8A398), fontSize = 12.sp) }
-            if (u.phase == ScanEngine.Phase.SCANNING)
-                Text(if (u.fast) "速さ：速すぎ" else "速さ：よい", color = if (u.fast) Color(0xFFE5483B) else Color(0xFF3CC85A), fontSize = 12.sp)
-            val info = buildString {
-                append("コマ ${u.keyframes}　ボクセル ${u.voxels / 1000}k")
-                if (u.full) append("\n上限に達しました")
-                u.dimsMm?.let { append("\n幅 %.0f × 奥 %.0f × 高 %.0f mm".format(it[0], it[1], it[2])) }
-                if (u.triangles > 0) append("\n三角形 ${u.triangles / 1000}k")
-            }
-            Text(info, color = Color(0xFFA8A398), fontSize = 12.sp)
-            if (u.diag.isNotEmpty()) Text(u.diag, color = Color(0xFF777777), fontSize = 10.sp, lineHeight = 12.sp)
-            val lib = library
-            if (lib != null && (u.phase == ScanEngine.Phase.AIM || u.phase == ScanEngine.Phase.READY)) {
-                // 保存したスキャンの一覧（新しい順に 6 件）
-                if (lib.isEmpty()) Text("保存したスキャンはありません", color = Color(0xFFA8A398), fontSize = 12.sp)
-                for (it in lib.take(6)) Btn(it.name.removePrefix("Scan_"), true) { library = null; engine.openSaved(it.uri) }
+            if (library != null && (u.phase == ScanEngine.Phase.AIM || u.phase == ScanEngine.Phase.READY)) {
                 Btn("一覧を閉じる", true) { library = null }
                 return@Column
             }
             when (u.phase) {
                 ScanEngine.Phase.AIM, ScanEngine.Phase.READY -> {
                     Btn("開始", u.phase == ScanEngine.Phase.READY && error == null) { engine.start() }
-                    Btn(if (fastShutter) "写真：静止画" else "写真：プレビュー", true) { toggleShutter() }
+                    Btn(if (fastShutter) "シャッター：速い ⇄" else "シャッター：自動 ⇄", true) { toggleShutter() }
                     Btn("保存したものを見る", true) {
                         Thread { val l = runCatching { ScanLibrary.list(applicationContext) }.getOrDefault(emptyList()); runOnUiThread { library = l } }.start()
                     }
                 }
                 ScanEngine.Phase.VIEW -> Btn("閉じる", true) { engine.closeView() }
                 ScanEngine.Phase.SCANNING -> {
-                    Btn("停止して面を作る", true) { engine.stop() }
-                    Btn("破棄", true) { engine.discard() }
+                    // v0.76.1：誤タップで仕上げ・破棄が始まらないよう、3 秒以内にもう一度押したときだけ
+                    ConfirmBtn("停止して面を作る", "もう一度押すと面を作る") { engine.stop() }
+                    ConfirmBtn("破棄", "もう一度押すと破棄") { engine.discard() }
                 }
+                ScanEngine.Phase.BUILDING -> Btn(if (engine.cancelling) "中止しています…" else "中止して撮影に戻る", !engine.cancelling) { engine.cancelBuild() }
                 ScanEngine.Phase.PREVIEW -> {
                     if (u.triangles > 0) Btn(if (u.viewing) "AR で重ねる" else "モデルを見る", true) { engine.toggleView() }
                     Btn(if (u.triangles > 0) "保存" else "記録だけ保存", true) { engine.save() }
-                    Btn("破棄", true) { engine.discard() }
+                    ConfirmBtn("破棄", "もう一度押すと破棄") { engine.discard() }
                 }
                 else -> Btn("…", false) {}
             }
             Btn("戻る", u.phase != ScanEngine.Phase.SAVING && u.phase != ScanEngine.Phase.BUILDING) { finish() }
         }
+    }
+
+    /** 1 回目は文字を変えて待つだけ。3 秒以内の 2 回目で実行する */
+    @androidx.compose.runtime.Composable
+    private fun ConfirmBtn(label: String, confirm: String, onConfirm: () -> Unit) {
+        var armed by androidx.compose.runtime.remember(label) { androidx.compose.runtime.mutableStateOf(false) }
+        androidx.compose.runtime.LaunchedEffect(armed) { if (armed) { kotlinx.coroutines.delay(3000); armed = false } }
+        Btn(if (armed) confirm else label, true) { if (armed) { armed = false; onConfirm() } else armed = true }
     }
 
     @androidx.compose.runtime.Composable
