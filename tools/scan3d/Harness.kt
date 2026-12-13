@@ -52,6 +52,10 @@ fun main(args: Array<String>) {
     val ba = ScanBA.run(feats.map { it.kp }, pairs + free, rot0, pos0, k0)
     print(ba.log); System.err.println("BA done %.0f s".format((System.nanoTime() - t0) / 1e9))
     File(out, "ba.bin").outputStream().use { o -> val bb = java.nio.ByteBuffer.allocate(ba.xyz.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); ba.xyz.forEach { bb.putFloat(it) }; o.write(bb.array()) }
+    // v0.77.1：評価用に、写真ごとの 3D 点つき特徴点（写真の番号, u, v［作業の幅］, x, y, z）
+    File(out, "obs.txt").printWriter().use { w -> ba.obs3d.forEachIndexed { i, a -> var j = 0
+        while (j < a.size) { val f = a[j].toInt(); w.println("$i ${feats[i].kp[f * 2]} ${feats[i].kp[f * 2 + 1]} ${a[j + 1]} ${a[j + 2]} ${a[j + 3]}"); j += 4 } } }
+    File(out, "intr.txt").writeText("${ba.fx} ${ba.fy} ${ba.cx} ${ba.cy} ${ba.k1} ${ba.k2} ${ScanMatch.WORK_WIDTH}\n")
     File(out, "poses.txt").printWriter().use { w -> recs.indices.forEach { i -> w.println(recs[i].first + " " + ba.rot[i].joinToString(" ") + " " + ba.pos[i].joinToString(" ")) }
         w.println("K ${ba.fx} ${ba.fy} ${ba.cx} ${ba.cy} ${ba.k1} ${ba.k2}") }
     var floorY = 0f
@@ -98,10 +102,12 @@ fun main(args: Array<String>) {
     val imgs0 = recs.indices.map { i ->
         val (pp, pw, ph) = readPx(File(dir, recs[i].first), true)
         cols += ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
-        val (px, w, h) = load(i, true)
+        // v0.77.1：形はプレビュー（-Ds3d.shape=still で静止画）
+        val shapeStill = System.getProperty("s3d.shape") == "still"
+        val (px, w, h) = if (shapeStill) load(i, true) else Triple(pp, pw, ph)
         val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
         ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-            ba.k1, ba.k2, 720, Math.round(720f * h / w), src[i].second)
+            ba.k1, ba.k2, 720, Math.round(720f * h / w), if (shapeStill) src[i].second else Pose(ba.rot[i], ba.pos[i]))
     }
     val gains = ScanPhoto.gains(imgs0.size, pairs, cols); print(ScanPhoto.log(gains))
     val imgs = if (args.getOrNull(5) == "nogain") imgs0 else imgs0.indices.map { ScanPhoto.apply(imgs0[it], gains, it) }
@@ -113,7 +119,8 @@ fun main(args: Array<String>) {
             ba.k1, ba.k2, w, h, src[i].second)
         if (args.getOrNull(5) == "nogain") im else ScanPhoto.apply(im, gains, i)
     }
-    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = threads), hiW / 720f, hi)
+    val ctrl = if (System.getProperty("s3d.krig") == "0") emptyList() else ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)
+    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = threads), hiW / 720f, hi, ctrl)
     print(r.log)
     File(out, "used.txt").writeText(src.joinToString("\n") { it.first } + "\n")
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }

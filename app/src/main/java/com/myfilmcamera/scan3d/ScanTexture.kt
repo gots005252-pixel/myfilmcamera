@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.zip.CRC32
 import java.util.zip.Deflater
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -205,12 +206,23 @@ object ScanTexture {
             val src = if (hi != null && scale > 1.05f) runCatching { hi(k) }.getOrNull() else null
             if (src != null) hiUsed++
             val im = src ?: imgs[k]; val f = im.w.toFloat() / imgs[k].w
+            // v0.77.1：hi が別の姿勢（静止画）なら、写真 k の深度（模型を描いた z）で 3D に戻し、hi に写して色を取る
+            val zb = if (src != null && !samePose(src.pose, imgs[k].pose)) depthBuffer(p, F, nt, imgs[k]) else null
+            val q = FloatArray(3); val wq = FloatArray(3); val ik = imgs[k].k
             for (r in rs) {
             val g = gain[r.c]
             val rw = max(1, (r.w * scale).toInt() + 1); val rh = max(1, (r.h * scale).toInt() + 1)
             for (yy in 0 until rh) for (xx in 0 until rw) {
                 val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
-                val c = bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f)
+                val c = if (zb == null) bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f) else {
+                    val z = zb[sy.toInt().coerceIn(0, imgs[k].h - 1) * imgs[k].w + sx.toInt().coerceIn(0, imgs[k].w - 1)]
+                    if (z <= 0f || z == Float.MAX_VALUE) bilinear(imgs[k], sx, sy) else {
+                        imgs[k].pose.toWorld((sx - ik.cx + ik.centerOffset) / ik.fx * z, (sy - ik.cy + ik.centerOffset) / ik.fy * z, z, wq)
+                        im.pose.toCam(wq[0], wq[1], wq[2], q)
+                        if (q[2] <= 0.02f) bilinear(imgs[k], sx, sy)
+                        else bilinear(im, im.k.fx * q[0] / q[2] + im.k.cx - im.k.centerOffset, im.k.fy * q[1] / q[2] + im.k.cy - im.k.centerOffset)
+                    }
+                }
                 // 回転した切れ端は縦横を入れ替えて置く（写真の x → アトラスの y）
                 atlas[if (r.rot) (r.ay + xx) * size + r.ax + yy else (r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
                     ((((c shr 8) and 255) * g[1]).toInt().coerceIn(0, 255) shl 8) or (((c and 255) * g[2]).toInt().coerceIn(0, 255))
@@ -247,6 +259,36 @@ object ScanTexture {
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
         val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(scale)
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
+    }
+
+    private fun samePose(a: Pose, b: Pose): Boolean = (0..8).all { abs(a.r[it] - b.r[it]) < 1e-6f } && (0..2).all { abs(a.t[it] - b.t[it]) < 1e-6f }
+
+    /** 模型を写真 im に描いた奥行き（カメラの z、写っていなければ MAX） */
+    private fun depthBuffer(p: FloatArray, F: IntArray, nt: Int, im: ScanRefine.Img): FloatArray {
+        val w = im.w; val h = im.h; val zb = FloatArray(w * h) { Float.MAX_VALUE }
+        val c = FloatArray(3); val u = FloatArray(3); val v = FloatArray(3); val z = FloatArray(3)
+        for (t in 0 until nt) {
+            var ok = true
+            for (j in 0..2) {
+                val a = F[t * 3 + j]; im.pose.toCam(p[a * 3], p[a * 3 + 1], p[a * 3 + 2], c)
+                if (c[2] <= 0.02f) { ok = false; break }
+                z[j] = c[2]; u[j] = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; v[j] = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset
+            }
+            if (!ok) continue
+            val den = (v[1] - v[2]) * (u[0] - u[2]) + (u[2] - u[1]) * (v[0] - v[2])
+            if (abs(den) < 1e-9f) continue
+            val x0 = max(0, kotlin.math.floor(minOf(u[0], u[1], u[2])).toInt()); val x1 = min(w - 1, kotlin.math.ceil(maxOf(u[0], u[1], u[2])).toInt())
+            val y0 = max(0, kotlin.math.floor(minOf(v[0], v[1], v[2])).toInt()); val y1 = min(h - 1, kotlin.math.ceil(maxOf(v[0], v[1], v[2])).toInt())
+            for (yy in y0..y1) for (xx in x0..x1) {
+                val w0 = ((v[1] - v[2]) * (xx - u[2]) + (u[2] - u[1]) * (yy - v[2])) / den
+                val w1 = ((v[2] - v[0]) * (xx - u[2]) + (u[0] - u[2]) * (yy - v[2])) / den
+                val w2 = 1 - w0 - w1
+                if (w0 < -0.01f || w1 < -0.01f || w2 < -0.01f) continue
+                val zz = 1f / (w0 / z[0] + w1 / z[1] + w2 / z[2])
+                if (zz < zb[yy * w + xx]) zb[yy * w + xx] = zz
+            }
+        }
+        return zb
     }
 
     private fun bilinear(im: ScanRefine.Img, x: Float, y: Float): Int {

@@ -794,7 +794,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false); checkCancel()
                 val (pp, pw, ph) = readPx(files[rec.index]!!, max(1, ck.width / 1000)) ?: continue
                 cols += ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
-                var px = pp; var w = pw; var h = ph
+                val px = pp; val w = pw; val h = ph
                 if (useStill) {
                     val st = stills[rec.index]!!
                     val sp = readPx(st.s.file, max(1, st.s.w / 1000))
@@ -802,12 +802,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         val f = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp.first, sp.second, sp.third, kBa,
                             listOf(Pose(ba.rot[i], ba.pos[i]), ScanStill.transfer(Pose(ba.rot[i], ba.pos[i]), rec.pose, st.pose)), i.toLong())
                         fixes[i] = f
-                        if (f.pose != null) { ScanStillFix.applyLut(sp.first, f.lut!!); px = sp.first; w = sp.second; h = sp.third }
+                        // v0.77.1：形はプレビュー（同時調整の姿勢）で作り、直した静止画は写真を貼るときだけ使う（texHi）。
+                        // 1 枚ずつ直した静止画の姿勢の誤差が交わりを細らせた（実機 203446：検証写真の輪郭 2.25 → 1.95 mm）
                     }
                 }
                 val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
                 imgs += ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                    ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), poseOf(i))
+                    ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
             }
             val fixLog = if (useStill) ScanStillFix.log(fixes.filterNotNull()) else ""
             // 写真ごとの明るさ・色をそろえる（v0.68.0：自動露出が変わっても色の取り直しと貼り付けがずれない）
@@ -833,7 +834,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
                 }
             }
-            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / REFINE_WIDTH, texHi) { s, i, n ->
+            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / REFINE_WIDTH, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)

@@ -8,7 +8,7 @@ CP=$L/kotlin-compiler-embeddable-2.0.21.jar:$L/kotlin-stdlib-2.0.21.jar:$L/kotli
 S=app/src/main/java/com/myfilmcamera/scan3d
 java -cp $CP org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-reflect -no-stdlib -nowarn -module-name app \
   -cp $L/kotlin-stdlib-2.0.21.jar -d /tmp/s3d $S/Geometry.kt $S/Tsdf.kt $S/SurfaceNets.kt $S/ScanExport.kt $S/ScanParams.kt \
-  $S/ScanGuide.kt $S/ScanBA.kt $S/ScanRefine.kt $S/ScanSil.kt $S/ScanSift.kt $S/ScanMatch.kt $S/ScanFloor.kt $S/ScanCut.kt $S/ScanSimplify.kt $S/ScanTexture.kt $S/ScanPhoto.kt $S/ScanShutter.kt $S/ScanStillFix.kt tools/scan3d/Harness.kt
+  $S/ScanGuide.kt $S/ScanBA.kt $S/ScanRefine.kt $S/ScanSil.kt $S/ScanSift.kt $S/ScanMatch.kt $S/ScanFloor.kt $S/ScanCut.kt $S/ScanSimplify.kt $S/ScanTexture.kt $S/ScanPhoto.kt $S/ScanShutter.kt $S/ScanStillFix.kt $S/ScanKrig.kt tools/scan3d/Harness.kt
 java -Xmx5g [-Ds3d.still=transfer|fix] -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmcamera.scan3d.HarnessKt <Scan_dir> <out_dir> [floor|nofloor] [baonly|x] [balanced|uniform] [gain|nogain]
 ```
 
@@ -29,3 +29,7 @@ Harness の 5 番目の引数は既定が uniform（撮った順に等間隔、�
 ## 静止画（v0.77.0）
 
 `-Ds3d.still=transfer` は v0.76.8 の実機と同じ（ARCore の差で姿勢を移す）、`fix` は ScanStillFix（姿勢・色を直し、直せなければプレビュー）。無しはプレビューだけ。zip の stills.json・stills/ を使う。
+
+## mm の評価（v0.77.1）
+
+`python3 -I tools/scan3d/eval_mm.py <Scan_dir> <out> 200 --split=odd`（Harness の出力に obs.txt・intr.txt が要る）。試作：sdfhull.py（連続値の交わり）、krig.py（クリギング）。

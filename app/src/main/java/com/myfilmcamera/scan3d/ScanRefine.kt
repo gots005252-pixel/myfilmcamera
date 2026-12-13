@@ -424,6 +424,23 @@ object ScanRefine {
     @Volatile var lastHull = false
 
     /** 中身（solid）だけから面を作れるように TSDF を書き直す（測った面は捨てる）。書いたボクセルの数 */
+    /** v0.77.1：輪郭の交わりを連続値（mm、+ が中）で作る。false で従来の 0/1 のボクセル */
+    const val FIELD_SHAPE = true
+
+    /** 連続値（mm、+ が中）を TSDF に書く。面は値 0 の位置（Surface Nets が線形に補間） */
+    fun writeField(t: Tsdf, fld: FloatArray, lo: IntArray, n: IntArray): Int {
+        val nx = n[0]; val ny = n[1]; val nz = n[2]; val sc = 3f * t.voxel * 1000f
+        t.blocks.clear(); var cnt = 0
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
+            val v = (-fld[(z * ny + y) * nx + x] / sc).coerceIn(-1f, 1f)
+            if (abs(v) >= 0.999f) continue
+            val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
+            val blk = t.blocks.getOrPut(Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))) { Tsdf.Block() }
+            val l = t.local(i, j, kk); blk.dist[l] = v; blk.weight[l] = 2f; blk.color[l] = Tsdf.SET or 0x808080; cnt++
+        }
+        return cnt
+    }
+
     fun writeSolid(t: Tsdf, solid: BooleanArray, lo: IntArray, n: IntArray): Int {
         val nx = n[0]; val ny = n[1]; val nz = n[2]
         var fld = FloatArray(solid.size) { if (solid[it]) -1f else 1f }
@@ -472,7 +489,12 @@ object ScanRefine {
         if (HULL_SHAPE) {
             val init = BooleanArray(occ.size) { solid0[it] || seenObj[it] }
             val yMin = kotlin.math.ceil((floorY + 0.003f) / t.voxel).toInt() - lo[1]
-            ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads)?.let { vh -> lastHull = true; return writeSolid(t, vh, lo, n) }
+            ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads)?.let { vh ->
+                lastHull = true
+                // v0.77.1：連続値の交わり（ボクセル以下の位置）。作れなければ従来の 0/1
+                if (FIELD_SHAPE) ScanSil.field(vh, nx, ny, nz, lo, t.voxel, imgs, floorY, threads)?.let { fl -> return writeField(t, fl, lo, n) }
+                return writeSolid(t, vh, lo, n)
+            }
         }
         val solid = ScanSil.carve(solid0, seenObj, nx, ny, nz, lo, t.voxel, imgs, threads) ?: solid0
         // 輪郭の外の、確かめた面（背景の切れ端・飛び出した雑音・物の根元に付いた床）を消す。床そのもの（floorY + 3 mm より下）は残す
@@ -774,6 +796,7 @@ object ScanRefine {
      */
     fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
             texHiScale: Float = 1f, texHi: ((Int) -> Img?)? = null,
+            ctrl: List<FloatArray> = emptyList(),
             progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
@@ -830,10 +853,11 @@ object ScanRefine {
         progress("面", 0, 1)
         val m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
-        val m = ScanFloor.cut(m0, floorY + if (lastHull) 0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
+        val m = ScanFloor.cut(m0, floorY + if (lastHull) (if (FIELD_SHAPE) -0.001f else 0.001f) else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
-        smoothMesh(m)
+        if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)
+        if (ctrl.isNotEmpty() && lastHull) log.append(ScanKrig.apply(m, ctrl, floorY))
         val rc = recolor(m, imgs, o.threads)
         lap("smooth + recolor %d/%d".format(rc, m.vertexCount))
         // v0.67.0：三角形を減らして写真を貼る（1990 年代の CG 程度）。失敗しても細かい面は残す

@@ -1,6 +1,7 @@
 package com.myfilmcamera.scan3d
 
 import kotlin.math.max
+import kotlin.math.sqrt
 import kotlin.math.min
 
 /**
@@ -265,7 +266,89 @@ object ScanSil {
         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
         lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
+        lastMasks = masks; lastGood = good
         return keep
+    }
+
+    @Volatile var lastMasks: List<ByteArray?>? = null
+    @Volatile var lastGood: List<Int>? = null
+
+    /** v0.77.1：連続値の交わりで、輪郭からの符号つき距離を何枚分そろえて平均するか（一番小さい 1 枚は外す） */
+    const val FIELD_K = 5
+    const val REFINE_MASKS = true
+
+    /** 1 次元の距離の 2 乗の変換（Felzenszwalb）。f：0 か大きな値 */
+    private fun edt1(f: FloatArray, n: Int, d: FloatArray, v: IntArray, z: FloatArray) {
+        var k = 0; v[0] = 0; z[0] = -1e20f; z[1] = 1e20f
+        for (q in 1 until n) {
+            var s: Float
+            while (true) { s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2f * q - 2f * v[k]); if (s <= z[k] && k > 0) k-- else break }
+            if (s <= z[k]) { v[0] = q; z[0] = -1e20f; z[1] = 1e20f; k = 0; continue }
+            k++; v[k] = q; z[k] = s; z[k + 1] = 1e20f
+        }
+        k = 0
+        for (q in 0 until n) { while (z[k + 1] < q) k++; d[q] = (q - v[k]) * (q - v[k]) + f[v[k]] }
+    }
+
+    /** 値が on の画素から一番近い on でない画素までの距離（ユークリッド） */
+    private fun edt(m: ByteArray, w: Int, h: Int, on: Int): FloatArray {
+        val big = 1e10f; val n = max(w, h)
+        val g = FloatArray(w * h) { if (m[it].toInt() == on) big else 0f }
+        val f = FloatArray(n); val d = FloatArray(n); val v = IntArray(n); val z = FloatArray(n + 1)
+        for (x in 0 until w) { for (y in 0 until h) f[y] = g[y * w + x]; edt1(f, h, d, v, z); for (y in 0 until h) g[y * w + x] = d[y] }
+        for (y in 0 until h) { for (x in 0 until w) f[x] = g[y * w + x]; edt1(f, w, d, v, z); for (x in 0 until w) g[y * w + x] = sqrt(d[x]) }
+        return g
+    }
+
+    /** 物の内が +、外が −、境目が 0 の距離（画素）。画素の中心から境目まで ±0.5 */
+    fun signedDist(m: ByteArray, w: Int, h: Int): FloatArray {
+        val din = edt(m, w, h, 1); val dout = edt(m, w, h, 0)
+        return FloatArray(w * h) { if (m[it].toInt() == 1) din[it] - 0.5f else -(dout[it] - 0.5f) }
+    }
+
+    /**
+     * v0.77.1：連続値の輪郭の交わり（hull の後に呼ぶ）。ボクセルごとに、写真ごとの輪郭からの符号つき距離を mm にし（d·Z/f）、
+     * 小さい順に並べて、一番小さい 1 枚（切り抜きの誤りかもしれない）を除いた次の FIELD_K 枚の平均を値にする。
+     * 最小値（＝交わりそのもの）は写真ごとの雑音で必ず小さく偏る（極値の偏り。実機 203446 で −1.6 mm）ので、接する写真の平均でならす。
+     * 床の面も 1 枚の輪郭とみなし min(値, 床からの高さ) とする。+ が物の中。写真が MIN_FULL 枚未満のボクセルは −10。
+     */
+    fun field(hull0: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, floorY: Float, threads: Int): FloatArray? {
+        val masks = lastMasks ?: return null; val good = lastGood ?: return null
+        val out = FloatArray(nx * ny * nz)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        try {
+            // 切り抜きを、1 回目の交わりを手がかりにやり直す（深度の手がかりは黒い物で小さく、確かな背景の帯が物の縁を削っていた。
+            // 実機 203446：検証写真の輪郭が −1.7 mm 細い）
+            val sds = good.map { k -> pool.submit<FloatArray> {
+                val pr = project(hull0, nx, ny, nz, lo, voxel, imgs[k])
+                val m2 = if (REFINE_MASKS) cutMask(imgs[k], pr, pr) ?: masks[k]!! else masks[k]!!
+                signedDist(m2, imgs[k].w, imgs[k].h)
+            } }.map { it.get() }
+            (0 until nz).map { z -> pool.submit {
+                val c = FloatArray(3); val best = FloatArray(FIELD_K + 1)
+                for (y in 0 until ny) for (x in 0 until nx) {
+                    var cnt = 0; best.fill(Float.MAX_VALUE)
+                    val wx = (x + lo[0]) * voxel; val wy = (y + lo[1]) * voxel; val wz = (z + lo[2]) * voxel
+                    for ((g, k) in good.withIndex()) {
+                        val im = imgs[k]
+                        im.pose.toCam(wx, wy, wz, c)
+                        if (c[2] <= 0.05f) continue
+                        val u = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; val v = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset
+                        if (u < 0f || v < 0f || u > im.w - 1.001f || v > im.h - 1.001f) continue
+                        val x0 = u.toInt(); val y0 = v.toInt(); val ax = u - x0; val ay = v - y0; val sd = sds[g]; val w = im.w
+                        val s = (sd[y0 * w + x0] * (1 - ax) + sd[y0 * w + x0 + 1] * ax) * (1 - ay) + (sd[(y0 + 1) * w + x0] * (1 - ax) + sd[(y0 + 1) * w + x0 + 1] * ax) * ay
+                        val mm = s * c[2] / im.k.fx * 1000f
+                        cnt++
+                        if (mm < best[FIELD_K]) { var i = FIELD_K; while (i > 0 && best[i - 1] > mm) { best[i] = best[i - 1]; i-- }; best[i] = mm }
+                    }
+                    var r = if (cnt >= MIN_FULL) { var a = 0f; for (i in 1..FIELD_K) a += best[i]; a / FIELD_K } else -10f
+                    r = minOf(r, (wy - floorY) * 1000f)
+                    out[(z * ny + y) * nx + x] = r
+                }
+            } }.forEach { it.get() }
+        } finally { pool.shutdown() }
+        lastLog += "\nfield views ${good.size} k $FIELD_K"
+        return out
     }
 
     const val PRIOR_GROW = 2 // 床まで伸ばす足跡を横に広げるボクセル数
