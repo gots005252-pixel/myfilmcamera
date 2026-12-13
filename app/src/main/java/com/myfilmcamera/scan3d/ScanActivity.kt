@@ -150,11 +150,31 @@ class ScanActivity : ComponentActivity() {
         engine.refreshUi()
         updateRotation()
         getSystemService(DisplayManager::class.java).registerDisplayListener(displayListener, null)
-        if (session == null && !openSession()) return
+        resumed = true
+        startCamera()
+    }
+
+    private var resumed = false
+    private var sessionTries = 0
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** v0.76.2：カメラの誤りのすぐ後は ARCore が FatalException になることがあるので、少し待って 3 回まで開き直す */
+    private fun startCamera() {
+        if (!resumed) return
+        if (session == null && !openSession()) {
+            if (lastSessionFatal && sessionTries < 3) {
+                sessionTries++
+                error = "カメラを開き直しています…（$sessionTries/3）"
+                uiHandler.postDelayed({ startCamera() }, 1500)
+            }
+            return
+        }
+        sessionTries = 0
+        if (error?.startsWith("カメラを開き直しています") == true) error = null
         val s = session ?: return
         if (fastShutter) {
             // 共有カメラ：カメラを開いて流し始めてから ARCore を再開する（ScanSharedCamera.onActive）
-            val c = camera ?: ScanSharedCamera(applicationContext, s, cacheDir, onFail = { why -> runOnUiThread { fallBack(why) } },
+            val c = camera ?: ScanSharedCamera(applicationContext, s, cacheDir, STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)], onFail = { why -> runOnUiThread { fallBack(why) } },
                 onInfo = { t -> runOnUiThread { shutterText = t } }).also { camera = it }
             engine.shutterInfo = c::summary
             // v0.75.0：写真を静止画で撮る（露出は物に合わせる）
@@ -173,6 +193,8 @@ class ScanActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        resumed = false
+        uiHandler.removeCallbacksAndMessages(null)
         engine.visible = false
         getSystemService(SensorManager::class.java)?.unregisterListener(sensors)
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
@@ -199,7 +221,9 @@ class ScanActivity : ComponentActivity() {
     }
 
     /** ARCore の入れ込み・セッションの用意。続けられないときは false */
+    private var lastSessionFatal = false
     private fun openSession(): Boolean {
+        lastSessionFatal = false
         try {
             when (ArCoreApk.getInstance().requestInstall(this, !installRequested)) {
                 ArCoreApk.InstallStatus.INSTALL_REQUESTED -> { installRequested = true; return false }
@@ -222,17 +246,29 @@ class ScanActivity : ComponentActivity() {
             return true
         } catch (e: Exception) {
             error = "ARCore を使えません：${e.javaClass.simpleName} ${e.message ?: ""}"
+            lastSessionFatal = e is com.google.ar.core.exceptions.FatalException
             return false
         }
     }
 
     /** 速いシャッターを使えなかったとき：自動に戻して画面を作り直す（理由は作り直した画面に出す） */
     private fun fallBack(why: String) {
-        if (!fastShutter || isFinishing) return
-        prefs.edit().putBoolean(KEY_FAST, false).apply()
-        fallbackNote = "静止画で撮れなかったので、プレビューの写真に戻しました（$why）"
-        recreate()
+        if (!fastShutter || isFinishing || restarting) return
+        restarting = true
+        // v0.76.2：静止画（JPEG）が大きすぎるとカメラの誤り（4 など）になる。小さくして 3 段まで試し、だめなら自動に戻す
+        val tier = prefs.getInt(KEY_STILL_TIER, 0)
+        if (tier + 1 < STILL_TIERS.size) {
+            prefs.edit().putInt(KEY_STILL_TIER, tier + 1).apply()
+            fallbackNote = "静止画を横 ${STILL_TIERS[tier + 1]} 以下にして開き直しました（$why）"
+        } else {
+            prefs.edit().putBoolean(KEY_FAST, false).putInt(KEY_STILL_TIER, 0).apply()
+            fallbackNote = "静止画で撮れなかったので、シャッターを自動に戻しました（$why）"
+        }
+        error = "カメラを開き直しています…"
+        // カメラが誤りから戻るのを待ってから作り直す（すぐだと ARCore が FatalException になった）
+        uiHandler.postDelayed({ if (!isFinishing) recreate() }, 1500)
     }
+    private var restarting = false
 
     private fun toggleShutter() {
         prefs.edit().putBoolean(KEY_FAST, !fastShutter).apply()
@@ -427,6 +463,9 @@ class ScanActivity : ComponentActivity() {
         /** 画面を閉じても残す engine（処理中・保存前の仕上がりがあるときだけ） */
         @Volatile private var kept: ScanEngine? = null
         private const val KEY_FAST = "fast_shutter"
+        private const val KEY_STILL_TIER = "still_tier"
+        /** 静止画の幅の上限の段（4K 相当 → 2.5K → FHD） */
+        private val STILL_TIERS = intArrayOf(4096, 2688, 1920)
         /** 速いシャッターから戻したときの知らせ（作り直した画面に出す） */
         private var fallbackNote: String? = null
     }

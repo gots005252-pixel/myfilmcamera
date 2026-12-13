@@ -34,6 +34,7 @@ class ScanSharedCamera(
     context: Context,
     private val session: Session,
     private val dir: File,
+    private val maxStillW: Int,
     private val onFail: (String) -> Unit,
     private val onInfo: (String) -> Unit,
 ) {
@@ -84,7 +85,7 @@ class ScanSharedCamera(
             ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f }
             // 16:9（プレビューの CPU 画像と同じ切り取り）でいちばん大きい JPEG
             val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()
-            val size = sizes.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= MAX_STILL_W }
+            val size = sizes.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= maxStillW }
                 .maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
             stillSize = size
             if (reader == null) {
