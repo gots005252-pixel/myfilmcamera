@@ -70,6 +70,8 @@ class ScanSharedCamera(
     @Volatile var stillsFailed = 0; private set
     @Volatile private var lastPlan: ScanShutter.Plan? = null
     @Volatile private var busySinceMs = 0L
+    /** 撮った 1 枚のセンサー時刻（onCaptureStarted で分かる）。-1 なら待っていない */
+    @Volatile private var wantTs = -1L
 
     fun summary(): String {
         val s = stillSize; val p = lastPlan
@@ -95,8 +97,10 @@ class ScanSharedCamera(
                     reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2).apply {
                         setOnImageAvailableListener({ r ->
                             val img = try { r.acquireNextImage() } catch (x: Exception) { null }
+                            // v0.76.5：ARCore はこの面にも毎コマ（30 fps）流す。撮った 1 枚（時刻が一致）だけ JPEG にし、他はすぐ捨てる
+                            // （v0.76.4 は全部を JPEG にして溜め、メモリが尽きて落ちた）
                             if (img != null) try {
-                                imageByTs[img.timestamp] = toJpeg(img); pair(img.timestamp)
+                                if (img.timestamp == wantTs) { wantTs = -1L; imageByTs[img.timestamp] = toJpeg(img); pair(img.timestamp) }
                             } catch (x: Exception) { stillsFailed++; busySinceMs = 0L } finally { img.close() }
                         }, handler)
                     }
@@ -176,7 +180,11 @@ class ScanSharedCamera(
                 b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
                 lastPlan = p
+                wantTs = -1L
                 s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureStarted(cs: CameraCaptureSession, req: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                        wantTs = timestamp
+                    }
                     override fun onCaptureCompleted(cs: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
                         val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
                         val t = (res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: (p.timeS * 1e9).toLong()) / 1e9f
@@ -211,6 +219,9 @@ class ScanSharedCamera(
 
     /** 画像と結果がそろったら保存する（handler のスレッド） */
     private fun pair(ts: Long) {
+        // 組にならなかった古いものは捨てる（溜めない）
+        while (metaByTs.size > 4) metaByTs.keys.minOrNull()?.let { metaByTs.remove(it) }
+        while (imageByTs.size > 2) imageByTs.keys.minOrNull()?.let { imageByTs.remove(it) }
         val m = metaByTs[ts] ?: return; val b = imageByTs[ts] ?: return
         metaByTs.remove(ts); imageByTs.remove(ts)
         busySinceMs = 0L
