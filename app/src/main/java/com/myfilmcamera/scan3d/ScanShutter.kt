@@ -72,9 +72,34 @@ object ScanStill {
     const val RATIO_MAX = 16f
 
     /** プレビューの露出量 eFrame（露出時間 × ISO）と物の明るさ yObj から、静止画の露出量 */
-    fun exposure(eFrame: Float, yObj: Float): Float {
-        val r = Math.pow((TARGET_LUMA / yObj.coerceAtLeast(4f)).toDouble(), 2.2).toFloat().coerceIn(RATIO_MIN, RATIO_MAX)
+    fun exposure(eFrame: Float, yObj: Float, yHi: Float = -1f): Float {
+        var r = Math.pow((TARGET_LUMA / yObj.coerceAtLeast(4f)).toDouble(), 2.2).toFloat().coerceIn(RATIO_MIN, RATIO_MAX)
+        // v0.77.0：物のまわり（箱の写る範囲）の明るい側（90%）が HI_LUMA を超えないように上げ幅を抑える。
+        // 実機 Scan_20261213_203446 は +4 EV で静止画の 70〜90% が白とびし、照合も色合わせもできなかった
+        if (yHi > 0f) r = min(r, max(1f, Math.pow((HI_LUMA / yHi).toDouble(), 2.2).toFloat()))
         return eFrame * r
+    }
+
+    /** 静止画で白とびさせない明るさの上限（8 bit の Y） */
+    const val HI_LUMA = 225f
+
+    /** 箱の 8 隅を写した範囲全体の Y の 90% 点（物と、そのまわりの床）。写っていなければ -1 */
+    fun boxHighLuma(y: ByteArray, w: Int, h: Int, pose: Pose, fx: Float, fy: Float, cx: Float, cy: Float, center: FloatArray, size: Float): Float {
+        var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
+        val c = FloatArray(3); val hs = size / 2
+        for (i in 0 until 8) {
+            pose.toCam(center[0] + if (i and 1 == 0) -hs else hs, center[1] + if (i and 2 == 0) -hs else hs, center[2] + if (i and 4 == 0) -hs else hs, c)
+            if (c[2] <= 0.05f) return -1f
+            val u = fx * c[0] / c[2] + cx; val v = fy * c[1] / c[2] + cy
+            x0 = minOf(x0, u); x1 = maxOf(x1, u); y0 = minOf(y0, v); y1 = maxOf(y1, v)
+        }
+        val ax = x0.toInt().coerceIn(0, w - 1); val bx = x1.toInt().coerceIn(0, w - 1)
+        val ay = y0.toInt().coerceIn(0, h - 1); val by = y1.toInt().coerceIn(0, h - 1)
+        if (bx - ax < 4 || by - ay < 4) return -1f
+        val hist = IntArray(256); var n = 0
+        var yy = ay; while (yy <= by) { var xx = ax; while (xx <= bx) { hist[y[yy * w + xx].toInt() and 255]++; n++; xx += 4 }; yy += 4 }
+        var acc = 0; for (i in 0 until 256) { acc += hist[i]; if (acc * 10 >= n * 9) return i.toFloat() }
+        return -1f
     }
 
     /**

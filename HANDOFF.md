@@ -1,4 +1,4 @@
-# HANDOFF（3D スキャン）— v0.76.8 2026-12-13
+# HANDOFF（3D スキャン）— v0.77.0 2026-12-13
 （旧い長い版は git の履歴。詳しい引継書：https://claude.ai/artifact/2c3WdZC1xWtQoW1ZWnKgmq）
 作業は main に直接 push → CI（build.yml）→ release debug-latest の APK を gh api で取り、チャットにファイルで添付
 
@@ -8,7 +8,12 @@
 - 手元の再現：tools/scan3d/Harness.kt（README に手順、2 コアで約 2 分）。debug は -Ds3d.debug=<dir>
 - 動く（実機）：撮影、形（v0.76.0 で下半分欠けを解消、黒い面でも箱になる）、パネルのボタン固定・停止/破棄の 2 度押し・仕上げ中止（v0.76.1）、
   「速い」でカメラが動く・落ちない（v0.76.5、静止画 YUV 3840×2160 を 291 枚撮り失敗 0）
-- 動かない：静止画が使われない。v0.76.7 実機（Scan_20261213_184253）で noPose 173（old 0 gap 173）、届く遅れ avg 327 max 1049 ms
+- v0.77.0：静止画は使われるようになった（v0.76.8 実機 Scan_20261213_203446：used 196/197）が、姿勢が 3〜10°・28〜68 mm ずれ、
+  露出 +4 EV で 70〜90% 白とび → 輪郭の交わりで全部削られ（hull kept 0）面なし。対策：ScanStillFix で 1 枚ずつ
+  姿勢（プレビューの 3D 点と照合して RANSAC＋再調整）と色（対応点から色ごとのトーン曲線）を直し、直せなければ捨てずにプレビューへ置き換え。
+  手元：transfer（旧）kept 0 → fix で 127k 三角形。照合できた 3 枚を入れると edge_px 3.69→3.28、ncc +0.005、dE ±0。
+  撮影側：静止画の上げ幅を「箱の範囲の Y の 90% 点が 225 を超えない」までに抑える（ScanStill.boxHighLuma）。実機未確認
+- （旧）静止画が使われない。v0.76.7 実機（Scan_20261213_184253）で noPose 173（old 0 gap 173）、届く遅れ avg 327 max 1049 ms
   → 撮る間プレビューのコマが止まると推測。v0.76.8 で前後の間 1.5 s まで補間、diag に frameGap avg/max・near を出す。実機未確認
 - バックテスト：tools/scan3d/backtest.py（README）。取り置きの写真に模型を重ねて edge_px・dE・ncc を測る
   → 写真の選び方を「升目で均等」から「撮った順に等間隔」に（v0.76.8。2 スキャンとも色・模様が改善）
@@ -30,6 +35,7 @@
 - 実機の仕上げは 150〜250 s
 
 ## 次の一手
+- v0.77.0 で同じ物を撮り、diag の stillfix used/preview と理由（clip/few/inl/color）を見る。白とびが減って used が増えたかを Harness（-Ds3d.still=fix）＋backtest で確認
 0. 改善案は Harness＋backtest.py で A/B してから入れる。残る誤差の主因は黒い光沢面の映り込み（上面が青・茶に）→ ScanTexture で色を写真の中央値／暗い側で混ぜる案を A/B
 1. v0.76.6 で「速い」で同じ物を撮り zip を受け取る。diag の stills used/not used を見る（used なら黒つぶれが減ったかを Harness で確認）
 2. not used なら diag の old（履歴より古い→遅れ max を見て seen を延ばす）/ gap（撮る間プレビューが抜ける→STILL_MAX_GAP_NS）で原因を切り分ける

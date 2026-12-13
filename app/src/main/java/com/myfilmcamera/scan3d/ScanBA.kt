@@ -34,6 +34,8 @@ object ScanBA {
         val reproj: Double, val points: Int, val log: String,
         /** 調整で残った 3D 点（x, y, z の並び、ARCore の世界に合わせ済み）。床の高さを求めるのに使う（v0.65.0） */
         val xyz: FloatArray = FloatArray(0),
+        /** v0.77.0：写真ごとの、3D 点のある特徴点（特徴点の番号, x, y, z の並び、ARCore の世界）。静止画の姿勢の補正に使う */
+        val obs3d: List<FloatArray> = emptyList(),
     )
 
     /** 視線の交わる角度の下限（v0.62.0 のクリーニング）。1° 未満は 0.46 m 先で奥行きが数 cm ぶれる */
@@ -381,7 +383,17 @@ object ScanBA {
             for (a in 0 until 3) xyz[q + a] = (s * (Rs[a * 3] * P[ti * 3] + Rs[a * 3 + 1] * P[ti * 3 + 1] + Rs[a * 3 + 2] * P[ti * 3 + 2]) + Tt[a]).toFloat()
             q += 3
         }
-        return Result(rot, pos, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2, rep, npts, log.toString(), xyz.copyOf(q))
+        val oFin = obsOf()
+        val obs3d = (0 until n).map { i ->
+            val o = oFin[i]; val a = FloatArray(o.size / 2 * 4); var j = 0; var w = 0
+            while (j < o.size) {
+                val ti = o[j]; val f = o[j + 1]; j += 2
+                a[w++] = f.toFloat()
+                for (c in 0 until 3) a[w++] = (s * (Rs[c * 3] * P[ti * 3] + Rs[c * 3 + 1] * P[ti * 3 + 1] + Rs[c * 3 + 2] * P[ti * 3 + 2]) + Tt[c]).toFloat()
+            }
+            a
+        }
+        return Result(rot, pos, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2, rep, npts, log.toString(), xyz.copyOf(q), obs3d)
     }
 
     /** 姿勢の 1 成分だけ eps 動かす（0〜2：回転、3〜5：並進） */

@@ -104,7 +104,7 @@ object ScanMatch {
     }
 
     /** 全部の組の距離から、比率と両方向の一致を満たす組（ia, ib, …） */
-    private fun mutual(fa: Features, fb: Features): IntArray {
+    fun mutual(fa: Features, fb: Features): IntArray {
         val na = fa.count; val nb = fb.count
         val bestA = IntArray(na) { -1 }; val d1A = FloatArray(na) { Float.MAX_VALUE }; val d2A = FloatArray(na) { Float.MAX_VALUE }
         val bestB = IntArray(nb) { -1 }; val d1B = FloatArray(nb) { Float.MAX_VALUE }; val d2B = FloatArray(nb) { Float.MAX_VALUE }

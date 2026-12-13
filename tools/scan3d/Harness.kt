@@ -61,26 +61,61 @@ fun main(args: Array<String>) {
         if (fl != null) { floorY = fl.y; val (c2, s2) = ScanFloor.grownBox(center, size, floorY, 0.006f); center = c2; size = s2; println("box center ${c2.toList()} size $s2") }
     }
     if (args.getOrNull(3) == "baonly") return
+    // v0.77.0：-Ds3d.still=transfer（実機 v0.76.8 と同じ：ARCore の差で姿勢を移す）| fix（ScanStillFix で直す）| 無し（プレビューだけ）
+    val stillMode = System.getProperty("s3d.still") ?: ""
+    val stillMap = HashMap<Int, kotlin.Pair<String, Pose>>()
+    File(dir, "stills.json").takeIf { stillMode.isNotEmpty() && it.exists() }?.readText()?.let { sj ->
+        Regex("\\{\"file\":\\s*\"([^\"]+)\",\\s*\"photo\":\\s*(\\d+)[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\]").findAll(sj).forEach {
+            stillMap[it.groupValues[2].toInt()] = it.groupValues[1] to Pose(nums(it.groupValues[3]).toFloatArray(), nums(it.groupValues[4]).toFloatArray()) }
+    }
+    fun photoNo(i: Int) = Regex("(\\d+)\\.jpg").find(recs[i].first)!!.groupValues[1].toInt()
+    val fixes = ArrayList<ScanStillFix.Fix>()
+    val kBa = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2)
+    // 写真ごと：使う画像のファイル、姿勢、色の表
+    val src = recs.indices.map { i ->
+        val st = stillMap[photoNo(i)]; val baP = Pose(ba.rot[i], ba.pos[i])
+        when {
+            st == null -> Triple(recs[i].first, baP, null as Array<IntArray>?)
+            stillMode == "transfer" -> Triple(st.first, ScanStill.transfer(baP, recs[i].second, st.second), null)
+            else -> {
+                val (pp, pw, ph) = readPx(File(dir, recs[i].first), false)
+                val (sp, sw, sh) = readPx(File(dir, st.first), true)
+                val f = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp, sw, sh, kBa, listOf(baP, ScanStill.transfer(baP, recs[i].second, st.second)), i.toLong())
+                fixes += f
+                if (f.pose != null) Triple(st.first, f.pose, f.lut) else Triple(recs[i].first, baP, null)
+            }
+        }
+    }
+    if (fixes.isNotEmpty()) print(ScanStillFix.log(fixes))
+    fun load(i: Int, half: Boolean): Triple<IntArray, Int, Int> {
+        val big = src[i].first.startsWith("stills")
+        val r = readPx(File(dir, src[i].first), if (big) true else half)
+        val r2 = if (big && half) { val (p, w, h) = r; val w2 = w / 2; val h2 = h / 2; Triple(IntArray(w2 * h2) { val y = it / w2; val x = it % w2; p[2 * y * w + 2 * x] }, w2, h2) } else r
+        src[i].third?.let { ScanStillFix.applyLut(r2.first, it) }
+        return r2
+    }
     val cols = ArrayList<FloatArray>()
     val imgs0 = recs.indices.map { i ->
-        val (px, w, h) = readPx(File(dir, recs[i].first), true)
+        val (pp, pw, ph) = readPx(File(dir, recs[i].first), true)
+        cols += ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
+        val (px, w, h) = load(i, true)
         val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
-        cols += ScanPhoto.sample(px, w, h, feats[i].kp, ScanMatch.WORK_WIDTH)
         ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-            ba.k1, ba.k2, 720, Math.round(720f * h / w), Pose(ba.rot[i], ba.pos[i]))
+            ba.k1, ba.k2, 720, Math.round(720f * h / w), src[i].second)
     }
     val gains = ScanPhoto.gains(imgs0.size, pairs, cols); print(ScanPhoto.log(gains))
     val imgs = if (args.getOrNull(5) == "nogain") imgs0 else imgs0.indices.map { ScanPhoto.apply(imgs0[it], gains, it) }
     val hiW = if (args.getOrNull(7) == "lowtex") 0 else 1920
     val hi: ((Int) -> ScanRefine.Img?)? = if (hiW == 0) null else { i ->
-        val (px, w, h) = readPx(File(dir, recs[i].first), false)
+        val (px, w, h) = load(i, false)
         val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
         val im = ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-            ba.k1, ba.k2, hiW, Math.round(hiW.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
+            ba.k1, ba.k2, w, h, src[i].second)
         if (args.getOrNull(5) == "nogain") im else ScanPhoto.apply(im, gains, i)
     }
     val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = threads), hiW / 720f, hi)
     print(r.log)
+    File(out, "used.txt").writeText(src.joinToString("\n") { it.first } + "\n")
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
     File(out, "model.ply").outputStream().use { ScanExport.writePly(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
     r.textured?.let { tx -> File(out, "textured.glb").outputStream().use { ScanExport.writeTexturedGlb(tx, floatArrayOf(0f, 0f, 0f), it) }; File(out, "atlas.png").writeBytes(tx.png()) }
