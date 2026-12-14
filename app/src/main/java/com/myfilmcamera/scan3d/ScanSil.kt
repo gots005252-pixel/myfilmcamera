@@ -280,7 +280,8 @@ object ScanSil {
     const val RIM_MM = 1.0f
 
     /** v0.77.1：連続値の交わりで、輪郭からの符号つき距離を何枚分そろえて平均するか（一番小さい 1 枚は外す） */
-    const val FIELD_K = 5
+    val FIELD_K = System.getProperty("s3d.fieldk")?.toIntOrNull() ?: 5
+    val FIELD_SKIP = System.getProperty("s3d.fieldskip")?.toIntOrNull() ?: 1
     const val REFINE_MASKS = true
 
     /** 1 次元の距離の 2 乗の変換（Felzenszwalb）。f：0 か大きな値 */
@@ -331,7 +332,7 @@ object ScanSil {
                 signedDist(m2, imgs[k].w, imgs[k].h)
             } }.map { it.get() }
             (0 until nz).map { z -> pool.submit {
-                val c = FloatArray(3); val best = FloatArray(FIELD_K + 1)
+                val c = FloatArray(3); val nb = FIELD_SKIP + FIELD_K; val best = FloatArray(nb)
                 for (y in 0 until ny) for (x in 0 until nx) {
                     var cnt = 0; var rc = 0; best.fill(Float.MAX_VALUE)
                     val wx = (x + lo[0]) * voxel; val wy = (y + lo[1]) * voxel; val wz = (z + lo[2]) * voxel
@@ -345,16 +346,16 @@ object ScanSil {
                         val s = (sd[y0 * w + x0] * (1 - ax) + sd[y0 * w + x0 + 1] * ax) * (1 - ay) + (sd[(y0 + 1) * w + x0] * (1 - ax) + sd[(y0 + 1) * w + x0 + 1] * ax) * ay
                         val mm = s * c[2] / im.k.fx * 1000f
                         cnt++; if (abs(mm) < RIM_MM) rc++
-                        if (mm < best[FIELD_K]) { var i = FIELD_K; while (i > 0 && best[i - 1] > mm) { best[i] = best[i - 1]; i-- }; best[i] = mm }
+                        if (mm < best[nb - 1]) { var i = nb - 1; while (i > 0 && best[i - 1] > mm) { best[i] = best[i - 1]; i-- }; best[i] = mm }
                     }
-                    var r = if (cnt >= MIN_FULL) { var a = 0f; for (i in 1..FIELD_K) a += best[i]; a / FIELD_K } else -10f
+                    var r = if (cnt >= MIN_FULL) { var a = 0f; for (i in FIELD_SKIP until nb) a += best[i]; a / FIELD_K } else -10f
                     r = minOf(r, (wy - floorY) * 1000f)
                     out[(z * ny + y) * nx + x] = r; rim[(z * ny + y) * nx + x] = min(rc, 127).toByte()
                 }
             } }.forEach { it.get() }
         } finally { pool.shutdown() }
         lastRim = rim; lastRimGrid = intArrayOf(nx, ny, nz, lo[0], lo[1], lo[2]); lastRimVoxel = voxel
-        lastLog += "\nfield views ${good.size} k $FIELD_K"
+        lastLog += "\nfield views ${good.size} k $FIELD_K skip $FIELD_SKIP"
         return out
     }
 
