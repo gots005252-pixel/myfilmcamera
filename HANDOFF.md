@@ -44,3 +44,8 @@
 1. v0.78.0 実機で同じスピーカーを撮り、diag の segments 行と仕上げ時間、水平断面（実寸 136×114.5×189）を確認。残る幅 +4〜7 mm は輪郭の交わりの膨らみ（真上〜斜めの写真の不足）か切り抜きの影
 2. 別の形（丸い物・凹みのない箱）でも Harness＋eval_mm で A/B が悪化しないかを見る（RIM_FRAC は 1 スキャンで決めた）
 3. 色：ScanTexture で写真の中央値／暗い側で混ぜる案を backtest で A/B
+
+## v0.78.1（2026-12-14）
+- 実機 224842（スピーカー箱、静止画 90 枚・多くが ISO 3200）で仕上げが OutOfMemoryError（ヒープ上限 512 MB）。失敗した確保は 720×405 の float＝歪み取り中の Img.gray。
+- 主因：90 枚分の SIFT 記述子（最大 5000 点×128 float ≒ 2.5 MB/枚 → 約 230 MB）を照合後も保持していた。照合後に `Features.dropDescriptors()` で捨てるように修正。diag の refine に `heap after refine used/max MB` を追加。
+- 未判断：静止画の ISO 上限（例 800、1/60 s まで許す）とノイズ除去 MINIMAL。仕上げが通った結果を見てから決める。
