@@ -729,20 +729,27 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val t0 = System.nanoTime()
             val files = jpegs.toMap()
             val got = photos.sortedBy { it.index }.filter { files[it.index] != null }
-            // 追跡が戻ったときに区切った場合は、一番大きな区切りだけ（区切りをまたぐと姿勢がずれている）
-            val bigSeg = got.groupingBy { it.segment }.eachCount().maxByOrNull { it.value }?.key ?: 0
-            val all0 = got.filter { it.segment == bigSeg }
-            // v0.75.0：静止画がそろっていれば（8 割以上）、静止画のある写真だけを使い、色・輪郭・深度は静止画から取る
-            val withStill = all0.filter { stills[it.index] != null }
-            val useStill = stillTaker != null && withStill.size >= max(8, (all0.size * 0.8f).toInt())
-            val all = if (useStill) withStill else all0
+            // v0.78.0：追跡が戻ったときの区切りも捨てずに全部使う。区切りの飛びは数 mm・0.2° 程度で、調整（BA）と記述子の照合で吸収できる。
+            // 実機 203429：最大の区切り（87/160 枚）だけでは輪郭の交わりが横に膨らみ、幅 +25・奥行 +12 mm。全部で幅 +4〜7 mm、検証写真の輪郭 2.85 → 1.76 mm
+            val segCounts = got.groupingBy { it.segment }.eachCount()
+            val bigSeg = segCounts.maxByOrNull { it.value }?.key ?: 0
+            val multiSeg = segCounts.size > 1
+            val big = got.filter { it.segment == bigSeg }
+            // v0.75.0：静止画がそろっていれば（最大の区切りの 8 割以上）、静止画のある写真を使い、色は静止画から取る。
+            // ほかの区切りで静止画のない写真はプレビューのまま足す
+            val withStill = big.filter { stills[it.index] != null }
+            val useStill = stillTaker != null && withStill.size >= max(8, (big.size * 0.8f).toInt())
+            val all = if (useStill) got.filter { stills[it.index] != null || it.segment != bigSeg } else got
+            val all0 = big
             // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
             // 向きの升目が偏らないように選ぶ（v0.68.0）
             // v0.76.8：バックテスト（取り置きの写真に模型を重ねて測る、tools/scan3d/backtest.py）で、撮った順に等間隔で選ぶ方が
             // 升目で偏りなく選ぶより良かった（2 つのスキャンで色の差 −0.8/−5.5、模様の相関 +0.07/+0.30、輪郭 +0.4/−2.6 px）
             val byIdx = all.sortedBy { it.index }
-            val recs = if (byIdx.size <= MAX_REFINE_PHOTOS) byIdx
-                else List(MAX_REFINE_PHOTOS) { byIdx[Math.round(it * (byIdx.size - 1).toDouble() / (MAX_REFINE_PHOTOS - 1)).toInt()] }
+            // v0.78.0：区切りが複数なら上限を広げる（60 枚を全区間に散らすと 1 区間の密度が落ちて悪化した：幅 +9 mm）
+            val cap = if (multiSeg) MAX_REFINE_PHOTOS_MULTI else MAX_REFINE_PHOTOS
+            val recs = if (byIdx.size <= cap) byIdx
+                else List(cap) { byIdx[Math.round(it * (byIdx.size - 1).toDouble() / (cap - 1)).toInt()] }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
             // 1) 特徴点（並列。写真は 1 枚ずつ読んで捨てる）
             val done = java.util.concurrent.atomic.AtomicInteger(0)
@@ -795,8 +802,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 val (pp, pw, ph) = readPx(files[rec.index]!!, max(1, ck.width / 1000)) ?: continue
                 cols += ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
                 val px = pp; val w = pw; val h = ph
-                if (useStill) {
-                    val st = stills[rec.index]!!
+                val st = if (useStill) stills[rec.index] else null
+                if (st != null) {
                     val sp = readPx(st.s.file, max(1, st.s.w / 1000))
                     if (sp != null) {
                         val f = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp.first, sp.second, sp.third, kBa,
@@ -839,7 +846,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
-                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segment $bigSeg of ${got.map { it.segment }.distinct().size} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segments ${segCounts.toSortedMap()} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 ba.log + fixLog + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
@@ -1060,6 +1067,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚を均等に、横 720 画素に（v0.62.0：640 から。メモリ：写真と深度で 1 枚 約 4 MB、深度の計算 1 本 約 27 MB） */
         const val MIN_REFINE_PHOTOS = 12
         const val MAX_REFINE_PHOTOS = 60
+        const val MAX_REFINE_PHOTOS_MULTI = 90
         const val REFINE_WIDTH = 720
         /** 床より下に広げる箱の余白（v0.65.0） */
         const val FLOOR_MARGIN_M = 0.006f

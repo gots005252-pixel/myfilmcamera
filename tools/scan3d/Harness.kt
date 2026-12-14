@@ -29,11 +29,12 @@ fun main(args: Array<String>) {
     val ph = Regex("\\{\"file\":\\s*\"([^\"]+)\"[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\][^}]*?\"segment\":\\s*(\\d+)\\}").findAll(js).map {
         Triple(it.groupValues[1], Pose(nums(it.groupValues[2]).toFloatArray(), nums(it.groupValues[3]).toFloatArray()), it.groupValues[4].toInt())
     }.toList()
-    // 実機と同じく、一番大きな区切りの写真だけ
+    // v0.78.0：実機と同じく全区切りの写真を使う（-Ds3d.seg=big で旧方式：一番大きな区切りだけ）。区切りが複数なら上限 90
+    val segN = ph.map { it.third }.distinct().size
     val bigSeg = ph.groupingBy { it.third }.eachCount().maxByOrNull { it.value }?.key ?: 0
-    val keepIdx = ph.indices.filter { ph[it].third == bigSeg }
+    val keepIdx = if (System.getProperty("s3d.seg") == "big") ph.indices.filter { ph[it].third == bigSeg } else ph.indices.toList()
     val all = keepIdx.map { ph[it] }
-    val N = ScanEngineConst.MAX
+    val N = System.getProperty("s3d.max")?.toIntOrNull() ?: if (segN > 1 && System.getProperty("s3d.seg") != "big") 90 else ScanEngineConst.MAX
     val blurs = Regex("\"blurPx\":\\s*([-0-9.eE]+)").findAll(js.substring(js.indexOf("\"photos\""))).map { it.groupValues[1].toFloat() }.toList().let { b -> keepIdx.map { b.getOrElse(it) { 0f } } }
     val cov = ScanGuide.Coverage(center)
     val recs = if (args.getOrNull(4) != "balanced") (if (all.size <= N) all else List(N) { all[Math.round(it * (all.size - 1).toDouble() / (N - 1)).toInt()] })
