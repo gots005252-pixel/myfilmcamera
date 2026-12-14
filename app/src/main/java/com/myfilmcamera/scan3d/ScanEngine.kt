@@ -751,6 +751,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val recs = if (byIdx.size <= cap) byIdx
                 else List(cap) { byIdx[Math.round(it * (byIdx.size - 1).toDouble() / (cap - 1)).toInt()] }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+            // v0.78.3：仕上げの画像の幅をヒープの残りから決める（実機 072220：90 枚×720 幅で深度の途中に OutOfMemoryError。
+            // 1 画素あたり約 21 バイト＝灰色・色・白飛び・深度・確からしさ・一致後の深度・補完印。Harness 231841 で 560 幅でも断面は ±0.5 mm）
+            val refW = run {
+                val rt = Runtime.getRuntime(); System.gc()
+                val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) - REFINE_RESERVE_BYTES
+                val aspect = 9.0 / 16.0
+                val wFit = Math.sqrt(max(0L, free).toDouble() / (recs.size * REFINE_BYTES_PER_PX * aspect)).toInt() / 8 * 8
+                wFit.coerceIn(REFINE_WIDTH_MIN, REFINE_WIDTH)
+            }
             // 1) 特徴点（並列。写真は 1 枚ずつ読んで捨てる）
             val done = java.util.concurrent.atomic.AtomicInteger(0)
             val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
@@ -821,7 +830,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 }
                 val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
                 imgs += ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                    ba.k1, ba.k2, REFINE_WIDTH, Math.round(REFINE_WIDTH.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
+                    ba.k1, ba.k2, refW, Math.round(refW.toFloat() * h / w), Pose(ba.rot[i], ba.pos[i]))
             }
             val fixLog = if (useStill) ScanStillFix.log(fixes.filterNotNull()) else ""
             // 写真ごとの明るさ・色をそろえる（v0.68.0：自動露出が変わっても色の取り直しと貼り付けがずれない）
@@ -847,12 +856,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
                 }
             }
-            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / REFINE_WIDTH, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
+            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
-                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segments ${segCounts.toSortedMap()} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+                "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segments ${segCounts.toSortedMap()} imgs ${recs.size}/${all.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
                 ba.log + fixLog + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
@@ -973,8 +982,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         var i = 0
         while (i < n) {
             out[o++] = m.positions[i * 3]; out[o++] = m.positions[i * 3 + 1]; out[o++] = m.positions[i * 3 + 2]
-            val c = m.colors[i]
-            out[o++] = ((c shr 16) and 255) / 255f; out[o++] = ((c shr 8) and 255) / 255f; out[o++] = (c and 255) / 255f
+            // v0.78.3：点の色は写真の色ではなく「測れた回数（TSDF の重み）」の階級で塗る。紫＝まだ少ない、青、水色、黄＝十分（向きの点の赤・緑と混ざらない色）
+            val c = POINT_CLASS_COLORS[pointClass(m.weights[i])]
+            out[o++] = c[0]; out[o++] = c[1]; out[o++] = c[2]
             i += step
         }
         newPoints = out.copyOf(o); pointsChanged = true
@@ -1076,6 +1086,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val MAX_REFINE_PHOTOS = 60
         const val MAX_REFINE_PHOTOS_MULTI = 90
         const val REFINE_WIDTH = 720
+        /** 撮影中の点の階級の境目（TSDF の重み。上限 ScanParams.WEIGHT_MAX＝64） */
+        val POINT_CLASS_LIMITS = floatArrayOf(4f, 12f, 32f)
+        val POINT_CLASS_COLORS = arrayOf(
+            floatArrayOf(0.75f, 0.3f, 1f), floatArrayOf(0.2f, 0.45f, 1f), floatArrayOf(0.2f, 0.9f, 0.95f), floatArrayOf(1f, 0.9f, 0.15f))
+        fun pointClass(w: Float): Int { var k = 0; while (k < POINT_CLASS_LIMITS.size && w >= POINT_CLASS_LIMITS[k]) k++; return k }
+        const val REFINE_WIDTH_MIN = 480
+        const val REFINE_BYTES_PER_PX = 21
+        const val REFINE_RESERVE_BYTES = 150L shl 20
         /** 床より下に広げる箱の余白（v0.65.0） */
         const val FLOOR_MARGIN_M = 0.006f
         /** 仕上げの深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */

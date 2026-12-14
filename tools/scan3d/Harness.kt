@@ -19,6 +19,8 @@ fun readPx(f: File, half: Boolean): Triple<IntArray, Int, Int> {
     return Triple(o, w2, h2)
 }
 
+val RW = System.getProperty("s3d.width")?.toIntOrNull() ?: 720
+
 fun main(args: Array<String>) {
     val dir = File(args[0]); val out = File(args[1]); val useFloor = args.getOrNull(2) != "nofloor"
     val js = File(dir, "scan.json").readText()
@@ -110,7 +112,7 @@ fun main(args: Array<String>) {
         val (px, w, h) = if (shapeStill) load(i, true) else Triple(pp, pw, ph)
         val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
         ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-            ba.k1, ba.k2, 720, Math.round(720f * h / w), if (shapeStill) src[i].second else Pose(ba.rot[i], ba.pos[i]))
+            ba.k1, ba.k2, RW, Math.round(RW.toFloat() * h / w), if (shapeStill) src[i].second else Pose(ba.rot[i], ba.pos[i]))
     }
     val gains = ScanPhoto.gains(imgs0.size, pairs, cols); print(ScanPhoto.log(gains))
     val imgs = if (args.getOrNull(5) == "nogain") imgs0 else imgs0.indices.map { ScanPhoto.apply(imgs0[it], gains, it) }
@@ -123,7 +125,7 @@ fun main(args: Array<String>) {
         if (args.getOrNull(5) == "nogain") im else ScanPhoto.apply(im, gains, i)
     }
     val ctrl = if (System.getProperty("s3d.krig") == "0") emptyList() else ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)
-    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = minOf(threads, 4)), hiW / 720f, hi, ctrl)
+    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = minOf(threads, 4)), hiW / RW.toFloat(), hi, ctrl)
     print(r.log)
     File(out, "used.txt").writeText(src.joinToString("\n") { it.first } + "\n")
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
