@@ -732,15 +732,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // v0.78.0：追跡が戻ったときの区切りも捨てずに全部使う。区切りの飛びは数 mm・0.2° 程度で、調整（BA）と記述子の照合で吸収できる。
             // 実機 203429：最大の区切り（87/160 枚）だけでは輪郭の交わりが横に膨らみ、幅 +25・奥行 +12 mm。全部で幅 +4〜7 mm、検証写真の輪郭 2.85 → 1.76 mm
             val segCounts = got.groupingBy { it.segment }.eachCount()
-            val bigSeg = segCounts.maxByOrNull { it.value }?.key ?: 0
             val multiSeg = segCounts.size > 1
-            val big = got.filter { it.segment == bigSeg }
             // v0.75.0：静止画がそろっていれば（最大の区切りの 8 割以上）、静止画のある写真を使い、色は静止画から取る。
             // ほかの区切りで静止画のない写真はプレビューのまま足す
-            val withStill = big.filter { stills[it.index] != null }
-            val useStill = stillTaker != null && withStill.size >= max(8, (big.size * 0.8f).toInt())
-            val all = if (useStill) got.filter { stills[it.index] != null || it.segment != bigSeg } else got
-            val all0 = big
+            // v0.78.2：静止画のそろい具合は区切りに関係なく全部の写真で数える（区切りごとに数えると、区切りの片方だけ静止画なし→
+            // 別の区切りの写真はプレビュー、と扱いがばらばらになっていた）
+            val withStill = got.filter { stills[it.index] != null }
+            val useStill = stillTaker != null && withStill.size >= max(8, (got.size * 0.8f).toInt())
+            val all = if (useStill) withStill else got
+            val all0 = got
             // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
             // 向きの升目が偏らないように選ぶ（v0.68.0）
             // v0.76.8：バックテスト（取り置きの写真に模型を重ねて測る、tools/scan3d/backtest.py）で、撮った順に等間隔で選ぶ方が
@@ -778,7 +778,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> message = "仕上げ：照合（記述子）$i/$n"; push(false); checkCancel() }
             val pairs = guided + free
             // v0.78.1：記述子は照合にしか使わないので、ここで捨てる（実機 224842：90 枚で歪み取りの途中に OutOfMemoryError）
-            feats.forEach { it.dropDescriptors() }
+            // v0.78.2：静止画の補正（ScanStillFix）も記述子で照合するので、静止画のある写真は「組になった点」の分だけ残す
+            // （v0.78.1 は全部捨てて ArrayIndexOutOfBoundsException length=0 で仕上げが失敗していた。実機 231841）
+            ScanMatch.keepMatched(feats, pairs) { i -> useStill && stills[recs[i].index] != null }
             val tM = System.nanoTime()
             // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
             message = "仕上げ：姿勢の調整"; push(false); checkCancel()
@@ -801,7 +803,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             for ((i, rec) in recs.withIndex()) {
                 message = "仕上げ：歪み取り ${i + 1}/${recs.size}"; push(false); checkCancel()
-                val (pp, pw, ph) = readPx(files[rec.index]!!, max(1, ck.width / 1000)) ?: continue
+                // v0.78.2：読めなかった写真を飛ばすと imgs・cols と recs・ba の番号がずれるので、半分の大きさで読み直し、だめなら止める
+                val (pp, pw, ph) = readPx(files[rec.index]!!, max(1, ck.width / 1000)) ?: readPx(files[rec.index]!!, 2 * max(1, ck.width / 1000))
+                    ?: error("写真を読めません ${rec.index}")
                 cols += ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
                 val px = pp; val w = pw; val h = ph
                 val st = if (useStill) stills[rec.index] else null
@@ -855,7 +859,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {
             if (cancelBuild || e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
-            diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}"; message = null; null
+            diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}" + e.stackTrace.take(4).joinToString("") { " @${it.fileName}:${it.lineNumber}" }; message = null; null
         }
     }
 

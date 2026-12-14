@@ -30,7 +30,16 @@ object ScanMatch {
         var des: FloatArray = des
             private set
         val count get() = kp.size / 2
-        fun dropDescriptors() { des = FloatArray(0) }
+        /** 記述子を残している特徴点の番号（null＝全部）。[keepDescriptors] の後は des がこの順に詰まっている */
+        var desIdx: IntArray? = null
+            private set
+        fun dropDescriptors() { des = FloatArray(0); desIdx = IntArray(0) }
+        /** v0.78.2：照合で組になった点の記述子だけ残す（静止画の補正 ScanStillFix が使う。全部捨てると mutual が長さ 0 の配列を読んで落ちた） */
+        fun keepDescriptors(idx: IntArray) {
+            val d = FloatArray(idx.size * 128)
+            for ((j, i) in idx.withIndex()) System.arraycopy(des, i * 128, d, j * 128, 128)
+            des = d; desIdx = idx
+        }
     }
 
     /** ARGB の画素（w×h）を横 WORK_WIDTH の灰色（0〜1）に面積平均で縮めて特徴点を取る */
@@ -107,9 +116,17 @@ object ScanMatch {
         return res
     }
 
+    /** v0.78.2：照合が済んだ後、keep(i) の写真は組になった点の記述子だけ残し、ほかは捨てる（ヒープ節約。静止画の補正で使う） */
+    fun keepMatched(feats: List<Features>, pairs: List<ScanBA.Pair>, keep: (Int) -> Boolean) {
+        val used = feats.map { java.util.BitSet(it.count) }
+        for (p in pairs) { var q = 0; while (q + 1 < p.m.size) { used[p.a].set(p.m[q]); used[p.b].set(p.m[q + 1]); q += 2 } }
+        for ((i, f) in feats.withIndex()) if (keep(i)) f.keepDescriptors(used[i].stream().toArray()) else f.dropDescriptors()
+    }
+
     /** 全部の組の距離から、比率と両方向の一致を満たす組（ia, ib, …） */
     fun mutual(fa: Features, fb: Features): IntArray {
-        val na = fa.count; val nb = fb.count
+        val ia = fa.desIdx; val ib = fb.desIdx
+        val na = ia?.size ?: fa.count; val nb = ib?.size ?: fb.count
         val bestA = IntArray(na) { -1 }; val d1A = FloatArray(na) { Float.MAX_VALUE }; val d2A = FloatArray(na) { Float.MAX_VALUE }
         val bestB = IntArray(nb) { -1 }; val d1B = FloatArray(nb) { Float.MAX_VALUE }; val d2B = FloatArray(nb) { Float.MAX_VALUE }
         val da = fa.des; val db = fb.des
@@ -127,7 +144,7 @@ object ScanMatch {
         val out = ArrayList<Int>()
         for (i in 0 until na) {
             val j = bestA[i]; if (j < 0 || bestB[j] != i) continue
-            if (d1A[i] < r2 * d2A[i] && d1B[j] < r2 * d2B[j]) { out += i; out += j }
+            if (d1A[i] < r2 * d2A[i] && d1B[j] < r2 * d2B[j]) { out += ia?.get(i) ?: i; out += ib?.get(j) ?: j }
         }
         return out.toIntArray()
     }

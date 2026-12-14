@@ -49,3 +49,13 @@
 - 実機 224842（スピーカー箱、静止画 90 枚・多くが ISO 3200）で仕上げが OutOfMemoryError（ヒープ上限 512 MB）。失敗した確保は 720×405 の float＝歪み取り中の Img.gray。
 - 主因：90 枚分の SIFT 記述子（最大 5000 点×128 float ≒ 2.5 MB/枚 → 約 230 MB）を照合後も保持していた。照合後に `Features.dropDescriptors()` で捨てるように修正。diag の refine に `heap after refine used/max MB` を追加。
 - 未判断：静止画の ISO 上限（例 800、1/60 s まで許す）とノイズ除去 MINIMAL。仕上げが通った結果を見てから決める。
+
+## v0.78.2（2026-12-14）
+- 実機 231841（同じスピーカー、写真 219 枚・2 区切り 104/115、静止画 226 枚）で仕上げが `ArrayIndexOutOfBoundsException: length=0; index=0` で失敗し、プレビューの面のままだった
+- 原因：v0.78.1 の `dropDescriptors()` が記述子を全部捨て、その後の ScanStillFix.fix → ScanMatch.mutual が長さ 0 の記述子を読んだ（Harness は drop を呼ばず、静止画も 90 枚しか zip に無いので再現しなかった）
+- 修正：`ScanMatch.keepMatched`＝照合で組になった点の記述子だけ残す（静止画のある写真のみ、ほかは捨てる）。mutual は desIdx で元の番号に戻す。Harness も同じ処理を通す（-Ds3d.keepdes=all で全部）
+  Harness 231841 still=fix：stillfix 88/90・inliers 151→153（同等）、総 214 s。水平断面 140〜145×122〜128 mm、高さ 193 mm（実寸 136×114.5×189）
+- 区切り：静止画のそろい具合を最大の区切りだけでなく全写真で数える（区切りごとに扱いがばらばらだった）
+- 写真を読めないとき `continue` で飛ばすと imgs と recs の番号がずれる → 半分の大きさで読み直し、だめなら止める
+- diag の失敗行に例外の場所（ファイル:行 4 つ）を出す
+- 撮影の審査（231841）：1 周目 仰角中央 34°（〜63°）、2 周目 0°（床すれすれ）、方位のすき間 5.6°、距離 0.6 m。撮り方は問題なし。2 周目は上が切れる写真あり（全部写り 73/90）

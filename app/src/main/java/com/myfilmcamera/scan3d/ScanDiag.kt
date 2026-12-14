@@ -68,7 +68,7 @@ class ScanDiag {
     fun iso(v: Int) = synchronized(this) { isoS.add(v.toDouble()) }
     fun motion(pxs: Float) = synchronized(this) { motionS.add(pxs.toDouble()) }
     fun integrated(count: Int, ms: Long) { used = count; integrateMsSum += ms; if (ms > integrateMsMax) integrateMsMax = ms }
-    fun error(e: Throwable) { errors++; lastError = "${e.javaClass.simpleName}: ${e.message}" }
+    fun error(e: Throwable) { errors++; lastError = "${e.javaClass.simpleName}: ${e.message}" + e.stackTrace.take(4).joinToString("") { " @${it.fileName}:${it.lineNumber}" } }
 
     private fun v(x: ScanGuide.Verdict) = verdicts[x.ordinal]
 

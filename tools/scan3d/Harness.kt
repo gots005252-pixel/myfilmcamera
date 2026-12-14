@@ -39,7 +39,7 @@ fun main(args: Array<String>) {
     val cov = ScanGuide.Coverage(center)
     val recs = if (args.getOrNull(4) != "balanced") (if (all.size <= N) all else List(N) { all[Math.round(it * (all.size - 1).toDouble() / (N - 1)).toInt()] })
         else ScanGuide.selectBalanced(IntArray(all.size) { cov.cell(all[it].second.t) }, FloatArray(all.size) { blurs.getOrElse(it) { 0f } }, N).map { all[it] }
-    val threads = 2
+    val threads = System.getProperty("s3d.threads")?.toIntOrNull() ?: 2
     val t0 = System.nanoTime()
     val feats = recs.map { val (px, w, h) = readPx(File(dir, it.first), false); ScanMatch.extract(px, w, h) }
     val rot0 = recs.map { it.second.r }; val pos0 = recs.map { it.second.t }
@@ -50,6 +50,8 @@ fun main(args: Array<String>) {
     val tFree = System.nanoTime()
     val free = if (args.getOrNull(6) == "nofree") emptyList() else ScanMatch.matchFree(feats, ScanBA.selectPairs(rot0), threads)
     System.err.println("free match %.1f s pairs %d".format((System.nanoTime() - tFree) / 1e9, free.size))
+    // v0.78.2：実機と同じく、照合の後は組になった点の記述子だけ残す（-Ds3d.keepdes=all で全部残す）
+    if (System.getProperty("s3d.keepdes") != "all") ScanMatch.keepMatched(feats, pairs + free) { true }
     val ba = ScanBA.run(feats.map { it.kp }, pairs + free, rot0, pos0, k0)
     print(ba.log); System.err.println("BA done %.0f s".format((System.nanoTime() - t0) / 1e9))
     File(out, "ba.bin").outputStream().use { o -> val bb = java.nio.ByteBuffer.allocate(ba.xyz.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); ba.xyz.forEach { bb.putFloat(it) }; o.write(bb.array()) }
@@ -121,7 +123,7 @@ fun main(args: Array<String>) {
         if (args.getOrNull(5) == "nogain") im else ScanPhoto.apply(im, gains, i)
     }
     val ctrl = if (System.getProperty("s3d.krig") == "0") emptyList() else ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)
-    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = threads), hiW / 720f, hi, ctrl)
+    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = minOf(threads, 4)), hiW / 720f, hi, ctrl)
     print(r.log)
     File(out, "used.txt").writeText(src.joinToString("\n") { it.first } + "\n")
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
