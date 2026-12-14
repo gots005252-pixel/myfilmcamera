@@ -777,6 +777,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // v0.72.0：ARCore の姿勢に頼らない照合も足す（撮影中に姿勢が飛んだり、物が動いたりした写真どうしをつなぐ）
             val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> message = "仕上げ：照合（記述子）$i/$n"; push(false); checkCancel() }
             val pairs = guided + free
+            // v0.78.1：記述子は照合にしか使わないので、ここで捨てる（実機 224842：90 枚で歪み取りの途中に OutOfMemoryError）
+            feats.forEach { it.dropDescriptors() }
             val tM = System.nanoTime()
             // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
             message = "仕上げ：姿勢の調整"; push(false); checkCancel()
@@ -847,6 +849,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
                 "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segments ${segCounts.toSortedMap()} imgs ${recs.size}/${all.size} features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+                "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
                 ba.log + fixLog + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r

@@ -25,8 +25,12 @@ object ScanMatch {
     const val EPI_PX = 16.0
     private const val CELL = 16
 
-    class Features(val kp: FloatArray, val des: FloatArray, val width: Int, val height: Int) {
+    class Features(val kp: FloatArray, des: FloatArray, val width: Int, val height: Int) {
+        /** 記述子（1 点 128 個の float）。照合が済んだら [dropDescriptors] で捨てる（v0.78.1：90 枚で約 230 MB になりヒープ 512 MB を超えた） */
+        var des: FloatArray = des
+            private set
         val count get() = kp.size / 2
+        fun dropDescriptors() { des = FloatArray(0) }
     }
 
     /** ARGB の画素（w×h）を横 WORK_WIDTH の灰色（0〜1）に面積平均で縮めて特徴点を取る */
