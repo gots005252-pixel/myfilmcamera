@@ -25,6 +25,13 @@ object ScanKrig {
     const val MAX_SIGMA_M = 0.002f
     const val MIN_TRACK = 3
     const val PX_SIGMA = 0.7
+    // v0.77.2：輪郭の縁を「残差 0 の実測」として足す（実機 Scan_20261214_184301：裏板が 5〜6 mm 引っ込んだ箱で、
+    // 基準点の凹みが 30 mm の範囲で縁まで広がり、検証写真の輪郭が 2〜2.5 mm 細くなった）
+    // 輪郭が通る写真が「使った写真の RIM_FRAC」以上の頂点を縁とする。実機 184301（58 枚）で 8・12・16 枚を比べ、
+    // 偶数の検証写真で選んで 16 枚（≒0.27）、奇数で確認：基準点 0.85→1.02 mm、輪郭 2.12→1.02 mm、写真の明暗の段差で見た細り +2.5→+1.0 mm
+    const val RIM_FRAC = 0.27f
+    const val RIM_GRID_M = 0.010f  // 縁の点を間引く升目
+    const val RIM_SIGMA_M = 0.0007
 
     /** 調整の 3D 点（写真ごとの obs3d）から基準点 (x, y, z, σ) を作る。fx は作業の幅の焦点距離、pos はカメラの位置 */
     fun controlPoints(obs3d: List<FloatArray>, pos: List<FloatArray>, fx: Double): List<FloatArray> {
@@ -55,7 +62,7 @@ object ScanKrig {
     }
 
     /** 頂点を動かす。戻り値はログ */
-    fun apply(m: Mesh, ctrl: List<FloatArray>, floorY: Float): String {
+    fun apply(m: Mesh, ctrl: List<FloatArray>, floorY: Float, rimAt: ((Float, Float, Float) -> Int)? = null): String {
         val p = m.positions; val nv = m.vertexCount
         if (nv == 0) return ""
         // 外向きの頂点法線（面から）
@@ -91,28 +98,48 @@ object ScanKrig {
         val keep = R.indices.filter { abs(R[it] - med) < 3 * mad }
         val n = keep.size
         if (n < 5) return "krig points $n < 5, not used\n"
-        val r = DoubleArray(n) { R[keep[it]] }; val pts = keep.map { P[it] }
-        val mean = r.average(); val s2 = max(r.sumOf { (it - mean) * (it - mean) } / n, 1e-8)
+        val nf = n
+        val rf = DoubleArray(nf) { R[keep[it]] }
+        val mean = rf.average(); val s2 = max(rf.sumOf { (it - mean) * (it - mean) } / nf, 1e-8)
+        val pts = ArrayList(keep.map { P[it] }); val sig = ArrayList(keep.map { S[it] })
+        // 縁の点（残差 0）：升目ごとに 1 点
+        var nRim = 0
+        if (rimAt != null) {
+            val rimViews = (System.getProperty("s3d.rimv")?.toInt()) ?: max(3, Math.round(RIM_FRAC * (ScanSil.lastGood?.size ?: 0)))
+            val cells = HashSet<Long>()
+            for (v in 0 until nv) {
+                val x = p[v * 3]; val y = p[v * 3 + 1]; val z = p[v * 3 + 2]
+                if (y < floorY + 0.008f || rimAt(x, y, z) < rimViews) continue
+                fun c(a: Float) = kotlin.math.floor(a / RIM_GRID_M).toLong() and 0xFFFFF
+                val key = c(x) or (c(y) shl 20) or (c(z) shl 40)
+                if (!cells.add(key)) continue
+                // 基準点のすぐ近く（升目の半分）には置かない（基準点の実測を優先）
+                if (pts.subList(0, nf).any { q -> val dx = q[0] - x; val dy = q[1] - y; val dz = q[2] - z; dx * dx + dy * dy + dz * dz < RIM_GRID_M * RIM_GRID_M * 0.25f }) continue
+                pts += floatArrayOf(x, y, z, RIM_SIGMA_M.toFloat()); sig += RIM_SIGMA_M; nRim++
+            }
+        }
+        val nAll = pts.size
+        val r = DoubleArray(nAll) { if (it < nf) rf[it] else 0.0 }
         val rho2 = 2.0 * RANGE_M * RANGE_M
         fun cov(a: FloatArray, bx: Float, by: Float, bz: Float): Double { val dx = a[0] - bx; val dy = a[1] - by; val dz = a[2] - bz; return s2 * exp(-(dx * dx + dy * dy + dz * dz) / rho2) }
-        val C = DoubleArray(n * n) { val i = it / n; val j = it % n; cov(pts[i], pts[j][0], pts[j][1], pts[j][2]) + if (i == j) S[keep[i]] * S[keep[i]] + SIGMA0_M * SIGMA0_M else 0.0 }
-        val w = ScanBA.solve(C, r, n) ?: return "krig solve failed\n"
+        val C = DoubleArray(nAll * nAll) { val i = it / nAll; val j = it % nAll; cov(pts[i], pts[j][0], pts[j][1], pts[j][2]) + if (i == j) sig[i] * sig[i] + SIGMA0_M * SIGMA0_M else 0.0 }
+        val w = ScanBA.solve(C, r, nAll) ?: return "krig solve failed\n"
         // 1 点抜きの誤差（Dubrule）：e_i = w_i / (C⁻¹)_ii
         var looIn = 0; val looAbs = DoubleArray(n)
         for (i in 0 until n) {
-            val e = DoubleArray(n); e[i] = 1.0
-            val col = ScanBA.solve(C, e, n) ?: continue
+            val e = DoubleArray(nAll); e[i] = 1.0
+            val col = ScanBA.solve(C, e, nAll) ?: continue
             looAbs[i] = abs(w[i] / col[i]); if (looAbs[i] <= 0.003) looIn++
         }
         var moved = 0.0; var outMax = 0f
         for (v in 0 until nv) {
             var d = 0.0
-            for (i in 0 until n) d += cov(pts[i], p[v * 3], p[v * 3 + 1], p[v * 3 + 2]) * w[i]
+            for (i in 0 until nAll) d += cov(pts[i], p[v * 3], p[v * 3 + 1], p[v * 3 + 2]) * w[i]
             val dd = min(d.toFloat(), CLAMP_OUT_M)
             for (c in 0..2) p[v * 3 + c] += dd * nrm[v * 3 + c]
             moved += abs(dd); outMax = max(outMax, dd)
         }
-        return "krig points %d r med %.2f |r| med %.2f mm -> LOO |e| med %.2f mm in3 %.2f, mean move %.2f mm\n".format(
-            n, r.sorted()[n / 2] * 1000, r.map { abs(it) }.sorted()[n / 2] * 1000, looAbs.sorted()[n / 2] * 1000, looIn.toFloat() / n, moved / nv * 1000)
+        return "krig rim %d, points %d r med %.2f |r| med %.2f mm -> LOO |e| med %.2f mm in3 %.2f, mean move %.2f mm\n".format(
+            nRim, n, rf.sorted()[n / 2] * 1000, rf.map { abs(it) }.sorted()[n / 2] * 1000, looAbs.sorted()[n / 2] * 1000, looIn.toFloat() / n, moved / nv * 1000)
     }
 }

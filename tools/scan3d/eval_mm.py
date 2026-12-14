@@ -67,6 +67,8 @@ def main():
         P = np.array([r[0] for r in rows]); d, j = tree.query(P)
         sgn = np.sign(((S[j] - P) * N[j]).sum(1))  # + : 面が点より外（法線の向き）
         dm = d * 1000
+        if os.environ.get('ADUMP'):
+            for X_, d_, s_, n_ in zip(P, dm, sgn, N[j]): print('A', np.round(X_*1000).astype(int), round(float(d_*s_),1), np.round(n_,1))
         res.update(A_n=len(P), A_med=float(np.median(dm)), A_p90=float(np.percentile(dm, 90)), A_in3=float((dm <= 3).mean()),
                    A_bias=float(np.median(sgn * dm)), A_sig=float(np.median([r[1] for r in rows]) * 1000))
     # ---- B. 検証写真：空間後方交会 → 輪郭（GrabCut）
@@ -91,7 +93,7 @@ def main():
         if m.sum() >= 20: ref[f] = (de[m], o[jj[m], 3:6])
     bf = cv2.BFMatcher()
     Km = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]]); dist = np.array([k1, k2, 0, 0])
-    B = []; rep = []; Bs = []; Hb = []; Hm = []
+    B = []; rep = []; Bs = []; Hb = []; Hm = []; Eb = []; Ea = []
     outd = os.path.join(hout, 'eval' + ('_' + os.path.basename(mesh)[:-4] if mesh else '')); os.makedirs(outd, exist_ok=True)
     for hi_, p in enumerate(hold):
         if sp == 'even' and hi_ % 2: continue
@@ -135,6 +137,23 @@ def main():
         if hcm.sum() > 50:
             Hb.append(np.median(np.where(seg[hcm] > 0, -1.0, 1.0) * dts[hcm]) * np.median(z) / fx * 1000)
             Hm.append(np.median(np.concatenate([dts[hcm], dtm[hcs]])) * np.median(z) / fx * 1000)
+        # E：GrabCut を使わず、模型の輪郭の法線に沿って写真の明暗の段差を探す（+ = 写真の縁が外＝模型が細い）
+        ys, xs = np.nonzero(hcm); sm = cv2.GaussianBlur(mask.astype(np.float32), (9, 9), 2)
+        gx = cv2.Sobel(sm, cv2.CV_32F, 1, 0); gy = cv2.Sobel(sm, cv2.CV_32F, 0, 1)
+        lum = cv2.GaussianBlur(cv2.cvtColor(col, cv2.COLOR_BGR2GRAY).astype(np.float32), (3, 3), 0.8)
+        offs = np.arange(-15, 15.5, 0.5); eo = []
+        for y0, x0 in zip(ys[::3], xs[::3]):
+            nx, ny = -gx[y0, x0], -gy[y0, x0]; nn = np.hypot(nx, ny)
+            if nn < 1e-3: continue
+            nx /= nn; ny /= nn
+            px = x0 + offs * nx; py = y0 + offs * ny
+            if px.min() < 1 or py.min() < 1 or px.max() > W - 2 or py.max() > Hh - 2: continue
+            prof = cv2.remap(lum, px.astype(np.float32)[None], py.astype(np.float32)[None], cv2.INTER_LINEAR)[0]
+            d = np.diff(prof)  # 外へ向かって明るくなる（黒い物→明るい床）
+            k = np.argmax(np.abs(d))
+            if abs(d[k]) < 6: continue
+            eo.append((offs[k] + offs[k + 1]) / 2)
+        if len(eo) > 30: Eb.append(np.median(eo) * np.median(z) / fx * 1000); Ea.append(np.median(np.abs(eo)) * np.median(z) / fx * 1000)
         sb = np.where(seg[cm > 0] > 0, -1.0, 1.0) * dts[cm > 0]  # + : 模型の輪郭が物の外（太い）
         dpx = np.concatenate([dts[cm > 0], dtm[cs > 0]])  # 両方向（ハウスドルフ型の対称距離）
         Zc = np.median(z); mm = dpx * Zc / fx * 1000
@@ -146,6 +165,7 @@ def main():
         per = np.array([np.median(b) for b in B]); allb = np.concatenate(B)
         res.update(B_views=len(B), B_med=float(np.median(per)), B_p90=float(np.percentile(allb, 90)), B_in3=float((allb <= 3).mean()),
                    B_bias=float(np.median(Bs)), B_reproj=float(np.median(rep)), H_med=float(np.median(Hm)), H_bias=float(np.median(Hb)))
+        if Eb: res.update(E_views=len(Eb), E_med=float(np.median(Ea)), E_bias=float(np.median(Eb)), E_bias_each=[round(x, 1) for x in Eb])
     print(' '.join('%s %s' % (k, ('%.3f' % v) if isinstance(v, float) else v) for k, v in res.items()))
     json.dump(res, open(os.path.join(outd, 'summary.json'), 'w'))
 

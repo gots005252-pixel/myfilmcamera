@@ -1,5 +1,6 @@
 package com.myfilmcamera.scan3d
 
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
 import kotlin.math.min
@@ -272,6 +273,11 @@ object ScanSil {
 
     @Volatile var lastMasks: List<ByteArray?>? = null
     @Volatile var lastGood: List<Int>? = null
+    /** v0.77.2：field で、写真の輪郭が通る（|距離| < RIM_MM）写真の枚数をボクセルごとに数えたもの。縁（輪郭が決める場所）の目印 */
+    @Volatile var lastRim: ByteArray? = null
+    @Volatile var lastRimGrid: IntArray? = null // nx, ny, nz, lo0, lo1, lo2
+    @Volatile var lastRimVoxel = 0f
+    const val RIM_MM = 1.0f
 
     /** v0.77.1：連続値の交わりで、輪郭からの符号つき距離を何枚分そろえて平均するか（一番小さい 1 枚は外す） */
     const val FIELD_K = 5
@@ -314,7 +320,7 @@ object ScanSil {
      */
     fun field(hull0: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, floorY: Float, threads: Int): FloatArray? {
         val masks = lastMasks ?: return null; val good = lastGood ?: return null
-        val out = FloatArray(nx * ny * nz)
+        val out = FloatArray(nx * ny * nz); val rim = ByteArray(nx * ny * nz)
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         try {
             // 切り抜きを、1 回目の交わりを手がかりにやり直す（深度の手がかりは黒い物で小さく、確かな背景の帯が物の縁を削っていた。
@@ -327,7 +333,7 @@ object ScanSil {
             (0 until nz).map { z -> pool.submit {
                 val c = FloatArray(3); val best = FloatArray(FIELD_K + 1)
                 for (y in 0 until ny) for (x in 0 until nx) {
-                    var cnt = 0; best.fill(Float.MAX_VALUE)
+                    var cnt = 0; var rc = 0; best.fill(Float.MAX_VALUE)
                     val wx = (x + lo[0]) * voxel; val wy = (y + lo[1]) * voxel; val wz = (z + lo[2]) * voxel
                     for ((g, k) in good.withIndex()) {
                         val im = imgs[k]
@@ -338,15 +344,16 @@ object ScanSil {
                         val x0 = u.toInt(); val y0 = v.toInt(); val ax = u - x0; val ay = v - y0; val sd = sds[g]; val w = im.w
                         val s = (sd[y0 * w + x0] * (1 - ax) + sd[y0 * w + x0 + 1] * ax) * (1 - ay) + (sd[(y0 + 1) * w + x0] * (1 - ax) + sd[(y0 + 1) * w + x0 + 1] * ax) * ay
                         val mm = s * c[2] / im.k.fx * 1000f
-                        cnt++
+                        cnt++; if (abs(mm) < RIM_MM) rc++
                         if (mm < best[FIELD_K]) { var i = FIELD_K; while (i > 0 && best[i - 1] > mm) { best[i] = best[i - 1]; i-- }; best[i] = mm }
                     }
                     var r = if (cnt >= MIN_FULL) { var a = 0f; for (i in 1..FIELD_K) a += best[i]; a / FIELD_K } else -10f
                     r = minOf(r, (wy - floorY) * 1000f)
-                    out[(z * ny + y) * nx + x] = r
+                    out[(z * ny + y) * nx + x] = r; rim[(z * ny + y) * nx + x] = min(rc, 127).toByte()
                 }
             } }.forEach { it.get() }
         } finally { pool.shutdown() }
+        lastRim = rim; lastRimGrid = intArrayOf(nx, ny, nz, lo[0], lo[1], lo[2]); lastRimVoxel = voxel
         lastLog += "\nfield views ${good.size} k $FIELD_K"
         return out
     }

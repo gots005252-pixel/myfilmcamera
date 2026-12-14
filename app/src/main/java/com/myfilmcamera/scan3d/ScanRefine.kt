@@ -647,6 +647,22 @@ object ScanRefine {
      * 模様のない所（黒い面）は照合できないので、支えの深度のばらつきが 2% 以内（平らな面）なら採る。
      * 戻り値：埋めた画素の印（確からしさを低くして積み上げるため）
      */
+    /** v0.77.2：ScanSil.field が数えた「輪郭が通る写真の枚数」を頂点の位置で引く（近く 3×3×3 の最大）。無ければ null */
+    private fun rimLookup(): ((Float, Float, Float) -> Int)? {
+        if (System.getProperty("s3d.rim") == "0") return null
+        val rim = ScanSil.lastRim ?: return null; val g = ScanSil.lastRimGrid ?: return null; val vx = ScanSil.lastRimVoxel
+        return { x, y, z ->
+            val ix = Math.round(x / vx) - g[3]; val iy = Math.round(y / vx) - g[4]; val iz = Math.round(z / vx) - g[5]
+            var best = 0
+            for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) {
+                val a = ix + dx; val b = iy + dy; val c = iz + dz
+                if (a < 0 || b < 0 || c < 0 || a >= g[0] || b >= g[1] || c >= g[2]) continue
+                best = maxOf(best, rim[(c * g[1] + b) * g[0] + a].toInt())
+            }
+            best
+        }
+    }
+
     const val FILL_NCC = 0.4f
     fun fillDepth(ref: Img, nbs: List<Img>, d: FloatArray, far: FloatArray): BooleanArray {
         val w = ref.w; val h = ref.h; val filled = BooleanArray(w * h)
@@ -857,7 +873,7 @@ object ScanRefine {
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
         if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)
-        if (ctrl.isNotEmpty() && lastHull) log.append(ScanKrig.apply(m, ctrl, floorY))
+        if (ctrl.isNotEmpty() && lastHull) log.append(ScanKrig.apply(m, ctrl, floorY, rimLookup()))
         val rc = recolor(m, imgs, o.threads)
         lap("smooth + recolor %d/%d".format(rc, m.vertexCount))
         // v0.67.0：三角形を減らして写真を貼る（1990 年代の CG 程度）。失敗しても細かい面は残す
