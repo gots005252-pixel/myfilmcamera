@@ -69,6 +69,12 @@ fun main(args: Array<String>) {
         print(fl?.log ?: "floor not found\n")
         if (fl != null) { floorY = fl.y; val (c2, s2) = ScanFloor.grownBox(center, size, floorY, 0.006f); center = c2; size = s2; println("box center ${c2.toList()} size $s2") }
     }
+    System.getProperty("s3d.dump")?.let { dd -> File(dd).mkdirs(); ScanSil.dumpHook = { k, im, a, b, m -> if (k % 6 == 0) {
+        val bi = java.awt.image.BufferedImage(im.w, im.h, java.awt.image.BufferedImage.TYPE_INT_RGB)
+        for (i in 0 until im.w * im.h) { val c = im.rgb[i]; val r0 = (c shr 16) and 255; val g0 = (c shr 8) and 255; val b0 = c and 255
+            val r = if (m != null && m[i].toInt() == 1) 255 else r0; val g = if (a[i].toInt() == 1) 255 else g0; val bb = if (b[i].toInt() == 1) 255 else b0
+            bi.setRGB(i % im.w, i / im.w, ((r * 3 + r0) / 4 shl 16) or ((g * 3 + g0) / 4 shl 8) or ((bb * 3 + b0) / 4)) }
+        javax.imageio.ImageIO.write(bi, "png", File(dd, "m%03d%s.png".format(k, if (m == null) "_x" else ""))) } } }
     val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(ba.xyz, center, size, floorY)
     if (shape != null) { print(shape.log); val (c3, s3) = shape.grow(center, size); center = c3; size = s3; println("box center ${c3.toList()} size $s3") }
     if (args.getOrNull(3) == "baonly") return
