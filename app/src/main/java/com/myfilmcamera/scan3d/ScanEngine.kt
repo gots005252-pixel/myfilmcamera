@@ -780,7 +780,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val rot0 = recs.map { it.pose.r }; val pos0 = recs.map { it.pose.t }
             val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
             val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
-            val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, t.boxCenter, t.boxSize) }
+            val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, t.boxCenter, t.boxSize * 1.3f) } // v0.79.0：物が箱から少しはみ出しても照合できるように
             val sel = ScanBA.selectPairs(rot0)
             val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false); checkCancel() }
             // v0.72.0：ARCore の姿勢に頼らない照合も足す（撮影中に姿勢が飛んだり、物が動いたりした写真どうしをつなぐ）
@@ -839,7 +839,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // 5) 床の高さを調整の点から求め、箱の底を床より下まで広げる（v0.65.0：ARCore の平面は黒い物のまわりで数 cm 浮く）
             val fl = ScanFloor.estimate(ba.xyz, t.boxCenter, t.boxSize, tableY)
             val floorY = fl?.y ?: tableY
-            val (bc, bs) = ScanFloor.grownBox(t.boxCenter, t.boxSize, floorY, FLOOR_MARGIN_M)
+            val (bc0, bs0) = ScanFloor.grownBox(t.boxCenter, t.boxSize, floorY, FLOOR_MARGIN_M)
+            // v0.79.0：調整の点から物のおおよその形を求め、箱を物が入る大きさまで広げる。
+            // 実機 201958：箱 0.2 m（最小）で床が ARCore の平面より 13 mm 上、高さ 189 mm の物の上が箱の外に出て、深度の手がかりが 1 面だけ→模型が厚さ 55 mm の板
+            val shape = ScanPrior.fit(ba.xyz, bc0, bs0, floorY)
+            val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
             if (fl != null) tableY = floorY
             // 6) 多視点ステレオ・積み上げ・穴埋め
             // v0.72.0：写真を貼るときは元の大きさの写真から（1 枚ずつ読んで歪みを取り、明るさをそろえる）。ラベルの文字が読めるくらいに
@@ -856,14 +860,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
                 }
             }
-            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(threads = min(threads, 4)), hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
+            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(prior = shape, threads = min(threads, 4)), hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
                 "stills ${if (useStill) "used" else "not used"} ${withStill.size}/${all0.size} noPose $stillsNoPose $stillTsNote${if (stillTaker != null) " " + runCatching { shutterInfo() }.getOrDefault("") else ""}\n" + "segments ${segCounts.toSortedMap()} imgs ${recs.size}/${all.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
                 "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
-                ba.log + fixLog + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + "box size %.3f\n".format(bs) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
+                ba.log + fixLog + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + (shape?.log ?: "prior none\n") + "box size %.3f (tapped %.3f)\n".format(bs, t.boxSize) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
             message = null
             if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
         } catch (e: Throwable) {

@@ -47,7 +47,7 @@ fun main(args: Array<String>) {
     val rot0 = recs.map { it.second.r }; val pos0 = recs.map { it.second.t }
     val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
     val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
-    val zr = recs.map { ScanMatch.zRange(it.second.r, it.second.t, center, size) }
+    val zr = recs.map { ScanMatch.zRange(it.second.r, it.second.t, center, size * 1.3f) }
     val pairs = ScanMatch.match(feats, ScanBA.selectPairs(rot0), rot0, pos0, k0, zr, threads) { _, _ -> }
     val tFree = System.nanoTime()
     val free = if (args.getOrNull(6) == "nofree") emptyList() else ScanMatch.matchFree(feats, ScanBA.selectPairs(rot0), threads)
@@ -69,6 +69,8 @@ fun main(args: Array<String>) {
         print(fl?.log ?: "floor not found\n")
         if (fl != null) { floorY = fl.y; val (c2, s2) = ScanFloor.grownBox(center, size, floorY, 0.006f); center = c2; size = s2; println("box center ${c2.toList()} size $s2") }
     }
+    val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(ba.xyz, center, size, floorY)
+    if (shape != null) { print(shape.log); val (c3, s3) = shape.grow(center, size); center = c3; size = s3; println("box center ${c3.toList()} size $s3") }
     if (args.getOrNull(3) == "baonly") return
     // v0.77.0：-Ds3d.still=transfer（実機 v0.76.8 と同じ：ARCore の差で姿勢を移す）| fix（ScanStillFix で直す）| 無し（プレビューだけ）
     val stillMode = System.getProperty("s3d.still") ?: ""
@@ -125,7 +127,7 @@ fun main(args: Array<String>) {
         if (args.getOrNull(5) == "nogain") im else ScanPhoto.apply(im, gains, i)
     }
     val ctrl = if (System.getProperty("s3d.krig") == "0") emptyList() else ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)
-    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(threads = minOf(threads, 4)), hiW / RW.toFloat(), hi, ctrl)
+    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(prior = shape, threads = minOf(threads, 4)), hiW / RW.toFloat(), hi, ctrl)
     print(r.log)
     File(out, "used.txt").writeText(src.joinToString("\n") { it.first } + "\n")
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }

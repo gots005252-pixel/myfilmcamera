@@ -79,3 +79,114 @@ object ScanFloor {
         return Mesh(p2, n2, c2, w2, outI.toIntArray())
     }
 }
+
+/**
+ * v0.79.0：調整（BA）の 3D 点から、物のおおよその形（真上から見た凸の足跡×高さ）を求める。
+ * 黒い物は深度が 1 面しか出ないことがあり（実機 201958：奥行 57 mm／実寸 114.5 mm）、深度だけを手がかりにした切り抜きが物の残りを背景にしていた。
+ * 調整の点は模様のある縁や裏板にも出るので、物の外形の目安になる。切り抜きの「物かもしれない範囲」と、箱の大きさに使う。
+ */
+object ScanPrior {
+    const val NEAR_M = 0.015f   // 近くの点を数える半径
+    const val NEAR_MIN = 3      // 近くにこれ以上の点がある点だけ使う（離れた雑音を除く）
+    const val CELL_M = 0.005f   // 足跡の升目
+    const val LINK_CELLS = 3    // この升目数までの隙間はつながっているとみなす
+    const val ABOVE_M = 0.008f  // 床よりこれだけ上の点を使う
+    const val MIN_POINTS = 30
+    const val BOX_MARGIN_M = 0.02f
+
+    class Shape(val hull: List<FloatArray>, val top: Float, val floorY: Float, val count: Int, val log: String) {
+        /** 足跡（凸多角形、反時計回り）の内側か。pad だけ外まで含める */
+        fun inside(x: Float, z: Float, pad: Float = 0f): Boolean {
+            val n = hull.size
+            for (i in 0 until n) {
+                val a = hull[i]; val b = hull[(i + 1) % n]
+                val ex = b[0] - a[0]; val ez = b[1] - a[1]; val len = kotlin.math.sqrt(ex * ex + ez * ez)
+                if (len < 1e-6f) continue
+                // 左側が内側。外向きの距離が pad を超えたら外
+                val cross = (ex * (z - a[1]) - ez * (x - a[0])) / len
+                if (cross < -pad) return false
+            }
+            return true
+        }
+        /** 足跡と高さを含む立方体の箱（元の箱と合わせる） */
+        fun grow(center: FloatArray, size: Float): Pair<FloatArray, Float> {
+            var x0 = center[0] - size / 2; var x1 = center[0] + size / 2
+            var y0 = center[1] - size / 2; var y1 = center[1] + size / 2
+            var z0 = center[2] - size / 2; var z1 = center[2] + size / 2
+            for (p in hull) { x0 = minOf(x0, p[0] - BOX_MARGIN_M); x1 = maxOf(x1, p[0] + BOX_MARGIN_M); z0 = minOf(z0, p[1] - BOX_MARGIN_M); z1 = maxOf(z1, p[1] + BOX_MARGIN_M) }
+            y1 = maxOf(y1, top + BOX_MARGIN_M)
+            val s = maxOf(x1 - x0, y1 - y0, z1 - z0)
+            // 底はそのまま（床の下の余白）。横は中央に、上に伸ばす
+            return floatArrayOf((x0 + x1) / 2, y0 + s / 2, (z0 + z1) / 2) to s
+        }
+    }
+
+    fun fit(xyz: FloatArray, center: FloatArray, size: Float, floorY: Float): Shape? {
+        val reach = size * 0.75f
+        val pts = ArrayList<FloatArray>()
+        var i = 0
+        while (i + 2 < xyz.size) {
+            val x = xyz[i]; val y = xyz[i + 1]; val z = xyz[i + 2]; i += 3
+            if (abs(x - center[0]) > reach || abs(z - center[2]) > reach) continue
+            if (y < floorY + ABOVE_M || y > floorY + size * 1.6f) continue
+            pts += floatArrayOf(x, y, z)
+        }
+        val r2 = NEAR_M * NEAR_M
+        val dense = pts.filter { p -> pts.count { q -> val dx = p[0] - q[0]; val dy = p[1] - q[1]; val dz = p[2] - q[2]; dx * dx + dy * dy + dz * dz < r2 } - 1 >= NEAR_MIN }
+        if (dense.size < MIN_POINTS) return null
+        // 足跡の升目でつながりを調べ、箱の中心に一番近い大きな塊を物とする
+        val g0x = center[0] - reach; val g0z = center[2] - reach; val ng = (2 * reach / CELL_M).toInt() + 1
+        val lab = IntArray(ng * ng) { -1 }; val cellOf = IntArray(dense.size)
+        for ((k, p) in dense.withIndex()) {
+            val cx = ((p[0] - g0x) / CELL_M).toInt().coerceIn(0, ng - 1); val cz = ((p[2] - g0z) / CELL_M).toInt().coerceIn(0, ng - 1)
+            cellOf[k] = cz * ng + cx; lab[cz * ng + cx] = 0
+        }
+        val occ = lab.indices.filter { lab[it] == 0 }
+        var nl = 0
+        for (s in occ) {
+            if (lab[s] != 0) continue
+            nl++; lab[s] = nl; val q = ArrayDeque<Int>(); q.add(s)
+            while (q.isNotEmpty()) {
+                val c = q.removeFirst(); val cx = c % ng; val cz = c / ng
+                for (dz in -LINK_CELLS..LINK_CELLS) for (dx in -LINK_CELLS..LINK_CELLS) {
+                    val xx = cx + dx; val zz = cz + dz
+                    if (xx !in 0 until ng || zz !in 0 until ng) continue
+                    val j = zz * ng + xx
+                    if (lab[j] == 0) { lab[j] = nl; q.add(j) }
+                }
+            }
+        }
+        val members = HashMap<Int, ArrayList<FloatArray>>()
+        for ((k, p) in dense.withIndex()) members.getOrPut(lab[cellOf[k]]) { ArrayList() } += p
+        // 重心が元の箱の中にある塊をすべて物とする（物の面ごとに点が分かれる：前面と裏板が 12 cm 離れる）。
+        // 箱の外へはみ出した部分も、塊がつながっていれば含める
+        val half = size / 2
+        val best = ArrayList<FloatArray>()
+        for (m in members.values) {
+            val mx = m.map { it[0] }.average().toFloat(); val mz = m.map { it[2] }.average().toFloat()
+            if (abs(mx - center[0]) <= half && abs(mz - center[2]) <= half) best += m
+        }
+        if (best.size < MIN_POINTS) return null
+        val ys = best.map { it[1] }.sorted()
+        val top = ys[((ys.size - 1) * 0.97f).toInt()]
+        val hull = convexHull(best.map { floatArrayOf(it[0], it[2]) })
+        if (hull.size < 3) return null
+        var x0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var z0 = Float.MAX_VALUE; var z1 = -Float.MAX_VALUE
+        for (p in hull) { x0 = minOf(x0, p[0]); x1 = maxOf(x1, p[0]); z0 = minOf(z0, p[1]); z1 = maxOf(z1, p[1]) }
+        val log = "prior points %d of %d (dense %d) footprint %.0fx%.0f mm top %.0f mm above floor\n".format(best.size, pts.size, dense.size, (x1 - x0) * 1000, (z1 - z0) * 1000, (top - floorY) * 1000)
+        return Shape(hull, top, floorY, best.size, log)
+    }
+
+    /** 2 次元の凸包（反時計回り、Andrew の方法） */
+    fun convexHull(p0: List<FloatArray>): List<FloatArray> {
+        val p = p0.sortedWith(compareBy<FloatArray>({ it[0] }, { it[1] }))
+        if (p.size < 3) return p
+        fun cross(o: FloatArray, a: FloatArray, b: FloatArray) = (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+        val lower = ArrayList<FloatArray>()
+        for (q in p) { while (lower.size >= 2 && cross(lower[lower.size - 2], lower[lower.size - 1], q) <= 0) lower.removeAt(lower.size - 1); lower += q }
+        val upper = ArrayList<FloatArray>()
+        for (q in p.asReversed()) { while (upper.size >= 2 && cross(upper[upper.size - 2], upper[upper.size - 1], q) <= 0) upper.removeAt(upper.size - 1); upper += q }
+        lower.removeAt(lower.size - 1); upper.removeAt(upper.size - 1)
+        return lower + upper
+    }
+}

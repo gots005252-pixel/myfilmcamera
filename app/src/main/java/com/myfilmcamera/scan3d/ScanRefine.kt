@@ -32,6 +32,8 @@ object ScanRefine {
     const val SPEC_LEVEL = 245
 
     class Options(
+        /** v0.79.0：調整の点から求めた物のおおよその形（切り抜きの「物かもしれない範囲」に足す） */
+        val prior: ScanPrior.Shape? = null,
         val planes: Int = 64,
         val radius: Int = 3,
         val neighbors: Int = 4,
@@ -469,7 +471,7 @@ object ScanRefine {
         return cnt
     }
 
-    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float, threads: Int = 2): Int {
+    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float, threads: Int = 2, shape: ScanPrior.Shape? = null): Int {
         val nx = n[0]; val ny = n[1]; val nz = n[2]
         // 輪郭（凸包）は先に作る：中身は「1」か、輪郭の内側の「2」
         val seeds0 = BooleanArray(occ.size)
@@ -489,7 +491,12 @@ object ScanRefine {
         if (HULL_SHAPE) {
             val init = BooleanArray(occ.size) { solid0[it] || seenObj[it] }
             val yMin = kotlin.math.ceil((floorY + 0.003f) / t.voxel).toInt() - lo[1]
-            ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads)?.let { vh ->
+            // v0.79.0：調整の点の足跡×高さも「物かもしれない範囲」に入れる（深度が 1 面しか出ない黒い物）
+            val extra = shape?.let { sh -> BooleanArray(occ.size) { id ->
+                val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny)
+                y >= yMin && (y + lo[1]) * t.voxel <= sh.top && sh.inside((x + lo[0]) * t.voxel, (z + lo[2]) * t.voxel)
+            } }
+            ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads, extra)?.let { vh ->
                 lastHull = true
                 // v0.77.1：連続値の交わり（ボクセル以下の位置）。作れなければ従来の 0/1
                 if (FIELD_SHAPE) ScanSil.field(vh, nx, ny, nz, lo, t.voxel, imgs, floorY, threads)?.let { fl -> return writeField(t, fl, lo, n) }
@@ -864,7 +871,7 @@ object ScanRefine {
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
-        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads)
+        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         progress("面", 0, 1)
         val m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
