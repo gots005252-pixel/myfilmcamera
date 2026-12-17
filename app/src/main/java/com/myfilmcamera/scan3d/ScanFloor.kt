@@ -15,7 +15,7 @@ object ScanFloor {
     const val BIN_M = 0.002f        // 高さのヒストグラムの幅
     const val BAND_M = 0.004f       // 床とみなす厚み（±）
     const val SEARCH_BELOW_M = 0.08f // ARCore の平面よりこれだけ下まで探す
-    const val SEARCH_ABOVE_M = 0.03f // 上はこれだけ
+    const val SEARCH_ABOVE_M = 0.08f // 上はこれだけ
     const val MIN_POINTS = 40
 
     class Result(val y: Float, val count: Int, val log: String)
@@ -29,10 +29,13 @@ object ScanFloor {
         val nb = ((hi - lo) / BIN_M).toInt() + 1
         val hist = IntArray(nb); val ys = ArrayList<Float>()
         val r2 = (size * 2) * (size * 2)
+        val rIn2 = (size * 0.5f) * (size * 0.5f)
         var i = 0
         while (i + 2 < xyz.size) {
             val dx = xyz[i] - center[0]; val dz = xyz[i + 2] - center[2]; val y = xyz[i + 1]; i += 3
-            if (dx * dx + dz * dz > r2 || y < lo || y > hi) continue
+            val d2 = dx * dx + dz * dz
+            // 物の真下・天面（箱の中心から size×0.5 以内）は床の候補にしない（机の上の物の天面を床と取り違えない）
+            if (d2 > r2 || d2 < rIn2 || y < lo || y > hi) continue
             hist[((y - lo) / BIN_M).toInt().coerceIn(0, nb - 1)]++; ys += y
         }
         // ±BAND の窓の合計が最大の位置
