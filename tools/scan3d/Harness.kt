@@ -53,9 +53,11 @@ fun main(args: Array<String>) {
     val free = if (args.getOrNull(6) == "nofree") emptyList() else ScanMatch.matchFree(feats, ScanBA.selectPairs(rot0), threads)
     System.err.println("free match %.1f s pairs %d".format((System.nanoTime() - tFree) / 1e9, free.size))
     // v0.78.2：実機と同じく、照合の後は組になった点の記述子だけ残す（-Ds3d.keepdes=all で全部残す）
-    if (System.getProperty("s3d.keepdes") != "all") ScanMatch.keepMatched(feats, pairs + free) { true }
-    val ba = ScanBA.run(feats.map { it.kp }, pairs + free, rot0, pos0, k0)
-    print(ba.log); System.err.println("BA done %.0f s".format((System.nanoTime() - t0) / 1e9))
+    val ba0 = ScanBA.run(feats.map { it.kp }, pairs + free, rot0, pos0, k0)
+    if (System.getProperty("s3d.joint") == "0") print(ba0.log); System.err.println("BA done %.0f s".format((System.nanoTime() - t0) / 1e9))
+    // v0.80.0：同時の調整（全部の組の照合＋LM）。-Ds3d.joint=0 で旧方式
+    val ba = if (System.getProperty("s3d.joint") == "0") ba0 else ScanJointBA.run(feats, ba0, threads, free).also { print(it.log); System.err.println("joint BA done %.0f s".format((System.nanoTime() - t0) / 1e9)) }
+    if (System.getProperty("s3d.keepdes") != "all") ScanMatch.keepMatched(feats, pairs + free + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { true }
     File(out, "ba.bin").outputStream().use { o -> val bb = java.nio.ByteBuffer.allocate(ba.xyz.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); ba.xyz.forEach { bb.putFloat(it) }; o.write(bb.array()) }
     // v0.77.1：評価用に、写真ごとの 3D 点つき特徴点（写真の番号, u, v［作業の幅］, x, y, z）
     File(out, "obs.txt").printWriter().use { w -> ba.obs3d.forEachIndexed { i, a -> var j = 0
@@ -104,6 +106,8 @@ fun main(args: Array<String>) {
         }
     }
     if (fixes.isNotEmpty()) print(ScanStillFix.log(fixes))
+    File(out, "srcposes.txt").printWriter().use { w -> src.forEach { w.println(it.first + " " + it.second.r.joinToString(" ") + " " + it.second.t.joinToString(" ")) } }
+    if (System.getProperty("s3d.stopafterstill") != null) return
     fun load(i: Int, half: Boolean): Triple<IntArray, Int, Int> {
         val big = src[i].first.startsWith("stills")
         val r = readPx(File(dir, src[i].first), if (big) true else half)
@@ -133,7 +137,7 @@ fun main(args: Array<String>) {
         if (args.getOrNull(5) == "nogain") im else ScanPhoto.apply(im, gains, i)
     }
     val ctrl = if (System.getProperty("s3d.krig") == "0") emptyList() else ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)
-    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(prior = shape, threads = minOf(threads, 4)), hiW / RW.toFloat(), hi, ctrl)
+    val r = ScanRefine.run(imgs, center, size, floorY, ScanRefine.Options(prior = shape, threads = minOf(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)), hiW / RW.toFloat(), hi, ctrl)
     print(r.log)
     File(out, "used.txt").writeText(src.joinToString("\n") { it.first } + "\n")
     File(out, "model.glb").outputStream().use { ScanExport.writeGlb(r.mesh, floatArrayOf(0f, 0f, 0f), it) }
@@ -141,4 +145,4 @@ fun main(args: Array<String>) {
     r.textured?.let { tx -> File(out, "textured.glb").outputStream().use { ScanExport.writeTexturedGlb(tx, floatArrayOf(0f, 0f, 0f), it) }; File(out, "atlas.png").writeBytes(tx.png()) }
     System.err.println("total %.0f s".format((System.nanoTime() - t0) / 1e9))
 }
-object ScanEngineConst { const val MAX = 60 }
+object ScanEngineConst { const val MAX = 90 }

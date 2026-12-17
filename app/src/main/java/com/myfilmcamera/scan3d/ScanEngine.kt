@@ -126,9 +126,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         omega = ScanGuide.omega(x, y, z)
         val dt = if (gyroTs == 0L) 0.0 else (tsNs - gyroTs) / 1e9
         gyroTs = tsNs
-        if (lostSinceNs == 0L || dt <= 0.0 || dt > 0.1) return
+        // v0.80.0：間の空いた標本も捨てずに 0.1 s までで積む（捨てると回転を小さく見積もり、区切りの誤判定になっていた：実機 213327 ジャイロ 73° / 姿勢 176°）
+        if (lostSinceNs == 0L || dt <= 0.0) return
+        val dtc = min(dt, 0.1)
         val wn = kotlin.math.sqrt((x * x + y * y + z * z).toDouble()); if (wn < 1e-9) return
-        val h = wn * dt / 2; val sn = kotlin.math.sin(h) / wn
+        val h = wn * dtc / 2; val sn = kotlin.math.sin(h) / wn
         val b0 = kotlin.math.cos(h); val b1 = x * sn; val b2 = y * sn; val b3 = z * sn
         synchronized(gq) {
             val a0 = gq[0]; val a1 = gq[1]; val a2 = gq[2]; val a3 = gq[3]
@@ -783,11 +785,20 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // v0.78.1：記述子は照合にしか使わないので、ここで捨てる（実機 224842：90 枚で歪み取りの途中に OutOfMemoryError）
             // v0.78.2：静止画の補正（ScanStillFix）も記述子で照合するので、静止画のある写真は「組になった点」の分だけ残す
             // （v0.78.1 は全部捨てて ArrayIndexOutOfBoundsException length=0 で仕上げが失敗していた。実機 231841）
-            ScanMatch.keepMatched(feats, pairs) { i -> useStill && stills[recs[i].index] != null }
             val tM = System.nanoTime()
             // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
             message = "仕上げ：姿勢の調整"; push(false); checkCancel()
-            val ba = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false); checkCancel() }
+            val ba0 = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false); checkCancel() }
+            // v0.80.0：同時の調整（全部の組を狭い帯で照合し、カメラ・点・内部パラメータを LM で同時に解く）。
+            // 追跡の区切り（ARCore の位置の飛び）ごとの 1〜3 mm のずれを消す。失敗したら ScanBA の結果を使う
+            val ba = try {
+                ScanJointBA.run(feats, ba0, threads, free) { i, n -> message = "仕上げ：同時の調整（照合）$i/$n"; push(false); checkCancel() }
+            } catch (e: OutOfMemoryError) { System.gc(); ba0 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
+                if (e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
+                ba0
+            }
+            // v0.78.1/v0.80.0：記述子は照合の後に捨てる（静止画のある写真は組になった点の分だけ残す。同時の調整の組も含める）
+            ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && stills[recs[i].index] != null }
             val tB = System.nanoTime()
             // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
             val imgs = ArrayList<ScanRefine.Img>()
@@ -863,7 +874,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                         ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
                 }
             }
-            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(prior = shape, threads = min(threads, 4)), hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
+            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)), hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
@@ -1090,7 +1101,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val REPLACE_RATIO = 0.8f
         /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚を均等に、横 720 画素に（v0.62.0：640 から。メモリ：写真と深度で 1 枚 約 4 MB、深度の計算 1 本 約 27 MB） */
         const val MIN_REFINE_PHOTOS = 12
-        const val MAX_REFINE_PHOTOS = 60
+        const val MAX_REFINE_PHOTOS = 90
         const val MAX_REFINE_PHOTOS_MULTI = 90
         const val REFINE_WIDTH = 720
         /** 撮影中の点の階級の境目（TSDF の重み。上限 ScanParams.WEIGHT_MAX＝64） */

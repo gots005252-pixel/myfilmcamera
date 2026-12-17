@@ -37,6 +37,8 @@ object ScanRefine {
     class Options(
         /** v0.79.0：調整の点から求めた物のおおよその形（切り抜きの「物かもしれない範囲」に足す） */
         val prior: ScanPrior.Shape? = null,
+        /** v0.80.0：調整の 3D 点（2 枚以上・交会角 5° 以上、x, y, z）。ScanCap.pointCap に使う */
+        val capPoints: FloatArray? = null,
         val planes: Int = 64,
         val radius: Int = 3,
         val neighbors: Int = 4,
@@ -427,6 +429,12 @@ object ScanRefine {
     /** v0.66.0：輪郭の交わりを形にするか（false なら v0.65 までの削り出し） */
     const val HULL_SHAPE = true
     @Volatile var lastHull = false
+    /** v0.80.0：輪郭の交わりの場（mm、+ が中）と格子。合わせ直し（ScanEdgeHull）・実測で削る（ScanCap）に使う */
+    @Volatile var lastField: FloatArray? = null
+    @Volatile var lastFieldLo = IntArray(3)
+    @Volatile var lastFieldN = IntArray(3)
+    /** v0.80.0：高い解像度の輪郭・実測で削る（-Ds3d.edge=0 で旧方式） */
+    val EDGE_HULL = System.getProperty("s3d.edge") != "0"
 
     /** 中身（solid）だけから面を作れるように TSDF を書き直す（測った面は捨てる）。書いたボクセルの数 */
     /** v0.77.1：輪郭の交わりを連続値（mm、+ が中）で作る。false で従来の 0/1 のボクセル */
@@ -502,7 +510,7 @@ object ScanRefine {
             ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads, extra)?.let { vh ->
                 lastHull = true
                 // v0.77.1：連続値の交わり（ボクセル以下の位置）。作れなければ従来の 0/1
-                if (FIELD_SHAPE) ScanSil.field(vh, nx, ny, nz, lo, t.voxel, imgs, floorY, threads)?.let { fl -> return writeField(t, fl, lo, n) }
+                if (FIELD_SHAPE) ScanSil.field(vh, nx, ny, nz, lo, t.voxel, imgs, floorY, threads)?.let { fl -> lastField = fl; lastFieldLo = lo.copyOf(); lastFieldN = n.copyOf(); return writeField(t, fl, lo, n) }
                 return writeSolid(t, vh, lo, n)
             }
         }
@@ -876,17 +884,43 @@ object ScanRefine {
         val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         progress("面", 0, 1)
-        val m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+        var m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+        // v0.80.0：高い解像度の輪郭で交わりを作り直し、輪郭で決まらない面を実測で削る
+        var edgeOk = false
+        val fl0 = lastField
+        if (EDGE_HULL && lastHull && FIELD_SHAPE && fl0 != null && texHi != null && m0.vertexCount > 0) {
+            try {
+                val lo = lastFieldLo; val nn = lastFieldN
+                val fe = ScanEdgeHull.refine(m0, fl0, lo, nn, t.voxel, floorY, imgs.size, texHi, o.threads) { i, k -> progress("輪郭", i, k) }
+                lap(ScanEdgeHull.lastLog)
+                if (fe != null) {
+                    writeField(t, fe, lo, nn); val mE = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+                    ScanCap.lastLog = ""
+                    val st = ScanCap.stereo(mE, imgs, floorY, o.threads) { i, k -> progress("ステレオ", i, k) }
+                    lap("stereo samples ${st.size} good ${(0 until st.size).count { st.good(it) }}")
+                    System.getProperty("s3d.dumpst")?.let { fn -> java.io.File(fn).printWriter().use { w -> for (i in 0 until st.size) w.println("${st.v[i * 3]} ${st.v[i * 3 + 1]} ${st.v[i * 3 + 2]} ${st.nrm[i * 3]} ${st.nrm[i * 3 + 1]} ${st.nrm[i * 3 + 2]} ${st.d[i]} ${st.score[i]} ${st.second[i]} ${st.agree[i]} ${st.tex[i]}") } }
+                    System.getProperty("s3d.dumpmesh")?.let { fn -> java.io.File(fn).outputStream().use { ScanExport.writeGlb(mE, floatArrayOf(0f, 0f, 0f), it) } }
+                    ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY)
+                    writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+                    o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
+                    writeField(t, fe, lo, nn); m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+                    lastField = fe
+                    edgeOk = true
+                    lap(ScanCap.lastLog.trimEnd())
+                }
+            } catch (e: OutOfMemoryError) { log.append("edge hull failed: out of memory\n") }
+        }
         // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
         val m = ScanFloor.cut(m0, floorY + if (lastHull) (if (FIELD_SHAPE) -0.001f else 0.001f) else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
         if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)
-        if (ctrl.isNotEmpty() && lastHull) log.append(ScanKrig.apply(m, ctrl, floorY, rimLookup()))
+        // v0.80.0：実測で削った後はクリギング・天面の切り揃えは使わない（二重に直さない）
+        if (ctrl.isNotEmpty() && lastHull && !edgeOk) log.append(ScanKrig.apply(m, ctrl, floorY, rimLookup()))
         // v0.79.3：輪郭の交わりは真上に近い写真が足りないと天面が屋根形に尖る（実機 233852：天面 206 mm、実寸 189 mm）。
         // 調整の点が天面に十分あるとき（prior.count >= TOP_CAP_MIN_POINTS）、その高さ＋TOP_CAP_M を超える頂点を同じ高さに揃える
         val topPrior = o.prior
-        if (lastHull && topPrior != null && topPrior.count >= TOP_CAP_MIN_POINTS) {
+        if (lastHull && !edgeOk && topPrior != null && topPrior.count >= TOP_CAP_MIN_POINTS) {
             val cap = topPrior.top + TOP_CAP_M; var nCap = 0; var maxOver = 0f
             for (v in 0 until m.vertexCount) {
                 val y = m.positions[v * 3 + 1]

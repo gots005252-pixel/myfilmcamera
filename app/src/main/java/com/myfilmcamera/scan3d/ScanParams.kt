@@ -82,11 +82,11 @@ data class ScanParams(
 
         // 追跡が外れたとき（v0.63.0）
         /** 戻ってから姿勢が落ち着くまで、深度も写真も使わない時間 */
-        const val QUARANTINE_MS = 700L
+        const val QUARANTINE_MS = 1000L
         /** 戻ったときの回転の食い違い（姿勢の差とジャイロの積分の角度の差）がこれを超えたら区切る */
-        const val SEG_ROT_DEG = 3f
+        const val SEG_ROT_DEG = 15f   // v0.80.0：3 → 15（ARCore の小さな位置の補正で区切りすぎていた。区切りどうしは同時の調整でつなぐ）
         /** 1.5 s 以内に戻ったのに位置がこれ以上跳んだら区切る */
-        const val SEG_MOVE_M = 0.05f
+        const val SEG_MOVE_M = 0.08f
         /** これより長く外れていたら、確かめようがないので区切る */
         const val SEG_GAP_MS = 5000L
 

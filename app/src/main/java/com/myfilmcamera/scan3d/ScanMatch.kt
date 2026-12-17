@@ -70,19 +70,20 @@ object ScanMatch {
      * zr：写真ごとの奥行きの範囲（近, 遠、m）。
      */
     fun match(f: List<Features>, pairs: List<kotlin.Pair<Int, Int>>, rot: List<FloatArray>, pos: List<FloatArray>,
-              k: DoubleArray, zr: List<FloatArray>, threads: Int, progress: (Int, Int) -> Unit): List<ScanBA.Pair> {
+              k: DoubleArray, zr: List<FloatArray>, threads: Int,
+              epiPx: Double = EPI_PX, minMatches: Int = 30, progress: (Int, Int) -> Unit): List<ScanBA.Pair> {
         val grids = f.map { Grid(it) }
         val pool = Executors.newFixedThreadPool(threads)
         val done = AtomicInteger(0)
         val futs = pairs.map { (a, b) ->
             pool.submit<ScanBA.Pair?> {
-                val ab = guided(f[a], f[b], grids[b], a, b, rot, pos, k, zr[a])
-                val ba = guided(f[b], f[a], grids[a], b, a, rot, pos, k, zr[b])
+                val ab = guided(f[a], f[b], grids[b], a, b, rot, pos, k, zr[a], epiPx)
+                val ba = guided(f[b], f[a], grids[a], b, a, rot, pos, k, zr[b], epiPx)
                 // 両方向で一致したものだけ
                 val out = ArrayList<Int>()
                 for (i in ab.indices) { val j = ab[i]; if (j >= 0 && ba[j] == i) { out += i; out += j } }
                 progress(done.incrementAndGet(), pairs.size)
-                if (out.size >= 60) ScanBA.Pair(a, b, out.toIntArray()) else null
+                if (out.size >= 2 * minMatches) ScanBA.Pair(a, b, out.toIntArray()) else null
             }
         }
         val res = futs.mapNotNull { it.get() }
@@ -233,7 +234,7 @@ object ScanMatch {
 
     /** a の各点に b の点の番号（なければ −1） */
     private fun guided(fa: Features, fb: Features, gb: Grid, a: Int, b: Int, rot: List<FloatArray>, pos: List<FloatArray>,
-                       k: DoubleArray, z: FloatArray): IntArray {
+                       k: DoubleArray, z: FloatArray, epi: Double = EPI_PX): IntArray {
         val out = IntArray(fa.count) { -1 }
         val Ra = rot[a]; val Rb = rot[b]; val pa = pos[a]; val pb = pos[b]
         // b のカメラでの a の中心と、a の向きを b に直す回転
@@ -262,7 +263,7 @@ object ScanMatch {
             var best = Float.MAX_VALUE; var second = Float.MAX_VALUE; var bi = -1
             for (s in 0..steps) {
                 val x = p0[0] + lx * s / steps; val y = p0[1] + ly * s / steps
-                if (x < -EPI_PX || y < -EPI_PX || x > fb.width + EPI_PX || y > fb.height + EPI_PX) continue
+                if (x < -epi || y < -epi || x > fb.width + epi || y > fb.height + epi) continue
                 val gx = (x / CELL).toInt(); val gy = (y / CELL).toInt()
                 for (yy in gy - 1..gy + 1) {
                     if (yy < 0 || yy >= gb.gh) continue
@@ -274,9 +275,9 @@ object ScanMatch {
                             if (seen[j] == i) continue
                             seen[j] = i
                             val qx = fb.kp[j * 2] - p0[0]; val qy = fb.kp[j * 2 + 1] - p0[1]
-                            if (abs(qx * nx + qy * ny) > EPI_PX) continue
+                            if (abs(qx * nx + qy * ny) > epi) continue
                             val along = if (len > 1e-6) (qx * lx + qy * ly) / len else 0.0
-                            if (along < -EPI_PX || along > len + EPI_PX) continue
+                            if (along < -epi || along > len + epi) continue
                             var dist = 0f
                             val oa = i * 128; val obb = j * 128
                             for (t in 0 until 128) { val e = fa.des[oa + t] - fb.des[obb + t]; dist += e * e }
