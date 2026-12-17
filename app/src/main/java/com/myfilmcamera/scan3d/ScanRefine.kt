@@ -837,8 +837,8 @@ object ScanRefine {
                 res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }
             }
         }
-        val raw = futs.map { it.get() }
-        pool.shutdown()
+        // v0.79.1：中止・例外のとき残りの仕事を捨てる（旧：shutdown のみで、深度 90 枚が走り切るまで中止が効かなかった）
+        val raw = try { futs.map { it.get() } } finally { pool.shutdownNow() }
         lap("depth ${imgs.size} imgs ${imgs[0].w}x${imgs[0].h} planes ${o.planes}")
         progress("一致検査", 0, 1)
         val (depths, keptRatio) = consistency(imgs, raw.map { it.first }, nbrs, o)
@@ -853,8 +853,7 @@ object ScanRefine {
                 val f = fillDepth(imgs[k], nbrs[k].map { imgs[it] }, depths[k], raw[k].first)
                 progress("掃除と補完", done.incrementAndGet() - imgs.size, imgs.size); f
             }
-        }.map { it.get() }
-        pool2.shutdown()
+        }.let { fs -> try { fs.map { it.get() } } finally { pool2.shutdownNow() } }
         val tot = imgs.sumOf { it.w * it.h }.toFloat()
         val validRatio = depths.sumOf { d -> d.count { it > 0f } } / tot
         lap("clean removed %.3f filled %.3f valid %.2f".format(removed.get() / tot, fills.sumOf { f -> f.count { it } } / tot, validRatio))

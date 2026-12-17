@@ -28,14 +28,7 @@ class ScanShutterTest {
         val cap = ScanShutter.isoCap(800f, 6400) // 3200
         val p = ScanShutter.split(1f / 30 * 6000, 50, 6400, cap)
         assertEquals(ScanShutter.MAX_S, p.timeS, 1e-5f)
-        assertEquals(6000, p.iso)
-    }
-
-    @Test fun brightnessLoopConverges() {
-        // 画像の明るさは露出量の 1/2.2 乗に比例するとして、目標 128 に近づくか
-        var e = 1f; val k = 128f / 2f.let { Math.pow(it.toDouble(), 1 / 2.2).toFloat() } // e=2 のとき 128
-        repeat(20) { val luma = k * Math.pow(e.toDouble(), 1 / 2.2).toFloat(); e = ScanShutter.next(e, luma, 128f, 0.01f, 100f) }
-        assertEquals(2f, e, 0.15f)
+        assertEquals(3200, p.iso) // v0.79.1：上限を超えない（暗く写す）
     }
 }
 

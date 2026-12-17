@@ -177,8 +177,10 @@ class ScanSharedCamera(
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
                 b.set(CaptureRequest.SENSOR_FRAME_DURATION, kotlin.math.max(33_333_333L, (p.timeS * 1e9).toLong()))
+                // v0.79.1：写真（IspConfig）は輪郭強調を切って自前で仕上げる。スキャンは貼り付けの色・縁の位置が要るので輪郭強調は切る
+                // （縁の白い縁取りが輪郭・模様をずらす）。ノイズ除去は自前の処理が無いので ISP に任せたまま（写真とは用途が違う）
                 b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
-                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                 lastPlan = p
                 wantTs = -1L
                 s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {

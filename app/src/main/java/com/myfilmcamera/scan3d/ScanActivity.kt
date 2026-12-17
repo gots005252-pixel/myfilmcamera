@@ -212,7 +212,7 @@ class ScanActivity : ComponentActivity() {
     override fun onDestroy() {
         // 処理中・保存前の仕上がりがあれば engine を残す（通知から開き直すとつながる）
         if (engine.keep) engine.onUi = {} else { engine.release(); if (kept === engine) kept = null }
-        engine.onLuma = null; engine.stillTaker = null; engine.stillBusy = { false }
+        engine.stillTaker = null; engine.stillBusy = { false }
         camera?.onStill = null
         camera?.release(); camera = null
         session?.close()

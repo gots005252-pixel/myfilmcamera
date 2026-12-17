@@ -19,6 +19,7 @@ import kotlin.math.sqrt
  * 手元の検証（実機 203446、検証写真の半分は調整に使わず）：基準点の 1 点抜きの誤差 3.6 → 1.8 mm、検証写真の輪郭 1.9 → 1.8 mm。
  */
 object ScanKrig {
+    const val MIN_RIM = 20 // 縁の点がこれより少なければクリギングを使わない
     const val RANGE_M = 0.030f
     const val CLAMP_OUT_M = 0.0005f
     const val SIGMA0_M = 0.0005
@@ -118,6 +119,9 @@ object ScanKrig {
                 pts += floatArrayOf(x, y, z, RIM_SIGMA_M.toFloat()); sig += RIM_SIGMA_M; nRim++
             }
         }
+        // v0.79.1：縁が足りないと、1 面の凹み（基準点）だけが 30 mm の範囲で全体を引っ込める（実機 201958：縁 0・平均 3.3 mm 動かした）。
+        // HANDOFF の決定「凹みと縁は両方そろって 1 つのクリギング」に合わせ、縁が少なければ使わない
+        if (rimAt != null && nRim < MIN_RIM) return "krig rim $nRim < $MIN_RIM, points $n, not used\n"
         val nAll = pts.size
         val r = DoubleArray(nAll) { if (it < nf) rf[it] else 0.0 }
         val rho2 = 2.0 * RANGE_M * RANGE_M
