@@ -30,6 +30,9 @@ object ScanRefine {
     }
 
     const val SPEC_LEVEL = 245
+    const val TOP_CAP_M = 0.004f        // 調整の点の天面（97 パーセンタイル）に足す余裕
+    const val TOP_CAP_RANGE_M = 0.04f   // これより高い頂点は天面ではなく別の物とみなして触らない
+    const val TOP_CAP_MIN_POINTS = 150  // 天面の見積もりに使う調整の点の最少数
 
     class Options(
         /** v0.79.0：調整の点から求めた物のおおよその形（切り抜きの「物かもしれない範囲」に足す） */
@@ -880,6 +883,17 @@ object ScanRefine {
         progress("なめらかに・色", 0, 1)
         if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)
         if (ctrl.isNotEmpty() && lastHull) log.append(ScanKrig.apply(m, ctrl, floorY, rimLookup()))
+        // v0.79.3：輪郭の交わりは真上に近い写真が足りないと天面が屋根形に尖る（実機 233852：天面 206 mm、実寸 189 mm）。
+        // 調整の点が天面に十分あるとき（prior.count >= TOP_CAP_MIN_POINTS）、その高さ＋TOP_CAP_M を超える頂点を同じ高さに揃える
+        val topPrior = o.prior
+        if (lastHull && topPrior != null && topPrior.count >= TOP_CAP_MIN_POINTS) {
+            val cap = topPrior.top + TOP_CAP_M; var nCap = 0; var maxOver = 0f
+            for (v in 0 until m.vertexCount) {
+                val y = m.positions[v * 3 + 1]
+                if (y > cap && y < cap + TOP_CAP_RANGE_M) { maxOver = max(maxOver, y - cap); m.positions[v * 3 + 1] = cap; nCap++ }
+            }
+            log.append("top cap %.1f mm above floor, flattened %d verts (max %.1f mm)\n".format((cap - floorY) * 1000, nCap, maxOver * 1000))
+        }
         val rc = recolor(m, imgs, o.threads)
         lap("smooth + recolor %d/%d".format(rc, m.vertexCount))
         // v0.67.0：三角形を減らして写真を貼る（1990 年代の CG 程度）。失敗しても細かい面は残す

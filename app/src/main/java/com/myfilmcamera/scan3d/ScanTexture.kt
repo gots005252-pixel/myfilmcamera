@@ -23,6 +23,9 @@ object ScanTexture {
     const val PAD = 2
     const val MAX_ATLAS = 4096
     const val SMOOTH_ITERS = 4
+    const val COLOR_MIN_VIEWS = 3
+    const val COLOR_OUTLIER_MIN = 25f   // 平均色（0〜255）の中央値からのずれがこれ未満なら外れ値にしない
+    const val COLOR_OUTLIER_SCORE = 0.05f
 
     class Result(
         val positions: FloatArray, val normals: FloatArray, val uvs: FloatArray, val colors: IntArray, val indices: IntArray,
@@ -61,6 +64,7 @@ object ScanTexture {
 
         // 1)・2) 写真ごとの得点
         val score = FloatArray(nt * ni)
+        val meanCol = FloatArray(nt * ni * 3)
         val uvPx = FloatArray(ni * m.vertexCount * 2)
         val c3 = FloatArray(3)
         for ((k, im) in imgs.withIndex()) {
@@ -82,7 +86,9 @@ object ScanTexture {
                     if (zz < zb[i]) { zb[i] = zz; id[i] = t }
                 }
             }
-            for (i in 0 until w * h) { val t = id[i]; if (t >= 0) { cnt[t]++; if (im.spec[i]) spec[t]++ } }
+            val sr = FloatArray(nt); val sg = FloatArray(nt); val sb = FloatArray(nt)
+            for (i in 0 until w * h) { val t = id[i]; if (t >= 0) { cnt[t]++; if (im.spec[i]) spec[t]++; val c = im.rgb[i]; sr[t] += ((c shr 16) and 255).toFloat(); sg[t] += ((c shr 8) and 255).toFloat(); sb[t] += (c and 255).toFloat() } }
+            for (t in 0 until nt) if (cnt[t] > 0) { meanCol[(t * ni + k) * 3] = sr[t] / cnt[t]; meanCol[(t * ni + k) * 3 + 1] = sg[t] / cnt[t]; meanCol[(t * ni + k) * 3 + 2] = sb[t] / cnt[t] }
             val C = im.pose.t
             for (t in 0 until nt) {
                 val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
@@ -101,6 +107,17 @@ object ScanTexture {
                 if (vis < MIN_VISIBLE || (cnt[t] > 0 && spec[t] * 3 > cnt[t])) continue
                 score[t * ni + k] = max(ar, 0.5f) * cs * cs
             }
+        }
+        // v0.79.3：色の多数決。三角形を写した写真の平均色の中央値から大きく外れる写真（輪郭の外の床や、ずれた面の別の場所を写した写真）は得点を下げる
+        var demoted = 0
+        for (t in 0 until nt) {
+            val ks = (0 until ni).filter { score[t * ni + it] > 0f }
+            if (ks.size < COLOR_MIN_VIEWS) continue
+            val med = FloatArray(3) { c -> ks.map { meanCol[(t * ni + it) * 3 + c] }.sorted()[ks.size / 2] }
+            val dist = ks.map { k -> ((0..2).sumOf { c -> abs(meanCol[(t * ni + k) * 3 + c] - med[c]).toDouble() } / 3).toFloat() }
+            val mad = dist.sorted()[ks.size / 2]
+            val thr = max(COLOR_OUTLIER_MIN, 3f * mad)
+            for ((j, k) in ks.withIndex()) if (dist[j] > thr) { score[t * ni + k] *= COLOR_OUTLIER_SCORE; demoted++ }
         }
         // 隣（辺を共有する三角形）
         val nb = IntArray(nt * 3) { -1 }
@@ -257,7 +274,7 @@ object ScanTexture {
         ScanSimplify.vertexNormals(mesh)
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
-        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(scale)
+        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(scale)
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
     }
 
