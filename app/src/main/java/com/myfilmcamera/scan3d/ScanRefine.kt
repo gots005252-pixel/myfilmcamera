@@ -426,8 +426,7 @@ object ScanRefine {
     /** 穴埋めしてよい、確かめた面からの距離（ボクセル）。1.6 mm で約 13 mm */
     const val NEAR_VOX = 8
 
-    /** v0.66.0：輪郭の交わりを形にするか（false なら v0.65 までの削り出し） */
-    const val HULL_SHAPE = true
+    /** 輪郭の交わりで形を作れたか（v0.66.0〜。作れなければ v0.65 までの削り出しの面） */
     @Volatile var lastHull = false
     /** v0.80.0：輪郭の交わりの場（mm、+ が中）と格子。合わせ直し（ScanEdgeHull）・実測で削る（ScanCap）に使う */
     @Volatile var lastField: FloatArray? = null
@@ -436,17 +435,33 @@ object ScanRefine {
     /** v0.80.0：高い解像度の輪郭・実測で削る（-Ds3d.edge=0 で旧方式） */
     val EDGE_HULL = System.getProperty("s3d.edge") != "0"
 
-    /** 中身（solid）だけから面を作れるように TSDF を書き直す（測った面は捨てる）。書いたボクセルの数 */
-    /** v0.77.1：輪郭の交わりを連続値（mm、+ が中）で作る。false で従来の 0/1 のボクセル */
-    const val FIELD_SHAPE = true
-
-    /** 連続値（mm、+ が中）を TSDF に書く。面は値 0 の位置（Surface Nets が線形に補間） */
-    fun writeField(t: Tsdf, fld: FloatArray, lo: IntArray, n: IntArray): Int {
+    /**
+     * 連続値（mm、+ が中）を TSDF に書く。面は値 0 の位置（Surface Nets が線形に補間）。
+     * v0.81.0：符号が隣（6 近傍）と変わるボクセルは、値が切り捨て幅を超えても ±0.998 で必ず書く。
+     * 旧：|値| ≥ 3 ボクセルは書かず、削り（ScanCap の min）や合わせ直し（ScanEdgeHull の max）で場が急に変わる所では
+     * 面の両側のボクセルが欠け、Surface Nets がその升を飛ばして側面に穴が開いていた（実機 201239：縁の辺 2723、高さ 5〜200 mm 全体）
+     */
+    fun writeField(t: Tsdf, fld0: FloatArray, lo: IntArray, n: IntArray, sigmaVox: Float = FIELD_SIGMA_VOX): Int {
+        val fld = smoothField(fld0, n, sigmaVox)
         val nx = n[0]; val ny = n[1]; val nz = n[2]; val sc = 3f * t.voxel * 1000f
         t.blocks.clear(); var cnt = 0
+        fun inside(x: Int, y: Int, z: Int) = fld[(z * ny + y) * nx + x] > 0f
+        fun crosses(x: Int, y: Int, z: Int): Boolean {
+            val s = inside(x, y, z)
+            return (x > 0 && inside(x - 1, y, z) != s) || (x < nx - 1 && inside(x + 1, y, z) != s) ||
+                (y > 0 && inside(x, y - 1, z) != s) || (y < ny - 1 && inside(x, y + 1, z) != s) ||
+                (z > 0 && inside(x, y, z - 1) != s) || (z < nz - 1 && inside(x, y, z + 1) != s)
+        }
+        // 符号の変わるボクセルと、その 26 近傍（Surface Nets の升は 8 隅すべてが要る）
+        val near = BooleanArray(fld.size)
+        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) if (crosses(x, y, z))
+            for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) {
+                val xx = x + dx; val yy = y + dy; val zz = z + dz
+                if (xx in 0 until nx && yy in 0 until ny && zz in 0 until nz) near[(zz * ny + yy) * nx + xx] = true
+            }
         for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
-            val v = (-fld[(z * ny + y) * nx + x] / sc).coerceIn(-1f, 1f)
-            if (abs(v) >= 0.999f) continue
+            var v = (-fld[(z * ny + y) * nx + x] / sc).coerceIn(-1f, 1f)
+            if (abs(v) >= 0.999f) { if (!near[(z * ny + y) * nx + x]) continue; v = if (v > 0f) 0.998f else -0.998f }
             val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
             val blk = t.blocks.getOrPut(Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))) { Tsdf.Block() }
             val l = t.local(i, j, kk); blk.dist[l] = v; blk.weight[l] = 2f; blk.color[l] = Tsdf.SET or 0x808080; cnt++
@@ -454,32 +469,37 @@ object ScanRefine {
         return cnt
     }
 
-    fun writeSolid(t: Tsdf, solid: BooleanArray, lo: IntArray, n: IntArray): Int {
+    /** v0.81.0：面を取り出す前に場をならす幅（ボクセル）。201239 で 3 枚以上が共有する辺 796→3、減らしが目標の 3000 三角形に届く。寸法は ±0.1 mm */
+    const val FIELD_SIGMA_VOX = 1.0f
+
+    /**
+     * v0.81.0：場を 3 軸に分けたガウスでならす（σ ボクセル）。符号が 1 ボクセルおきに入れ替わる所（薄い切れ端・輪郭の交わりの筋）を消し、
+     * Surface Nets の 3 枚以上が共有する辺を減らす。平らな面の位置はほぼ変わらない（線形の場はガウスで不変）
+     */
+    fun smoothField(fld: FloatArray, n: IntArray, sigmaVox: Float): FloatArray {
+        val r = kotlin.math.ceil(2.5f * sigmaVox).toInt(); if (r < 1) return fld
+        val k = FloatArray(2 * r + 1) { kotlin.math.exp(-((it - r) * (it - r)) / (2f * sigmaVox * sigmaVox)) }
+        val ks = k.sum(); for (i in k.indices) k[i] /= ks
+        var a = fld.copyOf(); var b = FloatArray(fld.size)
         val nx = n[0]; val ny = n[1]; val nz = n[2]
-        var fld = FloatArray(solid.size) { if (solid[it]) -1f else 1f }
-        repeat(2) {
-            val o = FloatArray(fld.size)
+        val stride = intArrayOf(1, nx, nx * ny); val len = intArrayOf(nx, ny, nz)
+        for (ax in 0..2) {
+            val st = stride[ax]; val L = len[ax]
             for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
-                var sm = 0f; var c = 0
-                for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) {
-                    val xx = x + dx; val yy = y + dy; val zz = z + dz
-                    if (xx < 0 || yy < 0 || zz < 0 || xx >= nx || yy >= ny || zz >= nz) continue
-                    sm += fld[(zz * ny + yy) * nx + xx]; c++
-                }
-                o[(z * ny + y) * nx + x] = sm / c
+                val c = intArrayOf(x, y, z)[ax]; val base = (z * ny + y) * nx + x - c * st
+                var sum = 0f
+                for (j in -r..r) { val cc = (c + j).coerceIn(0, L - 1); sum += k[j + r] * a[base + cc * st] }
+                b[base + c * st] = sum
             }
-            fld = o
+            val t = a; a = b; b = t
         }
-        t.blocks.clear()
-        var cnt = 0
-        for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
-            val v = fld[(z * ny + y) * nx + x]
-            if (abs(v) >= 0.999f) continue
-            val i = x + lo[0]; val j = y + lo[1]; val kk = z + lo[2]
-            val blk = t.blocks.getOrPut(Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(kk, Tsdf.N))) { Tsdf.Block() }
-            val l = t.local(i, j, kk); blk.dist[l] = v; blk.weight[l] = 2f; blk.color[l] = Tsdf.SET or 0x808080; cnt++
-        }
-        return cnt
+        return a
+    }
+
+    /** 0/1 の中身（ScanSil.field が作れなかったとき）を ±1 ボクセルの場にして writeField で書く（v0.81.0：同じ書き方に統一） */
+    fun writeSolid(t: Tsdf, solid: BooleanArray, lo: IntArray, n: IntArray): Int {
+        val h = t.voxel * 1000f
+        return writeField(t, FloatArray(solid.size) { if (solid[it]) h else -h }, lo, n, 1.5f)
     }
 
     fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float, threads: Int = 2, shape: ScanPrior.Shape? = null): Int {
@@ -499,7 +519,7 @@ object ScanRefine {
         val seenObj = BooleanArray(occ.size) { seeds0[it] && hull[it] }
         // v0.66.0：輪郭の交わり（GrabCut の切り抜き）をそのまま形にする。黒い面は深度が出ないので、輪郭だけで決める
         lastHull = false
-        if (HULL_SHAPE) {
+        run {
             val init = BooleanArray(occ.size) { solid0[it] || seenObj[it] }
             val yMin = kotlin.math.ceil((floorY + 0.003f) / t.voxel).toInt() - lo[1]
             // v0.79.0：調整の点の足跡×高さも「物かもしれない範囲」に入れる（深度が 1 面しか出ない黒い物）
@@ -510,7 +530,7 @@ object ScanRefine {
             ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads, extra)?.let { vh ->
                 lastHull = true
                 // v0.77.1：連続値の交わり（ボクセル以下の位置）。作れなければ従来の 0/1
-                if (FIELD_SHAPE) ScanSil.field(vh, nx, ny, nz, lo, t.voxel, imgs, floorY, threads)?.let { fl -> lastField = fl; lastFieldLo = lo.copyOf(); lastFieldN = n.copyOf(); return writeField(t, fl, lo, n) }
+                ScanSil.field(vh, nx, ny, nz, lo, t.voxel, imgs, floorY, threads)?.let { fl -> lastField = fl; lastFieldLo = lo.copyOf(); lastFieldN = n.copyOf(); return writeField(t, fl, lo, n) }
                 return writeSolid(t, vh, lo, n)
             }
         }
@@ -888,7 +908,7 @@ object ScanRefine {
         // v0.80.0：高い解像度の輪郭で交わりを作り直し、輪郭で決まらない面を実測で削る
         var edgeOk = false
         val fl0 = lastField
-        if (EDGE_HULL && lastHull && FIELD_SHAPE && fl0 != null && texHi != null && m0.vertexCount > 0) {
+        if (EDGE_HULL && lastHull && fl0 != null && texHi != null && m0.vertexCount > 0) {
             try {
                 val lo = lastFieldLo; val nn = lastFieldN
                 val fe = ScanEdgeHull.refine(m0, fl0, lo, nn, t.voxel, floorY, imgs.size, texHi, o.threads) { i, k -> progress("輪郭", i, k) }
@@ -904,6 +924,8 @@ object ScanRefine {
                     writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
                     writeField(t, fe, lo, nn); m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+                    System.getProperty("s3d.dumpfield")?.let { fn -> java.io.DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(fn))).use { w ->
+                        w.writeFloat(t.voxel); w.writeFloat(floorY); for (q in lo) w.writeInt(q); for (q in nn) w.writeInt(q); for (x in fe) w.writeFloat(x) } }
                     lastField = fe
                     edgeOk = true
                     lap(ScanCap.lastLog.trimEnd())
@@ -911,7 +933,7 @@ object ScanRefine {
             } catch (e: OutOfMemoryError) { log.append("edge hull failed: out of memory\n") }
         }
         // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
-        val m = ScanFloor.cut(m0, floorY + if (lastHull) (if (FIELD_SHAPE) -0.001f else 0.001f) else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
+        val m = ScanFloor.cut(m0, floorY + if (lastHull) -0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
         if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)

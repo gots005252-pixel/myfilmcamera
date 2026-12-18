@@ -187,7 +187,6 @@ object ScanSil {
     val GROW_TRIES = System.getProperty("s3d.grow")?.toIntOrNull() ?: 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
     const val GROW_TOUCH_MIN = 8     // 帯に接してよい画素数
     const val GROW_TOUCH_FRAC = 0.5f // 〃 物の面積の平方根に対する割合
-    @Volatile var lastGrow = 0
     @Volatile var dumpHook: ((Int, ScanRefine.Img, ByteArray, ByteArray, ByteArray?) -> Unit)? = null
     const val HULL_FG_FRAC = 0.1f // 確かな物・背景の幅＝手がかりの面積の平方根 × これ（6〜30 px、横 720）
 
@@ -222,7 +221,6 @@ object ScanSil {
             if (touch <= max(GROW_TOUCH_MIN, (Math.sqrt(fgN.toDouble()) * GROW_TOUCH_FRAC).toInt())) break
             grow += max(d, w / 16)
         }
-        lastGrow = grow
         val fg = ByteArray(w * h) { val t = tri[it].toInt(); if (t == ScanCut.FGD || t == ScanCut.PR_FGD) 1 else 0 }
         // 一番大きな塊だけ残し、縁からつながらない背景（穴）を埋める
         val keep = largest(fg, w, h)
@@ -312,7 +310,6 @@ object ScanSil {
     /** v0.77.1：連続値の交わりで、輪郭からの符号つき距離を何枚分そろえて平均するか（一番小さい 1 枚は外す） */
     val FIELD_K = System.getProperty("s3d.fieldk")?.toIntOrNull() ?: 5
     val FIELD_SKIP = System.getProperty("s3d.fieldskip")?.toIntOrNull() ?: 1
-    const val REFINE_MASKS = true
 
     /** 1 次元の距離の 2 乗の変換（Felzenszwalb）。f：0 か大きな値 */
     private fun edt1(f: FloatArray, n: Int, d: FloatArray, v: IntArray, z: FloatArray) {
@@ -358,7 +355,7 @@ object ScanSil {
             // 実機 203446：検証写真の輪郭が −1.7 mm 細い）
             val sds = good.map { k -> pool.submit<FloatArray> {
                 val pr = project(hull0, nx, ny, nz, lo, voxel, imgs[k])
-                val m2 = if (REFINE_MASKS) cutMask(imgs[k], pr, pr) ?: masks[k]!! else masks[k]!!
+                val m2 = cutMask(imgs[k], pr, pr) ?: masks[k]!!
                 signedDist(m2, imgs[k].w, imgs[k].h)
             } }.map { it.get() }
             (0 until nz).map { z -> pool.submit {

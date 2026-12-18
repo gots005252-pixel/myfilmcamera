@@ -1,18 +1,28 @@
 # scan3d の手元での再現
 
-利用者の zip（Scan_<日時>/：scan.json、photos/）から、実機と同じ順に仕上げを流す JVM の main。
+利用者の zip（Scan_<日時>/：scan.json、photos/、stills.json、stills/）から、実機と**同じ関数**（ScanFinish.run）で仕上げを流す。
+v0.81.0 から実機（ScanEngine.refine）と Harness は ScanFinish を共有し、違うのは画像の読み込み（Bitmap／ImageIO）だけ。
 
 ```
+tools/scan3d/build.sh /tmp/s3d          # Android に依存しない scan3d と tools/scan3d/*.kt をコンパイル（約 30 s）
 L=/opt/gradle-8.14.3/lib
-CP=$L/kotlin-compiler-embeddable-2.0.21.jar:$L/kotlin-stdlib-2.0.21.jar:$L/kotlin-reflect-2.0.21.jar:$L/trove4j-1.0.20200330.jar:$L/annotations-24.0.1.jar:$L/kotlinx-coroutines-core-jvm-1.6.4.jar
-S=app/src/main/java/com/myfilmcamera/scan3d
-java -cp $CP org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-reflect -no-stdlib -nowarn -module-name app \
-  -cp $L/kotlin-stdlib-2.0.21.jar -d /tmp/s3d $S/Geometry.kt $S/Tsdf.kt $S/SurfaceNets.kt $S/ScanExport.kt $S/ScanParams.kt \
-  $S/ScanGuide.kt $S/ScanBA.kt $S/ScanRefine.kt $S/ScanSil.kt $S/ScanSift.kt $S/ScanMatch.kt $S/ScanFloor.kt $S/ScanCut.kt $S/ScanSimplify.kt $S/ScanTexture.kt $S/ScanPhoto.kt $S/ScanShutter.kt $S/ScanStillFix.kt $S/ScanKrig.kt tools/scan3d/Harness.kt
-java -Xmx5g [-Ds3d.still=transfer|fix] -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmcamera.scan3d.HarnessKt <Scan_dir> <out_dir> [floor|nofloor] [baonly|x] [balanced|uniform] [gain|nogain]
+java -Xmx5g -Ds3d.width=576 -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmcamera.scan3d.HarnessKt <Scan_dir> <out_dir>
 ```
 
-出力：textured.glb・atlas.png（v0.67.0 の保存形式）、model.glb・model.ply（世界の座標のまま）、ba.bin（調整の 3D 点、float32 の x,y,z）、poses.txt（調整後の姿勢）。2 コアで約 2 分。
+- `-Ds3d.width=N`：仕上げの画像の幅。実機の diag の segments 行の `width` に合わせる（実機はヒープから 480〜720 を選ぶ）
+- 出力：model.glb（減らす前の面、世界の座標）、textured.glb・atlas.png、floor.txt（床の高さ）、ba.bin、obs.txt・intr.txt（eval_mm 用）、poses.txt、srcposes.txt、used.txt。2 コアで約 5〜7 分
+- 切り替え（端末では設定されない）：`-Ds3d.joint=0`（同時の調整なし）、`-Ds3d.edge=0`（高解像度の輪郭・実測で削るのをやめる）、`-Ds3d.prior=0`、`-Ds3d.max=N`（写真の上限）、
+  `-Ds3d.still=0`（静止画を使わない）、`-Ds3d.dump=<dir>`（切り抜きの画像）、`-Ds3d.dumpst=<file>`（ステレオの標本）、`-Ds3d.dumpmesh=<glb>`（合わせ直した交わりの面）、
+  `-Ds3d.dumpfield=<file>`（最終の場。MeshTool で面の取り出し〜減らしだけを数秒でやり直せる）
+- v0.81.0 で廃止した引数：floor/nofloor・baonly・balanced・nogain・nofree・lowtex、`-Ds3d.still=transfer|fix`（常に fix）、`-Ds3d.shape=still`、`-Ds3d.seg=big`、`-Ds3d.keepdes`、`-Ds3d.krig=0`
+
+## 面の品質（v0.81.0）
+
+```
+java -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmcamera.scan3d.MeshToolKt <field.bin> [out.glb]   # 取り出し→床→なめらか→減らし の各段
+java -cp ... com.myfilmcamera.scan3d.MeshToolKt sphere                                                   # Surface Nets の向きの自己試験（球と空洞）
+```
+数えるもの：縁の辺（穴）、3 枚以上が共有する辺、隣と向きが食い違う辺、面積（減らしで増えたら折れ・しわ）。`-Ds3d.fsig=σ` で場のならしを変える。
 
 ## バックテスト（v0.76.8）
 
@@ -24,11 +34,6 @@ python3 -I tools/scan3d/backtest.py <Scan_dir> <out_dir> 40 [--save] [--also=<�
 
 指標（中央値）：edge_px（輪郭と写真のエッジの距離 px@960）、dE_raw / dE_gain（色の差、明るさ合わせ前後）、ncc（模様の相関）、crush / clip（黒つぶれ・白とびの割合）。
 比べるときは --also で互いの使用写真を外し、同じ取り置きで測る。--save で 写真｜模型｜重ね の画像を out_dir/backtest/ に出す。
-Harness の 5 番目の引数は既定が uniform（撮った順に等間隔、アプリと同じ）、balanced で旧方式。
-
-## 静止画（v0.77.0）
-
-`-Ds3d.still=transfer` は v0.76.8 の実機と同じ（ARCore の差で姿勢を移す）、`fix` は ScanStillFix（姿勢・色を直し、直せなければプレビュー）。無しはプレビューだけ。zip の stills.json・stills/ を使う。
 
 ## mm の評価（v0.77.1）
 
@@ -36,10 +41,7 @@ Harness の 5 番目の引数は既定が uniform（撮った順に等間隔、�
 
 ## v0.80.0：同時の調整・高解像度の輪郭・実測で削る
 
-- Harness の切り替え：`-Ds3d.joint=0`（同時の調整を使わない）、`-Ds3d.edge=0`（高解像度の輪郭と実測で削るのを使わない）、
-  `-Ds3d.dumpst=<file>`（ステレオの標本）、`-Ds3d.dumpmesh=<glb>`（合わせ直した交わりの面）、`-Ds3d.stopafterstill=1`（静止画の補正まで）。
-  `srcposes.txt`（形に使った画像と姿勢）を書き出す
-- 実寸との比較（箱の形の物）：`python3 eval_box.py <model.glb> <floorY> [--front=x,z] [--recess=mm] [--W --D --H --r]`
+- 実寸との比較（箱の形の物）：`python3 -I eval_box.py <model.glb> <floorY（floor.txt）> [--front=x,z] [--recess=mm] [--W --D --H --r]`
   実寸（幅×奥行×高さ、角の丸み r）の箱を当てはめ、面ごとの符号つき距離（+ が外）と、前面を除いた |誤差|、箱→模型の距離（REV）を出す。
   `--front` は前面の向き（世界の x, z）。前面（突起）と裏板の縁の帯は評価から外す
 - `fitfree.py <model.glb> <floorY>`：寸法を自由にした箱の当てはめ（幅・奥行・高さ）

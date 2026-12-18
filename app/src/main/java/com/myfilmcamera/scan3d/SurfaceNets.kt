@@ -19,7 +19,7 @@ class Mesh(
  * TSDF から面を取り出す（Surface Nets）。
  * 8 隅の符号が分かれるセルに頂点を 1 つ置き（隅の間の 0 の点の平均）、符号の変わる辺を囲む 4 セルを四角形でつなぐ。
  * マーチングキューブより表が要らず（256 通りの表を写し間違える危険がない）、頂点が少なく面がなめらか。
- * 向きは TSDF の勾配（外向き）に合わせる。三角形の数が全体の SMALL_PART_RATIO 未満の塊は捨てる。
+ * 向きは符号の変わる辺の向き（中→外）で決める（全体で一貫する）。三角形の数が全体の SMALL_PART_RATIO 未満の塊は捨てる。
  */
 object SurfaceNets {
     /** 0 の点として扱う隅の重みの下限（1 回でも見えた隅） */
@@ -90,10 +90,17 @@ object SurfaceNets {
         // 2) 符号の変わる辺を囲む 4 セルを四角形に
         val idx = IntList()
         val q = IntArray(4)
-        fun quad(p0: Long, p1: Long, p2: Long, p3: Long) {
+        // v0.81.0：向きは「辺のどちら側が中か」で決める（旧：三角形ごとに頂点の勾配で決め、勾配の乱れる所で隣と向きが食い違い、
+        // 減らし（ScanSimplify）の後に裏向きの三角形が 1.5→8 %（面積）に増えて、ビューアで穴に見えた。実機 201239）。
+        // flip＝四角形の巡回を逆に。対角は短い方で切る（細い三角形を減らす）
+        fun quad(p0: Long, p1: Long, p2: Long, p3: Long, flip: Boolean) {
             q[0] = cellVertex[p0] ?: return; q[1] = cellVertex[p1] ?: return
             q[2] = cellVertex[p2] ?: return; q[3] = cellVertex[p3] ?: return
-            tri(q[0], q[1], q[2], pos, nrm, idx); tri(q[0], q[2], q[3], pos, nrm, idx)
+            if (flip) { val t = q[1]; q[1] = q[3]; q[3] = t }
+            val p = pos.data
+            fun d2(a: Int, b: Int): Float { val x = p[a * 3] - p[b * 3]; val y = p[a * 3 + 1] - p[b * 3 + 1]; val z = p[a * 3 + 2] - p[b * 3 + 2]; return x * x + y * y + z * z }
+            if (d2(q[0], q[2]) <= d2(q[1], q[3])) { idx.add(q[0], q[1], q[2]); idx.add(q[0], q[2], q[3]) }
+            else { idx.add(q[0], q[1], q[3]); idx.add(q[1], q[2], q[3]) }
         }
         for ((key, b) in tsdf.blocks) {
             val bx = Tsdf.keyX(key) * Tsdf.N; val by = Tsdf.keyY(key) * Tsdf.N; val bz = Tsdf.keyZ(key) * Tsdf.N
@@ -108,10 +115,11 @@ object SurfaceNets {
                     if (nb.weight[l] < minWeight) continue
                     val c = nb.dist[l]
                     if ((a < 0f) == (c < 0f)) continue
+                    val inside = a < 0f // 中（負）から外（正）へ向かう辺なら法線は +axis
                     when (axis) {
-                        0 -> quad(cellKey(i, j - 1, k - 1), cellKey(i, j, k - 1), cellKey(i, j, k), cellKey(i, j - 1, k))
-                        1 -> quad(cellKey(i - 1, j, k - 1), cellKey(i, j, k - 1), cellKey(i, j, k), cellKey(i - 1, j, k))
-                        else -> quad(cellKey(i - 1, j - 1, k), cellKey(i, j - 1, k), cellKey(i, j, k), cellKey(i - 1, j, k))
+                        0 -> quad(cellKey(i, j - 1, k - 1), cellKey(i, j, k - 1), cellKey(i, j, k), cellKey(i, j - 1, k), !inside)
+                        1 -> quad(cellKey(i - 1, j, k - 1), cellKey(i - 1, j, k), cellKey(i, j, k), cellKey(i, j, k - 1), !inside)
+                        else -> quad(cellKey(i - 1, j - 1, k), cellKey(i, j - 1, k), cellKey(i, j, k), cellKey(i - 1, j, k), !inside)
                     }
                 }
             }
@@ -119,16 +127,6 @@ object SurfaceNets {
 
         val mesh = Mesh(pos.toArray(), nrm.toArray(), cols.toArray(), wts.toArray(), idx.toArray())
         return if (removeSmallParts) dropSmallParts(mesh, ScanParams.SMALL_PART_RATIO) else mesh
-    }
-
-    /** 頂点の法線（外向き）と三角形の向きが逆なら裏返して加える */
-    private fun tri(a: Int, b: Int, c: Int, pos: FloatList, nrm: FloatList, idx: IntList) {
-        val p = pos.data; val n = nrm.data
-        val ux = p[b * 3] - p[a * 3]; val uy = p[b * 3 + 1] - p[a * 3 + 1]; val uz = p[b * 3 + 2] - p[a * 3 + 2]
-        val vx = p[c * 3] - p[a * 3]; val vy = p[c * 3 + 1] - p[a * 3 + 1]; val vz = p[c * 3 + 2] - p[a * 3 + 2]
-        val fx = uy * vz - uz * vy; val fy = uz * vx - ux * vz; val fz = ux * vy - uy * vx
-        val sx = n[a * 3] + n[b * 3] + n[c * 3]; val sy = n[a * 3 + 1] + n[b * 3 + 1] + n[c * 3 + 1]; val sz = n[a * 3 + 2] + n[b * 3 + 2] + n[c * 3 + 2]
-        if (fx * sx + fy * sy + fz * sz >= 0f) idx.add(a, b, c) else idx.add(a, c, b)
     }
 
     /** 三角形でつながる塊のうち、三角形の数が全体の ratio 未満のものを捨てる */

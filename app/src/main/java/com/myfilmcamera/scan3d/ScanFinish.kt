@@ -1,0 +1,196 @@
+package com.myfilmcamera.scan3d
+
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * 仕上げの全体（v0.81.0）。実機（ScanEngine）と手元の再現（tools/scan3d/Harness.kt）が同じこの関数を通る。
+ * 旧：同じ手順を ScanEngine.refine と Harness が別々に持ち、読み込み・床・照合の組・静止画の解像度がずれて、
+ * 実機だけで起きる失敗（v0.78.2 の記述子、v0.78.3 のメモリ）を再現できなかった。
+ *
+ * 手順：特徴点 → 照合（姿勢の線の近く＋記述子）→ ScanBA → 同時の調整（ScanJointBA）→ 歪み取り・静止画の補正 →
+ * 明るさ合わせ → 床・物のおおよその形 → ScanRefine.run（輪郭の交わり→合わせ直し→実測で削る→面→減らし→貼り付け）
+ *
+ * 画像の読み込みだけが端末（Bitmap）と JVM（ImageIO）で違うので Source で渡す。
+ */
+object ScanFinish {
+    /** 仕上げに使う写真の上限（撮った順に等間隔で間引く。v0.76.8 のバックテストで升目で選ぶより良かった） */
+    const val MAX_PHOTOS = 90
+    const val MIN_PHOTOS = 12
+    /** 仕上げの画像の幅（ヒープの残りから決める。1 画素あたり約 21 バイト×枚数） */
+    const val WIDTH_MAX = 720
+    const val WIDTH_MIN = 480
+    const val BYTES_PER_PX = 21
+    const val RESERVE_BYTES = 150L shl 20
+    /** 床より下に広げる箱の余白（v0.65.0） */
+    const val FLOOR_MARGIN_M = 0.006f
+    /** 深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
+    const val MIN_KEPT = 0.15f
+    /** 静止画を色に使うのは、写真の 8 割以上（かつ 8 枚以上）に静止画があるとき */
+    const val STILL_SHARE = 0.8f
+    /** 静止画の補正は静止画の特徴点でヒープを使うのでスレッドを絞る */
+    const val STILL_THREADS = 3
+    /** 貼り付けの静止画を全解像度で読むのに要る空き。足りなければ半分（その写真は幅が半分になる） */
+    const val HI_FREE_BYTES = 240L shl 20
+
+    /** 写真 1 枚：ARCore の姿勢、追跡の区切り、静止画（あれば撮った瞬間の ARCore の姿勢） */
+    class Photo(val pose: Pose, val segment: Int, val stillPose: Pose?)
+
+    /** 画像の読み込み（sample は縮小の倍率。読めなければ null） */
+    interface Source {
+        fun preview(i: Int, sample: Int): Triple<IntArray, Int, Int>?
+        fun still(i: Int, sample: Int): Triple<IntArray, Int, Int>?
+        /** 静止画の全解像度の幅（静止画がなければ 0） */
+        fun stillWidth(i: Int): Int
+    }
+
+    class Input(
+        val photos: List<Photo>, val source: Source, val ck: Intrinsics,
+        val boxCenter: FloatArray, val boxSize: Float, val tableY: Float,
+        val threads: Int,
+        /** 仕上げの画像の幅（null ならヒープから決める） */
+        val width: Int? = null,
+        /** 静止画を使うかを外から決める（Harness：zip には仕上げに使った写真の静止画しか入らないので、そろい具合を数えられない） */
+        val useStill: Boolean? = null,
+        /** 中止の例外か（同時の調整の失敗と区別する） */
+        val isCancel: (Throwable) -> Boolean = { false },
+    )
+
+    class Output(
+        val result: ScanRefine.Result,
+        /** 使った写真（Input.photos の番号） */
+        val used: List<Int>,
+        val ba: ScanBA.Result,
+        val floorY: Float, val floorFound: Boolean,
+        /** 写真ごとに形・貼り付けに使った姿勢と、静止画を使ったか */
+        val texPoses: List<Pose>, val texStill: List<Boolean>,
+        val useStill: Boolean,
+        /** 写真ごとの特徴点（作業の幅、評価用） */
+        val kp: List<FloatArray>,
+        val log: String,
+    ) { val ok get() = result.kept >= MIN_KEPT }
+
+    fun selectPhotos(n: Int, cap: Int = MAX_PHOTOS): List<Int> =
+        if (n <= cap) List(n) { it } else List(cap) { Math.round(it * (n - 1).toDouble() / (cap - 1)).toInt() }
+
+    fun widthFor(count: Int): Int {
+        val rt = Runtime.getRuntime(); System.gc()
+        val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) - RESERVE_BYTES
+        val wFit = Math.sqrt(max(0L, free).toDouble() / (count * BYTES_PER_PX * 9.0 / 16.0)).toInt() / 8 * 8
+        return wFit.coerceIn(WIDTH_MIN, WIDTH_MAX)
+    }
+
+    fun run(inp: Input, progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Output {
+        val t0 = System.nanoTime()
+        fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
+        val src = inp.source; val ck = inp.ck; val threads = inp.threads
+        val used = selectPhotos(inp.photos.size, System.getProperty("s3d.max")?.toIntOrNull() ?: MAX_PHOTOS)
+        val recs = used.map { inp.photos[it] }
+        val withStill = inp.photos.count { it.stillPose != null }
+        val useStill = inp.useStill ?: (withStill >= max(8, (inp.photos.size * STILL_SHARE).toInt()))
+        val refW = inp.width ?: widthFor(recs.size)
+        val previewSample = max(1, ck.width / 1000)
+
+        fun <T> parallel(n: Int, nThreads: Int, task: (Int) -> T): List<T> {
+            val pool = Executors.newFixedThreadPool(max(1, nThreads))
+            try {
+                return (0 until n).map { i -> pool.submit<T> { task(i) } }.map { f ->
+                    try { f.get() } catch (e: ExecutionException) { throw e.cause ?: e }
+                }
+            } finally { pool.shutdownNow() }
+        }
+        fun readPreview(i: Int) = src.preview(used[i], previewSample) ?: src.preview(used[i], 2 * previewSample)
+            ?: error("写真を読めません ${used[i]}")
+
+        // 1) 特徴点
+        val done = AtomicInteger(0)
+        val feats = parallel(recs.size, threads) { i ->
+            val (px, w, h) = readPreview(i)
+            ScanMatch.extract(px, w, h).also { progress("特徴点", done.incrementAndGet(), recs.size) }
+        }
+        val tF = System.nanoTime()
+        // 2) 照合（ARCore の姿勢と箱の奥行きから線の近く＋姿勢に頼らない記述子の照合）
+        val rot0 = recs.map { it.pose.r }; val pos0 = recs.map { it.pose.t }
+        val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
+        val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
+        val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, inp.boxCenter, inp.boxSize * 1.3f) }
+        val sel = ScanBA.selectPairs(rot0)
+        val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
+        val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> progress("照合（記述子）", i, n) }
+        val pairs = guided + free
+        val tM = System.nanoTime()
+        // 3) 調整 → 同時の調整（失敗したら ScanBA の結果）
+        val ba0 = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> progress("姿勢の調整", i, n) }
+        val ba = if (System.getProperty("s3d.joint") == "0") ba0 else try {
+            ScanJointBA.run(feats, ba0, threads, free) { i, n -> progress("同時の調整（照合）", i, n) }
+        } catch (e: OutOfMemoryError) { System.gc(); ba0 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
+            if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
+            ba0
+        }
+        // 記述子は照合の後に捨てる（静止画の補正に使う写真は、組になった点の分だけ残す）
+        ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && recs[i].stillPose != null }
+        val tB = System.nanoTime()
+
+        // 4) 歪み取り・静止画の補正（写真ごとに独立なので並列）。形はプレビュー（調整の姿勢）、直した静止画は貼り付けだけ
+        val kBa = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2)
+        val fixes = arrayOfNulls<ScanStillFix.Fix>(recs.size)
+        val doneU = AtomicInteger(0)
+        val pairsU = parallel(recs.size, min(threads, STILL_THREADS)) { i ->
+            val rec = recs[i]
+            val (pp, pw, ph) = readPreview(i)
+            val col = ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
+            val stP = if (useStill) rec.stillPose else null
+            if (stP != null) src.still(used[i], max(1, src.stillWidth(used[i]) / 1000))?.let { (sp, sw, sh) ->
+                val baP = Pose(ba.rot[i], ba.pos[i])
+                fixes[i] = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp, sw, sh, kBa,
+                    listOf(baP, ScanStill.transfer(baP, rec.pose, stP)), i.toLong())
+            }
+            val s2 = pw.toDouble() / ScanMatch.WORK_WIDTH
+            val img = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
+                ba.k1, ba.k2, refW, Math.round(refW.toFloat() * ph / pw), Pose(ba.rot[i], ba.pos[i]))
+            progress("歪み取り・静止画の補正", doneU.incrementAndGet(), recs.size)
+            img to col
+        }
+        val undistortLog = "undistort+stillfix %.1f s (threads %d)\n".format((System.nanoTime() - tB) / 1e9, min(threads, STILL_THREADS))
+        val fixLog = if (useStill) ScanStillFix.log(fixes.filterNotNull()) else ""
+        fun stillOk(i: Int) = useStill && fixes[i]?.pose != null
+        fun poseOf(i: Int): Pose = if (stillOk(i)) fixes[i]!!.pose!! else Pose(ba.rot[i], ba.pos[i])
+        // 写真ごとの明るさ・色をそろえる（v0.68.0）
+        val gains = ScanPhoto.gains(recs.size, pairs, pairsU.map { it.second })
+        val imgs = pairsU.indices.map { ScanPhoto.apply(pairsU[it].first, gains, it) }
+
+        // 5) 床（調整の点から。ARCore の平面は黒い物のまわりで数 cm 浮く）と物のおおよその形（箱を物が入る大きさに）
+        val fl = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)
+        val floorY = fl?.y ?: inp.tableY
+        val (bc0, bs0) = ScanFloor.grownBox(inp.boxCenter, inp.boxSize, floorY, FLOOR_MARGIN_M)
+        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(ba.xyz, bc0, bs0, floorY)
+        val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
+
+        // 6) 形と貼り付け。貼り付けは元の大きさの写真（静止画は直した姿勢と色の表）
+        val hiW = recs.indices.firstOrNull { stillOk(it) }?.let { src.stillWidth(used[it]) } ?: ck.width
+        val texHi: (Int) -> ScanRefine.Img? = { i ->
+            val rt = Runtime.getRuntime(); val freeB = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
+            val r0 = if (stillOk(i)) src.still(used[i], if (freeB < HI_FREE_BYTES) 2 else 1) else src.preview(used[i], 1)
+            r0?.let { (px, w, h) ->
+                if (stillOk(i)) ScanStillFix.applyLut(px, fixes[i]!!.lut!!)
+                val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+                ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
+                    ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
+            }
+        }
+        val r = ScanRefine.run(imgs, bc, bs, floorY,
+            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)),
+            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress)
+        val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
+        val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
+            "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
+            "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
+            ba.log + undistortLog + fixLog + ScanPhoto.log(gains) +
+            (fl?.log ?: "floor not found (ARCore %.4f)\n".format(inp.tableY)) + (shape?.log ?: "prior none\n") +
+            "box size %.3f (tapped %.3f)\n".format(bs, inp.boxSize) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, MIN_KEPT)
+        return Output(r, used, ba, floorY, fl != null, recs.indices.map { poseOf(it) }, recs.indices.map { stillOk(it) }, useStill, feats.map { it.kp }, log)
+    }
+}

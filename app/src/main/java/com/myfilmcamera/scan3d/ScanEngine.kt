@@ -712,178 +712,39 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // ------------------------------------------------------------ worker
 
     /**
-     * 仕上げ（v0.60.0）：写真の照合で姿勢・内部パラメータ・歪みを詰めてから（v0.61.0：ScanSift＋線の近くの照合＋ScanBA、OpenCV なし）、
-     * 歪みを取った写真で多視点ステレオ・積み上げ・穴埋め（ScanRefine）。最大 60 枚。
-     * 深度の一致が REFINE_MIN_KEPT 未満なら使わない（ARCore の深度の面のまま）。
+     * 仕上げ（ScanFinish：手元の Harness と同じ関数）。写真の照合で姿勢・内部パラメータ・歪みを詰め、輪郭の交わり・実測で形を作り、写真を貼る。
+     * 深度の一致が ScanFinish.MIN_KEPT 未満なら使わない（ARCore の深度の面のまま）。
      */
     private fun refine(t: Tsdf): ScanRefine.Result? {
         val ck = colorK ?: return null
         return try {
-            val t0 = System.nanoTime()
             val files = jpegs.toMap()
+            // 追跡の区切りも捨てずに全部（v0.78.0）。静止画のない写真も形に使う（v0.79.1）
             val got = photos.sortedBy { it.index }.filter { files[it.index] != null }
-            // v0.78.0：追跡が戻ったときの区切りも捨てずに全部使う。区切りの飛びは数 mm・0.2° 程度で、調整（BA）と記述子の照合で吸収できる。
-            // 実機 203429：最大の区切り（87/160 枚）だけでは輪郭の交わりが横に膨らみ、幅 +25・奥行 +12 mm。全部で幅 +4〜7 mm、検証写真の輪郭 2.85 → 1.76 mm
-            val segCounts = got.groupingBy { it.segment }.eachCount()
-            val multiSeg = segCounts.size > 1
-            // v0.75.0：静止画がそろっていれば（最大の区切りの 8 割以上）、静止画のある写真を使い、色は静止画から取る。
-            // ほかの区切りで静止画のない写真はプレビューのまま足す
-            // v0.78.2：静止画のそろい具合は区切りに関係なく全部の写真で数える（区切りごとに数えると、区切りの片方だけ静止画なし→
-            // 別の区切りの写真はプレビュー、と扱いがばらばらになっていた）
-            val withStill = got.filter { stills[it.index] != null }
-            // v0.79.1：画面（Activity）が作り直されると stillTaker は null になるので、撮れた静止画そのものだけで決める
-            val useStill = withStill.size >= max(8, (got.size * 0.8f).toInt())
-            // v0.79.1：静止画のない写真も捨てずに使う（形・調整はプレビュー、色は stillOk の写真だけ静止画）。
-            // 旧：useStill なら静止画のある写真だけ＝残り最大 2 割（区切りごと抜けることもある）を形から外していた
-            val all = got
-            val all0 = got
-            // 上限を超えたら均等に間引く（v0.60 は半分しか使っていなかった）
-            // 向きの升目が偏らないように選ぶ（v0.68.0）
-            // v0.76.8：バックテスト（取り置きの写真に模型を重ねて測る、tools/scan3d/backtest.py）で、撮った順に等間隔で選ぶ方が
-            // 升目で偏りなく選ぶより良かった（2 つのスキャンで色の差 −0.8/−5.5、模様の相関 +0.07/+0.30、輪郭 +0.4/−2.6 px）
-            val byIdx = all.sortedBy { it.index }
-            // v0.78.0：区切りが複数なら上限を広げる（60 枚を全区間に散らすと 1 区間の密度が落ちて悪化した：幅 +9 mm）
-            val cap = if (multiSeg) MAX_REFINE_PHOTOS_MULTI else MAX_REFINE_PHOTOS
-            val recs = if (byIdx.size <= cap) byIdx
-                else List(cap) { byIdx[Math.round(it * (byIdx.size - 1).toDouble() / (cap - 1)).toInt()] }
-            val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
-            // v0.78.3：仕上げの画像の幅をヒープの残りから決める（実機 072220：90 枚×720 幅で深度の途中に OutOfMemoryError。
-            // 1 画素あたり約 21 バイト＝灰色・色・白飛び・深度・確からしさ・一致後の深度・補完印。Harness 231841 で 560 幅でも断面は ±0.5 mm）
-            val refW = run {
-                val rt = Runtime.getRuntime(); System.gc()
-                val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) - REFINE_RESERVE_BYTES
-                val aspect = 9.0 / 16.0
-                val wFit = Math.sqrt(max(0L, free).toDouble() / (recs.size * REFINE_BYTES_PER_PX * aspect)).toInt() / 8 * 8
-                wFit.coerceIn(REFINE_WIDTH_MIN, REFINE_WIDTH)
-            }
-            // 1) 特徴点（並列。写真は 1 枚ずつ読んで捨てる）
-            val done = java.util.concurrent.atomic.AtomicInteger(0)
-            val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
-            val feats = try {
-                recs.map { rec ->
-                    pool.submit<ScanMatch.Features> {
-                        val b = android.graphics.BitmapFactory.decodeFile(files[rec.index]!!.path) ?: error("写真を読めません")
-                        val w = b.width; val h = b.height
-                        val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
-                        val f = ScanMatch.extract(px, w, h)
-                        message = "仕上げ：特徴点 ${done.incrementAndGet()}/${recs.size}"; push(false); checkCancel()
-                        f
-                    }
-                }.map { it.get() }
-            } finally { pool.shutdown() }
-            val tF = System.nanoTime()
-            // 2) 照合（ARCore の姿勢と箱の奥行きから、線の近くだけを探す）
-            val rot0 = recs.map { it.pose.r }; val pos0 = recs.map { it.pose.t }
-            val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
-            val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
-            val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, t.boxCenter, t.boxSize * 1.3f) } // v0.79.0：物が箱から少しはみ出しても照合できるように
-            val sel = ScanBA.selectPairs(rot0)
-            val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> message = "仕上げ：照合 $i/$n"; push(false); checkCancel() }
-            // v0.72.0：ARCore の姿勢に頼らない照合も足す（撮影中に姿勢が飛んだり、物が動いたりした写真どうしをつなぐ）
-            val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> message = "仕上げ：照合（記述子）$i/$n"; push(false); checkCancel() }
-            val pairs = guided + free
-            // v0.78.1：記述子は照合にしか使わないので、ここで捨てる（実機 224842：90 枚で歪み取りの途中に OutOfMemoryError）
-            // v0.78.2：静止画の補正（ScanStillFix）も記述子で照合するので、静止画のある写真は「組になった点」の分だけ残す
-            // （v0.78.1 は全部捨てて ArrayIndexOutOfBoundsException length=0 で仕上げが失敗していた。実機 231841）
-            val tM = System.nanoTime()
-            // 3) 調整（作業の幅＝1280。内部パラメータは OpenCV の約束）
-            message = "仕上げ：姿勢の調整"; push(false); checkCancel()
-            val ba0 = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> message = "仕上げ：姿勢の調整 $i/$n"; push(false); checkCancel() }
-            // v0.80.0：同時の調整（全部の組を狭い帯で照合し、カメラ・点・内部パラメータを LM で同時に解く）。
-            // 追跡の区切り（ARCore の位置の飛び）ごとの 1〜3 mm のずれを消す。失敗したら ScanBA の結果を使う
-            val ba = try {
-                ScanJointBA.run(feats, ba0, threads, free) { i, n -> message = "仕上げ：同時の調整（照合）$i/$n"; push(false); checkCancel() }
-            } catch (e: OutOfMemoryError) { System.gc(); ba0 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
-                if (e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
-                ba0
-            }
-            // v0.78.1/v0.80.0：記述子は照合の後に捨てる（静止画のある写真は組になった点の分だけ残す。同時の調整の組も含める）
-            ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && stills[recs[i].index] != null }
-            val tB = System.nanoTime()
-            // 4) 歪みを取って 640 幅に（写真は 960 幅で読み、内部パラメータもその幅に直す）
-            val imgs = ArrayList<ScanRefine.Img>()
-            val cols = ArrayList<FloatArray>()
-            usedIdx = recs.map { it.index }
-            // v0.77.0：静止画は 1 枚ずつ姿勢と色を直す（ScanStillFix）。直せない静止画は捨てずに同じ写真のプレビュー（調整済みの姿勢）に置き換える
-            val kBa = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2)
-            val fixes = arrayOfNulls<ScanStillFix.Fix>(recs.size)
-            fun stillOk(i: Int) = useStill && fixes[i]?.pose != null
-            fun poseOf(i: Int): Pose = if (stillOk(i)) fixes[i]!!.pose!! else Pose(ba.rot[i], ba.pos[i])
-            fun fileOf(i: Int): File = if (stillOk(i)) stills[recs[i].index]!!.s.file else files[recs[i].index]!!
-            fun readPx(f: File, sample: Int): Triple<IntArray, Int, Int>? {
+            val withStill = got.count { stills[it.index] != null }
+            fun decode(f: File, sample: Int): Triple<IntArray, Int, Int>? {
                 val b = try { android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }) } catch (x: OutOfMemoryError) { null } ?: return null
                 val w = b.width; val h = b.height; val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h); b.recycle()
                 return Triple(px, w, h)
             }
-            // v0.79.1：写真ごとに独立なので並列に（直列で約 227 s かかり、時間も記録されていなかった）。
-            // 静止画の特徴点はヒープを使うので、スレッドは 3 まで。結果は番号の位置に入れる（順序を崩さない）
-            val tU = System.nanoTime()
-            val imgA = arrayOfNulls<ScanRefine.Img>(recs.size); val colA = arrayOfNulls<FloatArray>(recs.size)
-            val doneU = java.util.concurrent.atomic.AtomicInteger(0)
-            val poolU = java.util.concurrent.Executors.newFixedThreadPool(min(threads, 3))
-            try {
-                recs.indices.map { i -> poolU.submit {
-                    checkCancel()
-                    val rec = recs[i]
-                    // v0.78.2：読めなかった写真を飛ばすと imgs・cols と recs・ba の番号がずれるので、半分の大きさで読み直し、だめなら止める
-                    val (pp, pw, ph) = readPx(files[rec.index]!!, max(1, ck.width / 1000)) ?: readPx(files[rec.index]!!, 2 * max(1, ck.width / 1000))
-                        ?: error("写真を読めません ${rec.index}")
-                    colA[i] = ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
-                    val st = if (useStill) stills[rec.index] else null
-                    if (st != null) {
-                        val sp = readPx(st.s.file, max(1, st.s.w / 1000))
-                        if (sp != null) {
-                            // v0.77.1：形はプレビュー（同時調整の姿勢）で作り、直した静止画は写真を貼るときだけ使う（texHi）
-                            fixes[i] = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp.first, sp.second, sp.third, kBa,
-                                listOf(Pose(ba.rot[i], ba.pos[i]), ScanStill.transfer(Pose(ba.rot[i], ba.pos[i]), rec.pose, st.pose)), i.toLong())
-                        }
-                    }
-                    val s2 = pw.toDouble() / ScanMatch.WORK_WIDTH
-                    imgA[i] = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                        ba.k1, ba.k2, refW, Math.round(refW.toFloat() * ph / pw), Pose(ba.rot[i], ba.pos[i]))
-                    message = "仕上げ：歪み取り・静止画の補正 ${doneU.incrementAndGet()}/${recs.size}"; push(false)
-                } }.forEach { f -> try { f.get() } catch (e: java.util.concurrent.ExecutionException) { throw e.cause ?: e } }
-            } finally { poolU.shutdownNow() }
-            for (i in recs.indices) { imgs += imgA[i]!!; cols += colA[i]!! }
-            val undistortLog = "undistort+stillfix %.1f s (threads %d)\n".format((System.nanoTime() - tU) / 1e9, min(threads, 3))
-            val fixLog = if (useStill) ScanStillFix.log(fixes.filterNotNull()) else ""
-            // 写真ごとの明るさ・色をそろえる（v0.68.0：自動露出が変わっても色の取り直しと貼り付けがずれない）
-            val gains = ScanPhoto.gains(imgs.size, pairs, cols)
-            for (i in imgs.indices) imgs[i] = ScanPhoto.apply(imgs[i], gains, i)
-            // 5) 床の高さを調整の点から求め、箱の底を床より下まで広げる（v0.65.0：ARCore の平面は黒い物のまわりで数 cm 浮く）
-            val fl = ScanFloor.estimate(ba.xyz, t.boxCenter, t.boxSize, tableY)
-            val floorY = fl?.y ?: tableY
-            val (bc0, bs0) = ScanFloor.grownBox(t.boxCenter, t.boxSize, floorY, FLOOR_MARGIN_M)
-            // v0.79.0：調整の点から物のおおよその形を求め、箱を物が入る大きさまで広げる。
-            // 実機 201958：箱 0.2 m（最小）で床が ARCore の平面より 13 mm 上、高さ 189 mm の物の上が箱の外に出て、深度の手がかりが 1 面だけ→模型が厚さ 55 mm の板
-            val shape = ScanPrior.fit(ba.xyz, bc0, bs0, floorY)
-            val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
-            if (fl != null) tableY = floorY
-            // 6) 多視点ステレオ・積み上げ・穴埋め
-            // v0.72.0：写真を貼るときは元の大きさの写真から（1 枚ずつ読んで歪みを取り、明るさをそろえる）。ラベルの文字が読めるくらいに
-            val hiW = recs.indices.firstOrNull { stillOk(it) }?.let { stills[recs[it].index]!!.s.w } ?: ck.width
-            val texHi: (Int) -> ScanRefine.Img? = { i ->
-                // 静止画（約 940 万画素）は 1 枚で 110 MB ほど使うので、ヒープの空きが足りなければ半分の大きさで読む
-                val rt = Runtime.getRuntime(); val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
-                val r0 = readPx(fileOf(i), if (stillOk(i) && free < 240L shl 20) 2 else 1)
-                if (r0 == null) null else {
-                    val (px, w, h) = r0
-                    if (stillOk(i)) ScanStillFix.applyLut(px, fixes[i]!!.lut!!)
-                    val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
-                    ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                        ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
-                }
+            val source = object : ScanFinish.Source {
+                override fun preview(i: Int, sample: Int) = decode(files[got[i].index]!!, sample)
+                override fun still(i: Int, sample: Int) = stills[got[i].index]?.let { decode(it.s.file, sample) }
+                override fun stillWidth(i: Int) = stills[got[i].index]?.s?.w ?: 0
             }
-            val r = ScanRefine.run(imgs, bc, bs, floorY, ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)), hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx)) { s, i, n ->
+            val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
+            val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(it.pose, it.segment, stills[it.index]?.pose) }, source, ck,
+                t.boxCenter, t.boxSize, tableY, threads, isCancel = { it is BuildCancelled })) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
-            fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
+            usedIdx = o.used.map { got[it].index }
+            if (o.floorFound) tableY = o.floorY
+            val inRefine = o.used.count { stills[got[it].index] != null }
             diag.refineLog = "photos kept ${photos.size} taken ${photoCount.get()} replaced $replaced\n" +
-                "stills ${if (useStill) "used" else "not used"} available ${withStill.size}/${all0.size} in refine ${recs.count { stills[it.index] != null }}/${recs.size} noPose $stillsNoPose $stillTsNote ${shutterAtStop ?: ""}\n" + "segments ${segCounts.toSortedMap()} imgs ${recs.size}/${all.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img pairs ${pairs.size} threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
-                "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
-                ba.log + undistortLog + fixLog + ScanPhoto.log(gains) + (fl?.log ?: "floor not found (ARCore %.4f)\n".format(tableY)) + (shape?.log ?: "prior none\n") + "box size %.3f (tapped %.3f)\n".format(bs, t.boxSize) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, REFINE_MIN_KEPT)
+                "stills ${if (o.useStill) "used" else "not used"} available $withStill/${got.size} in refine $inRefine/${o.used.size} noPose $stillsNoPose $stillTsNote ${shutterAtStop ?: ""}\n" +
+                o.log
             message = null
-            if (r.kept < REFINE_MIN_KEPT) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(r.kept * 100); null } else r
+            if (!o.ok) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(o.result.kept * 100); null } else o.result
         } catch (e: Throwable) {
             if (cancelBuild || e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
             diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}" + e.stackTrace.take(4).joinToString("") { " @${it.fileName}:${it.lineNumber}" }; message = null; null
@@ -1099,23 +960,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val PHOTO_PER_CELL = 6
         /** 入れ替えるのは、新しい写真のぶれが升目で一番ぶれた写真のこれ倍未満のとき */
         const val REPLACE_RATIO = 0.8f
-        /** 仕上げに使う写真：12 枚以上あれば行い、最大 60 枚を均等に、横 720 画素に（v0.62.0：640 から。メモリ：写真と深度で 1 枚 約 4 MB、深度の計算 1 本 約 27 MB） */
-        const val MIN_REFINE_PHOTOS = 12
-        const val MAX_REFINE_PHOTOS = 90
-        const val MAX_REFINE_PHOTOS_MULTI = 90
-        const val REFINE_WIDTH = 720
+        /** 仕上げを行う写真の最少枚数（上限・幅は ScanFinish） */
+        const val MIN_REFINE_PHOTOS = ScanFinish.MIN_PHOTOS
         /** 撮影中の点の階級の境目（TSDF の重み。上限 ScanParams.WEIGHT_MAX＝64） */
         val POINT_CLASS_LIMITS = floatArrayOf(4f, 12f, 32f)
         val POINT_CLASS_COLORS = arrayOf(
             floatArrayOf(0.75f, 0.3f, 1f), floatArrayOf(0.2f, 0.45f, 1f), floatArrayOf(0.2f, 0.9f, 0.95f), floatArrayOf(1f, 0.9f, 0.15f))
         fun pointClass(w: Float): Int { var k = 0; while (k < POINT_CLASS_LIMITS.size && w >= POINT_CLASS_LIMITS[k]) k++; return k }
-        const val REFINE_WIDTH_MIN = 480
-        const val REFINE_BYTES_PER_PX = 21
-        const val REFINE_RESERVE_BYTES = 150L shl 20
-        /** 床より下に広げる箱の余白（v0.65.0） */
-        const val FLOOR_MARGIN_M = 0.006f
-        /** 仕上げの深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
-        const val REFINE_MIN_KEPT = 0.15f
         /** v0.60.0：写真を増やす（v0.59.0 は 38 枚で、まわりを埋めきれなかった） */
         const val PHOTO_MOVE_M = 0.03f
         const val PHOTO_ROT_DEG = 5f
