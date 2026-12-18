@@ -11,7 +11,7 @@ java -Xmx5g -Ds3d.width=576 -cp /tmp/s3d:$L/kotlin-stdlib-2.0.21.jar com.myfilmc
 
 - `-Ds3d.width=N`：仕上げの画像の幅。実機の diag の segments 行の `width` に合わせる（実機はヒープから 480〜720 を選ぶ）
 - 出力：model.glb（減らす前の面、世界の座標）、textured.glb・atlas.png、floor.txt（床の高さ）、ba.bin、obs.txt・intr.txt（eval_mm 用）、poses.txt、srcposes.txt、used.txt。2 コアで約 5〜7 分
-- 切り替え（端末では設定されない）：`-Ds3d.joint=0`（同時の調整なし）、`-Ds3d.edge=0`（高解像度の輪郭・実測で削るのをやめる）、`-Ds3d.prior=0`、`-Ds3d.max=N`（写真の上限）、
+- 切り替え（端末では設定されない）：`-Ds3d.joint=0`（同時の調整なし）、`-Ds3d.edge=0`（高解像度の輪郭・実測で削るのをやめる）、`-Ds3d.prior=0`、`-Ds3d.ehskip=0`（合わせ直しで最小の 1 枚も使う＝v0.80.0）、`-Ds3d.max=N`（写真の上限）、
   `-Ds3d.still=0`（静止画を使わない）、`-Ds3d.dump=<dir>`（切り抜きの画像）、`-Ds3d.dumpst=<file>`（ステレオの標本）、`-Ds3d.dumpmesh=<glb>`（合わせ直した交わりの面）、
   `-Ds3d.dumpfield=<file>`（最終の場。MeshTool で面の取り出し〜減らしだけを数秒でやり直せる）
 - v0.81.0 で廃止した引数：floor/nofloor・baonly・balanced・nogain・nofree・lowtex、`-Ds3d.still=transfer|fix`（常に fix）、`-Ds3d.shape=still`、`-Ds3d.seg=big`、`-Ds3d.keepdes`、`-Ds3d.krig=0`
