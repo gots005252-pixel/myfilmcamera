@@ -1,7 +1,7 @@
 """ChArUco 板（tools/scan3d/charuco.html）で写真の姿勢を検査する。
 板は動かないので、写真ごとに 板の姿勢（PnP）× 写真の姿勢 で求めた「世界での板の位置」がばらつく分が姿勢の誤差（＋PnP の誤差）。
 
-python3 -I charuco_check.py <Scan_dir> [--sq=0.0242] [--K=fx,fy,cx,cy,k1,k2（1280 幅、diag の joint 行）] [--poses=<Harness の poses.txt>]
+python3 -I charuco_check.py <Scan_dir> [--sq=0.0242] [--export=board.txt] [--odd=1] [--K=fx,fy,cx,cy,k1,k2（1280 幅、diag の joint 行）] [--poses=<Harness の poses.txt>]
 """
 import cv2, numpy as np, json, sys
 a = dict(x.split('=', 1) for x in sys.argv[2:] if x.startswith('--'))
@@ -21,7 +21,7 @@ if '--poses' in a:
     for l in open(a['--poses']):
         p = l.split()
         if p[0].startswith('photos'): srcs['poses'][p[0]] = (np.array(p[1:10], float).reshape(3, 3), np.array(p[10:13], float))
-obs = {}; n_all = 0
+obs = {}; n_all = 0; ex = []
 for p in d['photos']:
     n_all += 1
     im = cv2.imread(S + '/' + p['file'], 0)
@@ -32,6 +32,9 @@ for p in d['photos']:
     _, rv, tv = cv2.solvePnP(o, i, K, DC, flags=cv2.SOLVEPNP_IPPE)
     rv, tv = cv2.solvePnPRefineLM(o, i, K, DC, rv, tv)
     obs[p['file']] = (cv2.Rodrigues(rv)[0], tv.ravel(), len(ids))
+    ex.append(p['file'] + ' %d ' % im.shape[1] + ' '.join('%d %.3f %.3f' % (k, u, v) for k, (u, v) in zip(ids.ravel(), cc.reshape(-1, 2))))
+if '--export' in a: open(a['--export'], 'w').write('\n'.join(ex) + '\n')  # Harness の -Ds3d.boardtxt
+if '--odd' in a: obs = {f: v for f, v in obs.items() if int(f[-8:-4]) % 2 == 1}  # boardsplit=1 の検査側
 print('写真 %d 枚のうち板を検出 %d 枚、角の点 中央値 %d' % (n_all, len(obs), np.median([v[2] for v in obs.values()])))
 common = [f for f in obs if all(f in s for s in srcs.values())]
 for name, s in srcs.items():

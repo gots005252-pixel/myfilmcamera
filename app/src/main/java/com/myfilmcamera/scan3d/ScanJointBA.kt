@@ -27,6 +27,8 @@ object ScanJointBA {
     const val HUBER_PX = 1.0
     const val OUTLIER_PX = 2.0
     const val ITERS = 25
+    /** 板の角の外れ（作業の幅の px）。検出の取り違え（記号の誤読）を捨てる */
+    const val BOARD_OUTLIER_PX = 3.0
     /** 直前の照合の組（記述子を残す点を決めるのに使う） */
     @Volatile var lastPairs: List<ScanBA.Pair> = emptyList()
 
@@ -42,7 +44,8 @@ object ScanJointBA {
         return out
     }
 
-    fun run(feats: List<ScanMatch.Features>, init: ScanBA.Result, threads: Int, extra: List<ScanBA.Pair> = emptyList(), progress: (Int, Int) -> Unit = { _, _ -> }): ScanBA.Result {
+    fun run(feats: List<ScanMatch.Features>, init: ScanBA.Result, threads: Int, extra: List<ScanBA.Pair> = emptyList(),
+            board: List<ScanBoard.Obs?>? = null, progress: (Int, Int) -> Unit = { _, _ -> }): ScanBA.Result {
         val n = feats.size; val log = StringBuilder()
         val t0 = System.nanoTime()
         // 1) 歪みを除いた特徴点で、全部の組を狭い帯で照合
@@ -92,10 +95,13 @@ object ScanJointBA {
         st.setTracks(trackImg, trackFeat, feats)
         st.triangulate()
         st.prefilter(8.0)
+        if (board != null) st.setBoard(board)?.let { log.append(it) }
         var it1 = st.lm(ITERS)
         st.removeOutliers(OUTLIER_PX)
+        st.removeBoardOutliers(BOARD_OUTLIER_PX)
         val it2 = st.lm(ITERS)
         val rep = st.reprojMedian()
+        st.boardLog()?.let { log.append(it) }
         log.append("joint: obs ${st.nObs} points ${st.nP} iters $it1+$it2 reproj med %.3f px fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f move med %.1f mm max %.1f mm %.1f s\n".format(
             rep, st.K[0], st.K[1], st.K[2], st.K[3], st.K[4], st.K[5], st.moveMed() * 1000, st.moveMax() * 1000, (System.nanoTime() - t0) / 1e9))
         return st.result(init.log + log.toString(), rep)
@@ -190,6 +196,54 @@ object ScanJointBA {
         var obsImg = IntArray(0); var obsFeat = IntArray(0); var obsU = DoubleArray(0); var obsV = DoubleArray(0); var obsT = IntArray(0)
         var tStart = IntArray(0); var nP = 0; var P = DoubleArray(0)
         val nObs get() = obsImg.size
+        // 板（ScanBoard）：板→世界の姿勢と、角の観測（写真・u・v・板の座標）
+        var hasBoard = false; val Rb = DoubleArray(9); val tb = DoubleArray(3)
+        var bImg = IntArray(0); var bU = DoubleArray(0); var bV = DoubleArray(0); var bX = DoubleArray(0)
+        val nB get() = bImg.size
+
+        fun setBoard(obs: List<ScanBoard.Obs?>): String? {
+            val d = DoubleArray(3)
+            val init = ScanBoard.initPose(obs, C.toList()) { i, u, v, o -> normRay(i, u, v, o) } ?: return "joint: board not enough corners\n"
+            System.arraycopy(init, 0, Rb, 0, 9); System.arraycopy(init, 9, tb, 0, 3)
+            val im = ArrayList<Int>(); val us = ArrayList<Double>(); val vs = ArrayList<Double>(); val xs = ArrayList<Double>()
+            for (i in obs.indices) { val o = obs[i] ?: continue
+                if (o.ids.size < ScanBoard.MIN_CORNERS) continue
+                for (k in o.ids.indices) { ScanBoard.corner(o.ids[k], d); im += i; us += o.uv[k * 2].toDouble(); vs += o.uv[k * 2 + 1].toDouble(); xs += d[0]; xs += d[1]; xs += d[2] } }
+            bImg = im.toIntArray(); bU = us.toDoubleArray(); bV = vs.toDoubleArray(); bX = xs.toDoubleArray(); hasBoard = bImg.isNotEmpty()
+            return "joint: board imgs ${obs.count { it != null && it.ids.size >= ScanBoard.MIN_CORNERS }} corners ${bImg.size} init reproj med %.2f px\n".format(boardMedian())
+        }
+
+        private fun boardResidual(q: Int, Rm: Array<DoubleArray>, Cm: Array<DoubleArray>, Km: DoubleArray, Rbm: DoubleArray, tbm: DoubleArray, out: DoubleArray): Boolean {
+            val x = bX[q * 3]; val y = bX[q * 3 + 1]; val z = bX[q * 3 + 2]
+            val i = bImg[q]; val r = Rm[i]; val c = Cm[i]
+            val X = Rbm[0] * x + Rbm[1] * y + Rbm[2] * z + tbm[0] - c[0]; val Y = Rbm[3] * x + Rbm[4] * y + Rbm[5] * z + tbm[1] - c[1]; val Z = Rbm[6] * x + Rbm[7] * y + Rbm[8] * z + tbm[2] - c[2]
+            val px = r[0] * X + r[3] * Y + r[6] * Z; val py = r[1] * X + r[4] * Y + r[7] * Z; val pz = r[2] * X + r[5] * Y + r[8] * Z
+            if (pz < 0.05) return false
+            val xn = px / pz; val yn = py / pz; val r2 = xn * xn + yn * yn; val dd = 1 + Km[4] * r2 + Km[5] * r2 * r2
+            out[0] = Km[0] * xn * dd + Km[2] - bU[q]; out[1] = Km[1] * yn * dd + Km[3] - bV[q]
+            return true
+        }
+        fun boardMedian(): Double { val e = DoubleArray(2); val a = ArrayList<Double>()
+            for (q in 0 until nB) if (boardResidual(q, R, C, K, Rb, tb, e)) a += sqrt(e[0] * e[0] + e[1] * e[1])
+            a.sort(); return if (a.isEmpty()) 0.0 else a[a.size / 2] }
+        fun removeBoardOutliers(thr: Double) {
+            if (!hasBoard) return
+            val e = DoubleArray(2); val keep = (0 until nB).filter { boardResidual(it, R, C, K, Rb, tb, e) && sqrt(e[0] * e[0] + e[1] * e[1]) < thr }
+            bImg = IntArray(keep.size) { bImg[keep[it]] }; bU = DoubleArray(keep.size) { bU[keep[it]] }; bV = DoubleArray(keep.size) { bV[keep[it]] }
+            bX = DoubleArray(keep.size * 3) { bX[keep[it / 3] * 3 + it % 3] }; hasBoard = bImg.isNotEmpty()
+        }
+        fun boardLog(): String? = if (!hasBoard) null else
+            "joint: board corners ${nB} reproj med %.2f px weight %.1f square %.1f mm normal %.3f %.3f %.3f\n".format(boardMedian(), ScanBoard.weight, ScanBoard.squareM * 1000, Rb[2], Rb[5], Rb[8])
+        /** 板の観測の Huber 込みの費用 */
+        private fun boardCost(Rm: Array<DoubleArray>, Cm: Array<DoubleArray>, Km: DoubleArray, Rbm: DoubleArray, tbm: DoubleArray): Double {
+            if (!hasBoard) return 0.0
+            val e = DoubleArray(2); var s = 0.0
+            for (q in 0 until nB) {
+                if (!boardResidual(q, Rm, Cm, Km, Rbm, tbm, e)) { s += 4 * HUBER_PX * 50; continue }
+                val r = sqrt(e[0] * e[0] + e[1] * e[1]); s += if (r < HUBER_PX) r * r else 2 * HUBER_PX * r - HUBER_PX * HUBER_PX
+            }
+            return s * ScanBoard.weight
+        }
 
         fun setTracks(ti: List<IntArray>, tf: List<IntArray>, feats: List<ScanMatch.Features>) {
             val tot = ti.sumOf { it.size }
@@ -271,8 +325,9 @@ object ScanJointBA {
         }
 
         fun lm(iters: Int): Int {
-            var lam = 1e-3; var c0 = cost(R, C, P, K); var used = 0
-            val NN = 6 * n + 6
+            var lam = 1e-3; var c0 = cost(R, C, P, K) + boardCost(R, C, K, Rb, tb); var used = 0
+            val NB = if (hasBoard) 6 else 0
+            val NN = 6 * n + 6 + NB
             for (it in 0 until iters) {
                 used = it + 1
                 // ブロックを積む
@@ -328,6 +383,57 @@ object ScanJointBA {
                         for (b in 0 until 3) Vb[t * 9 + a * 3 + b] += Jx[a] * Jx[b] + Jx[3 + a] * Jx[3 + b]
                     }
                 }
+                // 板の角：カメラ 6・内部 6・板 6（点は既知なので Schur に入らない）
+                val Ucb = DoubleArray(n * 36); val Ukb = DoubleArray(36); val Ubb = DoubleArray(36); val gb = DoubleArray(6)
+                if (hasBoard) {
+                    val Jb = DoubleArray(12); val xb = DoubleArray(3)
+                    for (q in 0 until nB) {
+                        val i = bImg[q]; val r = R[i]; val c = C[i]
+                        xb[0] = bX[q * 3]; xb[1] = bX[q * 3 + 1]; xb[2] = bX[q * 3 + 2]
+                        val X = Rb[0] * xb[0] + Rb[1] * xb[1] + Rb[2] * xb[2] + tb[0] - c[0]; val Y = Rb[3] * xb[0] + Rb[4] * xb[1] + Rb[5] * xb[2] + tb[1] - c[1]; val Z = Rb[6] * xb[0] + Rb[7] * xb[1] + Rb[8] * xb[2] + tb[2] - c[2]
+                        val px = r[0] * X + r[3] * Y + r[6] * Z; val py = r[1] * X + r[4] * Y + r[7] * Z; val pz = r[2] * X + r[5] * Y + r[8] * Z
+                        if (pz < 0.05) continue
+                        val xn = px / pz; val yn = py / pz; val r2 = xn * xn + yn * yn; val d = 1 + K[4] * r2 + K[5] * r2 * r2
+                        e[0] = K[0] * xn * d + K[2] - bU[q]; e[1] = K[1] * yn * d + K[3] - bV[q]
+                        val en = sqrt(e[0] * e[0] + e[1] * e[1]); val w = (if (en < HUBER_PX) 1.0 else HUBER_PX / en) * ScanBoard.weight; val sw = sqrt(w)
+                        val dd = 2 * K[4] + 4 * K[5] * r2
+                        val n00 = K[0] * (d + xn * dd * xn); val n01 = K[0] * xn * dd * yn; val n10 = K[1] * yn * dd * xn; val n11 = K[1] * (d + yn * dd * yn)
+                        val iz = 1 / pz
+                        val p00 = iz; val p02 = -px * iz * iz; val p11 = iz; val p12 = -py * iz * iz
+                        val a00 = n00 * p00; val a01 = n01 * p11; val a02 = n00 * p02 + n01 * p12
+                        val a10 = n10 * p00; val a11 = n11 * p11; val a12 = n10 * p02 + n11 * p12
+                        for (m in 0..2) {
+                            Jx[m] = (a00 * r[m * 3] + a01 * r[m * 3 + 1] + a02 * r[m * 3 + 2]) * sw
+                            Jx[3 + m] = (a10 * r[m * 3] + a11 * r[m * 3 + 1] + a12 * r[m * 3 + 2]) * sw
+                        }
+                        Jc[0] = (a01 * pz - a02 * py) * sw; Jc[1] = (-a00 * pz + a02 * px) * sw; Jc[2] = (a00 * py - a01 * px) * sw
+                        Jc[6] = (a11 * pz - a12 * py) * sw; Jc[7] = (-a10 * pz + a12 * px) * sw; Jc[8] = (a10 * py - a11 * px) * sw
+                        for (m in 0..2) { Jc[3 + m] = -Jx[m]; Jc[9 + m] = -Jx[3 + m] }
+                        Jk[0] = xn * d * sw; Jk[1] = 0.0; Jk[2] = sw; Jk[3] = 0.0; Jk[4] = K[0] * xn * r2 * sw; Jk[5] = K[0] * xn * r2 * r2 * sw
+                        Jk[6] = 0.0; Jk[7] = yn * d * sw; Jk[8] = 0.0; Jk[9] = sw; Jk[10] = K[1] * yn * r2 * sw; Jk[11] = K[1] * yn * r2 * r2 * sw
+                        // 板：P = Rb x + tb、Rb ← Rb exp([ω])：dP/dω = −Rb [x]×、dP/dtb = I
+                        val Mx = doubleArrayOf(0.0, -xb[2], xb[1], xb[2], 0.0, -xb[0], -xb[1], xb[0], 0.0)
+                        val RM = DoubleArray(9) { val rr = it / 3; val cc = it % 3; -(Rb[rr * 3] * Mx[cc] + Rb[rr * 3 + 1] * Mx[3 + cc] + Rb[rr * 3 + 2] * Mx[6 + cc]) }
+                        for (row in 0..1) for (m in 0..2) {
+                            Jb[row * 6 + m] = Jx[row * 3] * RM[m] + Jx[row * 3 + 1] * RM[3 + m] + Jx[row * 3 + 2] * RM[6 + m]
+                            Jb[row * 6 + 3 + m] = Jx[row * 3 + m]
+                        }
+                        val r0 = e[0] * sw; val r1 = e[1] * sw
+                        for (a in 0 until 6) {
+                            gc[i * 6 + a] += Jc[a] * r0 + Jc[6 + a] * r1
+                            gk[a] += Jk[a] * r0 + Jk[6 + a] * r1
+                            gb[a] += Jb[a] * r0 + Jb[6 + a] * r1
+                            for (b in 0 until 6) {
+                                U[i * 36 + a * 6 + b] += Jc[a] * Jc[b] + Jc[6 + a] * Jc[6 + b]
+                                Ukk[a * 6 + b] += Jk[a] * Jk[b] + Jk[6 + a] * Jk[6 + b]
+                                Uck[i * 36 + a * 6 + b] += Jc[a] * Jk[b] + Jc[6 + a] * Jk[6 + b]
+                                Ucb[i * 36 + a * 6 + b] += Jc[a] * Jb[b] + Jc[6 + a] * Jb[6 + b]
+                                Ukb[a * 6 + b] += Jk[a] * Jb[b] + Jk[6 + a] * Jb[6 + b]
+                                Ubb[a * 6 + b] += Jb[a] * Jb[b] + Jb[6 + a] * Jb[6 + b]
+                            }
+                        }
+                    }
+                }
                 // 事前分布（カメラの位置）
                 val ip = 1 / (PRIOR_M * PRIOR_M)
                 for (i in 0 until n) for (a in 0..2) { U[i * 36 + (3 + a) * 6 + 3 + a] += ip; gc[i * 6 + 3 + a] += (C[i][a] - C0[i][a]) * ip }
@@ -345,6 +451,14 @@ object ScanJointBA {
                     for (b in 0 until 6) { S[(i * 6 + a) * NN + 6 * n + b] = Uck[i * 36 + a * 6 + b]; S[(6 * n + b) * NN + i * 6 + a] = Uck[i * 36 + a * 6 + b] }
                 }
                 for (a in 0 until 6) { g[6 * n + a] = gk[a]; for (b in 0 until 6) S[(6 * n + a) * NN + 6 * n + b] = Ukk[a * 6 + b] * (if (a == b) 1 + lam else 1.0) + (if (a == b) 1e-6 else 0.0) }
+                if (hasBoard) { val B0 = 6 * n + 6
+                    for (a in 0 until 6) { g[B0 + a] = gb[a]
+                        for (b in 0 until 6) {
+                            S[(B0 + a) * NN + B0 + b] = Ubb[a * 6 + b] * (if (a == b) 1 + lam else 1.0)
+                            S[(6 * n + a) * NN + B0 + b] = Ukb[a * 6 + b]; S[(B0 + b) * NN + 6 * n + a] = Ukb[a * 6 + b]
+                        }
+                        for (i in 0 until n) for (b in 0 until 6) { val v = Ucb[i * 36 + b * 6 + a]; S[(i * 6 + b) * NN + B0 + a] = v; S[(B0 + a) * NN + i * 6 + b] = v }
+                    } }
                 // Schur：S -= W V^-1 W^T（同じ点の観測の組）、g -= W V^-1 gp
                 val WV = DoubleArray(18); val KV = DoubleArray(18)
                 for (t in 0 until nP) {
@@ -379,8 +493,11 @@ object ScanJointBA {
                 val C2 = Array(n) { i -> DoubleArray(3) { C[i][it] + dx[i * 6 + 3 + it] } }
                 val P2 = DoubleArray(nP * 3) { P[it] + dP[it] }
                 val K2 = DoubleArray(6) { K[it] + dx[6 * n + it] }
-                val c1 = cost(R2, C2, P2, K2)
+                val Rb2 = if (hasBoard) ScanBA.mul3(Rb, ScanBA.rodrigues(dx[6 * n + 6], dx[6 * n + 7], dx[6 * n + 8])) else Rb
+                val tb2 = if (hasBoard) DoubleArray(3) { tb[it] + dx[6 * n + 9 + it] } else tb
+                val c1 = cost(R2, C2, P2, K2) + boardCost(R2, C2, K2, Rb2, tb2)
                 if (c1 < c0) {
+                    if (hasBoard) { System.arraycopy(Rb2, 0, Rb, 0, 9); System.arraycopy(tb2, 0, tb, 0, 3) }
                     for (i in 0 until n) { R[i] = R2[i]; C[i] = C2[i] }
                     System.arraycopy(P2, 0, P, 0, P.size); System.arraycopy(K2, 0, K, 0, 6)
                     val rel = (c0 - c1) / c0; c0 = c1; lam = max(lam / 3, 1e-7)

@@ -45,6 +45,8 @@ object ScanFinish {
         fun still(i: Int, sample: Int): Triple<IntArray, Int, Int>?
         /** 静止画の全解像度の幅（静止画がなければ 0） */
         fun stillWidth(i: Int): Int
+        /** ChArUco 板の検出（写真 i、全解像度の画素）。板を使わない・写っていなければ null */
+        fun board(i: Int): ScanBoard.Obs? = null
     }
 
     class Input(
@@ -85,6 +87,15 @@ object ScanFinish {
 
     /** 試験用（-Ds3d.baonly=1）：同時の調整の結果だけを返すための例外。アプリでは使わない */
     class BaOnly(val used: List<Int>, val ba: ScanBA.Result) : RuntimeException()
+
+    /** 板の検出を作業の幅（ScanMatch.WORK_WIDTH）の座標に直す。1 枚も無ければ null（板なしの撮影） */
+    fun boardObs(src: Source, used: List<Int>): List<ScanBoard.Obs?>? {
+        if (System.getProperty("s3d.board") == "0") return null
+        val l = used.map { k -> src.board(k)?.takeIf { it.ids.size >= ScanBoard.MIN_CORNERS }?.let { o ->
+            val sc = ScanMatch.WORK_WIDTH.toDouble() / o.width
+            ScanBoard.Obs(o.ids, FloatArray(o.uv.size) { ((o.uv[it] + 0.5) * sc - 0.5).toFloat() }, ScanMatch.WORK_WIDTH) } }
+        return if (l.count { it != null } >= 3) l else null
+    }
 
     fun run(inp: Input, progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Output {
         val t0 = System.nanoTime()
@@ -128,7 +139,7 @@ object ScanFinish {
         // 3) 調整 → 同時の調整（失敗したら ScanBA の結果）
         val ba0 = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> progress("姿勢の調整", i, n) }
         val ba = if (System.getProperty("s3d.joint") == "0") ba0 else try {
-            ScanJointBA.run(feats, ba0, threads, free) { i, n -> progress("同時の調整（照合）", i, n) }
+            ScanJointBA.run(feats, ba0, threads, free, boardObs(src, used)) { i, n -> progress("同時の調整（照合）", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); ba0 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
             if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
             ba0

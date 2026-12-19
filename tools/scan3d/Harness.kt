@@ -43,7 +43,16 @@ fun main(args: Array<String>) {
         return r
     }
     val stillW = HashMap<Int, Int>()
+    // 板の検出（charuco_check.py --export=board.txt：1 行に「写真 幅 番号 u v 番号 u v …」）。-Ds3d.boardsplit=1 で偶数の写真だけ使う（奇数で検査）
+    System.getProperty("s3d.sq")?.let { ScanBoard.squareM = it.toDouble() }
+    System.getProperty("s3d.boardw")?.let { ScanBoard.weight = it.toDouble() }
+    val boardOf = HashMap<String, ScanBoard.Obs>()
+    System.getProperty("s3d.boardtxt")?.let { bf -> File(bf).forEachLine { l -> val p = l.trim().split(Regex("\\s+")); if (p.size < 5) return@forEachLine
+        val m = (p.size - 2) / 3
+        if (System.getProperty("s3d.boardsplit") == "1" && photoNo(p[0]) % 2 == 1) return@forEachLine
+        boardOf[p[0]] = ScanBoard.Obs(IntArray(m) { p[2 + it * 3].toInt() }, FloatArray(m * 2) { p[3 + (it / 2) * 3 + it % 2].toFloat() }, p[1].toInt()) } }
     val source = object : ScanFinish.Source {
+        override fun board(i: Int) = boardOf[ph[i].first]
         override fun preview(i: Int, sample: Int) = read(File(dir, ph[i].first), sample)
         override fun still(i: Int, sample: Int) = stillOf[i]?.let { read(File(dir, it.first), sample) }
         override fun stillWidth(i: Int) = stillOf[i]?.let { st -> stillW.getOrPut(i) { javax.imageio.ImageIO.createImageInputStream(File(dir, st.first)).use { s ->
@@ -60,7 +69,9 @@ fun main(args: Array<String>) {
     val o = try { ScanFinish.run(ScanFinish.Input(photos, source, ck, floatArrayOf(box[0], box[1], box[2]), box[3], 0f, threads,
         System.getProperty("s3d.width")?.toIntOrNull(), useStill = stillMap.isNotEmpty()))
     } catch (b: ScanFinish.BaOnly) {  // -Ds3d.baonly=1：同時の調整までで止め、姿勢だけ書く（撮影中に裏で回す試験用）
-        File(out, "poses.txt").printWriter().use { w -> b.used.forEachIndexed { i, k -> w.println(ph[k].first + " " + b.ba.rot[i].joinToString(" ") + " " + b.ba.pos[i].joinToString(" ")) } }
+        File(out, "poses.txt").printWriter().use { w -> b.used.forEachIndexed { i, k -> w.println(ph[k].first + " " + b.ba.rot[i].joinToString(" ") + " " + b.ba.pos[i].joinToString(" ")) }
+            w.println("K ${b.ba.fx} ${b.ba.fy} ${b.ba.cx} ${b.ba.cy} ${b.ba.k1} ${b.ba.k2}") }
+        print(b.ba.log.lines().filter { it.startsWith("joint") }.joinToString("\n", postfix = "\n"))
         println("baonly imgs ${b.used.size}/${ph.size} ${"%.1f".format((System.nanoTime() - t0) / 1e9)} s"); return
     }
     print(o.log)

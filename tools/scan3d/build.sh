@@ -8,4 +8,4 @@ L=${GRADLE_LIB:-/opt/gradle-8.14.3/lib}; S=app/src/main/java/com/myfilmcamera/sc
 CP=$L/kotlin-compiler-embeddable-2.0.21.jar:$L/kotlin-stdlib-2.0.21.jar:$L/kotlin-reflect-2.0.21.jar:$L/trove4j-1.0.20200330.jar:$L/annotations-24.0.1.jar:$L/kotlinx-coroutines-core-jvm-1.6.4.jar
 OUT=${1:-/tmp/s3d}; rm -rf "$OUT"
 java -cp $CP org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-reflect -no-stdlib -nowarn -module-name app \
-  -cp $L/kotlin-stdlib-2.0.21.jar -d "$OUT" $(grep -L "^import android" $S/*.kt) tools/scan3d/*.kt
+  -cp $L/kotlin-stdlib-2.0.21.jar -d "$OUT" $(grep -L -E "^import (android|org.opencv)" $S/*.kt) tools/scan3d/*.kt

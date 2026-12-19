@@ -731,6 +731,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 override fun preview(i: Int, sample: Int) = decode(files[got[i].index]!!, sample)
                 override fun still(i: Int, sample: Int) = stills[got[i].index]?.let { decode(it.s.file, sample) }
                 override fun stillWidth(i: Int) = stills[got[i].index]?.s?.w ?: 0
+                override fun board(i: Int) = ScanBoardDetect.detect(files[got[i].index]!!)
             }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
             val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(it.pose, it.segment, stills[it.index]?.pose) }, source, ck,

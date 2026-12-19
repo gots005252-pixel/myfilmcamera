@@ -12,8 +12,8 @@ android {
         applicationId = "com.myfilmcamera"
         minSdk = 33          // Pixel 9a 前提。10bit出力やDynamicRangeProfilesを素直に使える
         targetSdk = 36
-        versionCode = 173
-        versionName = "0.81.1"
+        versionCode = 174
+        versionName = "0.82.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Pixel 9a（arm64）だけ。ARCore のほかの ABI のネイティブライブラリを入れない
         ndk { abiFilters += listOf("arm64-v8a") }
@@ -93,7 +93,9 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     // 3D スキャン：位置・向き（VIO）と深度。Play 開発者サービス for AR を使う（任意）
     implementation("com.google.ar:core:1.50.0")
-    // 3D スキャンの仕上げの特徴点・照合は Kotlin で書いた（v0.61.0 で OpenCV 21 MB を外した）
+    // 3D スキャンの仕上げの特徴点・照合は Kotlin で書いた（v0.61.0 で OpenCV 21 MB を外した）。
+    // v0.82.0：ChArUco 板の検出（objdetect）だけに OpenCV を戻した（arm64 のみ）
+    implementation("org.opencv:opencv:4.10.0")
 
     testImplementation("junit:junit:4.13.2")
 }
