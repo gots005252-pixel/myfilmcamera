@@ -83,6 +83,9 @@ object ScanFinish {
         return wFit.coerceIn(WIDTH_MIN, WIDTH_MAX)
     }
 
+    /** 試験用（-Ds3d.baonly=1）：同時の調整の結果だけを返すための例外。アプリでは使わない */
+    class BaOnly(val used: List<Int>, val ba: ScanBA.Result) : RuntimeException()
+
     fun run(inp: Input, progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Output {
         val t0 = System.nanoTime()
         fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
@@ -130,6 +133,7 @@ object ScanFinish {
             if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
             ba0
         }
+        if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba)
         // 記述子は照合の後に捨てる（静止画の補正に使う写真は、組になった点の分だけ残す）
         ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && recs[i].stillPose != null }
         val tB = System.nanoTime()

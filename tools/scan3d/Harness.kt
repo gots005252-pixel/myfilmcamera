@@ -25,12 +25,12 @@ fun main(args: Array<String>) {
     val ck = Intrinsics(ckS[0], ckS[1], ckS[2], ckS[3], ckS[4].toInt(), ckS[5].toInt(), ckS[6])
     val ph = Regex("\\{\"file\":\\s*\"([^\"]+)\"[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\][^}]*?\"segment\":\\s*(\\d+)\\}").findAll(js).map {
         Triple(it.groupValues[1], Pose(nums(it.groupValues[2]).toFloatArray(), nums(it.groupValues[3]).toFloatArray()), it.groupValues[4].toInt())
-    }.toList()
+    }.toList().let { all -> System.getProperty("s3d.until")?.toInt()?.let { u -> all.filter { Regex("(\\d+)\\.jpg").find(it.first)!!.groupValues[1].toInt() <= u } } ?: all }
     // 静止画（stills.json の photo＝写真の番号）
     val stillMap = HashMap<Int, kotlin.Pair<String, Pose>>()
     File(dir, "stills.json").takeIf { it.exists() && System.getProperty("s3d.still") != "0" }?.readText()?.let { sj ->
         Regex("\\{\"file\":\\s*\"([^\"]+)\",\\s*\"photo\":\\s*(\\d+)[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\]").findAll(sj).forEach {
-            stillMap[it.groupValues[2].toInt()] = it.groupValues[1] to Pose(nums(it.groupValues[3]).toFloatArray(), nums(it.groupValues[4]).toFloatArray()) }
+            if (File(dir, it.groupValues[1]).exists()) stillMap[it.groupValues[2].toInt()] =it.groupValues[1] to Pose(nums(it.groupValues[3]).toFloatArray(), nums(it.groupValues[4]).toFloatArray()) }
     }
     fun photoNo(f: String) = Regex("(\\d+)\\.jpg").find(f)!!.groupValues[1].toInt()
     val stillOf = ph.map { stillMap[photoNo(it.first)] }
@@ -57,8 +57,12 @@ fun main(args: Array<String>) {
         ImageIO.write(bi, "png", File(dd, "m%03d%s.png".format(k, if (m == null) "_x" else ""))) } } }
     val threads = System.getProperty("s3d.threads")?.toIntOrNull() ?: 2
     val t0 = System.nanoTime()
-    val o = ScanFinish.run(ScanFinish.Input(photos, source, ck, floatArrayOf(box[0], box[1], box[2]), box[3], 0f, threads,
+    val o = try { ScanFinish.run(ScanFinish.Input(photos, source, ck, floatArrayOf(box[0], box[1], box[2]), box[3], 0f, threads,
         System.getProperty("s3d.width")?.toIntOrNull(), useStill = stillMap.isNotEmpty()))
+    } catch (b: ScanFinish.BaOnly) {  // -Ds3d.baonly=1：同時の調整までで止め、姿勢だけ書く（撮影中に裏で回す試験用）
+        File(out, "poses.txt").printWriter().use { w -> b.used.forEachIndexed { i, k -> w.println(ph[k].first + " " + b.ba.rot[i].joinToString(" ") + " " + b.ba.pos[i].joinToString(" ")) } }
+        println("baonly imgs ${b.used.size}/${ph.size} ${"%.1f".format((System.nanoTime() - t0) / 1e9)} s"); return
+    }
     print(o.log)
     val ba = o.ba
     File(out, "ba.bin").outputStream().use { w -> val bb = java.nio.ByteBuffer.allocate(ba.xyz.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); ba.xyz.forEach { bb.putFloat(it) }; w.write(bb.array()) }
