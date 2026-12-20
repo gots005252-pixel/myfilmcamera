@@ -28,6 +28,9 @@ object ScanTexture {
     const val MAX_ATLAS = 4096
     const val SMOOTH_ITERS = 10
     const val SMOOTH_BONUS = 1.0f       // 隣と同じ写真 1 辺ごとの得点の上乗せ（v0.83.0：0.6 → 1.0）
+    const val REGION_DEG = 25f          // 平らな面とみなす法線の角度（v0.84.0）
+    const val REGION_COVER = 0.95       // 面の面積のこれ以上を写す写真があれば面全体を 1 枚に
+    const val REGION_MIN_TRIS = 8
     const val SMALL_CHART = 3           // これ以下の三角形の切れ端は隣の写真へ寄せる（v0.83.0）
     val LUM_SIGMA = System.getProperty("s3d.lumsig")?.toFloat() ?: 15f           // 明るさの多数決：中央値からのずれ（0〜255）の幅（v0.83.0）
     const val STILL_RESID_MAX = 12f     // 静止画とプレビューの色の差（倍率を合わせた後の中央値）がこれを超えた切れ端はプレビューで貼る（v0.83.1：写真ごと → 切れ端ごと）
@@ -151,10 +154,43 @@ object ScanTexture {
             }
         }
         val label = IntArray(nt) { t -> var bk = -1; var bs = 0f; for (k in 0 until ni) if (score[t * ni + k] > bs) { bs = score[t * ni + k]; bk = k }; bk }
+        // v0.84.0：平らな面ごとに 1 枚の写真（Scan_20261220_091358：網の奥のドームが 2 つ・側面の裂け目）。
+        //  形が実物とずれた所（網の奥のコーン、凹み）は写真ごとに模様が違う場所に写るので、面の中で写真を替えると二重・裂け目になる。
+        //  法線が REGION_DEG 以内でつながる面を作り、面の REGION_COVER 以上を写す写真があれば、面全体をその 1 枚にする
+        val region = IntArray(nt) { -1 }; val locked = BooleanArray(nt); var nReg = 0; var regOne = 0; var regArea = 0.0; var regOneArea = 0.0
+        run {
+            val ta = FloatArray(nt) { t -> val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
+                val ux = p[b * 3] - p[a * 3]; val uy = p[b * 3 + 1] - p[a * 3 + 1]; val uz = p[b * 3 + 2] - p[a * 3 + 2]
+                val vx = p[c * 3] - p[a * 3]; val vy = p[c * 3 + 1] - p[a * 3 + 1]; val vz = p[c * 3 + 2] - p[a * 3 + 2]
+                val x = uy * vz - uz * vy; val y = uz * vx - ux * vz; val z = ux * vy - uy * vx; sqrt(x * x + y * y + z * z) / 2 }
+            val cosT = kotlin.math.cos(Math.toRadians(REGION_DEG.toDouble())).toFloat()
+            val q = IntArray(nt)
+            for (s0 in (0 until nt).sortedByDescending { ta[it] }) {
+                if (region[s0] >= 0) continue
+                var mx = tn[s0 * 3] * ta[s0]; var my = tn[s0 * 3 + 1] * ta[s0]; var mz = tn[s0 * 3 + 2] * ta[s0]
+                var h = 0; var tl = 0; q[tl++] = s0; region[s0] = nReg
+                while (h < tl) { val t = q[h++]
+                    for (k in 0..2) { val o = nb[t * 3 + k]; if (o < 0 || region[o] >= 0) continue
+                        val l = sqrt(mx * mx + my * my + mz * mz)
+                        if ((tn[o * 3] * mx + tn[o * 3 + 1] * my + tn[o * 3 + 2] * mz) / l < cosT) continue
+                        region[o] = nReg; q[tl++] = o; mx += tn[o * 3] * ta[o]; my += tn[o * 3 + 1] * ta[o]; mz += tn[o * 3 + 2] * ta[o] } }
+                val ts = q.copyOf(tl); val A = ts.sumOf { ta[it].toDouble() }; regArea += A
+                if (tl >= REGION_MIN_TRIS) {
+                    var bk = -1; var bs = 0.0
+                    for (k in 0 until ni) {
+                        var cov = 0.0; var sc = 0.0
+                        for (t in ts) if (score[t * ni + k] > 0f) { cov += ta[t]; sc += score[t * ni + k] }
+                        if (cov >= REGION_COVER * A && sc > bs) { bs = sc; bk = k }
+                    }
+                    if (bk >= 0) { for (t in ts) if (score[t * ni + bk] > 0f) { label[t] = bk; locked[t] = true }; regOne++; regOneArea += A }
+                }
+                nReg++
+            }
+        }
         repeat(SMOOTH_ITERS) {
             val nl = label.copyOf()
             for (t in 0 until nt) {
-                val best = label[t]; if (best < 0) continue
+                val best = label[t]; if (best < 0 || locked[t]) continue
                 val bs = score[t * ni + best]
                 var pick = best; var pv = bs * (1 + SMOOTH_BONUS * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == best })
                 for (q in 0..2) {
@@ -180,7 +216,7 @@ object ScanTexture {
             }
             var changed = 0
             for (t in 0 until nt) {
-                if (label[t] < 0 || csz[comp[t]] > SMALL_CHART) continue
+                if (label[t] < 0 || locked[t] || csz[comp[t]] > SMALL_CHART) continue
                 var pick = -1; var pc = 0; var ps = 0f
                 for (q0 in 0..2) {
                     val o = nb[t * 3 + q0]; if (o < 0) continue
@@ -352,7 +388,7 @@ object ScanTexture {
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
         val sr = stillRes.sorted()
         val stillLog = if (sr.isEmpty()) "" else " stills checked ${sr.size} resid med %.1f max %.1f charts to preview $chartsMismatch".format(sr[sr.size / 2], sr.last())
-        val log = "texture tris $nt charts ${charts.size} merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog$stillLog\n".format(scale) +
+        val log = "texture tris $nt charts ${charts.size} regions $nReg single $regOne (area %.2f) merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog$stillLog\n".format(regOneArea / max(1e-9, regArea), scale) +
             "texture $levelLog\n"
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
     }
