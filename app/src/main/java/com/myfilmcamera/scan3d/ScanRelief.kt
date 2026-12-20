@@ -161,6 +161,7 @@ object ScanRelief {
             var outside = 0
             for (i in 0 until w * h) if (!hm[i].isNaN() && hm[i] > (if (hh[i].isNaN()) 0f else hh[i]) + HULL_MM) { hm[i] = Float.NaN; outside++ }
             dropBlobs(hm, w, h)
+            System.getProperty("s3d.reldump")?.let { dir -> java.io.File(dir, "geo$pi.txt").writeText((o.toList() + e1.toList() + e2.toList() + n.toList() + listOf(d, RES)).joinToString(" ") + "\n") }
             System.getProperty("s3d.reldump")?.let { dir -> java.io.DataOutputStream(java.io.File(dir, "rel$pi.bin").outputStream().buffered()).use { o ->
                 o.writeInt(w); o.writeInt(h); o.writeInt(maps.size); for (i in 0 until w * h) o.writeFloat(hm[i]); for ((m, cf) in maps) { for (i in 0 until w * h) o.writeFloat(m[i]); for (i in 0 until w * h) o.writeFloat(cf[i]) } } }
             val nf = foot.count { it }
