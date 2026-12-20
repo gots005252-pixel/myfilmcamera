@@ -30,7 +30,7 @@ object ScanTexture {
     const val SMOOTH_BONUS = 1.0f       // 隣と同じ写真 1 辺ごとの得点の上乗せ（v0.83.0：0.6 → 1.0）
     const val SMALL_CHART = 3           // これ以下の三角形の切れ端は隣の写真へ寄せる（v0.83.0）
     val LUM_SIGMA = System.getProperty("s3d.lumsig")?.toFloat() ?: 15f           // 明るさの多数決：中央値からのずれ（0〜255）の幅（v0.83.0）
-    const val STILL_RESID_MAX = 12f     // 静止画とプレビューの色の差（倍率を合わせた後の中央値）がこれを超えたらプレビューで貼る
+    const val STILL_RESID_MAX = 12f     // 静止画とプレビューの色の差（倍率を合わせた後の中央値）がこれを超えた切れ端はプレビューで貼る（v0.83.1：写真ごと → 切れ端ごと）
     const val SEAM_W = 1.0              // 境目のならし：境目で色を合わせる重み
     const val LEVEL_SMOOTH_W = 0.2      // 　　　　　　　切れ端の中で補正をなめらかにする重み
     val LEVEL_ANCHOR_W = System.getProperty("s3d.anchor")?.toDouble() ?: 0.2     // 　　　　　　　写真の中央値の色に寄せる重み
@@ -262,12 +262,12 @@ object ScanTexture {
             }
         }
         val atlas = IntArray(size * size) { 0xFF808080.toInt() }
-        var hiUsed = 0; var stillRejected = 0; val stillRes = ArrayList<Float>()
+        var hiUsed = 0; var chartsMismatch = 0; val stillRes = ArrayList<Float>()
         for ((k, rs) in rects.groupBy { it.k }) {
             // 写真は 1 枚ずつ元の大きさで読み、その写真の切れ端を全部貼ってから捨てる
-            var src = if (hi != null && scale > 1.05f) runCatching { hi(k) }.getOrNull() else null
+            val src = if (hi != null && scale > 1.05f) runCatching { hi(k) }.getOrNull() else null
             // v0.77.1：hi が別の姿勢（静止画）なら、写真 k の深度（模型を描いた z）で 3D に戻し、hi に写して色を取る
-            var zb = if (src != null && !samePose(src.pose, imgs[k].pose)) depthBuffer(p, F, nt, imgs[k]) else null
+            val zb = if (src != null && !samePose(src.pose, imgs[k].pose)) depthBuffer(p, F, nt, imgs[k]) else null
             val q = FloatArray(3); val wq = FloatArray(3); val ik = imgs[k].k
             fun colorAt(im: ScanRefine.Img, zb: FloatArray?, f: Float, sx: Float, sy: Float): Int =
                 if (zb == null) bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f) else {
@@ -279,29 +279,42 @@ object ScanTexture {
                         else bilinear(im, im.k.fx * q[0] / q[2] + im.k.cx - im.k.centerOffset, im.k.fy * q[1] / q[2] + im.k.cy - im.k.centerOffset)
                     }
                 }
-            // v0.83.0：静止画の色・位置がプレビュー（形を作った写真）と合うかを三角形の重心で確かめ、合わなければプレビューで貼る
+            // v0.83.1：静止画の色・位置が形を作った写真と合わない切れ端だけ（三角形の重心で、倍率を合わせた後の差 > STILL_RESID_MAX）、
+            //  同じ番号のプレビューを元の大きさ（静止画と同じ 1920×1080）で貼る。v0.83.0 は写真ごと丸ごと替えていた。
+            //  くっきりした方を選ぶ案は、勾配がノイズ・圧縮の跡を拾い backtest の ncc が 0.369→0.344 に落ちたので入れない
+            var alt: ScanRefine.Img? = null
+            val useAlt = BooleanArray(rs.size)
             if (src != null && zb != null) {
-                val off = k * m.vertexCount * 2; val A = ArrayList<Int>(); val B = ArrayList<Int>()
-                for (r in rs) for (t in charts[r.c]) {
-                    val u = (uvPx[off + F[t * 3] * 2] + uvPx[off + F[t * 3 + 1] * 2] + uvPx[off + F[t * 3 + 2] * 2]) / 3
-                    val v = (uvPx[off + F[t * 3] * 2 + 1] + uvPx[off + F[t * 3 + 1] * 2 + 1] + uvPx[off + F[t * 3 + 2] * 2 + 1]) / 3
-                    A += bilinear(imgs[k], u, v); B += colorAt(src, zb, src.w.toFloat() / imgs[k].w, u, v)
+                val off = k * m.vertexCount * 2; val fS = src.w.toFloat() / imgs[k].w
+                val allA = ArrayList<Int>(); val allB = ArrayList<Int>(); val per = ArrayList<Pair<List<Int>, List<Int>>>()
+                for (r in rs) {
+                    val A = ArrayList<Int>(); val B = ArrayList<Int>()
+                    for (t in charts[r.c]) {
+                        val u = (uvPx[off + F[t * 3] * 2] + uvPx[off + F[t * 3 + 1] * 2] + uvPx[off + F[t * 3 + 2] * 2]) / 3
+                        val v = (uvPx[off + F[t * 3] * 2 + 1] + uvPx[off + F[t * 3 + 1] * 2 + 1] + uvPx[off + F[t * 3 + 2] * 2 + 1]) / 3
+                        A += bilinear(imgs[k], u, v); B += colorAt(src, zb, fS, u, v)
+                    }
+                    per += A to B; allA += A; allB += B
                 }
-                val res = stillResidual(A, B); stillRes += res
-                if (res > STILL_RESID_MAX) {
-                    val alt = hiAlt?.let { runCatching { it(k) }.getOrNull() }
-                    stillRejected++
-                    src = alt; zb = null
+                val resAll = stillResidual(allA, allB); stillRes += resAll
+                for ((j, r) in rs.withIndex()) {
+                    val res = if (per[j].first.size >= 8) stillResidual(per[j].first, per[j].second) else resAll
+                    if (res > STILL_RESID_MAX) {
+                        if (alt == null) alt = hiAlt?.let { runCatching { it(k) }.getOrNull() }
+                        if (alt != null) { useAlt[j] = true; chartsMismatch++ }
+                    }
                 }
             }
             if (src != null) hiUsed++
-            val im = src ?: imgs[k]; val f = im.w.toFloat() / imgs[k].w
-            for (r in rs) {
+            val f0 = (src ?: imgs[k]).w.toFloat() / imgs[k].w
+            for ((j, r) in rs.withIndex()) {
+            val im = if (useAlt[j]) alt!! else src ?: imgs[k]; val zr = if (useAlt[j]) null else zb
+            val f = if (useAlt[j]) alt!!.w.toFloat() / imgs[k].w else f0
             val g = gain[r.c]
             val rw = max(1, (r.w * scale).toInt() + 1); val rh = max(1, (r.h * scale).toInt() + 1)
             for (yy in 0 until rh) for (xx in 0 until rw) {
                 val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
-                val c = colorAt(im, zb, f, sx, sy)
+                val c = colorAt(im, zr, f, sx, sy)
                 // 回転した切れ端は縦横を入れ替えて置く（写真の x → アトラスの y）
                 atlas[if (r.rot) (r.ay + xx) * size + r.ax + yy else (r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
                     ((((c shr 8) and 255) * g[1]).toInt().coerceIn(0, 255) shl 8) or (((c and 255) * g[2]).toInt().coerceIn(0, 255))
@@ -338,7 +351,7 @@ object ScanTexture {
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
         val sr = stillRes.sorted()
-        val stillLog = if (sr.isEmpty()) "" else " stills checked ${sr.size} rejected $stillRejected resid med %.1f max %.1f".format(sr[sr.size / 2], sr.last())
+        val stillLog = if (sr.isEmpty()) "" else " stills checked ${sr.size} resid med %.1f max %.1f charts to preview $chartsMismatch".format(sr[sr.size / 2], sr.last())
         val log = "texture tris $nt charts ${charts.size} merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog$stillLog\n".format(scale) +
             "texture $levelLog\n"
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
