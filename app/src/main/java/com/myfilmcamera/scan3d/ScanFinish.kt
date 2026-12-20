@@ -196,9 +196,17 @@ object ScanFinish {
                     ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
             }
         }
+        // v0.83.0：静止画の色・位置が合わないときの代わり（同じ番号のプレビューを元の大きさで）
+        val texAlt: (Int) -> ScanRefine.Img? = { i ->
+            if (!stillOk(i)) null else src.preview(used[i], 1)?.let { (px, w, h) ->
+                val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+                ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
+                    ba.k1, ba.k2, w, h, Pose(ba.rot[i], ba.pos[i])), gains, i)
+            }
+        }
         val r = ScanRefine.run(imgs, bc, bs, floorY,
             ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)),
-            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress)
+            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress, texAlt)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
         val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
             "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +

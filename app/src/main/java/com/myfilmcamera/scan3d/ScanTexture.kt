@@ -5,6 +5,7 @@ import java.nio.ByteBuffer
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -15,14 +16,24 @@ import kotlin.math.sqrt
  * 2) 三角形ごとに一番よい写真（写る面積 × 向きの cos、白飛びの多い写真は除く）を選び、隣と同じ写真になるようにならす
  * 3) 同じ写真のつながった三角形を「切れ端」にまとめ、写真から四角く切り出してアトラス（正方形）に詰める
  *    （v0.74.0：棚詰め → 90° 回転ありのスカイライン詰め、アトラスは最大 4096。手元で 2048 の 39% しか使っていなかった）
- * 色の段差（写真ごとの明るさの違い）は直さない。写真のない三角形は頂点色の平均で塗る
+ * 写真のない三角形は頂点色の平均で塗る
+ * v0.83.0（Scan_20261220_091358 の破綻の原因）：①切れ端ごとの明るさの段差（隣の差 13、実物 3.6）②静止画の色合わせのずれ
+ * ③三角形 1 枚の切れ端が 216/417。→ 明るさの多数決で写真を選ぶ・小さな切れ端を隣へ寄せる・合わない静止画はプレビューで貼る・
+ * 境目の明るさを頂点ごとの足し算でならす（Waechter ほか 2014 の全体の色合わせ）
  */
 object ScanTexture {
     const val MIN_COS = 0.2f
     const val MIN_VISIBLE = 0.6f
     const val PAD = 2
     const val MAX_ATLAS = 4096
-    const val SMOOTH_ITERS = 4
+    const val SMOOTH_ITERS = 10
+    const val SMOOTH_BONUS = 1.0f       // 隣と同じ写真 1 辺ごとの得点の上乗せ（v0.83.0：0.6 → 1.0）
+    const val SMALL_CHART = 3           // これ以下の三角形の切れ端は隣の写真へ寄せる（v0.83.0）
+    val LUM_SIGMA = System.getProperty("s3d.lumsig")?.toFloat() ?: 15f           // 明るさの多数決：中央値からのずれ（0〜255）の幅（v0.83.0）
+    const val STILL_RESID_MAX = 12f     // 静止画とプレビューの色の差（倍率を合わせた後の中央値）がこれを超えたらプレビューで貼る
+    const val SEAM_W = 1.0              // 境目のならし：境目で色を合わせる重み
+    const val LEVEL_SMOOTH_W = 0.2      // 　　　　　　　切れ端の中で補正をなめらかにする重み
+    val LEVEL_ANCHOR_W = System.getProperty("s3d.anchor")?.toDouble() ?: 0.2     // 　　　　　　　写真の中央値の色に寄せる重み
     const val COLOR_MIN_VIEWS = 3
     const val COLOR_OUTLIER_MIN = 25f   // 平均色（0〜255）の中央値からのずれがこれ未満なら外れ値にしない
     const val COLOR_OUTLIER_SCORE = 0.05f
@@ -43,7 +54,8 @@ object ScanTexture {
      * hi：写真 k を元の大きさ（歪み取り・明るさの補正済み）で返す。null なら imgs から貼る（v0.72.0）。
      * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
      */
-    fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null): Result {
+    fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null,
+            hiAlt: ((Int) -> ScanRefine.Img?)? = null): Result {
         val nt = m.triangleCount; val ni = imgs.size; val p = m.positions; val F = m.indices
         // 三角形の法線と重心
         val tn = FloatArray(nt * 3); val tc = FloatArray(nt * 3)
@@ -119,6 +131,14 @@ object ScanTexture {
             val thr = max(COLOR_OUTLIER_MIN, 3f * mad)
             for ((j, k) in ks.withIndex()) if (dist[j] > thr) { score[t * ni + k] *= COLOR_OUTLIER_SCORE; demoted++ }
         }
+        // v0.83.0：明るさの多数決。黒い光沢面は写真ごとに映り込み・露出で明るさが変わるので、中央値に近い写真を選ぶ
+        for (t in 0 until nt) {
+            val ks = (0 until ni).filter { score[t * ni + it] > 0f }
+            if (ks.size < COLOR_MIN_VIEWS) continue
+            val lum = ks.map { k -> val o = (t * ni + k) * 3; meanCol[o] * 0.299f + meanCol[o + 1] * 0.587f + meanCol[o + 2] * 0.114f }
+            val med = lum.sorted()[ks.size / 2]
+            for ((j, k) in ks.withIndex()) { val d = (lum[j] - med) / LUM_SIGMA; score[t * ni + k] *= exp(-0.5f * d * d) }
+        }
         // 隣（辺を共有する三角形）
         val nb = IntArray(nt * 3) { -1 }
         run {
@@ -136,17 +156,42 @@ object ScanTexture {
             for (t in 0 until nt) {
                 val best = label[t]; if (best < 0) continue
                 val bs = score[t * ni + best]
-                var pick = best; var pv = bs * (1 + 0.6f * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == best })
+                var pick = best; var pv = bs * (1 + SMOOTH_BONUS * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == best })
                 for (q in 0..2) {
                     val o = nb[t * 3 + q]; if (o < 0) continue
                     val k = label[o]; if (k < 0 || k == pick) continue
                     val s = score[t * ni + k]; if (s <= 0f) continue
-                    val v = s * (1 + 0.6f * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == k })
+                    val v = s * (1 + SMOOTH_BONUS * (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == k })
                     if (v > pv) { pv = v; pick = k }
                 }
                 nl[t] = pick
             }
             System.arraycopy(nl, 0, label, 0, nt)
+        }
+        // v0.83.0：小さな切れ端（SMALL_CHART 以下）の三角形を、写っている隣の写真へ寄せる
+        var merged = 0
+        repeat(3) {
+            val comp = IntArray(nt) { -1 }; val csz = ArrayList<Int>(); val qq = IntArray(nt)
+            for (s0 in 0 until nt) {
+                if (comp[s0] >= 0 || label[s0] < 0) continue
+                var h = 0; var tl = 0; qq[tl++] = s0; comp[s0] = csz.size
+                while (h < tl) { val t = qq[h++]; for (k in 0..2) { val o = nb[t * 3 + k]; if (o >= 0 && comp[o] < 0 && label[o] == label[s0]) { comp[o] = csz.size; qq[tl++] = o } } }
+                csz += tl
+            }
+            var changed = 0
+            for (t in 0 until nt) {
+                if (label[t] < 0 || csz[comp[t]] > SMALL_CHART) continue
+                var pick = -1; var pc = 0; var ps = 0f
+                for (q0 in 0..2) {
+                    val o = nb[t * 3 + q0]; if (o < 0) continue
+                    val k = label[o]; if (k < 0 || k == label[t] || score[t * ni + k] <= 0f) continue
+                    val c = (0..2).count { nb[t * 3 + it] >= 0 && label[nb[t * 3 + it]] == k }
+                    if (c > pc || (c == pc && score[t * ni + k] > ps)) { pick = k; pc = c; ps = score[t * ni + k] }
+                }
+                if (pick >= 0) { label[t] = pick; changed++ }
+            }
+            merged += changed
+            if (changed == 0) return@repeat
         }
         // 3) 切れ端（同じ写真のつながり）
         val chart = IntArray(nt) { -1 }; var nc = 0; val q = IntArray(nt)
@@ -217,21 +262,15 @@ object ScanTexture {
             }
         }
         val atlas = IntArray(size * size) { 0xFF808080.toInt() }
-        var hiUsed = 0
+        var hiUsed = 0; var stillRejected = 0; val stillRes = ArrayList<Float>()
         for ((k, rs) in rects.groupBy { it.k }) {
             // 写真は 1 枚ずつ元の大きさで読み、その写真の切れ端を全部貼ってから捨てる
-            val src = if (hi != null && scale > 1.05f) runCatching { hi(k) }.getOrNull() else null
-            if (src != null) hiUsed++
-            val im = src ?: imgs[k]; val f = im.w.toFloat() / imgs[k].w
+            var src = if (hi != null && scale > 1.05f) runCatching { hi(k) }.getOrNull() else null
             // v0.77.1：hi が別の姿勢（静止画）なら、写真 k の深度（模型を描いた z）で 3D に戻し、hi に写して色を取る
-            val zb = if (src != null && !samePose(src.pose, imgs[k].pose)) depthBuffer(p, F, nt, imgs[k]) else null
+            var zb = if (src != null && !samePose(src.pose, imgs[k].pose)) depthBuffer(p, F, nt, imgs[k]) else null
             val q = FloatArray(3); val wq = FloatArray(3); val ik = imgs[k].k
-            for (r in rs) {
-            val g = gain[r.c]
-            val rw = max(1, (r.w * scale).toInt() + 1); val rh = max(1, (r.h * scale).toInt() + 1)
-            for (yy in 0 until rh) for (xx in 0 until rw) {
-                val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
-                val c = if (zb == null) bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f) else {
+            fun colorAt(im: ScanRefine.Img, zb: FloatArray?, f: Float, sx: Float, sy: Float): Int =
+                if (zb == null) bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f) else {
                     val z = zb[sy.toInt().coerceIn(0, imgs[k].h - 1) * imgs[k].w + sx.toInt().coerceIn(0, imgs[k].w - 1)]
                     if (z <= 0f || z == Float.MAX_VALUE) bilinear(imgs[k], sx, sy) else {
                         imgs[k].pose.toWorld((sx - ik.cx + ik.centerOffset) / ik.fx * z, (sy - ik.cy + ik.centerOffset) / ik.fy * z, z, wq)
@@ -240,6 +279,29 @@ object ScanTexture {
                         else bilinear(im, im.k.fx * q[0] / q[2] + im.k.cx - im.k.centerOffset, im.k.fy * q[1] / q[2] + im.k.cy - im.k.centerOffset)
                     }
                 }
+            // v0.83.0：静止画の色・位置がプレビュー（形を作った写真）と合うかを三角形の重心で確かめ、合わなければプレビューで貼る
+            if (src != null && zb != null) {
+                val off = k * m.vertexCount * 2; val A = ArrayList<Int>(); val B = ArrayList<Int>()
+                for (r in rs) for (t in charts[r.c]) {
+                    val u = (uvPx[off + F[t * 3] * 2] + uvPx[off + F[t * 3 + 1] * 2] + uvPx[off + F[t * 3 + 2] * 2]) / 3
+                    val v = (uvPx[off + F[t * 3] * 2 + 1] + uvPx[off + F[t * 3 + 1] * 2 + 1] + uvPx[off + F[t * 3 + 2] * 2 + 1]) / 3
+                    A += bilinear(imgs[k], u, v); B += colorAt(src, zb, src.w.toFloat() / imgs[k].w, u, v)
+                }
+                val res = stillResidual(A, B); stillRes += res
+                if (res > STILL_RESID_MAX) {
+                    val alt = hiAlt?.let { runCatching { it(k) }.getOrNull() }
+                    stillRejected++
+                    src = alt; zb = null
+                }
+            }
+            if (src != null) hiUsed++
+            val im = src ?: imgs[k]; val f = im.w.toFloat() / imgs[k].w
+            for (r in rs) {
+            val g = gain[r.c]
+            val rw = max(1, (r.w * scale).toInt() + 1); val rh = max(1, (r.h * scale).toInt() + 1)
+            for (yy in 0 until rh) for (xx in 0 until rw) {
+                val sx = r.x0 + xx / scale; val sy = r.y0 + yy / scale
+                val c = colorAt(im, zb, f, sx, sy)
                 // 回転した切れ端は縦横を入れ替えて置く（写真の x → アトラスの y）
                 atlas[if (r.rot) (r.ay + xx) * size + r.ax + yy else (r.ay + yy) * size + r.ax + xx] = (0xFF shl 24) or ((((c shr 16) and 255) * g[0]).toInt().coerceIn(0, 255) shl 16) or
                     ((((c shr 8) and 255) * g[1]).toInt().coerceIn(0, 255) shl 8) or (((c and 255) * g[2]).toInt().coerceIn(0, 255))
@@ -270,12 +332,163 @@ object ScanTexture {
             }
         }
         val P = pos.toFloatArray(); val UV = uv.toFloatArray(); val nv = P.size / 3
+        val levelLog = runCatching { level(m, imgs, F, nt, ni, score, uvPx, chart, charts, vmap, idx, UV, nv, atlas, size) }.getOrElse { "level failed ${it.javaClass.simpleName}" }
         val mesh = Mesh(P, FloatArray(nv * 3), IntArray(nv), FloatArray(nv), idx)
         ScanSimplify.vertexNormals(mesh)
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
-        val log = "texture tris $nt charts ${charts.size} untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(scale)
+        val sr = stillRes.sorted()
+        val stillLog = if (sr.isEmpty()) "" else " stills checked ${sr.size} rejected $stillRejected resid med %.1f max %.1f".format(sr[sr.size / 2], sr.last())
+        val log = "texture tris $nt charts ${charts.size} merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog$stillLog\n".format(scale) +
+            "texture $levelLog\n"
         return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
+    }
+
+    /** 静止画（B）とプレビュー（A）の色の差：色ごとの倍率（中央値の比）を合わせた後の |差| の中央値（0〜255） */
+    private fun stillResidual(A: List<Int>, B: List<Int>): Float {
+        if (A.size < 8) return 0f
+        var sum = 0f
+        for (s in intArrayOf(16, 8, 0)) {
+            val a = A.map { ((it shr s) and 255).toFloat() }; val b = B.map { ((it shr s) and 255).toFloat() }
+            val g = (a.sorted()[a.size / 2] + 1f) / (b.sorted()[b.size / 2] + 1f)
+            sum += a.indices.map { abs(a[it] - b[it] * g) }.sorted()[a.size / 2]
+        }
+        return sum / 3
+    }
+
+    /**
+     * v0.83.0：境目の明るさをならす（Waechter ほか 2014 の全体の色合わせ）。
+     * 頂点×切れ端ごとに色の足し算 g を未知数にし、①境目では両側の色（貼った色＋g）が等しい ②切れ端の中では g がなめらか
+     * ③頂点の色が、写っている写真の中央値に近い、を最小二乗で解く（色ごとに共役勾配法）。g は三角形の中で重心座標で補間してアトラスに足す
+     */
+    private fun level(m: Mesh, imgs: List<ScanRefine.Img>, F: IntArray, nt: Int, ni: Int, score: FloatArray, uvPx: FloatArray,
+                      chart: IntArray, charts: List<IntArray>, vmap: HashMap<Long, Int>, idx: IntArray, UV: FloatArray, nv: Int,
+                      atlas: IntArray, size: Int): String {
+        val orig = IntArray(nv); val vch = IntArray(nv)
+        for ((key, i) in vmap) { orig[i] = (key shr 32).toInt(); vch[i] = (key and 0xFFFFFFFFL).toInt() - 1 }
+        fun atl(x: Float, y: Float, ch: Int): Float {
+            val x0 = (x - 0.5f).toInt().coerceIn(0, size - 2); val y0 = (y - 0.5f).toInt().coerceIn(0, size - 2)
+            val fx = (x - 0.5f - x0).coerceIn(0f, 1f); val fy = (y - 0.5f - y0).coerceIn(0f, 1f); val s = 16 - 8 * ch
+            fun c(xx: Int, yy: Int) = ((atlas[yy * size + xx] shr s) and 255).toFloat()
+            return (c(x0, y0) * (1 - fx) + c(x0 + 1, y0) * fx) * (1 - fy) + (c(x0, y0 + 1) * (1 - fx) + c(x0 + 1, y0 + 1) * fx) * fy
+        }
+        // 貼った色：頂点から三角形の重心へ 1/4 入った所（境目の外の余白を拾わない）
+        val f = DoubleArray(nv * 3); val fn = IntArray(nv)
+        for (t in 0 until nt) {
+            if (chart[t] < 0) continue
+            val a = idx[t * 3]; val b = idx[t * 3 + 1]; val c = idx[t * 3 + 2]
+            val ux = (UV[a * 2] + UV[b * 2] + UV[c * 2]) / 3 * size; val uy = (UV[a * 2 + 1] + UV[b * 2 + 1] + UV[c * 2 + 1]) / 3 * size
+            for (v in intArrayOf(a, b, c)) {
+                val x = UV[v * 2] * size * 0.75f + ux * 0.25f; val y = UV[v * 2 + 1] * size * 0.75f + uy * 0.25f
+                for (ch in 0..2) f[v * 3 + ch] += atl(x, y, ch).toDouble()
+                fn[v]++
+            }
+        }
+        for (v in 0 until nv) if (fn[v] > 0) for (ch in 0..2) f[v * 3 + ch] /= fn[v]
+        // 写真の中央値（明るさ順）：元の頂点ごと、まわりの三角形が写っている写真で
+        val vt = Array(m.vertexCount) { ArrayList<Int>(6) }
+        for (t in 0 until nt) for (j in 0..2) vt[F[t * 3 + j]] += t
+        val ref = arrayOfNulls<IntArray>(m.vertexCount)
+        for (v in 0 until m.vertexCount) {
+            if (vt[v].isEmpty()) continue
+            val ks = (0 until ni).filter { k -> vt[v].any { score[it * ni + k] > 0f } }
+            if (ks.size < 2) continue
+            val cs = ks.map { k -> val off = k * m.vertexCount * 2; bilinear(imgs[k], uvPx[off + v * 2], uvPx[off + v * 2 + 1]) }
+            val med = cs.sortedBy { ((it shr 16) and 255) * 299 + ((it shr 8) and 255) * 587 + (it and 255) * 114 }[cs.size / 2]
+            ref[v] = intArrayOf((med shr 16) and 255, (med shr 8) and 255, med and 255)
+        }
+        // 項：(a, b, 重み, 目標(g_a - g_b) の色 3 つ)。目標は色ごとなので 3 つ持つ
+        val ia = ArrayList<Int>(); val ib = ArrayList<Int>(); val wt = ArrayList<Double>(); val tg = ArrayList<Double>()
+        val groups = HashMap<Int, ArrayList<Int>>()
+        for (i in 0 until nv) if (vch[i] >= 0 && fn[i] > 0) groups.getOrPut(orig[i]) { ArrayList(2) } += i
+        var seamPairs = 0; var seamBefore = 0.0
+        for (g in groups.values) if (g.size > 1) for (x in g.indices) for (y in x + 1 until g.size) {
+            val a = g[x]; val b = g[y]; ia += a; ib += b; wt += SEAM_W
+            for (ch in 0..2) tg += f[b * 3 + ch] - f[a * 3 + ch]
+            seamPairs++; seamBefore += (0..2).sumOf { abs(f[a * 3 + it] - f[b * 3 + it]) } / 3
+        }
+        for (t in 0 until nt) {
+            if (chart[t] < 0) continue
+            for (j in 0..2) { val a = idx[t * 3 + j]; val b = idx[t * 3 + (j + 1) % 3]; ia += a; ib += b; wt += LEVEL_SMOOTH_W; repeat(3) { tg += 0.0 } }
+        }
+        val np = ia.size
+        val diag = DoubleArray(nv); val un = DoubleArray(nv); val ut = DoubleArray(nv * 3)
+        for (i in 0 until nv) {
+            val r = ref[orig[i]]
+            if (r != null && fn[i] > 0) { un[i] = LEVEL_ANCHOR_W; for (ch in 0..2) ut[i * 3 + ch] = r[ch] - f[i * 3 + ch] } else un[i] = 1e-3
+        }
+        for (e in 0 until np) { diag[ia[e]] += wt[e]; diag[ib[e]] += wt[e] }
+        for (i in 0 until nv) diag[i] += un[i]
+        val g = DoubleArray(nv * 3)
+        fun mul(x: DoubleArray, y: DoubleArray) {
+            for (i in 0 until nv) y[i] = un[i] * x[i]
+            for (e in 0 until np) { val d = wt[e] * (x[ia[e]] - x[ib[e]]); y[ia[e]] += d; y[ib[e]] -= d }
+        }
+        for (ch in 0..2) {
+            val b = DoubleArray(nv) { un[it] * ut[it * 3 + ch] }
+            for (e in 0 until np) { val c = wt[e] * tg[e * 3 + ch]; b[ia[e]] += c; b[ib[e]] -= c }
+            val x = DoubleArray(nv); val r = b.copyOf(); val z = DoubleArray(nv) { r[it] / diag[it] }; val pp = z.copyOf(); val ap = DoubleArray(nv)
+            var rz = (0 until nv).sumOf { r[it] * z[it] }
+            for (it in 0 until 500) {
+                mul(pp, ap); val pap = (0 until nv).sumOf { pp[it] * ap[it] }; if (pap <= 0) break
+                val al = rz / pap
+                for (i in 0 until nv) { x[i] += al * pp[i]; r[i] -= al * ap[i] }
+                if (sqrt((0 until nv).sumOf { r[it] * r[it] }) < 1e-3) break
+                for (i in 0 until nv) z[i] = r[i] / diag[i]
+                val rz2 = (0 until nv).sumOf { r[it] * z[it] }; val be = rz2 / rz; rz = rz2
+                for (i in 0 until nv) pp[i] = z[i] + be * pp[i]
+            }
+            for (i in 0 until nv) g[i * 3 + ch] = x[i]
+        }
+        var seamAfter = 0.0
+        for (e in 0 until np) if (wt[e] == SEAM_W && e < seamPairs) { val a = ia[e]; val b = ib[e]; seamAfter += (0..2).sumOf { abs(f[a * 3 + it] + g[a * 3 + it] - f[b * 3 + it] - g[b * 3 + it]) } / 3 }
+        // アトラスに足す：切れ端ごとに、三角形の中を重心座標で補間し、外側 4 画素へ広げる
+        var gAbs = 0.0
+        for (i in 0 until nv) gAbs += (abs(g[i * 3]) + abs(g[i * 3 + 1]) + abs(g[i * 3 + 2])) / 3
+        for (ts in charts) {
+            var x0 = Int.MAX_VALUE; var y0 = Int.MAX_VALUE; var x1 = Int.MIN_VALUE; var y1 = Int.MIN_VALUE
+            for (t in ts) for (j in 0..2) { val v = idx[t * 3 + j]; val x = UV[v * 2] * size; val y = UV[v * 2 + 1] * size
+                x0 = min(x0, x.toInt()); x1 = max(x1, x.toInt() + 1); y0 = min(y0, y.toInt()); y1 = max(y1, y.toInt() + 1) }
+            val D = 4; x0 = max(0, x0 - D); y0 = max(0, y0 - D); x1 = min(size - 1, x1 + D); y1 = min(size - 1, y1 + D)
+            val bw = x1 - x0 + 1; val bh = y1 - y0 + 1; if (bw <= 0 || bh <= 0) continue
+            val cr = FloatArray(bw * bh * 3); val cov = BooleanArray(bw * bh)
+            for (t in ts) {
+                val a = idx[t * 3]; val b = idx[t * 3 + 1]; val c = idx[t * 3 + 2]
+                val ax = UV[a * 2] * size; val ay = UV[a * 2 + 1] * size; val bx = UV[b * 2] * size; val by = UV[b * 2 + 1] * size; val cx = UV[c * 2] * size; val cy = UV[c * 2 + 1] * size
+                val d = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay); if (abs(d) < 1e-6f) continue
+                val tx0 = max(x0, min(ax, min(bx, cx)).toInt() - 1); val tx1 = min(x1, max(ax, max(bx, cx)).toInt() + 1)
+                val ty0 = max(y0, min(ay, min(by, cy)).toInt() - 1); val ty1 = min(y1, max(ay, max(by, cy)).toInt() + 1)
+                for (yy in ty0..ty1) for (xx in tx0..tx1) {
+                    val px = xx + 0.5f; val py = yy + 0.5f
+                    val l1 = ((px - ax) * (cy - ay) - (cx - ax) * (py - ay)) / d; val l2 = ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) / d; val l0 = 1 - l1 - l2
+                    if (l0 < -0.02f || l1 < -0.02f || l2 < -0.02f) continue
+                    val o = (yy - y0) * bw + (xx - x0); if (cov[o]) continue
+                    cov[o] = true
+                    for (ch in 0..2) cr[o * 3 + ch] = (l0 * g[a * 3 + ch] + l1 * g[b * 3 + ch] + l2 * g[c * 3 + ch]).toFloat()
+                }
+            }
+            repeat(D) {
+                val add = ArrayList<Int>()
+                for (yy in 0 until bh) for (xx in 0 until bw) {
+                    val o = yy * bw + xx; if (cov[o]) continue
+                    var n = 0; val s3 = FloatArray(3)
+                    for (dy in -1..1) for (dx in -1..1) { val x2 = xx + dx; val y2 = yy + dy
+                        if (x2 < 0 || y2 < 0 || x2 >= bw || y2 >= bh) continue
+                        val o2 = y2 * bw + x2; if (!cov[o2]) continue
+                        n++; for (ch in 0..2) s3[ch] += cr[o2 * 3 + ch] }
+                    if (n > 0) { for (ch in 0..2) cr[o * 3 + ch] = s3[ch] / n; add += o }
+                }
+                for (o in add) cov[o] = true
+            }
+            for (yy in 0 until bh) for (xx in 0 until bw) {
+                val o = yy * bw + xx; if (!cov[o]) continue
+                val ai = (yy + y0) * size + xx + x0; val c0 = atlas[ai]
+                var out = 0xFF shl 24
+                for (ch in 0..2) { val s = 16 - 8 * ch; out = out or ((((c0 shr s) and 255) + cr[o * 3 + ch] + 0.5f).toInt().coerceIn(0, 255) shl s) }
+                atlas[ai] = out
+            }
+        }
+        return "level seams %d diff %.1f -> %.1f mean|g| %.1f".format(seamPairs, seamBefore / max(1, seamPairs), seamAfter / max(1, seamPairs), gAbs / max(1, nv))
     }
 
     private fun samePose(a: Pose, b: Pose): Boolean = (0..8).all { abs(a.r[it] - b.r[it]) < 1e-6f } && (0..2).all { abs(a.t[it] - b.t[it]) < 1e-6f }

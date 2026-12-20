@@ -851,7 +851,7 @@ object ScanRefine {
     fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
             texHiScale: Float = 1f, texHi: ((Int) -> Img?)? = null,
             ctrl: List<FloatArray> = emptyList(),
-            progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Result {
+            progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texAlt: ((Int) -> Img?)? = null): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
         fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
@@ -957,7 +957,7 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m)
             lap("simplify tris ${s.triangleCount}")
-            ScanTexture.run(s, imgs, texHiScale, texHi).also { log.append(it.log); lap("texture") }
+            ScanTexture.run(s, imgs, texHiScale, texHi, texAlt).also { log.append(it.log); lap("texture") }
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
     }
