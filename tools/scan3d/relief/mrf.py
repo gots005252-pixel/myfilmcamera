@@ -11,7 +11,8 @@ H, W = sp.shape; NL = sp.max() + 1; NH = len(HS)
 ids = np.unique(sp)
 # データ項
 hp, lp = np.nan_to_num(sc[0], nan=0.0), np.nan_to_num(sc[1], nan=0.0)
-use_hp = (HS[hp.argmax(1)] > HS[lp.argmax(1)] + 3) & (hp.max(1) >= 0.08)
+BAND = sys.argv[5] if len(sys.argv) > 5 else 'hp'
+use_hp = np.ones(NL, bool) if BAND == 'hp' else (HS[hp.argmax(1)] > HS[lp.argmax(1)] + 3) & (hp.max(1) >= 0.08)
 D = -np.where(use_hp[:, None], hp, lp)
 valid = np.zeros(NL, bool); valid[ids] = True; valid &= ~np.all(np.isnan(sc[1]), 1)
 D[~valid] = 0
@@ -38,12 +39,29 @@ for it in range(40):
 inc = np.zeros((NL, NH)); np.add.at(inc, dst, msg)
 lab = (D + inc).argmin(1); hgt = HS[lab].astype(np.float32); hgt[~valid] = np.nan
 out = hgt[sp]
+# 基準の面の傾きを直す：高さの地図でいちばん広い平面（RANSAC、±1 mm）を前面の板とみなし、そこを 0 にする。
+# 平面 5 は箱の凸包から当てたもので、実物の板に対して約 1° 傾いていた（左右非対称の原因）。
+yy, xx = np.mgrid[0:H, 0:W]; Xm, Ym = xx * mm, yy * mm; m = ~np.isnan(out)
+P = np.c_[Xm[m], Ym[m], out[m]]; rng = np.random.default_rng(0); bestn, bp = 0, None
+for _ in range(3000):
+    q = P[rng.choice(len(P), 3, replace=False)]
+    try: pl = np.linalg.solve(np.c_[q[:, :2], np.ones(3)], q[:, 2])
+    except np.linalg.LinAlgError: continue
+    if abs(pl[0]) > 0.05 or abs(pl[1]) > 0.05: continue  # 3° を超える傾きは採らない
+    k = (np.abs(P[:, 0] * pl[0] + P[:, 1] * pl[1] + pl[2] - P[:, 2]) < 1.0).sum()
+    if k > bestn: bestn, bp = k, pl
+if bp is not None:
+    inl = np.abs(P[:, 0] * bp[0] + P[:, 1] * bp[1] + bp[2] - P[:, 2]) < 1.0
+    bp = np.linalg.lstsq(np.c_[P[inl, :2], np.ones(inl.sum())], P[inl, 2], rcond=None)[0]
+    out = out - (Xm * bp[0] + Ym * bp[1] + bp[2]).astype(np.float32)
+    print('base plane tilt x %.2f deg y %.2f deg offset %+.1f mm support %.0f%%' % (np.degrees(np.arctan(bp[0])), np.degrees(np.arctan(bp[1])), bp[2], 100 * bestn / len(P)))
+    np.save(f'{O}/mrfbase{pi}.npy', bp)
 print('BP iters', it + 1, 'nodes', len(ids), 'edges', len(E), 'HP nodes', int((use_hp & valid).sum()))
-vals, cnts = np.unique(out[~np.isnan(out)], return_counts=True)
+vals, cnts = np.unique(np.round(out[~np.isnan(out)]), return_counts=True)
 top = sorted(zip(cnts * mm * mm / 100, vals), reverse=True)[:8]
 print('area by height:', '  '.join('%+.0f mm %.1f cm2' % (v, c) for c, v in top))
 np.save(f'{O}/mrf{pi}.npy', out)
-v = np.clip((np.nan_to_num(out, nan=-40) + 25) / 35, 0, 1); c = cv2.applyColorMap((v * 255).astype(np.uint8), cv2.COLORMAP_JET); c[np.isnan(out)] = 40
+v = np.clip((np.nan_to_num(out, nan=-40) + 20) / 35, 0, 1); c = cv2.applyColorMap((v * 255).astype(np.uint8), cv2.COLORMAP_JET); c[np.isnan(out)] = 40
 bd = np.zeros((H, W), bool); bd[:, 1:] |= out[:, 1:] != out[:, :-1]; bd[1:, :] |= out[1:, :] != out[:-1, :]
 vis = cv2.cvtColor(sm, cv2.COLOR_GRAY2BGR); vis[bd] = (0, 255, 255)
 cv2.imwrite(f'{O}/mrf{pi}.png', np.hstack([vis, c]))
