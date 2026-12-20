@@ -67,6 +67,8 @@ data class ScanUi(
     val settling: Boolean = false,
     /** v0.89.0：写真どうしと ARCore の姿勢が食い違う（箱がずれている）ときの中央値 [px]。なければ null */
     val driftPx: Float? = null,
+    /** v0.90.0：ぼけていて写真を撮らなかった（少しの間だけ true） */
+    val unsharp: Boolean = false,
 )
 
 /**
@@ -131,6 +133,18 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val driftBusy = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var driftPx = 0f
     @Volatile private var driftUntilMs = 0L
+
+    // v0.90.0：ピントの補助とぼけた写真の除外。実機 203355：無地の黒い側面で AF が迷い（0〜5.5 D）、像がぼけて ARCore の位置もずれた。
+    // 目安は「直前の鮮明な写真の AF の位置＋物までの距離の変化 [D]」（距離だけの目安は鮮明な写真の AF より平均 0.9 D 近かった。
+    // この目安との差は中央値 0.23 D・p90 0.74 D）。外れが続けば共有カメラでピントをその目安へ送り、少しの間だけ保つ
+    /** 共有カメラのピントを送る（null で AF に戻す）。共有カメラでないときは null */
+    @Volatile var focusAssist: ((Float?) -> Unit)? = null
+    private val sharpHist = ArrayDeque<Float>()
+    private var focusRef: FloatArray? = null // AF の位置 [D]、そのときの 1/距離
+    private var focusOffSinceMs = 0L
+    private var assistUntilMs = 0L
+    private var assistTarget = -1f
+    @Volatile private var unsharpUntilMs = 0L
 
     /** ジャイロの生の値（主スレッドから） */
     fun onGyro(x: Float, y: Float, z: Float, tsNs: Long) {
@@ -331,6 +345,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
         segment = 0; lostSinceNs = 0L; resumeAtNs = 0L; lastGoodRel = null; lastThumb = null
         driftUntilMs = 0L; driftExec.execute { drift.reset() }
+        sharpHist.clear(); focusRef = null; focusOffSinceMs = 0L; unsharpUntilMs = 0L
+        if (assistUntilMs != 0L) { assistUntilMs = 0L; focusAssist?.invoke(null) }
         newPoints = null; pointsChanged = true
         starting = true
         worker.execute {
@@ -683,6 +699,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // v0.76.7：静止画は JPEG にしてから届くので数秒遅れる。60 コマ（2 秒）では前のコマが消えていた → 20 秒分持つ
             while (seen.size > 600) seen.removeFirst()
             resolveStills(frame.androidCameraTimestamp)
+            watchFocus(frame)
             maybePhoto(frame, pose, exposureS, fl[0])
         }
 
@@ -817,6 +834,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) < PHOTO_MOVE_M && ScanGuide.angleDeg(pose.forward(), lp.forward()) < PHOTO_ROT_DEG) return
         }
         val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { return }
+        // v0.90.0：ぼけた写真は撮らない（直近の写真の鮮明さの中央値の SHARP_MIN_RATIO 未満）
+        val sharp = sharpness(yuv.first, yuv.second, yuv.third)
+        val med = if (sharpHist.size >= SHARP_MIN_PHOTOS) sharpHist.sorted()[sharpHist.size / 2] else -1f
+        if (med > 0f && sharp < SHARP_MIN_RATIO * med) { diag.unsharp++; unsharpUntilMs = System.currentTimeMillis() + 1500; return }
+        sharpHist.addLast(sharp); while (sharpHist.size > SHARP_HIST) sharpHist.removeFirst()
+        val fNow = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
+        val dm = distM
+        if (fNow >= 0f && dm != null && dm > 0.05f && (med < 0f || sharp >= SHARP_REF_RATIO * med)) focusRef = floatArrayOf(fNow, 1f / dm)
         lastPhoto = pose
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
@@ -852,6 +877,47 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
             } catch (x: Throwable) { diag.error(x) } finally { photoPending.decrementAndGet() }
         }
+    }
+
+    /** 鮮明さ：輝度を 2 画素おきに取った 4 近傍のラプラシアンの分散（大きさによらない比で使う） */
+    private fun sharpness(nv: ByteArray, w: Int, h: Int): Float {
+        var s = 0.0; var s2 = 0.0; var n = 0
+        var y = 2
+        while (y < h - 2) {
+            var x = 2; val r = y * w
+            while (x < w - 2) {
+                val c = nv[r + x].toInt() and 255
+                val l = 4 * c - (nv[r + x - 2].toInt() and 255) - (nv[r + x + 2].toInt() and 255) - (nv[r - 2 * w + x].toInt() and 255) - (nv[r + 2 * w + x].toInt() and 255)
+                s += l; s2 += l.toDouble() * l; n++
+                x += 2
+            }
+            y += 2
+        }
+        if (n == 0) return 0f
+        val m = s / n
+        return (s2 / n - m * m).toFloat()
+    }
+
+    /** v0.90.0：プレビューの AF が目安から FOCUS_OFF_D 以上外れて FOCUS_OFF_MS 続いたら、目安へピントを送って FOCUS_HOLD_MS 保つ */
+    private fun watchFocus(frame: Frame) {
+        val assist = focusAssist ?: return
+        val ref = focusRef ?: return
+        if (sharpHist.size < SHARP_MIN_PHOTOS) return
+        val dm = distM ?: return
+        val f = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { return }
+        val tgt = (ref[0] + (1f / dm - ref[1])).coerceAtLeast(0f)
+        val now = System.currentTimeMillis()
+        if (assistUntilMs != 0L) {
+            if (now - (assistUntilMs - FOCUS_HOLD_MS) > 300) diag.focusErr(abs(f - assistTarget))
+            if (now >= assistUntilMs) { assistUntilMs = 0L; focusOffSinceMs = 0L; assist(null) }
+            else if (abs(tgt - assistTarget) > 0.15f) { assistTarget = tgt; assist(tgt) }
+            return
+        }
+        if (abs(f - tgt) <= FOCUS_OFF_D) { focusOffSinceMs = 0L; return }
+        if (focusOffSinceMs == 0L) { focusOffSinceMs = now; return }
+        if (now - focusOffSinceMs < FOCUS_OFF_MS) return
+        assistTarget = tgt; assistUntilMs = now + FOCUS_HOLD_MS; diag.focusAssists++
+        assist(tgt)
     }
 
     /** v0.89.0：前の写真と照合して、ARCore の姿勢と食い違えば知らせる（見張りが詰まっていれば、この写真は飛ばす） */
@@ -990,7 +1056,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null, turnDeg = turnDeg,
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
             coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] },
-            driftPx = if (phase == Phase.SCANNING && now < driftUntilMs) driftPx else null)
+            driftPx = if (phase == Phase.SCANNING && now < driftUntilMs) driftPx else null,
+            unsharp = phase == Phase.SCANNING && now < unsharpUntilMs)
         main.post { onUi(ui) }
     }
 
@@ -1001,6 +1068,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val MAX_PHOTOS = 400 // 残す枚数の安全上限（升目 61 × 6 = 366 なので通常は届かない。1 枚約 0.3 MB）
         /** 向きの升目（12×5、−30° より下を 1 つ）ごとに残す写真（v0.69.0：上限で止めず、ぶれの小さい写真と入れ替える） */
         const val PHOTO_PER_CELL = 6
+        /** v0.90.0：鮮明さの判定（203355：ぼけた 8 枚が 0.35 未満、鮮明な写真は外れない） */
+        const val SHARP_MIN_RATIO = 0.35f
+        const val SHARP_REF_RATIO = 0.8f
+        const val SHARP_MIN_PHOTOS = 5
+        const val SHARP_HIST = 15
+        /** ピントの補助：目安との差 [D]・続く時間・保つ時間 */
+        const val FOCUS_OFF_D = 1.0f
+        const val FOCUS_OFF_MS = 300L
+        const val FOCUS_HOLD_MS = 2000L
         /** 入れ替えるのは、新しい写真のぶれが升目で一番ぶれた写真のこれ倍未満のとき */
         const val REPLACE_RATIO = 0.8f
         /** 仕上げを行う写真の最少枚数（上限・幅は ScanFinish） */

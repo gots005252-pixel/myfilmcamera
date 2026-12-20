@@ -58,6 +58,7 @@ class ScanSharedCamera(
 
     private var device: CameraDevice? = null
     private var capture: CameraCaptureSession? = null
+    private var arSurfaces: List<android.view.Surface> = emptyList()
     private var reader: ImageReader? = null
     @Volatile private var arActive = false
     @Volatile private var closing = false
@@ -148,6 +149,7 @@ class ScanSharedCamera(
     private fun createSession(d: CameraDevice) {
         try {
             val ar = ArrayList(shared.arCoreSurfaces)
+            arSurfaces = ar
             val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             for (s in ar) b.addTarget(s)
             common(b)
@@ -183,6 +185,29 @@ class ScanSharedCamera(
         }
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+    }
+
+    /**
+     * v0.90.0：プレビューのピントの補助。targetD [D] にレンズを送る（手動）、null で中央の連続 AF に戻す。
+     * プレビューの要求を送り直すので、ARCore の面だけに流す（作るときと同じ設定）
+     */
+    fun assistFocus(targetD: Float?) {
+        if (minFocusD <= 0f) return
+        handler.post {
+            val d = device ?: return@post; val s = capture ?: return@post
+            if (!arActive || closing) return@post
+            try {
+                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                for (x in arSurfaces) b.addTarget(x)
+                common(b)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                if (targetD != null) {
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    b.set(CaptureRequest.LENS_FOCUS_DISTANCE, targetD.coerceIn(0f, minFocusD))
+                }
+                s.setRepeatingRequest(b.build(), null, handler)
+            } catch (x: Exception) { }
+        }
     }
 
     /** 前の 1 枚がまだ届いていない（2 s を過ぎたら諦める） */

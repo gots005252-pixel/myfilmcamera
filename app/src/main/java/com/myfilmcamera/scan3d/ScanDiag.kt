@@ -38,6 +38,11 @@ class ScanDiag {
     }
     /** v0.89.0：箱のずれの見張り（写真ごとの照合の数・食い違い） */
     @Volatile var driftChecks = 0
+    /** v0.90.0：ぼけで撮らなかった写真、ピントの補助の回数、補助中の AF の位置と目安の差 [D] */
+    @Volatile var unsharp = 0
+    @Volatile var focusAssists = 0
+    private val focusE = Stat()
+    fun focusErr(d: Float) = synchronized(this) { focusE.add(d.toDouble()) }
     private val drifts = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val driftS = Stat()
     fun drift(photo: Int, pairs: Int, medPx: Float, flagged: Boolean) {
@@ -59,13 +64,13 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); unsharp = 0; focusAssists = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
         synchronized(this) { lag.n = 0; lag.sum = 0.0; lag.min = Double.MAX_VALUE; lag.max = -Double.MAX_VALUE
             blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
             grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
             matchS.n = 0; matchS.sum = 0.0; matchS.min = Double.MAX_VALUE; matchS.max = -Double.MAX_VALUE
             expo.n = 0; expo.sum = 0.0; expo.min = Double.MAX_VALUE; expo.max = -Double.MAX_VALUE
-            for (st in listOf(isoS, motionS, driftS)) { st.n = 0; st.sum = 0.0; st.min = Double.MAX_VALUE; st.max = -Double.MAX_VALUE } }
+            for (st in listOf(isoS, motionS, driftS, focusE)) { st.n = 0; st.sum = 0.0; st.min = Double.MAX_VALUE; st.max = -Double.MAX_VALUE } }
     }
 
     fun verdict(v: ScanGuide.Verdict) { verdicts[v.ordinal]++ }
@@ -94,6 +99,7 @@ class ScanDiag {
         append("MyFilmCamera 3D scan diag\napp $version\n")
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
+        append("focus assists $focusAssists errD $focusE unsharpSkipped $unsharp\n")
         append("drift checks $driftChecks medPx $driftS flagged ${drifts.size}\n")
         if (drifts.isNotEmpty()) append("  " + drifts.joinToString("\n  ") + "\n")
         append("depthIntrinsics $depthBase\n")

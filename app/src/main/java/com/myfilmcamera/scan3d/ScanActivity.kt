@@ -183,6 +183,7 @@ class ScanActivity : ComponentActivity() {
             engine.stillTaker = if (stillOn) c::takeStill else null
             engine.stillBusy = { c.busy }
             engine.lensFocalM = { c.lensFocalM }
+            engine.focusAssist = c::assistFocus
             c.open()
             // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
             val n0 = engine.camFrames
@@ -213,7 +214,7 @@ class ScanActivity : ComponentActivity() {
     override fun onDestroy() {
         // 処理中・保存前の仕上がりがあれば engine を残す（通知から開き直すとつながる）
         if (engine.keep) engine.onUi = {} else { engine.release(); if (kept === engine) kept = null }
-        engine.stillTaker = null; engine.stillBusy = { false }
+        engine.stillTaker = null; engine.stillBusy = { false }; engine.focusAssist = null
         camera?.onStill = null
         camera?.release(); camera = null
         session?.close()
@@ -237,7 +238,7 @@ class ScanActivity : ComponentActivity() {
                 else -> {}
             }
             val s = if (fastShutter) Session(this, java.util.EnumSet.of(Session.Feature.SHARED_CAMERA)) else Session(this)
-            if (!fastShutter) { engine.shutterInfo = { "auto (ARCore)" }; engine.stillTaker = null; engine.stillBusy = { false } }
+            if (!fastShutter) { engine.shutterInfo = { "auto (ARCore)" }; engine.stillTaker = null; engine.stillBusy = { false }; engine.focusAssist = null }
             chooseCameraConfig(s)
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
@@ -328,7 +329,8 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.NOT_TRACKING -> if (u.settling) "戻りました。落ち着くまで止めてください"
                     else (u.lost ?: "追跡が外れました") + "。半透明の写真と同じ眺めに戻してください（外れてから ${u.turnDeg.toInt()}° 回転）"
                 else -> null
-            } ?: u.driftPx?.let { "箱がずれています（写真と位置の食い違い ${"%.1f".format(it)} px）。止まって、少し前に撮った所へゆっくり戻してください" }
+            } ?: (if (u.unsharp) "ピントが合っていません（写真を撮りませんでした）。少し止まるか、模様のある所を画面に入れてください" else null)
+            ?: u.driftPx?.let { "箱がずれています（写真と位置の食い違い ${"%.1f".format(it)} px）。止まって、少し前に撮った所へゆっくり戻してください" }
             ?: when (u.verdict) {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
