@@ -23,18 +23,24 @@ fun main(args: Array<String>) {
     val box = nums(Regex("\"box\":\\s*\\{[^}]*\\}").find(js)!!.value)
     val ckS = nums(Regex("\"colorIntrinsics\":\\s*\\{[^}]*\\}").find(js)!!.value)
     val ck = Intrinsics(ckS[0], ckS[1], ckS[2], ckS[3], ckS[4].toInt(), ckS[5].toInt(), ckS[6])
+    // v0.87.1：ピント位置（photos の focusD・stills の focusDiopter）とレンズの焦点距離（shutter の lensMm）
+    val focusOf = Regex("\\{\"file\":\\s*\"([^\"]+)\"[^}]*?\"focusD\":\\s*(-?[0-9.]+)").findAll(js).associate { it.groupValues[1] to it.groupValues[2].toFloat() }
+    val lensM = (Regex("lensMm ([0-9.]+)").find(js)?.groupValues?.get(1)?.toFloat() ?: 0f) / 1000f
     val ph = Regex("\\{\"file\":\\s*\"([^\"]+)\"[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\][^}]*?\"segment\":\\s*(\\d+)\\}").findAll(js).map {
         Triple(it.groupValues[1], Pose(nums(it.groupValues[2]).toFloatArray(), nums(it.groupValues[3]).toFloatArray()), it.groupValues[4].toInt())
     }.toList().let { all -> System.getProperty("s3d.until")?.toInt()?.let { u -> all.filter { Regex("(\\d+)\\.jpg").find(it.first)!!.groupValues[1].toInt() <= u } } ?: all }
     // 静止画（stills.json の photo＝写真の番号）
     val stillMap = HashMap<Int, kotlin.Pair<String, Pose>>()
+    val stillFocus = HashMap<Int, Float>()
     File(dir, "stills.json").takeIf { it.exists() && System.getProperty("s3d.still") != "0" }?.readText()?.let { sj ->
         Regex("\\{\"file\":\\s*\"([^\"]+)\",\\s*\"photo\":\\s*(\\d+)[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\]").findAll(sj).forEach {
             if (File(dir, it.groupValues[1]).exists()) stillMap[it.groupValues[2].toInt()] =it.groupValues[1] to Pose(nums(it.groupValues[3]).toFloatArray(), nums(it.groupValues[4]).toFloatArray()) }
+        Regex("\\{\"file\":\\s*\"[^\"]+\",\\s*\"photo\":\\s*(\\d+)[^}]*?\"focusDiopter\":\\s*(-?[0-9.]+)").findAll(sj).forEach { stillFocus[it.groupValues[1].toInt()] = it.groupValues[2].toFloat() }
     }
     fun photoNo(f: String) = Regex("(\\d+)\\.jpg").find(f)!!.groupValues[1].toInt()
     val stillOf = ph.map { stillMap[photoNo(it.first)] }
-    val photos = ph.indices.map { ScanFinish.Photo(ph[it].second, ph[it].third, stillOf[it]?.second) }
+    val photos = ph.indices.map { ScanFinish.Photo(ph[it].second, ph[it].third, stillOf[it]?.second, focusOf[ph[it].first] ?: -1f,
+        if (stillOf[it] != null) stillFocus[photoNo(ph[it].first)] ?: -1f else -1f) }
     fun read(f: File, sample: Int): Triple<IntArray, Int, Int> {
         // Android の inSampleSize と同じく 2 のべき乗に丸める
         var s = 1; while (s * 2 <= sample) s *= 2
@@ -67,7 +73,7 @@ fun main(args: Array<String>) {
     val threads = System.getProperty("s3d.threads")?.toIntOrNull() ?: 2
     val t0 = System.nanoTime()
     val o = try { ScanFinish.run(ScanFinish.Input(photos, source, ck, floatArrayOf(box[0], box[1], box[2]), box[3], 0f, threads,
-        System.getProperty("s3d.width")?.toIntOrNull(), useStill = stillMap.isNotEmpty()))
+        System.getProperty("s3d.width")?.toIntOrNull(), useStill = stillMap.isNotEmpty(), lensFocalM = lensM))
     } catch (b: ScanFinish.BaOnly) {  // -Ds3d.baonly=1：同時の調整までで止め、姿勢だけ書く（撮影中に裏で回す試験用）
         File(out, "poses.txt").printWriter().use { w -> b.used.forEachIndexed { i, k -> w.println(ph[k].first + " " + b.ba.rot[i].joinToString(" ") + " " + b.ba.pos[i].joinToString(" ")) }
             w.println("K ${b.ba.fx} ${b.ba.fy} ${b.ba.cx} ${b.ba.cy} ${b.ba.k1} ${b.ba.k2}") }

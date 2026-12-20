@@ -182,6 +182,7 @@ class ScanActivity : ComponentActivity() {
             val stillOn = STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)] > 0
             engine.stillTaker = if (stillOn) c::takeStill else null
             engine.stillBusy = { c.busy }
+            engine.lensFocalM = { c.lensFocalM }
             c.open()
             // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
             val n0 = engine.camFrames
@@ -241,8 +242,7 @@ class ScanActivity : ComponentActivity() {
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
             cfg.depthMode = if (depthOk) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
-            // v0.87.0：共有カメラではピントをアプリが固定する（ScanSharedCamera.FOCUS_M）ので ARCore にピントを動かさせない
-            cfg.focusMode = if (fastShutter) Config.FocusMode.FIXED else Config.FocusMode.AUTO
+            cfg.focusMode = Config.FocusMode.AUTO
             cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
             cfg.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
             cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED

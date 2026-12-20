@@ -30,9 +30,11 @@ import kotlin.math.abs
  * 自前の ImageReader（JPEG、16:9 でいちばん大きい）へ。露出は物（箱の写る範囲）に合わせて engine が決め、シャッターは
  * 1/250 s を目標にする。手ぶれ補正（光学・電子）は切る。
  *
- * v0.87.0：ピントと露出を固定する。091358 は静止画のピント位置が 0.26〜0.60 m と動き（画角も変わる）、プレビューは
- * 自動露出の 10 ms でぶれ p50 3.4 px だった。ピントは物までの距離 FOCUS_M に固定（プレビュー・静止画とも同じ）。
- * プレビューは ARCore を動かす前に自動露出で 1 回測り、露出時間 PREVIEW_MAX_S 以下の手動露出に固定して ARCore を始める
+ * v0.87.1：ピント。091358 は静止画のピント位置が 0.26〜0.60 m と迷っていた（画面全体を見る CONTINUOUS_PICTURE）。
+ *  プレビュー：画面の中央（物の写るところ）だけを見る連続 AF（CONTINUOUS_VIDEO：迷いにくく、急に動かない。ソニーの AF-C と同じ考え）。
+ *  静止画：ARCore で分かる物までの距離からピント位置を先に決め（Pixel のレーザー補助 AF と同じ考え）、レンズを送る 1 枚を先に撮って
+ *  止まってから本番を撮る（captureBurst の 2 枚、1 枚目は捨てる）。ピントで変わる画角（ブリージング）は仕上げで画像ごとに直す（ScanBreath）。
+ * v0.87.0：プレビューは ARCore を動かす前に自動露出で 1 回測り、露出時間 PREVIEW_MAX_S 以下の手動露出に固定して ARCore を始める
  * （ARCore が動いてからは送り直せないため）。
  */
 class ScanSharedCamera(
@@ -65,9 +67,12 @@ class ScanSharedCamera(
     private var isoMin = 50; private var isoMax = 3200
     private var tMinDev = ScanShutter.MIN_S; private var tMaxDev = ScanShutter.MAX_S
     @Volatile var stillSize: Size? = null; private set
-    /** 固定したピント [D]（-1 ならピントを動かせない端末で自動のまま） */
-    @Volatile var focusD = -1f; private set
+    /** ピントの最短距離 [D]（0 なら固定焦点の端末）、レンズの焦点距離 [m]（ブリージングの補正に使う） */
+    private var minFocusD = 0f
+    @Volatile var lensFocalM = 0f; private set
     private var focusCalib = "?"
+    private var activeW = 0; private var activeH = 0
+    @Volatile var stillsLensMoving = 0; private set
     /** 固定したプレビューの露出（null なら測る前） */
     @Volatile var previewLock: ScanShutter.Plan? = null; private set
     @Volatile private var metered = false
@@ -89,7 +94,7 @@ class ScanSharedCamera(
         val s = stillSize; val p = lastPlan
         if (reader == null && maxStillW == 0) return "still none (shared camera, ARCore AE)"
         val lk = previewLock
-        val head = "focus %.2f D (%s)".format(focusD, focusCalib) +
+        val head = "af video+center, still predictive (min %.1f D, %s, lensMm %.3f, moving %d)".format(minFocusD, focusCalib, lensFocalM * 1000f, stillsLensMoving) +
             (if (lk != null) " preview 1/%.0f s ISO %d".format(1f / lk.timeS, lk.iso) else " preview auto") + "; "
         return head + "still yuv ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
             (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax"
@@ -104,7 +109,9 @@ class ScanSharedCamera(
             ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f }
             // 最短の距離 [D] が 0 なら固定焦点の端末（ピントは動かせない）
             val minD = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            focusD = if (minD > 0f) (1f / FOCUS_M).coerceAtMost(minD) else -1f
+            minFocusD = minD
+            lensFocalM = (ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f) / 1000f
+            ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { activeW = it.width(); activeH = it.height() }
             focusCalib = when (ch.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)) {
                 CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED -> "calibrated"
                 CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE -> "approximate"
@@ -214,13 +221,16 @@ class ScanSharedCamera(
         } catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
     }
 
-    /** プレビューと静止画で同じにする設定：ピントは FOCUS_M に固定、手ぶれ補正は切る */
+    /** プレビューと静止画で同じにする設定：中央を見る連続 AF、手ぶれ補正は切る */
     private fun common(b: CaptureRequest.Builder) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        if (focusD >= 0f) {
-            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusD)
-        } else b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        if (activeW > 0) {
+            // 物は案内で画面の中央に来る（0.43 m で幅 136 mm の物は画面の約 1/4）。中央 AF_REGION_SHARE だけを見る
+            val rw = (activeW * AF_REGION_SHARE).toInt(); val rh = (activeH * AF_REGION_SHARE).toInt()
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(android.hardware.camera2.params.MeteringRectangle(
+                (activeW - rw) / 2, (activeH - rh) / 2, rw, rh, android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX)))
+        }
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
     }
@@ -232,7 +242,7 @@ class ScanSharedCamera(
      * 静止画を 1 枚撮る。exposure は欲しい露出量（露出時間 [s] × ISO）。ARCore が動いていて、前の 1 枚が届いていれば撮る
      * （戻り値 false なら撮っていない）
      */
-    fun takeStill(index: Int, exposure: Float): Boolean {
+    fun takeStill(index: Int, exposure: Float, focusD: Float): Boolean {
         val d = device ?: return false; val s = capture ?: return false; val r = reader ?: return false // 静止画なしの段では撮らない
         if (!arActive || closing || busy) return false
         val cap = kotlin.math.min(STILL_ISO_MAX, isoMax).toFloat()
@@ -243,6 +253,12 @@ class ScanSharedCamera(
                 val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
                 b.addTarget(r.surface)
                 common(b)
+                // 距離から決めたピント（手動）。分からないとき・固定焦点の端末はプレビューの AF のまま
+                val manual = focusD > 0f && minFocusD > 0f
+                if (manual) {
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusD.coerceIn(0f, minFocusD))
+                }
                 b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                 b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
                 b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
@@ -253,11 +269,17 @@ class ScanSharedCamera(
                 b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                 lastPlan = p
                 wantTs = -1L
-                s.capture(b.build(), object : CameraCaptureSession.CaptureCallback() {
+                // レンズを送る 1 枚（捨てる）→ 本番。手動のピントでないときは本番だけ
+                b.setTag(REAL)
+                val real = b.build()
+                val reqs = if (manual) listOf(b.apply { setTag(LEAD) }.build(), real) else listOf(real)
+                s.captureBurst(reqs, object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureStarted(cs: CameraCaptureSession, req: CaptureRequest, timestamp: Long, frameNumber: Long) {
-                        wantTs = timestamp
+                        if (req.tag == REAL) wantTs = timestamp
                     }
                     override fun onCaptureCompleted(cs: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
+                        if (req.tag != REAL) return
+                        if (res.get(CaptureResult.LENS_STATE) == CameraMetadata.LENS_STATE_MOVING) stillsLensMoving++
                         val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
                         val t = (res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: (p.timeS * 1e9).toLong()) / 1e9f
                         val iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: p.iso
@@ -265,6 +287,7 @@ class ScanSharedCamera(
                         metaByTs[ts] = Meta(index, t, iso, focus); pair(ts)
                     }
                     override fun onCaptureFailed(cs: CameraCaptureSession, req: CaptureRequest, f: android.hardware.camera2.CaptureFailure) {
+                        if (req.tag != REAL) return
                         stillsFailed++; busySinceMs = 0L
                     }
                 }, handler)
@@ -328,8 +351,10 @@ class ScanSharedCamera(
         const val MAX_STILL_W = 4096
         /** 静止画の ISO の上限（これを超える暗さではシャッターを遅くする） */
         const val STILL_ISO_MAX = 3200
-        /** v0.87.0：ピントを合わせる距離 [m]。091358 の物までの距離は 0.42〜0.46 m（被写界深度はプレビューで約 0.37〜0.51 m） */
-        const val FOCUS_M = 0.43f
+        /** AF で見る画面中央の割合（縦横とも） */
+        const val AF_REGION_SHARE = 0.3f
+        private const val LEAD = "lead"
+        private const val REAL = "real"
         /** プレビューの露出時間の上限（横 960 で 8°/s のときぶれ約 1 px） */
         const val PREVIEW_MAX_S = 1f / 333
         const val PREVIEW_ISO_MAX = 3200

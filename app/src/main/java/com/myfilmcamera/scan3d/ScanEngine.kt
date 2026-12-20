@@ -438,10 +438,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     /**
-     * v0.75.0：写真を静止画でも撮る（共有カメラのとき）。stillTaker(番号, 露出量) が false なら撮れない（前の 1 枚が届く前など）。
+     * v0.75.0：写真を静止画でも撮る（共有カメラのとき）。stillTaker(番号, 露出量, ピント [D]) が false なら撮れない（前の 1 枚が届く前など）。
      * 届いた静止画は onStill で受け、GL のスレッドでその時刻の姿勢を前後のコマから補間して持つ
      */
-    @Volatile var stillTaker: ((Int, Float) -> Boolean)? = null
+    @Volatile var stillTaker: ((Int, Float, Float) -> Boolean)? = null
+    /** レンズの焦点距離 [m]（0 は不明）。仕上げのブリージング補正に使う */
+    @Volatile var lensFocalM: () -> Float = { 0f }
     @Volatile var stillBusy: () -> Boolean = { false }
     private class StillRec(val s: ScanSharedCamera.Still, val pose: Pose)
     private val stills = java.util.concurrent.ConcurrentHashMap<Int, StillRec>()
@@ -737,8 +739,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 override fun board(i: Int) = ScanBoardDetect.detect(files[got[i].index]!!)
             }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
-            val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(it.pose, it.segment, stills[it.index]?.pose) }, source, ck,
-                t.boxCenter, t.boxSize, tableY, threads, isCancel = { it is BuildCancelled })) { s, i, n ->
+            val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(it.pose, it.segment, stills[it.index]?.pose, it.focusD, stills[it.index]?.s?.focusDiopter ?: -1f) }, source, ck,
+                t.boxCenter, t.boxSize, tableY, threads, isCancel = { it is BuildCancelled }, lensFocalM = lensFocalM())) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             usedIdx = o.used.map { got[it].index }
@@ -808,7 +810,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         lastPhoto = pose
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
-        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment)
+        val focusNow = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
+        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment, focusNow)
         if (taker != null) {
             // 静止画の露出：物（箱の写る範囲の中央）の明るさを目標に、プレビューの露出量から決める（逆光・明暗差の対策）
             val iso = try { frame.imageMetadata.getInt(ImageMetadata.SENSOR_SENSITIVITY) } catch (x: Exception) { 100 }
@@ -821,7 +824,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val yHi = if (t != null) ScanStill.boxHighLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
             val e = if (yObj > 0) ScanStill.exposure(exposureS * iso, yObj, yHi) else exposureS * iso
             lastObjLuma = yObj
-            taker(idx, e)
+            // ピント：見えている面（箱の手前の面〜中心）の真ん中（ディオプターの平均）に合わせる。被写界深度を前後に等しく使う
+            val focus = distM?.let { d -> val near = (d - (t?.boxSize ?: 0f) / 2f).coerceAtLeast(0.08f); (1f / near + 1f / d) / 2f } ?: -1f
+            taker(idx, e, focus)
         }
         photoPending.incrementAndGet()
         worker.execute {

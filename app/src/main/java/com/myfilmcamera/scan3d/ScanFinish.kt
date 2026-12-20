@@ -37,7 +37,8 @@ object ScanFinish {
     const val HI_FREE_BYTES = 240L shl 20
 
     /** 写真 1 枚：ARCore の姿勢、追跡の区切り、静止画（あれば撮った瞬間の ARCore の姿勢） */
-    class Photo(val pose: Pose, val segment: Int, val stillPose: Pose?)
+    /** focusD・stillFocusD：プレビュー・静止画のピント位置 [D]（-1 は不明、ブリージングの補正に使う） */
+    class Photo(val pose: Pose, val segment: Int, val stillPose: Pose?, val focusD: Float = -1f, val stillFocusD: Float = -1f)
 
     /** 画像の読み込み（sample は縮小の倍率。読めなければ null） */
     interface Source {
@@ -59,6 +60,8 @@ object ScanFinish {
         val useStill: Boolean? = null,
         /** 中止の例外か（同時の調整の失敗と区別する） */
         val isCancel: (Throwable) -> Boolean = { false },
+        /** レンズの焦点距離 [m]（ブリージングの補正、0 なら補正しない） */
+        val lensFocalM: Float = 0f,
     )
 
     class Output(
@@ -100,9 +103,19 @@ object ScanFinish {
     fun run(inp: Input, progress: (String, Int, Int) -> Unit = { _, _, _ -> }): Output {
         val t0 = System.nanoTime()
         fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
-        val src = inp.source; val ck = inp.ck; val threads = inp.threads
+        val ck = inp.ck; val threads = inp.threads
         val used = selectPhotos(inp.photos.size, System.getProperty("s3d.max")?.toIntOrNull() ?: MAX_PHOTOS)
         val recs = used.map { inp.photos[it] }
+        // v0.87.1：ブリージングの補正（画像ごとに基準のピントの画角へ拡大・縮小）。Source の番号は used の番号
+        val breathF = System.getProperty("s3d.breath")?.toDoubleOrNull() ?: inp.lensFocalM.toDouble()
+        val dRef = ScanBreath.reference(recs.map { it.focusD })
+        val zp = DoubleArray(inp.photos.size) { 1.0 }; val zs = DoubleArray(inp.photos.size) { 1.0 }
+        ScanBreath.zooms(breathF, inp.photos.map { it.focusD }, dRef).copyInto(zp)
+        ScanBreath.zooms(breathF, inp.photos.map { it.stillFocusD }, dRef).copyInto(zs)
+        val src = if (breathF > 0.0 && (zp.any { it != 1.0 } || zs.any { it != 1.0 }))
+            ScanBreath.wrap(inp.source, zp, zs, (ck.cx - ck.centerOffset + 0.5) / ck.width, (ck.cy - ck.centerOffset + 0.5) / ck.height) else inp.source
+        val breathLog = "breath f %.2f mm dRef %.2f D zoom preview %.4f..%.4f still %.4f..%.4f\n".format(breathF * 1000, dRef,
+            used.minOf { zp[it] }, used.maxOf { zp[it] }, used.minOf { zs[it] }, used.maxOf { zs[it] })
         val withStill = inp.photos.count { it.stillPose != null }
         val useStill = inp.useStill ?: (withStill >= max(8, (inp.photos.size * STILL_SHARE).toInt()))
         val refW = inp.width ?: widthFor(recs.size)
@@ -212,7 +225,7 @@ object ScanFinish {
         val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
             "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
             "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
-            ba.log + undistortLog + fixLog + ScanPhoto.log(gains) +
+            breathLog + ba.log + undistortLog + fixLog + ScanPhoto.log(gains) +
             (fl?.log ?: "floor not found (ARCore %.4f)\n".format(inp.tableY)) + (shape?.log ?: "prior none\n") +
             "box size %.3f (tapped %.3f)\n".format(bs, inp.boxSize) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, MIN_KEPT)
         return Output(r, used, ba, floorY, fl != null, recs.indices.map { poseOf(it) }, recs.indices.map { stillOk(it) }, useStill, feats.map { it.kp }, log)

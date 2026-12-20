@@ -17,7 +17,9 @@ class FrameRecord(
 )
 
 /** 保存した写真 1 枚（photos/NNNN.jpg）。姿勢はその写真自身のコマのもの */
-class PhotoRecord(val index: Int, val timeNs: Long, val pose: Pose, val exposureS: Float, val blurPx: Float, val segment: Int = 0)
+class PhotoRecord(val index: Int, val timeNs: Long, val pose: Pose, val exposureS: Float, val blurPx: Float, val segment: Int = 0,
+    /** v0.87.1：プレビューのピント位置 [D]（-1 は不明）。ブリージングの補正に使う */
+    val focusD: Float = -1f)
 
 class ScanMeta(
     val appVersion: String,
@@ -172,7 +174,7 @@ object ScanExport {
             if (i > 0) s.append(",")
             s.append("\n    {\"file\": \"photos/%04d.jpg\", \"timeNs\": ".format(p.index)).append(p.timeNs)
                 .append(", \"R\": ").append(arr(p.pose.r)).append(", \"t\": ").append(arr(p.pose.t))
-                .append(", \"exposureS\": ").append(f(p.exposureS)).append(", \"blurPx\": ").append(f(p.blurPx)).append(", \"segment\": ").append(p.segment).append("}")
+                .append(", \"exposureS\": ").append(f(p.exposureS)).append(", \"blurPx\": ").append(f(p.blurPx)).append(", \"focusD\": ").append(f(p.focusD)).append(", \"segment\": ").append(p.segment).append("}")
         }
         s.append("\n  ]\n}\n")
         return s.toString()
