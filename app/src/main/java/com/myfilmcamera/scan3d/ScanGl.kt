@@ -153,7 +153,8 @@ internal class ScanGl {
      * 写真の向きの升目を、物のまわりの半球（半径 radius）に大きな点で描く（v0.62.0）。
      * 緑＝写真あり、赤＝まだ（低い 3 段だけ。上の 2 段は灰）、白＝いまの位置。点の方向から撮れば埋まる
      */
-    fun drawDome(mvp: FloatArray, center: FloatArray, radius: Float, cells: BooleanArray, camCell: Int, sizePx: Float) {
+    /** counts：升目ごとの写真の枚数。欲しい枚数（COVER_NEED）に届いたら緑、途中は黄、足りない升は赤 */
+    fun drawDome(mvp: FloatArray, center: FloatArray, radius: Float, counts: IntArray, camCell: Int, sizePx: Float) {
         val az = ScanParams.COVER_AZ; val el = ScanParams.COVER_EL
         val elMid = floatArrayOf(-15f, 10f, 30f, 50f, 75f)
         val d = FloatArray(az * el * 6)
@@ -165,8 +166,9 @@ internal class ScanGl {
             d[i * 6 + 2] = center[2] + (radius * kotlin.math.cos(th) * kotlin.math.cos(ph)).toFloat()
             val (r, g, b) = when {
                 i == camCell -> Triple(1f, 1f, 1f)
-                cells[i] -> Triple(0.24f, 0.85f, 0.35f)
-                e <= 2 -> Triple(1f, 0.2f, 0.2f)
+                counts[i] >= maxOf(1, ScanParams.COVER_NEED[e]) -> Triple(0.24f, 0.85f, 0.35f)
+                counts[i] > 0 && ScanParams.COVER_NEED[e] > 0 -> Triple(1f, 0.8f, 0.1f)
+                ScanParams.COVER_NEED[e] > 0 -> Triple(1f, 0.2f, 0.2f)
                 else -> Triple(0.55f, 0.55f, 0.55f)
             }
             d[i * 6 + 3] = r; d[i * 6 + 4] = g; d[i * 6 + 5] = b

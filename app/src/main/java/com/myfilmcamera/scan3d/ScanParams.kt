@@ -66,10 +66,15 @@ data class ScanParams(
         /** 撮った方向の升目：方位 12 × 仰角 5 */
         const val COVER_AZ = 12
         const val COVER_EL = 5
+        /**
+         * 仰角の段ごとに 1 升（30°）で欲しい写真の枚数（v0.86.0）。091358 は 73% が 20° 超の見下ろしで、前・背を正面寄りに写す写真が
+         * 各 9 枚しかなく、凹凸の視差が取れなかった。0〜20° は 5 枚（1 つの面 90° に 15 枚）、20〜40° は 2 枚。0 は欲しい枚数なし
+         */
+        val COVER_NEED = intArrayOf(0, 5, 2, 0, 0)
 
         val OBJECT = ScanParams(ScanTarget.OBJECT, boxMinM = 0.2f, boxMaxM = 1.5f, boxDefaultM = 0.6f,
             voxelMinM = 0.003f, voxelMaxM = 0.008f, depthMinM = 0.15f, depthMaxM = 2.5f,
-            keyMinMoveM = 0.015f, maxVoxels = 2_000_000, bestDistMinM = 0.25f, bestDistMaxM = 0.40f)
+            keyMinMoveM = 0.015f, maxVoxels = 2_000_000, bestDistMinM = 0.30f, bestDistMaxM = 0.40f)
         val ROOM = ScanParams(ScanTarget.ROOM, boxMinM = 1.5f, boxMaxM = 6f, boxDefaultM = 4f,
             voxelMinM = 0.01f, voxelMaxM = 0.02f, depthMinM = 0.3f, depthMaxM = 5f,
             keyMinMoveM = 0.05f, maxVoxels = 4_000_000, bestDistMinM = 0.8f, bestDistMaxM = 2.5f)

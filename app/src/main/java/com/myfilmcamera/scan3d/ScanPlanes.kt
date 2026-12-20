@@ -34,7 +34,8 @@ object ScanPlanes {
     const val ISLAND_DEG = 45.0
     const val ISLAND_SPIKE_AREA = 0.002   // 20 cm²
 
-    class Result(val mesh: Mesh, val plane: IntArray, val log: String)
+    /** planes：平面ごとの (nx, ny, nz, d)（plane の番号の順） */
+    class Result(val mesh: Mesh, val plane: IntArray, val log: String, val planes: List<DoubleArray> = emptyList())
 
     fun run(m: Mesh): Result {
         val p = m.positions; val F = m.indices; val nt = m.triangleCount; val nv = m.vertexCount
@@ -322,7 +323,7 @@ object ScanPlanes {
         val inPlane = (0 until nt).filter { seg[it] >= 0 }.sumOf { ta[it] } / maxOf(1e-12, ta.sum())
         val log = "planes %d area %.2f absorbed %d merged $mergedPl flattened $flattened islands $islands snapped %d move avg %.1f max %.1f mm reverted %d clipped $clipped dents $dents dropped $dropped\n".format(
             planes.size, inPlane, absorbed, moved, if (moved > 0) sumMove / moved * 1000 else 0.0, maxMove * 1000, reverted)
-        return Result(out, seg2, log)
+        return Result(out, seg2, log, planes.map { it.copyOf() })
     }
 
     /** 面積の重みの主成分で平面（三角形の頂点と重心） */

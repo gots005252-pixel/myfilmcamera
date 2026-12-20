@@ -960,7 +960,13 @@ object ScanRefine {
             // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
             val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
             sp?.let { log.append(it.log) }
-            ScanTexture.run(sp?.mesh ?: s, imgs, texHiScale, texPaint ?: texHi, sp?.plane).also { log.append(it.log); lap("texture") }
+            // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
+            val rp = if (sp == null || texHi == null || System.getProperty("s3d.relief") == "0") null else try {
+                val maps = ScanRelief.measure(sp.mesh, sp.plane, sp.planes, s, imgs.map { it.pose }) { k -> texHi(k) }
+                log.append(ScanRelief.lastLog)
+                if (maps.isEmpty()) null else ScanRelief.displace(sp.mesh, sp.plane, maps).also { log.append(ScanRelief.lastLog); lap("relief") }
+            } catch (e: OutOfMemoryError) { log.append("relief failed: out of memory\n"); null }
+            ScanTexture.run(rp?.first ?: sp?.mesh ?: s, imgs, texHiScale, texPaint ?: texHi, rp?.second ?: sp?.plane).also { log.append(it.log); lap("texture") }
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
     }

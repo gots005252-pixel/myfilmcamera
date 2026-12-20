@@ -61,6 +61,8 @@ data class ScanUi(
     val lostThumb: android.graphics.Bitmap? = null,
     /** 外れてから回った角度 [°]（ジャイロ） */
     val turnDeg: Float = 0f,
+    /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 COVER_NEED と比べる） */
+    val coverCounts: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
     /** 戻って、落ち着くのを待っている */
     val settling: Boolean = false,
 )
@@ -562,7 +564,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 if (scanning) {
                     val cp = a.pose.inverse().compose(cam.pose)
                     camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
-                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, coverage.cells, camCell, 22f)
+                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
             }
             if (phase == Phase.SCANNING && watchTracking(cam, a)) try { processFrame(frame, cam, a) } catch (e: Throwable) { diag.error(e) }
@@ -948,7 +950,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
             if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photos.size, diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
             lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null, turnDeg = turnDeg,
-            settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs)
+            settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
+            coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] })
         main.post { onUi(ui) }
     }
 
