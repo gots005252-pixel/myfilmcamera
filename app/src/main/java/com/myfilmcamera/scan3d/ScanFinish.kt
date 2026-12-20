@@ -81,6 +81,34 @@ object ScanFinish {
     fun selectPhotos(n: Int, cap: Int = MAX_PHOTOS): List<Int> =
         if (n <= cap) List(n) { it } else List(cap) { Math.round(it * (n - 1).toDouble() / (cap - 1)).toInt() }
 
+    /**
+     * v0.88.0：見る向き（物の中心からの方位 AZ_BINS・高さの帯 EL_EDGES）の升ごとに順番に選ぶ。番号順に等間隔だと
+     * 低い所から撮った写真が 16 枚中 6 枚しか残らず、背面の下が崩れた（175309）。升の中では静止画のある写真、次に番号の離れた写真
+     */
+    fun selectByView(photos: List<Photo>, center: FloatArray, cap: Int = MAX_PHOTOS): List<Int> {
+        if (photos.size <= cap) return photos.indices.toList()
+        val cells = HashMap<Int, ArrayList<Int>>()
+        for ((i, ph) in photos.withIndex()) {
+            val x = ph.pose.t[0] - center[0]; val y = ph.pose.t[1] - center[1]; val z = ph.pose.t[2] - center[2]
+            val el = Math.toDegrees(Math.atan2(y.toDouble(), Math.hypot(x.toDouble(), z.toDouble())))
+            val az = (Math.toDegrees(Math.atan2(x.toDouble(), z.toDouble())) + 360.0) % 360.0
+            val key = (az / (360.0 / AZ_BINS)).toInt().coerceIn(0, AZ_BINS - 1) * 10 + EL_EDGES.count { el >= it }
+            cells.getOrPut(key) { ArrayList() } += i
+        }
+        val picked = ArrayList<Int>(); val left = cells.values.map { ArrayList(it) }
+        val mine = left.map { ArrayList<Int>() }
+        while (picked.size < cap && left.any { it.isNotEmpty() }) for ((c, l) in left.withIndex()) {
+            if (picked.size >= cap || l.isEmpty()) continue
+            // 静止画のある写真を先に。その中で、この升で選んだ写真から番号が一番離れたもの（同じ瞬間の重複を避ける）
+            val pool = l.filter { photos[it].stillPose != null }.ifEmpty { l }
+            val best = pool.maxByOrNull { i -> mine[c].minOfOrNull { kotlin.math.abs(it - i) } ?: Int.MAX_VALUE }!!
+            l.remove(best); mine[c] += best; picked += best
+        }
+        return picked.sorted()
+    }
+    const val AZ_BINS = 12
+    val EL_EDGES = doubleArrayOf(5.0, 25.0, 50.0)
+
     fun widthFor(count: Int): Int {
         val rt = Runtime.getRuntime(); System.gc()
         val free = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) - RESERVE_BYTES
@@ -104,7 +132,8 @@ object ScanFinish {
         val t0 = System.nanoTime()
         fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
         val ck = inp.ck; val threads = inp.threads
-        val used = selectPhotos(inp.photos.size, System.getProperty("s3d.max")?.toIntOrNull() ?: MAX_PHOTOS)
+        val cap = System.getProperty("s3d.max")?.toIntOrNull() ?: MAX_PHOTOS
+        val used = if (System.getProperty("s3d.select") == "index") selectPhotos(inp.photos.size, cap) else selectByView(inp.photos, inp.boxCenter, cap)
         val recs = used.map { inp.photos[it] }
         // v0.87.1：ブリージングの補正（画像ごとに基準のピントの画角へ拡大・縮小）。Source の番号は used の番号
         val breathF = System.getProperty("s3d.breath")?.toDoubleOrNull() ?: inp.lensFocalM.toDouble()

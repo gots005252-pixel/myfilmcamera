@@ -25,7 +25,7 @@ fun main(args: Array<String>) {
     val ck = Intrinsics(ckS[0], ckS[1], ckS[2], ckS[3], ckS[4].toInt(), ckS[5].toInt(), ckS[6])
     // v0.87.1：ピント位置（photos の focusD・stills の focusDiopter）とレンズの焦点距離（shutter の lensMm）
     val focusOf = Regex("\\{\"file\":\\s*\"([^\"]+)\"[^}]*?\"focusD\":\\s*(-?[0-9.]+)").findAll(js).associate { it.groupValues[1] to it.groupValues[2].toFloat() }
-    val lensM = (Regex("lensMm ([0-9.]+)").find(js)?.groupValues?.get(1)?.toFloat() ?: 0f) / 1000f
+    val lensM = (Regex("lensMm ([0-9.]+)").find(js + (File(dir, "diag.txt").takeIf { it.exists() }?.readText() ?: ""))?.groupValues?.get(1)?.toFloat() ?: 0f) / 1000f
     val ph = Regex("\\{\"file\":\\s*\"([^\"]+)\"[^}]*?\"R\":\\s*\\[([^\\]]*)\\],\\s*\"t\":\\s*\\[([^\\]]*)\\][^}]*?\"segment\":\\s*(\\d+)\\}").findAll(js).map {
         Triple(it.groupValues[1], Pose(nums(it.groupValues[2]).toFloatArray(), nums(it.groupValues[3]).toFloatArray()), it.groupValues[4].toInt())
     }.toList().let { all -> System.getProperty("s3d.until")?.toInt()?.let { u -> all.filter { Regex("(\\d+)\\.jpg").find(it.first)!!.groupValues[1].toInt() <= u } } ?: all }

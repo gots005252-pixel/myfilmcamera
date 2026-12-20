@@ -34,8 +34,7 @@ import kotlin.math.abs
  *  プレビュー：画面の中央（物の写るところ）だけを見る連続 AF（CONTINUOUS_VIDEO：迷いにくく、急に動かない。ソニーの AF-C と同じ考え）。
  *  静止画：ARCore で分かる物までの距離からピント位置を先に決め（Pixel のレーザー補助 AF と同じ考え）、レンズを送る 1 枚を先に撮って
  *  止まってから本番を撮る（captureBurst の 2 枚、1 枚目は捨てる）。ピントで変わる画角（ブリージング）は仕上げで画像ごとに直す（ScanBreath）。
- * v0.87.0：プレビューは ARCore を動かす前に自動露出で 1 回測り、露出時間 PREVIEW_MAX_S 以下の手動露出に固定して ARCore を始める
- * （ARCore が動いてからは送り直せないため）。
+ * v0.88.0：プレビューの露出を ARCore の前に固定する試み（v0.87.x）は効かなかった（175309 で 8〜30 ms、ARCore が自動露出に戻す）ので外した。
  */
 class ScanSharedCamera(
     context: Context,
@@ -73,10 +72,6 @@ class ScanSharedCamera(
     private var focusCalib = "?"
     private var activeW = 0; private var activeH = 0
     @Volatile var stillsLensMoving = 0; private set
-    /** 固定したプレビューの露出（null なら測る前） */
-    @Volatile var previewLock: ScanShutter.Plan? = null; private set
-    @Volatile private var metered = false
-    private var meterT = 0f; private var meterIso = 0; private var meterFrames = 0; private var meterStartMs = 0L
 
     // 撮った静止画：Image と結果はどちらが先に届くか決まっていないので、センサーの時刻で組にする
     private class Meta(val index: Int, val exposureS: Float, val iso: Int, val focus: Float)
@@ -93,9 +88,8 @@ class ScanSharedCamera(
     fun summary(): String {
         val s = stillSize; val p = lastPlan
         if (reader == null && maxStillW == 0) return "still none (shared camera, ARCore AE)"
-        val lk = previewLock
         val head = "af video+center, still predictive (min %.1f D, %s, lensMm %.3f, moving %d)".format(minFocusD, focusCalib, lensFocalM * 1000f, stillsLensMoving) +
-            (if (lk != null) " preview 1/%.0f s ISO %d".format(1f / lk.timeS, lk.iso) else " preview auto") + "; "
+            "; "
         return head + "still yuv ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
             (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax"
     }
@@ -163,62 +157,18 @@ class ScanSharedCamera(
             d.createCaptureSession(all, shared.createARSessionStateCallback(object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     capture = s
-                    // 開き直しのたびに測り直す
-                    metered = false; previewLock = null; meterFrames = 0; meterStartMs = System.currentTimeMillis()
-                    try { s.setRepeatingRequest(b.build(), meter(s, d, ar), handler) } catch (x: Exception) { if (!closing) onFail("プレビューを始められません：${x.message}") }
-                    // 結果が届かなくても ARCore は始める（測れなければ自動露出のまま）
-                    handler.postDelayed({ if (!metered && !closing && capture === s) lockPreview(s, d, ar) }, METER_MS + 500)
+                    try { s.setRepeatingRequest(b.build(), null, handler) } catch (x: Exception) { if (!closing) onFail("プレビューを始められません：${x.message}") }
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) { if (!closing) onFail("カメラの設定に失敗") }
-                // ARCore は露出を固定してから始める（lockPreview）。onActive では始めない
-                override fun onActive(s: CameraCaptureSession) {}
+                override fun onActive(s: CameraCaptureSession) {
+                    if (arActive || closing) return
+                    try { session.resume(); arActive = true; onInfo(if (reader != null) "写真：静止画（YUV）${stillSize?.width}×${stillSize?.height}" else "写真：静止画なし（ARCore の露出）") }
+                    catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
+                }
             }, handler), handler)
         } catch (x: Exception) {
             if (!closing) onFail("${x.javaClass.simpleName} ${x.message ?: ""}")
         }
-    }
-
-    /** 自動露出の結果を数コマ見て、落ち着いたら（最長 METER_MS）プレビューの露出を固定する */
-    private fun meter(s: CameraCaptureSession, d: CameraDevice, ar: List<android.view.Surface>) = object : CameraCaptureSession.CaptureCallback() {
-        override fun onCaptureCompleted(cs: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
-            if (metered || closing) return
-            val t = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
-            val iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
-            meterT = t / 1e9f; meterIso = iso; meterFrames++
-            val ae = res.get(CaptureResult.CONTROL_AE_STATE)
-            val settled = meterFrames >= 10 && (ae == CameraMetadata.CONTROL_AE_STATE_CONVERGED || ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED)
-            if (settled || System.currentTimeMillis() - meterStartMs > METER_MS) lockPreview(s, d, ar)
-        }
-    }
-
-    /** プレビューを手動露出（短いシャッター）に切り替えてから ARCore を始める */
-    private fun lockPreview(s: CameraCaptureSession, d: CameraDevice, ar: List<android.view.Surface>) {
-        metered = true
-        val e = meterT * meterIso
-        val cap = kotlin.math.min(PREVIEW_ISO_MAX, isoMax).toFloat()
-        val p = ScanShutter.split(e, isoMin, isoMax, cap, tMinDev, kotlin.math.min(tMaxDev, ScanShutter.MAX_S), PREVIEW_MAX_S)
-        previewLock = if (meterIso > 0) p else null
-        if (previewLock != null) try {
-            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-            for (x in ar) b.addTarget(x)
-            common(b)
-            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
-            b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
-            b.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
-            s.setRepeatingRequest(b.build(), null, handler)
-        } catch (x: Exception) {
-            // 手動にできなければ自動露出のまま始める（撮影は止めない）
-            previewLock = null
-            onInfo("プレビューの露出を固定できません：${x.message ?: ""}")
-        }
-        if (arActive || closing) return
-        try {
-            session.resume(); arActive = true
-            val lk = previewLock
-            onInfo((if (lk != null) "プレビュー 1/%.0f s ISO %d・".format(1f / lk.timeS, lk.iso) else "") +
-                (if (reader != null) "写真：静止画（YUV）${stillSize?.width}×${stillSize?.height}" else "写真：静止画なし"))
-        } catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
     }
 
     /** プレビューと静止画で同じにする設定：中央を見る連続 AF、手ぶれ補正は切る */
@@ -272,7 +222,9 @@ class ScanSharedCamera(
                 // レンズを送る 1 枚（捨てる）→ 本番。手動のピントでないときは本番だけ
                 b.setTag(REAL)
                 val real = b.build()
-                val reqs = if (manual) listOf(b.apply { setTag(LEAD) }.build(), real) else listOf(real)
+                // v0.88.0：送る 1 枚では足りず 254 枚中 228 枚がレンズの動いている間だった（175309）→ LEAD_FRAMES 枚（約 0.1 s）待つ
+                val lead = b.apply { setTag(LEAD) }.build()
+                val reqs = if (manual) List(LEAD_FRAMES) { lead } + real else listOf(real)
                 s.captureBurst(reqs, object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureStarted(cs: CameraCaptureSession, req: CaptureRequest, timestamp: Long, frameNumber: Long) {
                         if (req.tag == REAL) wantTs = timestamp
@@ -353,12 +305,8 @@ class ScanSharedCamera(
         const val STILL_ISO_MAX = 3200
         /** AF で見る画面中央の割合（縦横とも） */
         const val AF_REGION_SHARE = 0.3f
+        const val LEAD_FRAMES = 3
         private const val LEAD = "lead"
         private const val REAL = "real"
-        /** プレビューの露出時間の上限（横 960 で 8°/s のときぶれ約 1 px） */
-        const val PREVIEW_MAX_S = 1f / 333
-        const val PREVIEW_ISO_MAX = 3200
-        /** 自動露出が落ち着くのを待つ最長 [ms] */
-        const val METER_MS = 1500L
     }
 }
