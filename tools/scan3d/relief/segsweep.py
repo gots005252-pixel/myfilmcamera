@@ -1,10 +1,10 @@
 """v0.91 試作：正射画像を小領域（格子から育てた分水嶺）に分け、領域全体を窓にした平面掃引を 2 つの帯域で行い、
 掃引の曲線が似た隣どうしを合わせて面にする。網（細かい帯域）と奥のコーン（粗い帯域）を別々に測り、手前の面を採る。
-使い方: python3 -I segsweep.py <Scan_dir> <Harness 出力> <平面番号> [枚数=10] [cos の下限=0.75]
+使い方: python3 -I segsweep.py <Scan_dir> <Harness 出力> <平面番号> [枚数=16] [cos の下限=0.6] [--step=2.5] --sp-only
 前提: ortho.py を先に実行（ortho<pi>.npz）。出力: <out>/seg<pi>.png、seg<pi>.npz（labels、高さ [mm]、曲線）"""
 import sys, numpy as np, cv2
 S, O, pi = sys.argv[1], sys.argv[2], int(sys.argv[3])
-NV = int(sys.argv[4]) if len(sys.argv) > 4 else 10; CM = float(sys.argv[5]) if len(sys.argv) > 5 else 0.75
+NV = int(sys.argv[4]) if len(sys.argv) > 4 and not sys.argv[4].startswith('--') else 16; CM = float(sys.argv[5]) if len(sys.argv) > 5 and not sys.argv[5].startswith('--') else 0.6
 d = np.load(f'{O}/ortho{pi}.npz'); img = d['img']; up = int(d['up']); res = float(d['res']); mm = res * 1000 / up
 g = [float(x) for x in open(f'{O}/geo{pi}.txt').read().split()]
 o, e1, e2, n = np.array(g[0:3]), np.array(g[3:6]), np.array(g[6:9]), np.array(g[9:12])
@@ -34,7 +34,8 @@ print('views', len(views))
 # 2) 小領域：正射画像の明るさを 1 mm 程度でならし、約 6 mm 間隔の格子を種にした分水嶺
 gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 sm = cv2.medianBlur(cv2.createCLAHE(2, (8, 8)).apply(gray), 2 * int(1.0 / mm) + 1)
-step = int(6 / mm)
+STEP = float(next((a.split('=')[1] for a in sys.argv if a.startswith('--step=')), 2.5))
+step = max(4, int(STEP / mm))
 mk = np.zeros((H, W), np.int32); k = 1
 for y in range(step // 2, H, step):
     for x in range(step // 2, W, step): mk[y, x] = k; k += 1
@@ -76,7 +77,7 @@ def sweep(lab, nl):
     with np.errstate(invalid='ignore'): return sc / cnt
 
 sc = sweep(sp, NL)
-np.savez(f'{O}/sp{pi}.npz', sp=sp, sc=sc, hs=HS, sm=sm, mm=mm)
+np.savez(f'{O}/sp{pi}.npz', sp=sp, sc=sc, hs=HS, sm=sm, mm=mm, step=STEP)
 if '--sp-only' in sys.argv: sys.exit(0)
 # 4) 隣どうしを合わせる：両帯域の曲線の相関が高く、最良の高さが近いもの（Union-Find）
 par = np.arange(NL)
