@@ -65,6 +65,8 @@ data class ScanUi(
     val coverCounts: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
     /** 戻って、落ち着くのを待っている */
     val settling: Boolean = false,
+    /** v0.89.0：写真どうしと ARCore の姿勢が食い違う（箱がずれている）ときの中央値 [px]。なければ null */
+    val driftPx: Float? = null,
 )
 
 /**
@@ -122,6 +124,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val gq = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
     private var gyroTs = 0L
     @Volatile private var lastThumb: android.graphics.Bitmap? = null
+
+    // v0.89.0：箱のずれの見張り（写真ごと、専用のスレッド。積み上げを待たせない）
+    private val drift = ScanDrift()
+    private val driftExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-drift").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    private val driftBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var driftPx = 0f
+    @Volatile private var driftUntilMs = 0L
 
     /** ジャイロの生の値（主スレッドから） */
     fun onGyro(x: Float, y: Float, z: Float, tsNs: Long) {
@@ -321,6 +330,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         // 消している途中の seen を使い、diag も書き込み中に 0 に戻していた）
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
         segment = 0; lostSinceNs = 0L; resumeAtNs = 0L; lastGoodRel = null; lastThumb = null
+        driftUntilMs = 0L; driftExec.execute { drift.reset() }
         newPoints = null; pointsChanged = true
         starting = true
         worker.execute {
@@ -490,7 +500,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun release() {
         anchor?.detach(); anchor = null
         worker.execute { clearJpegs() }
-        worker.shutdown()
+        worker.shutdown(); driftExec.shutdown()
     }
 
     private fun resetOnWorker() {
@@ -812,6 +822,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val idx = photoCount.getAndIncrement()
         val focusNow = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
         val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment, focusNow)
+        watchDrift(frame, yuv, pose, idx)
         if (taker != null) {
             // 静止画の露出：物（箱の写る範囲の中央）の明るさを目標に、プレビューの露出量から決める（逆光・明暗差の対策）
             val iso = try { frame.imageMetadata.getInt(ImageMetadata.SENSOR_SENSITIVITY) } catch (x: Exception) { 100 }
@@ -840,6 +851,22 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 lastThumb = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })
                 diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
             } catch (x: Throwable) { diag.error(x) } finally { photoPending.decrementAndGet() }
+        }
+    }
+
+    /** v0.89.0：前の写真と照合して、ARCore の姿勢と食い違えば知らせる（見張りが詰まっていれば、この写真は飛ばす） */
+    private fun watchDrift(frame: Frame, yuv: Triple<ByteArray, Int, Int>, pose: Pose, idx: Int) {
+        if (!driftBusy.compareAndSet(false, true)) return
+        val ii = frame.camera.imageIntrinsics
+        val f = ii.focalLength; val pp = ii.principalPoint; val sx = yuv.second.toFloat() / ii.imageDimensions[0]
+        driftExec.execute {
+            try {
+                val (nv, w, h) = yuv
+                val r = drift.check(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx) ?: return@execute
+                diag.drift(idx, r.pairs, r.medPx, r.drift)
+                if (r.drift) { driftPx = r.medPx; driftUntilMs = System.currentTimeMillis() + ScanDrift.HOLD_MS }
+                else if (r.pairs >= ScanDrift.MIN_PAIRS) driftUntilMs = 0L
+            } catch (x: Throwable) { diag.error(x) } finally { driftBusy.set(false) }
         }
     }
 
@@ -962,7 +989,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photos.size, diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
             lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null, turnDeg = turnDeg,
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
-            coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] })
+            coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] },
+            driftPx = if (phase == Phase.SCANNING && now < driftUntilMs) driftPx else null)
         main.post { onUi(ui) }
     }
 

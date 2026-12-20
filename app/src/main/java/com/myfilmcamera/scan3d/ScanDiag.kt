@@ -36,6 +36,15 @@ class ScanDiag {
     fun recovered(gapMs: Long, poseDeg: Float, gyroDeg: Float, moveMm: Float, newSegment: Boolean) {
         if (recoveries.size < 30) recoveries += "gap ${gapMs}ms rot pose %.1f gyro %.1f move %.0fmm%s".format(poseDeg, gyroDeg, moveMm, if (newSegment) " NEW SEGMENT" else "")
     }
+    /** v0.89.0：箱のずれの見張り（写真ごとの照合の数・食い違い） */
+    @Volatile var driftChecks = 0
+    private val drifts = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val driftS = Stat()
+    fun drift(photo: Int, pairs: Int, medPx: Float, flagged: Boolean) {
+        driftChecks++
+        if (pairs >= ScanDrift.MIN_PAIRS) synchronized(this) { driftS.add(medPx.toDouble()) }
+        if (flagged && drifts.size < 40) drifts += "photo $photo pairs $pairs med %.2fpx".format(medPx)
+    }
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
     private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
     private val isoS = Stat(); private val motionS = Stat()
@@ -50,13 +59,13 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
         synchronized(this) { lag.n = 0; lag.sum = 0.0; lag.min = Double.MAX_VALUE; lag.max = -Double.MAX_VALUE
             blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
             grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
             matchS.n = 0; matchS.sum = 0.0; matchS.min = Double.MAX_VALUE; matchS.max = -Double.MAX_VALUE
             expo.n = 0; expo.sum = 0.0; expo.min = Double.MAX_VALUE; expo.max = -Double.MAX_VALUE
-            for (st in listOf(isoS, motionS)) { st.n = 0; st.sum = 0.0; st.min = Double.MAX_VALUE; st.max = -Double.MAX_VALUE } }
+            for (st in listOf(isoS, motionS, driftS)) { st.n = 0; st.sum = 0.0; st.min = Double.MAX_VALUE; st.max = -Double.MAX_VALUE } }
     }
 
     fun verdict(v: ScanGuide.Verdict) { verdicts[v.ordinal]++ }
@@ -85,6 +94,8 @@ class ScanDiag {
         append("MyFilmCamera 3D scan diag\napp $version\n")
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
+        append("drift checks $driftChecks medPx $driftS flagged ${drifts.size}\n")
+        if (drifts.isNotEmpty()) append("  " + drifts.joinToString("\n  ") + "\n")
         append("depthIntrinsics $depthBase\n")
         append("cameraChosen $cameraChosen\n")
         append("shutter $shutter\n")

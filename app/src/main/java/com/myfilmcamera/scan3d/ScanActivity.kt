@@ -327,6 +327,9 @@ class ScanActivity : ComponentActivity() {
             ScanEngine.Phase.SCANNING -> when (u.verdict) {
                 ScanGuide.Verdict.NOT_TRACKING -> if (u.settling) "戻りました。落ち着くまで止めてください"
                     else (u.lost ?: "追跡が外れました") + "。半透明の写真と同じ眺めに戻してください（外れてから ${u.turnDeg.toInt()}° 回転）"
+                else -> null
+            } ?: u.driftPx?.let { "箱がずれています（写真と位置の食い違い ${"%.1f".format(it)} px）。止まって、少し前に撮った所へゆっくり戻してください" }
+            ?: when (u.verdict) {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
                 else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
