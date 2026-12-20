@@ -72,7 +72,7 @@ fun main(args: Array<String>) {
         ImageIO.write(bi, "png", File(dd, "m%03d%s.png".format(k, if (m == null) "_x" else ""))) } } }
     val threads = System.getProperty("s3d.threads")?.toIntOrNull() ?: 2
     val t0 = System.nanoTime()
-    val o = try { ScanFinish.run(ScanFinish.Input(photos, source, ck, floatArrayOf(box[0], box[1], box[2]), box[3], 0f, threads,
+    val o = try { ScanFinish.run(ScanFinish.Input(photos, source, ck, floatArrayOf(box[0], box[1], box[2]), (System.getProperty("s3d.tapped")?.toFloat() ?: box[3]), 0f, threads,
         System.getProperty("s3d.width")?.toIntOrNull(), useStill = stillMap.isNotEmpty(), lensFocalM = lensM))
     } catch (b: ScanFinish.BaOnly) {  // -Ds3d.baonly=1：同時の調整までで止め、姿勢だけ書く（撮影中に裏で回す試験用）
         File(out, "poses.txt").printWriter().use { w -> b.used.forEachIndexed { i, k -> w.println(ph[k].first + " " + b.ba.rot[i].joinToString(" ") + " " + b.ba.pos[i].joinToString(" ")) }

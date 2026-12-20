@@ -929,7 +929,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             try {
                 val (nv, w, h) = yuv
                 val r = drift.check(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx) ?: return@execute
-                diag.drift(idx, r.pairs, r.medPx, r.drift)
+                diag.drift(idx, r.pairs, r.medPx, r.drift, r.pairs >= ScanDrift.MIN_PAIRS)
                 if (r.drift) { driftPx = r.medPx; driftUntilMs = System.currentTimeMillis() + ScanDrift.HOLD_MS }
                 else if (r.pairs >= ScanDrift.MIN_PAIRS) driftUntilMs = 0L
             } catch (x: Throwable) { diag.error(x) } finally { driftBusy.set(false) }

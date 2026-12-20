@@ -45,9 +45,10 @@ class ScanDiag {
     fun focusErr(d: Float) = synchronized(this) { focusE.add(d.toDouble()) }
     private val drifts = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val driftS = Stat()
-    fun drift(photo: Int, pairs: Int, medPx: Float, flagged: Boolean) {
+    /** counted：組が判定に足りた（ScanDrift.MIN_PAIRS 以上） */
+    fun drift(photo: Int, pairs: Int, medPx: Float, flagged: Boolean, counted: Boolean) {
         driftChecks++
-        if (pairs >= ScanDrift.MIN_PAIRS) synchronized(this) { driftS.add(medPx.toDouble()) }
+        if (counted) synchronized(this) { driftS.add(medPx.toDouble()) }
         if (flagged && drifts.size < 40) drifts += "photo $photo pairs $pairs med %.2fpx".format(medPx)
     }
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
