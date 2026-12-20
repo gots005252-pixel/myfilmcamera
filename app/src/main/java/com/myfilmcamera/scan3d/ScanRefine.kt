@@ -851,7 +851,7 @@ object ScanRefine {
     fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
             texHiScale: Float = 1f, texHi: ((Int) -> Img?)? = null,
             ctrl: List<FloatArray> = emptyList(),
-            progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texAlt: ((Int) -> Img?)? = null): Result {
+            progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texPaint: ((Int) -> Img?)? = null): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
         fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
@@ -957,7 +957,10 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m)
             lap("simplify tris ${s.triangleCount}")
-            ScanTexture.run(s, imgs, texHiScale, texHi, texAlt).also { log.append(it.log); lap("texture") }
+            // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
+            val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
+            sp?.let { log.append(it.log) }
+            ScanTexture.run(sp?.mesh ?: s, imgs, texHiScale, texPaint ?: texHi, sp?.plane).also { log.append(it.log); lap("texture") }
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
     }
