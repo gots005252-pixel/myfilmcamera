@@ -196,6 +196,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var lastPhoto: Pose? = null
     /** 静止画で撮るときのプレビューのぶれの緩め（v0.75.0） */
     private val STILL_BLUR_RELAX = 1.6f
+    private val STILL_BLUR_MAX_FHD = 1.5f
     @Volatile private var lastObjLuma = -1f
     private val photoCount = AtomicInteger(0)
     // v0.69.0：升目（−1〜59 を 0〜60 に）ごとの、残している写真の枚数と一番大きなぶれ。写真は worker で入れ替える
@@ -790,6 +791,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val blur = ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, exposureS, focalPx)
         // 静止画で撮るときは、色と輪郭は静止画（1/250 s）から取るので、プレビューのぶれは特徴点に効く分だけ緩める
         if (blur > ScanParams.PHOTO_BLUR_MAX_PX * (if (taker != null) STILL_BLUR_RELAX else 1f)) return
+        // v0.87.0：静止画（1/250 s）のぶれも見積もり、横 1920 で STILL_BLUR_MAX_FHD を超えそうなら撮らない
+        if (taker != null) {
+            val w = try { frame.camera.imageIntrinsics.imageDimensions[0] } catch (x: Exception) { 0 }
+            if (w > 0 && ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, ScanShutter.TARGET_S, focalPx * 1920f / w) > STILL_BLUR_MAX_FHD) return
+        }
         // v0.69.0：同じ向き（升目）に PHOTO_PER_CELL 枚そろっていたら、一番ぶれた写真より十分鮮明なときだけ撮って入れ替える
         val slot = coverage.cell(pose.t) + 1
         if (cellCount[slot] >= PHOTO_PER_CELL && blur >= cellWorst[slot] * REPLACE_RATIO) return

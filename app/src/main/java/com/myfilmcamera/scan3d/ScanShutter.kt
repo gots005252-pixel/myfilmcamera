@@ -29,9 +29,9 @@ object ScanShutter {
         min((autoIso * ISO_GAIN_MAX).coerceIn(ISO_CAP_MIN, ISO_CAP_MAX), isoMax.toFloat())
 
     /** 露出量 e を、シャッターと ISO に振り分ける */
-    fun split(e: Float, isoMin: Int, isoMax: Int, cap: Float, tMinDev: Float = MIN_S, tMaxDev: Float = MAX_S): Plan {
+    fun split(e: Float, isoMin: Int, isoMax: Int, cap: Float, tMinDev: Float = MIN_S, tMaxDev: Float = MAX_S, target: Float = TARGET_S): Plan {
         val tLo = max(MIN_S, tMinDev); val tHi = min(MAX_S, tMaxDev)
-        var t = TARGET_S.coerceIn(tLo, tHi)
+        var t = target.coerceIn(tLo, tHi)
         var iso = e / t
         if (iso > cap) { iso = cap; t = (e / iso).coerceAtMost(tHi) }
         // v0.79.1：一番遅いシャッターでも足りないときも ISO の上限は超えない（暗く写し、明るさは仕上げの色合わせで戻す）。

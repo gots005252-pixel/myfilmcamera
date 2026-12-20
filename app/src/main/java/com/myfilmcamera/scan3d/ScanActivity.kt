@@ -241,7 +241,8 @@ class ScanActivity : ComponentActivity() {
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
             cfg.depthMode = if (depthOk) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
-            cfg.focusMode = Config.FocusMode.AUTO
+            // v0.87.0：共有カメラではピントをアプリが固定する（ScanSharedCamera.FOCUS_M）ので ARCore にピントを動かさせない
+            cfg.focusMode = if (fastShutter) Config.FocusMode.FIXED else Config.FocusMode.AUTO
             cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
             cfg.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
             cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED

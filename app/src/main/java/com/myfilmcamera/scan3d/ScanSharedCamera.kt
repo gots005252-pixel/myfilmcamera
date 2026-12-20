@@ -28,7 +28,12 @@ import kotlin.math.abs
  * プレビュー（ARCore の流れ）は自動露出のまま追跡に使う。ARCore が動いている間は setRepeatingRequest を
  * 呼んではいけない（v0.73〜0.74 は露出を送り直して ARCore に上書きされ、効いていなかった）。写真は capture() の 1 枚撮りで、
  * 自前の ImageReader（JPEG、16:9 でいちばん大きい）へ。露出は物（箱の写る範囲）に合わせて engine が決め、シャッターは
- * 1/250 s を目標にする。ピントは静止画向き（CONTINUOUS_PICTURE）。手ぶれ補正（光学・電子）は切る。
+ * 1/250 s を目標にする。手ぶれ補正（光学・電子）は切る。
+ *
+ * v0.87.0：ピントと露出を固定する。091358 は静止画のピント位置が 0.26〜0.60 m と動き（画角も変わる）、プレビューは
+ * 自動露出の 10 ms でぶれ p50 3.4 px だった。ピントは物までの距離 FOCUS_M に固定（プレビュー・静止画とも同じ）。
+ * プレビューは ARCore を動かす前に自動露出で 1 回測り、露出時間 PREVIEW_MAX_S 以下の手動露出に固定して ARCore を始める
+ * （ARCore が動いてからは送り直せないため）。
  */
 class ScanSharedCamera(
     context: Context,
@@ -60,6 +65,13 @@ class ScanSharedCamera(
     private var isoMin = 50; private var isoMax = 3200
     private var tMinDev = ScanShutter.MIN_S; private var tMaxDev = ScanShutter.MAX_S
     @Volatile var stillSize: Size? = null; private set
+    /** 固定したピント [D]（-1 ならピントを動かせない端末で自動のまま） */
+    @Volatile var focusD = -1f; private set
+    private var focusCalib = "?"
+    /** 固定したプレビューの露出（null なら測る前） */
+    @Volatile var previewLock: ScanShutter.Plan? = null; private set
+    @Volatile private var metered = false
+    private var meterT = 0f; private var meterIso = 0; private var meterFrames = 0; private var meterStartMs = 0L
 
     // 撮った静止画：Image と結果はどちらが先に届くか決まっていないので、センサーの時刻で組にする
     private class Meta(val index: Int, val exposureS: Float, val iso: Int, val focus: Float)
@@ -76,7 +88,10 @@ class ScanSharedCamera(
     fun summary(): String {
         val s = stillSize; val p = lastPlan
         if (reader == null && maxStillW == 0) return "still none (shared camera, ARCore AE)"
-        return "still yuv ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
+        val lk = previewLock
+        val head = "focus %.2f D (%s)".format(focusD, focusCalib) +
+            (if (lk != null) " preview 1/%.0f s ISO %d".format(1f / lk.timeS, lk.iso) else " preview auto") + "; "
+        return head + "still yuv ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
             (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax"
     }
 
@@ -87,6 +102,14 @@ class ScanSharedCamera(
             val ch = cm.getCameraCharacteristics(cameraId)
             ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoMin = it.lower; isoMax = it.upper }
             ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f }
+            // 最短の距離 [D] が 0 なら固定焦点の端末（ピントは動かせない）
+            val minD = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            focusD = if (minD > 0f) (1f / FOCUS_M).coerceAtMost(minD) else -1f
+            focusCalib = when (ch.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION)) {
+                CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED -> "calibrated"
+                CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE -> "approximate"
+                else -> "uncalibrated"
+            }
             // v0.76.4：JPEG を足すと Pixel 9a はカメラの誤り 4（大きさによらない）。ARCore の見本と同じ YUV で受け、アプリで JPEG にする
             if (maxStillW > 0) {
                 val sizes = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
@@ -133,24 +156,71 @@ class ScanSharedCamera(
             d.createCaptureSession(all, shared.createARSessionStateCallback(object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {
                     capture = s
-                    try { s.setRepeatingRequest(b.build(), null, handler) } catch (x: Exception) { if (!closing) onFail("プレビューを始められません：${x.message}") }
+                    // 開き直しのたびに測り直す
+                    metered = false; previewLock = null; meterFrames = 0; meterStartMs = System.currentTimeMillis()
+                    try { s.setRepeatingRequest(b.build(), meter(s, d, ar), handler) } catch (x: Exception) { if (!closing) onFail("プレビューを始められません：${x.message}") }
+                    // 結果が届かなくても ARCore は始める（測れなければ自動露出のまま）
+                    handler.postDelayed({ if (!metered && !closing && capture === s) lockPreview(s, d, ar) }, METER_MS + 500)
                 }
                 override fun onConfigureFailed(s: CameraCaptureSession) { if (!closing) onFail("カメラの設定に失敗") }
-                override fun onActive(s: CameraCaptureSession) {
-                    if (arActive || closing) return
-                    try { session.resume(); arActive = true; onInfo(if (reader != null) "写真：静止画（YUV）${stillSize?.width}×${stillSize?.height}" else "写真：静止画なし（ARCore の露出）") }
-                    catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
-                }
+                // ARCore は露出を固定してから始める（lockPreview）。onActive では始めない
+                override fun onActive(s: CameraCaptureSession) {}
             }, handler), handler)
         } catch (x: Exception) {
             if (!closing) onFail("${x.javaClass.simpleName} ${x.message ?: ""}")
         }
     }
 
-    /** プレビューと静止画で同じにする設定：静止画向きのピント、手ぶれ補正は切る */
+    /** 自動露出の結果を数コマ見て、落ち着いたら（最長 METER_MS）プレビューの露出を固定する */
+    private fun meter(s: CameraCaptureSession, d: CameraDevice, ar: List<android.view.Surface>) = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(cs: CameraCaptureSession, req: CaptureRequest, res: TotalCaptureResult) {
+            if (metered || closing) return
+            val t = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+            val iso = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+            meterT = t / 1e9f; meterIso = iso; meterFrames++
+            val ae = res.get(CaptureResult.CONTROL_AE_STATE)
+            val settled = meterFrames >= 10 && (ae == CameraMetadata.CONTROL_AE_STATE_CONVERGED || ae == CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED)
+            if (settled || System.currentTimeMillis() - meterStartMs > METER_MS) lockPreview(s, d, ar)
+        }
+    }
+
+    /** プレビューを手動露出（短いシャッター）に切り替えてから ARCore を始める */
+    private fun lockPreview(s: CameraCaptureSession, d: CameraDevice, ar: List<android.view.Surface>) {
+        metered = true
+        val e = meterT * meterIso
+        val cap = kotlin.math.min(PREVIEW_ISO_MAX, isoMax).toFloat()
+        val p = ScanShutter.split(e, isoMin, isoMax, cap, tMinDev, kotlin.math.min(tMaxDev, ScanShutter.MAX_S), PREVIEW_MAX_S)
+        previewLock = if (meterIso > 0) p else null
+        if (previewLock != null) try {
+            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            for (x in ar) b.addTarget(x)
+            common(b)
+            b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, (p.timeS * 1e9).toLong())
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, 33_333_333L)
+            s.setRepeatingRequest(b.build(), null, handler)
+        } catch (x: Exception) {
+            // 手動にできなければ自動露出のまま始める（撮影は止めない）
+            previewLock = null
+            onInfo("プレビューの露出を固定できません：${x.message ?: ""}")
+        }
+        if (arActive || closing) return
+        try {
+            session.resume(); arActive = true
+            val lk = previewLock
+            onInfo((if (lk != null) "プレビュー 1/%.0f s ISO %d・".format(1f / lk.timeS, lk.iso) else "") +
+                (if (reader != null) "写真：静止画（YUV）${stillSize?.width}×${stillSize?.height}" else "写真：静止画なし"))
+        } catch (x: Exception) { onFail("ARCore を再開できません：${x.javaClass.simpleName} ${x.message ?: ""}") }
+    }
+
+    /** プレビューと静止画で同じにする設定：ピントは FOCUS_M に固定、手ぶれ補正は切る */
     private fun common(b: CaptureRequest.Builder) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        if (focusD >= 0f) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusD)
+        } else b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
     }
@@ -258,5 +328,12 @@ class ScanSharedCamera(
         const val MAX_STILL_W = 4096
         /** 静止画の ISO の上限（これを超える暗さではシャッターを遅くする） */
         const val STILL_ISO_MAX = 3200
+        /** v0.87.0：ピントを合わせる距離 [m]。091358 の物までの距離は 0.42〜0.46 m（被写界深度はプレビューで約 0.37〜0.51 m） */
+        const val FOCUS_M = 0.43f
+        /** プレビューの露出時間の上限（横 960 で 8°/s のときぶれ約 1 px） */
+        const val PREVIEW_MAX_S = 1f / 333
+        const val PREVIEW_ISO_MAX = 3200
+        /** 自動露出が落ち着くのを待つ最長 [ms] */
+        const val METER_MS = 1500L
     }
 }
