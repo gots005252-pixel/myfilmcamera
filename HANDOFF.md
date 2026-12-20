@@ -1,4 +1,4 @@
-# HANDOFF（3D スキャン）— 2026-12-20 v0.86.0 の後（次：AF とシャッター速度の設定を直す）
+# HANDOFF（3D スキャン）— 2026-12-20 v0.87.0（AF・シャッター速度を直した。実機の確認待ち）
 
 経緯：notes/history_scan3d.md（v0.77〜v0.80）、v0.81〜v0.86 の詳細はこのファイルの git 履歴、監査は notes/audit_*.md。
 進め方：main に push → CI（build.yml）→ release debug-latest の APK を gh api で取り、チャットにファイルで添付。
@@ -16,7 +16,14 @@
 - 面ごと（模様の強さ≥6 の画素だけ）：背面 37% で 0.7 mm、側面 7〜11% で 0.7〜1.3 mm（他は 25〜33 mm）、天面 41% で 1.0 mm（p90 12 mm、天井の照明の映り込み）
 - 方針案（利用者の承認待ち）：模様のある画素だけ照合で 1 mm 間隔の細かい面、無地は輪郭の平面のまま、前面・天面は映り込みの画素を外す
 
-## 次の作業：ピントの精度と手ぶれ（利用者が課題と判断、2026-12-20）
+## v0.87.0（実機の確認待ち）
+- ピント：FOCUS_M 0.43 m に固定（AF_MODE_OFF＋LENS_FOCUS_DISTANCE、プレビュー・静止画とも）、ARCore は FocusMode.FIXED
+- プレビュー：自動露出で最長 1.5 s 測り、1/333 s 以下・ISO≤3200 の手動露出に固定してから session.resume（ScanSharedCamera.lockPreview）
+- 静止画：1/250 s のぶれ見積もりが FHD 1.5 px を超えるときは撮らない（ScanEngine.maybePhoto）
+- 確認：scan.json の shutter に "focus … preview 1/… ISO …"。stills.json の focusDiopter が一定か、blurPx・ISO、faceana.py の誤差を 091358 と比べる
+- 心配：ARCore FIXED がアプリのピントを上書きしないか（focusDiopter で分かる）。露出固定で暗い面が暗すぎないか
+
+## 前回の調べ（ピントの精度と手ぶれ、2026-12-20）
 データ（091358）：
 - ピント：ScanSharedCamera.common() が CONTROL_AF_MODE_CONTINUOUS_PICTURE、ARCore も Config.FocusMode.AUTO（ScanActivity.kt:244）。
   静止画のピント位置 0.26〜0.60 m（p10〜p90、最短 0.12・最長 0.80 m）、隣の写真との差 p90 1.34 D。物までは 0.42〜0.46 m。
