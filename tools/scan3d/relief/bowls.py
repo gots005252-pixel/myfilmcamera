@@ -1,8 +1,10 @@
 """ホーンの左右の壁＝向き合ったお椀（楕円体の一部、左右は鏡写し）を、斜め・側面を含む多数の写真での一致で決める（試作）。
 z = zc − c·sqrt(1 − ((r−xc)/a)² − ((y−yc)/b)²)、r＝軸からの距離。板より手前に出る側（c<0）に限る（実物の確認、2026-12-21）。
-判定：①斜めの写真での模型の輪郭（奥行きの段）と写真のエッジの距離 ②各写真に投影（裏向き・遮りは除く）した細かい帯域の局所 ZNCC（窓 3 mm）。
-使い方: python3 -I bowls.py <Scan_dir> <Harness 出力> <平面番号> [--views=24] [--theta=xc,yc,a,b,zc,c] [--keep] [--render]
-前提: part.py（part<pi>.npz）。出力: mrf<pi>.npy の壁を置き換え、bowls<pi>.png（斜めの写真と模型の見え方の比較）"""
+お椀は滑面（実物、利用者 2026-12-21）：写真の模様は艶の映り込み（見る向きで動く）で、表面の模様ではない。
+判定：斜めの写真での模型の輪郭（奥行きの段）と写真のエッジの距離だけ。模様の一致（局所 ZNCC）は映り込みどうしを合わせてしまうので
+--zncc のときだけ加える（旧方式）。テクスチャ：壁は各写真の明るさの下位 25%（映り込みを外した地の色）を 4 mm でならした一様な色。
+使い方: python3 -I bowls.py <Scan_dir> <Harness 出力> <平面番号> [--views=24] [--theta=xc,yc,a,b,zc,c] [--keep] [--render] [--zncc]
+前提: part.py（part<pi>.npz）。出力: mrf<pi>.npy の壁を置き換え、tex<pi>.png（正射画像の壁を滑面の色に）、bowls<pi>.png（斜めの写真と模型の見え方の比較）"""
 import sys, numpy as np, cv2
 from scipy.optimize import least_squares, minimize
 S, O, pi = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -39,18 +41,20 @@ for k in range(NV - 4):
     a0 = -np.pi + 2 * np.pi * k / (NV - 4)
     rest = [q for q in cand if q not in pick and q[0] > 20]
     if rest: pick.append(min(rest, key=lambda q: abs(np.angle(np.exp(1j * (q[1] - a0)))) + q[0] / 400))
-ims = []
+ims, COL = [], {}
 for tilt, az, f, R, t in pick:
     im = cv2.imread(f'{S}/{f}', cv2.IMREAD_GRAYSCALE); s = im.shape[1] / W0
     K = np.array([[fx*s, 0, (cx+0.5)*s-0.5], [0, fy*s, (cy+0.5)*s-0.5], [0, 0, 1]])
     u = cv2.undistort(im, K, np.array([k1, k2, 0, 0])).astype(np.float32)
+    COL[f] = cv2.undistort(cv2.imread(f'{S}/{f}'), K, np.array([k1, k2, 0, 0]))
     ims.append((u - cv2.GaussianBlur(u, (0, 0), 2.5), K, R, t, f, tilt, u))
 print('views', len(ims), 'tilt', ' '.join('%.0f' % q[5] for q in ims))
 WIN = int(3 / (mm * st)) | 1
-def score(z, mask, retmap=False):
-    X = to3d(z); nrm = np.cross(np.gradient(X, axis=1), np.gradient(X, axis=0)); nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True) + 1e-12
-    if (nrm @ n).mean() < 0: nrm = -nrm
-    smp = []
+def normals(X):
+    nrm = np.cross(np.gradient(X, axis=1), np.gradient(X, axis=0)); nrm /= np.linalg.norm(nrm, axis=-1, keepdims=True) + 1e-12
+    return -nrm if (nrm @ n).mean() < 0 else nrm
+def project(z):  # 各写真への投影と見えるか（裏向き・はみ出し・遮りを除く）
+    X = to3d(z); nrm = normals(X)
     for hp, K, R, t, f, tilt, _ in ims:
         Xc = (X - t) @ R; mx = (K[0, 0] * Xc[..., 0] / Xc[..., 2] + K[0, 2]).astype(np.float32); my = (K[1, 1] * Xc[..., 1] / Xc[..., 2] + K[1, 2]).astype(np.float32)
         vdir = t - X; vdir /= np.linalg.norm(vdir, axis=-1, keepdims=True)
@@ -62,7 +66,9 @@ def score(z, mask, retmap=False):
             zz = cv2.remap(z.astype(np.float32), uu.astype(np.float32), vv.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             zz = zz + (uu * st + bx0 + .5) * mm * base[0] + (vv * st + by0 + .5) * mm * base[1] + base[2]
             vis &= ~((hh < zz - 0.3) & (uu > 0) & (vv > 0) & (uu < GW - 1) & (vv < GH - 1))
-        smp.append((cv2.remap(hp, mx, my, cv2.INTER_LINEAR), vis & mask))
+        yield hp, f, mx, my, vis
+def score(z, mask, retmap=False):
+    smp = [(cv2.remap(hp, mx, my, cv2.INTER_LINEAR), vis & mask) for hp, f, mx, my, vis in project(z)]
     bf = lambda a: cv2.boxFilter(a.astype(np.float32), -1, (WIN, WIN), normalize=False)
     tot, cnt = np.zeros(z.shape, np.float32), np.zeros(z.shape, np.float32)
     for i in range(len(smp)):
@@ -118,7 +124,8 @@ th_fit = r.x; print('fit to matched heights:', np.round(th_fit, 1), 'median|e| %
 # 2) 輪郭（÷0.7 mm）と模様の一致（÷0.08）を合わせた点で詰める（Nelder–Mead）。--theta=xc,yc,a,b,zc,c で省略
 def obj(th):
     if th[5] >= -0.5 or th[2] < 3 or th[3] < 5: return 9
-    z = np.where(ws, model(th), hs); return chamfer(z)[0] / 0.7 - score(z, ws) / 0.08
+    z = np.where(ws, model(th), hs); c_ = chamfer(z)[0] / 0.7
+    return c_ - score(z, ws) / 0.08 if '--zncc' in sys.argv else c_
 TH = next((a.split('=')[1] for a in sys.argv if a.startswith('--theta=')), None)
 if TH: th = np.array([float(x) for x in TH.split(',')])
 else:
@@ -135,21 +142,37 @@ full = cv2.resize(zb.astype(np.float32), (walls.shape[1], walls.shape[0]), inter
 raw = np.load(f'{O}/mrf{pi}.npy'); new = raw.copy(); sub = new[by0:by1, bx0:bx1]
 wgt = cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 0.5 / mm); sub[:] = wgt * full + (1 - wgt) * sub
 if '--keep' not in sys.argv: np.save(f'{O}/mrf{pi}.npy', new)
-# 3) 斜めの写真と模型の見え方：正射画像を模型の上に貼り、同じ写真の視点で描いて並べる
+# 3) 滑面のテクスチャ：見える写真の色の下位 25%（艶の映り込みは明るい側に外れる）→ 壁の中で 4 mm のならし（正規化畳み込み）
+zr = np.where(os_, np.where(wm, zb, hs), hs)
+stack = []
+for hp, f, mx, my, vis in project(zr):
+    c = cv2.remap(COL[f], mx, my, cv2.INTER_LINEAR).astype(np.float32); c[~(vis & wm)] = np.nan; stack.append(c)
+stack = np.array(stack); nv = np.isfinite(stack[..., 0]).sum(0)
+dif = np.nanpercentile(stack, 25, axis=0); ok = wm & (nv >= 3); dif[~ok] = 0
+sg = 4 / (mm * st); wsum = cv2.GaussianBlur(ok.astype(np.float32), (0, 0), sg)
+dif = cv2.GaussianBlur(dif.astype(np.float32), (0, 0), sg) / np.maximum(wsum, 1e-3)[..., None]
+okw = wm & (wsum > 0.05)
+print('smooth texture: views per texel median %d, covered %.0f%%, colour sd in walls %.1f' % (np.median(nv[wm]), 100 * okw[wm].mean(), dif[okw].std(0).mean()))
+ortho = cv2.imread(f'{O}/ortho{pi}.png'); sub = ortho[by0:by1, bx0:bx1].astype(np.float32)
+dfull = cv2.resize(dif, (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR)
+mfull = cv2.resize(okw.astype(np.float32), (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR) * wgt
+ortho[by0:by1, bx0:bx1] = np.clip(mfull[..., None] * dfull + (1 - mfull[..., None]) * sub, 0, 255).astype(np.uint8)
+cv2.imwrite(f'{O}/tex{pi}.png', ortho)
+# 4) 斜めの写真と模型の見え方：tex を模型（四角形の面）に貼り、同じ写真の視点で、向きによる明暗（拡散）を付けて描いて並べる
 if '--render' in sys.argv:
-    tex = cv2.imread(f'{O}/ortho{pi}.png')[by0:by1, bx0:bx1][::st, ::st]
-    zr = np.where(os_, np.where(wm, zb, hs), hs)
-    X = to3d(zr); tiles = []
+    tex = ortho[by0:by1, bx0:bx1][::st, ::st].astype(np.float32)
+    X = to3d(zr); nrm = normals(X); tiles = []
     for hp, K, R, t, f, tilt, u in sorted(ims, key=lambda q: -q[5])[:4]:
         Xc = (X - t) @ R; mx = K[0, 0] * Xc[..., 0] / Xc[..., 2] + K[0, 2]; my = K[1, 1] * Xc[..., 1] / Xc[..., 2] + K[1, 2]
-        x0, y0, x1, y1 = int(mx.min()), int(my.min()), int(mx.max()) + 1, int(my.max()) + 1
-        ph = cv2.cvtColor(np.clip(u[max(0, y0):y1, max(0, x0):x1], 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
-        rd = np.zeros_like(ph); zb_ = np.full(ph.shape[:2], 1e9)
-        order = np.argsort(-Xc[..., 2].ravel())  # 遠い順に塗る（簡易の z バッファ）
-        px = (mx.ravel() - max(0, x0)).astype(int); py = (my.ravel() - max(0, y0)).astype(int); col = tex.reshape(-1, 3)
-        okk = (px >= 0) & (py >= 0) & (px < ph.shape[1]) & (py < ph.shape[0])
-        for k_ in order[okk[order]]:
-            cv2.circle(rd, (px[k_], py[k_]), max(1, int(st * mm / 1000 * K[0, 0] / Xc.ravel()[2::3][k_] if False else 2)), col[k_].tolist(), -1)
+        x0, y0 = max(0, int(mx.min())), max(0, int(my.min())); x1, y1 = int(mx.max()) + 1, int(my.max()) + 1
+        ph = cv2.cvtColor(np.clip(u[y0:y1, x0:x1], 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+        vd = t - X; vd /= np.linalg.norm(vd, axis=-1, keepdims=True); lam = 0.35 + 0.65 * np.clip((nrm * vd).sum(-1), 0, 1)
+        col = np.clip(tex[:GH, :GW] * lam[..., None], 0, 255); rd = np.zeros_like(ph)
+        H_, W_ = zr.shape; dz = Xc[..., 2]
+        for k in np.argsort(-dz[:-1, :-1].ravel()):  # 遠い順に四角形で塗る（点で塗ると斜面に筋の隙間が出る）
+            i, j = divmod(k, W_ - 1)
+            p = np.array([[mx[i, j], my[i, j]], [mx[i, j+1], my[i, j+1]], [mx[i+1, j+1], my[i+1, j+1]], [mx[i+1, j], my[i+1, j]]]) - (x0, y0)
+            cv2.fillConvexPoly(rd, np.round(p).astype(np.int32), col[i, j].tolist())
         sz = (240, int(240 * ph.shape[0] / max(1, ph.shape[1])))
         t_ = np.hstack([cv2.resize(ph, sz), cv2.resize(rd, sz)]); cv2.putText(t_, '%s tilt %.0f: photo | model' % (f[-8:-4], tilt), (3, 14), 0, 0.45, (0, 0, 255), 1)
         tiles.append(cv2.resize(t_, (480, 240)))
