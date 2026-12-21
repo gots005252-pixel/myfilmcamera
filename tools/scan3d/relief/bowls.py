@@ -158,6 +158,22 @@ wgm = cv2.GaussianBlur(mouth.astype(np.float32), (0, 0), 0.5 / mm); sub[:] = wgm
 xc_, yc_, a_, b_ = th[:4]; qf = up(1 - ((Rr - xc_) / a_) ** 2 - ((Yc - yc_) / b_) ** 2)
 wsm = (cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 1 / mm) > 0.5).astype(np.float32)
 wgt = cv2.GaussianBlur(wsm * (qf > 0), (0, 0), 0.5 / mm); sub[:] = wgt * full + (1 - wgt) * sub
+# 楕円の外の壁（口の上下の端・外形寄り）も滑面：まわり（楕円体と壁の外）を境の値にしたラプラス方程式で埋める（part.py の面のうねりを消す）
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import spsolve
+# 外形の外 1.5 mm まで含める（part.py が外形の画素のギザギザのままなじませた帯を作り直す）
+k_ = np.ones((int(1.5 / mm) * 2 + 1,) * 2, np.uint8)
+U = (cv2.dilate((wsm > 0).astype(np.uint8), k_) > 0) & ~(cv2.dilate(mouth.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (qf <= 0)
+U[[0, -1], :] = False; U[:, [0, -1]] = False
+idx = -np.ones(U.shape, int); idx[U] = np.arange(U.sum()); rr, cc = np.nonzero(U)
+rows, cols, vals, rhs = [], [], [], np.zeros(len(rr))
+for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+    nb = idx[rr + dr, cc + dc]; inn = nb >= 0
+    rows += [np.arange(len(rr))[inn]]; cols += [nb[inn]]; vals += [-np.ones(inn.sum())]
+    rhs[~inn] += sub[rr[~inn] + dr, cc[~inn] + dc]
+rows.append(np.arange(len(rr))); cols.append(np.arange(len(rr))); vals.append(np.full(len(rr), 4.))
+A_ = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(len(rr),) * 2).tocsr()
+sub[U] = spsolve(A_, rhs); print('walls outside the ellipsoid (+1.5 mm ring) filled smoothly: %.1f cm2' % (U.sum() * mm * mm / 100))
 if '--keep' not in sys.argv: np.save(f'{O}/mrf{pi}.npy', new)
 # 3) 滑面のテクスチャ（壁と口、どちらも滑面）：見える写真の色の下位 25%（艶の映り込みは明るい側に外れる）→ 領域ごとに 4 mm のならし（正規化畳み込み）
 zr = new[by0:by1, bx0:bx1][::st, ::st][:GH, :GW]  # 書き出した高さそのもので
