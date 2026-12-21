@@ -79,9 +79,13 @@ td.st{white-space:nowrap}
 {
 const P=[ // name, group, kind, shape, height, status(m=測定 h=高さ仮 e=推定)
 ['箱','箱','直方体','135.9 × 183.5 × 奥行き 114.9','前面 0','m'],
-['左右の縦の縁の面取り','箱','面取り（または丸み）','縁の線：内側 2.0〜2.5 で −5〜−6、0.5〜1 で −11〜−14','0 → −15','e'],
-['背面の大穴（端子カップ）','背面','円柱の空洞','r 28.5、中心 x 67.0・y 39.8','奥へ 3.4','m'],
-['背面の小穴','背面','円柱の空洞','r 15.0、中心 x 66.1・y 141.8','奥へ 4.0','m'],
+['左右の縁の円弧','箱','円柱の一部（面取りの円弧）','左：半径 14.8、中心は側面から 14.8・前面から −12.7。側面の 0/−12.7 から前面の内側 7.2 へ（点 4 つの残差 0.15 mm、直線だと 0.55）。右は点が 3 つで同じ形と仮定','0 → −12.7','m'],
+['天板側の縁の円弧','箱','円柱の一部','左右と同じ形と仮定（点が 2 つ）','0 → −12.7','e'],
+['バッフルと側板・天板の溝','箱','細い溝','天板側で縁から 7.5 と 9.0 に線 2 本（幅 約 1.5）。左右は円弧が前面に出る 7.2 の所と仮定。深さ 2 は仮','−2（仮）','e'],
+['背面の端子カップ','背面','段のある円柱の空洞','外の縁 r 28.0（背面と同じ面）、内の縁 r 20.5（+1 出る）、中心 x 68.7・y 39.2','底 −8（仮）','h'],
+['端子台','背面','直方体','19.5（縦）× 12.9（横）、2.8° 回転、中心 x 65.1・y 44.0','上面 −1.7','m'],
+['フック掛けの金具','背面','円板（へこみに埋める）','r 14.9、中心 x 68.2・y 139.9（値 0.02＝とても確か）','−1.6','m'],
+['金具の鍵穴とねじ 2 本','背面','円の穴＋短い円柱','鍵穴の丸 r 3.0（中心から下へ 2.6）、ねじ r 1.7 を左右 ±13.0','−1.4 / −2.0','m'],
 ['固定金具','金具','押し出しの八角形','幅 107.1、y 5.9〜114.0、角の切り 下 9.1・上 19.0','+3.0','m'],
 ['ねじの頭 ×4','金具','短い円柱','r 3.9、76.6 × 76.4 の正方形、中心＝ユニットの軸','約 0（金具より低い：要確認）','m'],
 ['ねじまわりの台形 ×4','金具','押し出しの台形','軸から 45.2（幅 25.9）→ 57.6（幅 13.2）','未確定（+3 に仮置き）','h'],
@@ -101,7 +105,7 @@ const S=new THREE.Scene();S.background=new THREE.Color(0x0d1c24);
 const cam=new THREE.PerspectiveCamera(35,1,1,3000);
 const ctl=new THREE.OrbitControls(cam,cv);ctl.enableDamping=true;
 S.add(new THREE.HemisphereLight(0xdfeee8,0x2a2f33,0.9));const dl=new THREE.DirectionalLight(0xffffff,0.8);dl.position.set(200,300,400);S.add(dl);
-const dl2=new THREE.DirectionalLight(0x9fc7ff,0.35);dl2.position.set(-300,-100,-200);S.add(dl2);
+const dl2=new THREE.DirectionalLight(0x9fc7ff,0.35);dl2.position.set(-300,-100,-200);S.add(dl2);const dl3=new THREE.DirectionalLight(0xffffff,0.6);dl3.position.set(100,200,-400);S.add(dl3);
 const W=135.9,H=183.5,D=114.9,AX=[67.74,60.35];
 const root=new THREE.Group();root.position.set(-W/2,-H/2,D/2);S.add(root);
 const front=new THREE.Group();root.add(front);  // 奥行きの強調はここだけ
@@ -119,18 +123,33 @@ function lathe(prof,seg=96){const g=new THREE.LatheGeometry(prof.map(p=>new THRE
 const circ=(cx,cy,r,n=48)=>Array.from({length:n},(_,i)=>[cx+r*Math.cos(i/n*2*Math.PI),cy+r*Math.sin(i/n*2*Math.PI)]);
 function ring(r,z,cx=AX[0],cy=AX[1]){const g=new THREE.BufferGeometry().setFromPoints(circ(cx,cy,r,128).map(p=>new THREE.Vector3(p[0],p[1],z)));const l=new THREE.LineLoop(g,new THREE.LineBasicMaterial({color:0xd6127e}));grp('ユニット').add(l)}
 
-// 箱：上から見た外形（面取りの縁）を y 方向に押し出す
-{const ch=[[3.6,0],[2.25,-5.5],[0.6,-12.3],[0,-15]];
- const out=[[0,-D],[W,-D],...ch.slice().reverse().map(p=>[W-p[0],p[1]]),...ch.map(p=>[p[0],p[1]])];
- const s=new THREE.Shape(out.map(p=>new THREE.Vector2(p[0],-p[1])));const g=new THREE.ExtrudeGeometry(s,{depth:H,bevelEnabled:false});g.rotateX(-Math.PI/2);
+// 箱：上から見た外形（左右の縁＝半径 14.8 の円弧、側面の z −12.7 から前面の内側 7.2 へ）を y 方向に押し出す
+{const R=14.8,cz=-12.7,s1=Math.sqrt(R*R-cz*cz),ch=[];for(let i=0;i<=16;i++){const t=Math.PI+(Math.atan2(-cz,s1-R)-Math.PI)*i/16;ch.push([R+R*Math.cos(t),cz+R*Math.sin(t)])}
+ // ch: 側面 (0,cz) → 前面 (R-…,0)
+ const L=ch.slice().reverse(),Rr=ch.map(p=>[W-p[0],p[1]]);
+ const out=[[0,-D+10],[W,-D+10],...Rr,...L];
+ const s=new THREE.Shape(out.map(p=>new THREE.Vector2(p[0],-p[1])));const g=new THREE.ExtrudeGeometry(s,{depth:H,bevelEnabled:false,curveSegments:24});g.rotateX(-Math.PI/2);
  add('箱',new THREE.Mesh(g,mat('m',{color:0x26343b,roughness:.35})),'箱');
- // 面取りの帯を推定の色で重ねる
+ add('箱',new THREE.Mesh(extr([[0,0],[W,0],[W,H],[0,H]],-D,-D+10,[circ(68.74,39.15,28.0,96),circ(68.2,139.9,14.93,96)]),mat('m',{color:0x26343b,roughness:.35})),'箱');
+ // 円弧の面を測定の色で重ねる（左右）
  for(const side of[0,1]){const pts=ch.map(p=>side?[W-p[0],p[1]]:p);const v=[];for(let i=0;i<pts.length-1;i++){const a=pts[i],b=pts[i+1];v.push(a[0],0,a[1],b[0],0,b[1],b[0],H,b[1],a[0],0,a[1],b[0],H,b[1],a[0],H,a[1])}
-  const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g2.translate(side?0.05:-0.05,0,0.05);g2.computeVertexNormals();add('箱',new THREE.Mesh(g2,mat('e')),'左右の縦の縁の面取り')}}
-// 背面の穴（背面 z=-D から奥へ）
-for(const[nm,cx,cy,r,dp]of[['背面の大穴（端子カップ）',67.0,39.8,28.5,3.4],['背面の小穴',66.1,141.8,15.0,4.0]]){
- const g=new THREE.CylinderGeometry(r,r,dp,64,1,true);g.rotateX(Math.PI/2);g.translate(cx,cy,-D+dp/2-0.02);add('背面',new THREE.Mesh(g,mat('m',{color:0x7a8f99})),nm);
- const f=new THREE.CircleGeometry(r,64);f.translate(cx,cy,-D+dp);f.rotateY(0);add('背面',new THREE.Mesh(f,mat('m',{color:0x1a2328})),nm)}
+  const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g2.translate(side?0.05:-0.05,0,0.05);g2.computeVertexNormals();add('箱',new THREE.Mesh(g2,mat('m',{color:0x5d7f8e})),'左右の縁の円弧')}
+ // 天板側の縁の円弧（同じ形と仮定、推定の色で重ねる）
+ {const v=[];for(let i=0;i<ch.length-1;i++){const a=ch[i],b=ch[i+1];const ya=H-a[0],yb=H-b[0];v.push(0,ya,a[1],0,yb,b[1],W,yb,b[1],0,ya,a[1],W,yb,b[1],W,ya,a[1])}
+  const g3=new THREE.BufferGeometry();g3.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g3.translate(0,0.05,0.05);g3.computeVertexNormals();add('箱',new THREE.Mesh(g3,mat('e')),'天板側の縁の円弧')}
+ // 溝（幅 1.5、深さ 2 は仮）：左右は 7.2〜8.7、天板側は 7.5〜9.0
+ const gm=new THREE.MeshStandardMaterial({color:0x080c0e,roughness:.9});
+ for(const[x0,y0,w,h]of[[7.2,0,1.5,H-7.5],[W-8.7,0,1.5,H-7.5],[7.2,H-9.0,W-14.4,1.5]]){const g4=new THREE.BoxGeometry(w,h,2);g4.translate(x0+w/2,y0+h/2,-0.98);add('箱',new THREE.Mesh(g4,gm),'バッフルと側板・天板の溝')}}
+// 背面（背面 z=-D、外向き＝−z）：端子カップ、端子台、フック掛けの金具
+{const Z=h=>-D-h;
+ const ring=new THREE.Mesh(extr(circ(68.74,39.15,28.0,96),Z(1),Z(0),[circ(68.74,39.15,20.5,96)]),mat('m',{color:0x20282c}));add('背面',ring,'背面の端子カップ');
+ const cup=new THREE.CylinderGeometry(20.5,20.5,8,64,1,true);cup.rotateX(Math.PI/2);cup.translate(68.74,39.15,Z(-4));add('背面',new THREE.Mesh(cup,mat('h',{color:0x30393e})),'背面の端子カップ');
+ const fl=new THREE.CircleGeometry(20.5,64);fl.translate(68.74,39.15,Z(-8));add('背面',new THREE.Mesh(fl,mat('h',{color:0x151b1e})),'背面の端子カップ');
+ const tb=new THREE.BoxGeometry(12.91,19.48,6.3);tb.rotateZ(-2.75*Math.PI/180);tb.translate(65.13,44.02,Z(-1.7-3.15));add('背面',new THREE.Mesh(tb,mat('m',{color:0x2b2f31})),'端子台');
+ const dw=new THREE.CylinderGeometry(14.93,14.93,1.64,64,1,true);dw.rotateX(Math.PI/2);dw.translate(68.2,139.9,Z(-0.82));add('背面',new THREE.Mesh(dw,mat('m',{color:0x7a8f99})),'フック掛けの金具');
+ const dk=new THREE.Mesh(extr(circ(68.2,139.9,14.93,96),Z(-1.64)-0.01,Z(-1.64),[circ(68.26,137.27,3.0,40)]),mat('m',{color:0x9aa7ad,metalness:.6}));add('背面',dk,'フック掛けの金具');
+ for(const sx of[1,-1]){const sc=new THREE.CylinderGeometry(1.66,1.66,0.6,24);sc.rotateX(Math.PI/2);sc.translate(68.2+sx*13.01,139.9+sx*0.68,Z(-2.0+0.3));add('背面',new THREE.Mesh(sc,mat('m',{color:0xc9d2d6,metalness:.6})),'金具の鍵穴とねじ 2 本')}}
+
 // 固定金具の八角形
 const oct=(cx,y0,y1,hw,c0,c1)=>[[cx+hw-c0,y0],[cx+hw,y0+c0],[cx+hw,y1-c1],[cx+hw-c1,y1],[cx-hw+c1,y1],[cx-hw,y1-c1],[cx-hw,y0+c0],[cx-hw+c0,y0]];
 add('金具',new THREE.Mesh(extr(oct(67.47,5.92,113.95,53.57,9.09,18.96),0,3.0,[circ(AX[0],AX[1],48.0,96)]),mat('m')),'固定金具');
@@ -185,7 +204,7 @@ document.getElementById('groups').innerHTML=Object.keys(G).map(n=>`<label><input
 Object.keys(G).forEach(n=>document.getElementById('g-'+n).addEventListener('change',e=>{G[n].visible=e.target.checked}));
 const ex=document.getElementById('ex');ex.addEventListener('input',()=>{front.scale.z=+ex.value;document.getElementById('exv').textContent='×'+ex.value});
 // 視点
-const V={front:[0,0,430],oblique:[230,120,300],side:[430,30,0],back:[-130,70,-400]};
+const V={front:[0,0,430],oblique:[230,120,300],side:[430,30,0],back:[-120,40,-330]};
 function view(k){cam.position.set(...V[k]);ctl.target.set(0,0,0);ctl.update()}
 document.querySelectorAll('#views button').forEach(b=>b.addEventListener('click',()=>view(b.dataset.v)));view('oblique');
 // タップで値
