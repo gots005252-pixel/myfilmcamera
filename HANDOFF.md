@@ -2,6 +2,7 @@
 
 **2026-12-21 深夜：仕様を作り直し → notes/spec_capture_primitives.md（撮影時点で部品の仮説を立て、確かめに要る写真を撮る。次は Gate 0：効果の見積もり）**
 **2026-12-22：v0.91.0（main）撮影中のプレビューを preview.mp4（ARCore Recording API）に記録、各コマの姿勢・ピントは rec_poses.txt と自前の track（UUID 5c3d0a91-…）。ScanParams.RECORD_PREVIEW で切る。利用者の試験撮影待ち → 手元で再生して L1・L2 を作る（Gate 1）**
+**v0.92.0（main）：L1 の第 1 段 ScanLive.kt（CPU 画像の輝度だけ、箱の範囲を横 960 に縮め LSD の直線＋Canny→fitEllipse の楕円、0.15 s おき）を画面に表示（直線＝灰、3 回続いた楕円＝黄）。撮影中は点の表示をやめた。rec_poses.txt に「# live 時刻 ms 線数 楕円数」。未：L2（3D 化）、表示は検出の時点の位置（動くと遅れる）**
 
 経緯：前版は git 履歴。進め方：main に push → CI → release debug-latest の APK を gh api で取り、チャットにファイルで添付。
 手元の再現：`tools/scan3d/build.sh /tmp/s3d` → Harness（`-Ds3d.width=576 -Ds3d.breath=0.00453 -Ds3d.tapped=0.200 -Ds3d.threads=2 -Ds3d.reldump=<out>`、2 コアで 4.5 分）。
