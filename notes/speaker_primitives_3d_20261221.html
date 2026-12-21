@@ -98,6 +98,7 @@ const P=[ // name, group, kind, shape, height, status(m=測定 h=高さ仮 e=推
 ['お椀 ×2（左右）','ホーン','3 軸の楕円体の半分（外側の縦の面で切る）','半軸 a 15.8（口へ）・b 27.6（縦）・c 12.3（手前）、外側の面 軸 ±22.1、中心 y 147.3','底 −1.2、頂 +11.1','m'],
 ['お椀の外側の D 面 ×2','ホーン','平面（半楕円 b×c）','高さ 55.1、出っ張り 12.3、左右の差 0.6 mm 以内','−1.2 → +11.1','m'],
 ['ホーンの口','ホーン','くびれ多角形の溝','幅 29.7 → 8.1 → 31.2','縁 −0.4、奥は未測定','m'],
+['のどの上下の面','ホーン','平面（台形の屋根と短い底）','接写：天板側はフェルトの帯の下からのどの奥へ平らに下がる台形（縁の線 y176・+1、174・−2、172・−4 から約 50°）。床側は短い平らな底','屋根 +1 → −10（奥は仮）','e'],
 ['ホーンの上下の犬走','ホーン','平らな帯（幅 3.5）','お椀の上下の端（y 119.8・174.9）の外側に幅 3.5（利用者 3〜4 mm）、横はお椀の外側の面まで','床側 +3.5、上側 +1.0（縁の線から）','h']];
 document.getElementById('tb').innerHTML=P.map(r=>`<tr><td>${r[0]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td><td class="st ${r[5]=='e'?'e':'m'}">${{m:'測定',h:'形は測定・高さ仮',e:'推定'}[r[5]]}</td></tr>`).join('');
 
@@ -209,6 +210,11 @@ add('ユニット',new THREE.Mesh(lathe([[48.0,0],[48.0,2.9],[44.6,6.3]]),mat('m
  const w=[];for(let i=0;i<6;i++){const p=mo[i],q=mo[(i+1)%6];w.push(p[0],p[1],-0.4,q[0],q[1],-0.4,q[0],q[1],-10,p[0],p[1],-0.4,q[0],q[1],-10,p[0],p[1],-10)}
  const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(w,3));g2.computeVertexNormals();add('ホーン',new THREE.Mesh(g2,mat('m',{color:0x1b2328})),'ホーンの口');
  const fl=new THREE.Mesh(extr(mo,-10,-9.9),mat('m',{color:0x10171b}));add('ホーン',fl,'ホーンの口');
+ // のどの上下の面（接写 2026-12-21：天板側はフェルトの帯の下から、のどへ平らに下がる台形の屋根。床側は短い平らな底）
+ {const q=(A,B,Cc,Dd)=>[...A,...B,...Cc,...A,...Cc,...Dd],v=[];
+  v.push(...q([xc-xo,yc+b,1.0],[xc+xo,yc+b,1.0],[xc+11.0,167,-10],[xc-11.0,167,-10]));   // 屋根：縁の線 y176・+1 → 174・−2 → 172・−4 の傾きでのどの奥へ
+  v.push(...q([xc-xo,yc-b,0],[xc+xo,yc-b,0],[xc+11.0,124.5,-10],[xc-11.0,124.5,-10]));     // 床側の底
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.computeVertexNormals();add('ホーン',new THREE.Mesh(g,mat('e',{color:0x3a3f42})),'のどの上下の面')}
  // 上下の犬走（幅 3.5、お椀の外側の面の間）
  for(const[y0,z,c]of[[yc-b-3.5,3.5,0x2a2e30],[yc+b,1.0,0x6b5440]]){add('ホーン',new THREE.Mesh(extr([[xc-xo,y0],[xc+xo,y0],[xc+xo,y0+3.5],[xc-xo,y0+3.5]],0,z),mat('h',{color:c})),'ホーンの上下の犬走')}
  [[xc+xo],[xc-xo]].forEach(([x])=>{const pts=[];for(let i=0;i<=64;i++){const t=-Math.PI/2+Math.PI*i/64;pts.push(new THREE.Vector3(x,yc+b*Math.sin(t),z0+c*Math.cos(t)))}
