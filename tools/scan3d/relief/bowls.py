@@ -173,6 +173,8 @@ if '--render' in sys.argv:
             i, j = divmod(k, W_ - 1)
             p = np.array([[mx[i, j], my[i, j]], [mx[i, j+1], my[i, j+1]], [mx[i+1, j+1], my[i+1, j+1]], [mx[i+1, j], my[i+1, j]]]) - (x0, y0)
             cv2.fillConvexPoly(rd, np.round(p).astype(np.int32), col[i, j].tolist())
+        nz = rd.max(-1) > 0
+        if nz.any(): rd = np.clip(rd * (np.median(ph[nz]) / max(1., np.median(rd[nz]))), 0, 255).astype(np.uint8)  # 見やすさのため明るさを写真に合わせる
         sz = (240, int(240 * ph.shape[0] / max(1, ph.shape[1])))
         t_ = np.hstack([cv2.resize(ph, sz), cv2.resize(rd, sz)]); cv2.putText(t_, '%s tilt %.0f: photo | model' % (f[-8:-4], tilt), (3, 14), 0, 0.45, (0, 0, 255), 1)
         tiles.append(cv2.resize(t_, (480, 240)))
