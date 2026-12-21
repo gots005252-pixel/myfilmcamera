@@ -1,7 +1,7 @@
 """ホーンの左右の壁＝向き合ったお椀（楕円体の一部、左右は鏡写し）を、斜め・側面を含む多数の写真での一致で決める（試作）。
-z = zc − c·sqrt(1 − ((r−xc)/a)² − ((y−yc)/b)²)、r＝軸からの距離。c>0 でお椀の内側（へこみ）、c<0 で膨らみ（写真で決まる）。
-判定：模型の上の点を各写真に投影（向きが裏・他の壁に遮られる写真は除く）し、細かい帯域の局所 ZNCC（窓 3 mm）の組の平均。
-使い方: python3 -I bowls.py <Scan_dir> <Harness 出力> <平面番号> [--views=24] [--render]
+z = zc − c·sqrt(1 − ((r−xc)/a)² − ((y−yc)/b)²)、r＝軸からの距離。板より手前に出る側（c<0）に限る（実物の確認、2026-12-21）。
+判定：①斜めの写真での模型の輪郭（奥行きの段）と写真のエッジの距離 ②各写真に投影（裏向き・遮りは除く）した細かい帯域の局所 ZNCC（窓 3 mm）。
+使い方: python3 -I bowls.py <Scan_dir> <Harness 出力> <平面番号> [--views=24] [--theta=xc,yc,a,b,zc,c] [--keep] [--render]
 前提: part.py（part<pi>.npz）。出力: mrf<pi>.npy の壁を置き換え、bowls<pi>.png（斜めの写真と模型の見え方の比較）"""
 import sys, numpy as np, cv2
 from scipy.optimize import least_squares, minimize
@@ -76,29 +76,59 @@ def score(z, mask, retmap=False):
     v = np.nanmean(mp[mask]) if np.isfinite(mp[mask]).any() else -1
     cov = np.isfinite(mp[mask]).mean()
     return (v, cov, mp) if retmap else v * min(1, cov / 0.6)
-# 1) 照合の高さへの当てはめ（初期値、soft L1）。壁の縁 1 mm は除く
-core = cv2.erode(ws.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & (gx < AX)
-core = core | (cv2.erode(ws.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & (gx > AX))
-best0 = None
-for sgn in (1, -1):  # お椀の内側／膨らみの両方から
-    th0 = [8, float(np.median(Yc[core])), 18, 22, 10, 12 * sgn]
-    r = least_squares(lambda th: (model(th) - hs)[core], th0, loss='soft_l1', f_scale=1.0,
-                      bounds=([0, Yc.min(), 4, 4, -30, -60], [30, Yc.max(), 80, 80, 40, 60]))
-    if best0 is None or r.cost < best0.cost: best0 = r
-th_fit = best0.x
-print('fit to matched heights: xc %.1f yc %.1f a %.1f b %.1f zc %.1f c %.1f  median|e| %.2f mm' % (*th_fit, np.median(np.abs(best0.fun))))
-# 2) 写真の一致で詰める（Nelder–Mead、お椀／膨らみの両方から）
-wm = ws.copy()
-base_scores = {}
-for nm, z in (('matched (mrf raw)', hs), ('part.py poly', np.nan_to_num(np.load(f'{O}/mrf{pi}.npy')[by0:by1, bx0:bx1][::st, ::st])), ('ellipsoid fit to matched', model(th_fit))):
-    v, cov, _ = score(np.where(wm, z, hs), wm, True); base_scores[nm] = v; print('photo consistency %-26s %.4f (coverage %.0f%%)' % (nm, v, cov * 100))
-obj = lambda th: -score(np.where(wm, model(th), hs), wm)
-best = None
-for start in (th_fit, np.r_[th_fit[:5], -th_fit[5]]):
-    r = minimize(obj, start, method='Nelder-Mead', options=dict(maxfev=400, xatol=0.1, fatol=1e-4, initial_simplex=np.array(start) + np.diag([2, 2, 4, 4, 2, 4]) * np.r_[0, np.ones(6)][:, None][1:].T.repeat(1, 0) if False else None))
-    if best is None or r.fun < best.fun: best = r
-th = best.x; zb = model(th); v, cov, mp = score(np.where(wm, zb, hs), wm, True)
-print('optimized: xc %.1f yc %.1f a %.1f b %.1f zc %.1f c %.1f (%s)  photo consistency %.4f (coverage %.0f%%)' % (*th, 'bowl interior' if th[5] > 0 else 'dome', v, cov * 100))
+# 輪郭の物差し：斜めの写真（35° 超）で、模型の奥行きの段（2 mm 超）が写真の Canny のエッジからどれだけ離れているか [mm]
+views = [q for q in ims if q[5] > 35]
+def depth_render(z, K, R, t, shape, ofs):
+    X = to3d(z); Xc = (X - t) @ R; mx = K[0, 0] * Xc[..., 0] / Xc[..., 2] + K[0, 2] - ofs[0]; my = K[1, 1] * Xc[..., 1] / Xc[..., 2] + K[1, 2] - ofs[1]
+    D = np.full(shape, np.inf, np.float32); H, W = z.shape; dz = Xc[..., 2]
+    idx = np.argsort(-dz[:-1, :-1].ravel())
+    for k in idx:
+        i, j = divmod(k, W - 1)
+        p = np.array([[mx[i, j], my[i, j]], [mx[i, j+1], my[i, j+1]], [mx[i+1, j+1], my[i+1, j+1]], [mx[i+1, j], my[i+1, j]]], np.int32)
+        cv2.fillConvexPoly(D, p, float(dz[i, j]))
+    return D
+def depth_label(m, z, K, R, t, shape, ofs):
+    X = to3d(z); Xc = (X - t) @ R; mx = K[0, 0] * Xc[..., 0] / Xc[..., 2] + K[0, 2] - ofs[0]; my = K[1, 1] * Xc[..., 1] / Xc[..., 2] + K[1, 2] - ofs[1]
+    out = np.zeros(shape, np.uint8); H, W = z.shape
+    for i, j in zip(*np.nonzero(m[:-1, :-1])):
+        p = np.array([[mx[i, j], my[i, j]], [mx[i, j+1], my[i, j+1]], [mx[i+1, j+1], my[i+1, j+1]], [mx[i+1, j], my[i+1, j]]], np.int32); cv2.fillConvexPoly(out, p, 1)
+    return out.astype(bool)
+def chamfer(z, show=False):
+    ds, rows = [], []
+    for hp, K, R, t, f, tilt, u in views:
+        X = to3d(hs); Xc = (X - t) @ R; mx = K[0, 0] * Xc[..., 0] / Xc[..., 2] + K[0, 2]; my = K[1, 1] * Xc[..., 1] / Xc[..., 2] + K[1, 2]
+        x0, y0, x1, y1 = max(0, int(mx.min())), max(0, int(my.min())), int(mx.max()), int(my.max())
+        ph = np.clip(u[y0:y1, x0:x1], 0, 255).astype(np.uint8)
+        ce = cv2.Canny(cv2.GaussianBlur(cv2.createCLAHE(3, (4, 4)).apply(ph), (0, 0), 1.5), 20, 50)
+        dt = cv2.distanceTransform((ce == 0).astype(np.uint8), cv2.DIST_L2, 3)
+        D = depth_render(z, K, R, t, ph.shape, (x0, y0))
+        Dm = np.where(np.isfinite(D), D, 0).astype(np.float32)
+        jump = np.maximum(cv2.dilate(Dm, np.ones((3, 3))) - cv2.erode(Dm, np.ones((3, 3))), 0) > 0.002  # 2 mm を超える奥行きの段＝輪郭
+        om = depth_label(os_, z, K, R, t, ph.shape, (x0, y0))
+        jump &= cv2.dilate(om.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # ホーンの外形の内と縁だけ
+        if jump.sum() < 20: continue
+        ds.append(np.median(dt[jump]) * 1000 * np.median(Dm[jump]) / K[0, 0])  # 画素 → mm（奥行きで換算）
+        if show: v = cv2.cvtColor(ph, cv2.COLOR_GRAY2BGR); v[ce > 0] = (0, 255, 0); v[jump] = (0, 0, 255); rows.append(cv2.resize(v, (220, 220)))
+    return np.mean(ds), rows
+# 1) 照合の高さへの当てはめ（初期値、soft L1）。板より手前の膨らみ（c<0）に限る（利用者 2026-12-21：お椀は板より手前に出ている）
+core = cv2.erode(ws.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+th0 = [12, float(np.median(Yc[core])), 9, 24, 4, -8]
+r = least_squares(lambda th: (model(th) - hs)[core], th0, loss='soft_l1', f_scale=1.0, bounds=([0, Yc.min(), 3, 5, -5, -60], [40, Yc.max(), 80, 80, 30, -0.5]))
+th_fit = r.x; print('fit to matched heights:', np.round(th_fit, 1), 'median|e| %.2f mm' % np.median(np.abs(r.fun)))
+# 2) 輪郭（÷0.7 mm）と模様の一致（÷0.08）を合わせた点で詰める（Nelder–Mead）。--theta=xc,yc,a,b,zc,c で省略
+def obj(th):
+    if th[5] >= -0.5 or th[2] < 3 or th[3] < 5: return 9
+    z = np.where(ws, model(th), hs); return chamfer(z)[0] / 0.7 - score(z, ws) / 0.08
+TH = next((a.split('=')[1] for a in sys.argv if a.startswith('--theta=')), None)
+if TH: th = np.array([float(x) for x in TH.split(',')])
+else:
+    st0 = np.array(th_fit)
+    r = minimize(obj, st0, method='Nelder-Mead', options=dict(maxfev=120, xatol=0.2, fatol=2e-3, initial_simplex=np.vstack([st0] + [st0 + np.eye(6)[i] * d for i, d in enumerate((3, 3, 3, 5, 2, 3))])))
+    th = r.x
+for nm, z in (('matched (mrf raw)', hs), ('ellipsoid', np.where(ws, model(th), hs))):
+    print('%-18s outline %.2f mm  photo consistency %.4f' % (nm, chamfer(z)[0], score(z, ws)))
+print('theta xc %.1f yc %.1f a %.1f b %.1f zc %.1f c %.1f' % tuple(th))
+zb = model(th); wm = ws
 np.save(f'{O}/bowls{pi}_theta.npy', th)
 # 置き換え：壁だけ、0.25 mm に戻して
 full = cv2.resize(zb.astype(np.float32), (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR)
