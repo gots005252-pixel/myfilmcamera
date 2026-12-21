@@ -6,13 +6,15 @@
 import sys, numpy as np, cv2
 O, pi = sys.argv[1], int(sys.argv[2])
 LAM = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0; T = float(sys.argv[4]) if len(sys.argv) > 4 else 6
-d = np.load(f'{O}/sp{pi}.npz'); sp, sc, HS, sm, mm = d['sp'], d['sc'], d['hs'], d['sm'], float(d['mm'])
+SPF = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--sp=')), f'sp{pi}.npz')  # layers.py の奥の層は --sp=sp<pi>_in.npz --tag=_in
+d = np.load(f'{O}/{SPF}'); sp, sc, HS, sm, mm = d['sp'], d['sc'], d['hs'], d['sm'], float(d['mm'])
 H, W = sp.shape; NL = sp.max() + 1; NH = len(HS)
 ids = np.unique(sp)
 # データ項
 hp, lp = np.nan_to_num(sc[0], nan=0.0), np.nan_to_num(sc[1], nan=0.0)
 BAND = sys.argv[5] if len(sys.argv) > 5 and not sys.argv[5].startswith('--') else 'hp'
-use_hp = np.ones(NL, bool) if BAND == 'hp' else (HS[hp.argmax(1)] > HS[lp.argmax(1)] + 3) & (hp.max(1) >= 0.08)
+TAG = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--tag=')), '' if BAND == 'hp' else '_' + BAND)  # lp：粗い帯域だけ＝網の奥のユニット（layers.py 用）。基準の板は hp の結果を使う
+use_hp = np.ones(NL, bool) if BAND == 'hp' else np.zeros(NL, bool) if BAND == 'lp' else (HS[hp.argmax(1)] > HS[lp.argmax(1)] + 3) & (hp.max(1) >= 0.08)
 D = -np.where(use_hp[:, None], hp, lp)
 valid = np.zeros(NL, bool); valid[ids] = True; valid &= ~np.all(np.isnan(sc[1]), 1)
 D[~valid] = 0
@@ -56,7 +58,7 @@ yy, xx = np.mgrid[0:H, 0:W]; Xm, Ym = xx * mm, yy * mm; m = ~np.isnan(out)
 P = np.c_[Xm[m], Ym[m], out[m]]
 cell = np.minimum((P[:, 0] / (W * mm) * 6).astype(int), 5) * 6 + np.minimum((P[:, 1] / (H * mm) * 6).astype(int), 5); cellN = np.bincount(cell, minlength=36)
 rng = np.random.default_rng(0); bestn, bp = 0, None
-for _ in range(3000):
+for _ in range(3000 if TAG == '' else 0):
     q = P[rng.choice(len(P), 3, replace=False)]
     try: pl = np.linalg.solve(np.c_[q[:, :2], np.ones(3)], q[:, 2])
     except np.linalg.LinAlgError: continue
@@ -65,7 +67,9 @@ for _ in range(3000):
     # 6×6 の升のうち内側の点が 2% 以上ある升の数を先に比べ、同数なら点の数
     cc = np.bincount(cell[il], minlength=36); k = ((cc >= 0.02 * cellN) & (cellN > 0)).sum() * 10**7 + il.sum()
     if k > bestn: bestn, bp = k, pl
-if bp is not None:
+if TAG:
+    bp = np.load(f'{O}/mrfbase{pi}.npy'); out = out - (Xm * bp[0] + Ym * bp[1] + bp[2]).astype(np.float32)
+elif bp is not None:
     inl = np.abs(P[:, 0] * bp[0] + P[:, 1] * bp[1] + bp[2] - P[:, 2]) < 1.0
     bp = np.linalg.lstsq(np.c_[P[inl, :2], np.ones(inl.sum())], P[inl, 2], rcond=None)[0]
     out = out - (Xm * bp[0] + Ym * bp[1] + bp[2]).astype(np.float32)
@@ -107,8 +111,8 @@ out = out.astype(np.float32); out[nanm] = np.nan
 vals, cnts = np.unique(np.round(out[~np.isnan(out)]), return_counts=True)
 top = sorted(zip(cnts * mm * mm / 100, vals), reverse=True)[:8]
 print('area by height:', '  '.join('%+.0f mm %.1f cm2' % (v, c) for c, v in top))
-np.save(f'{O}/mrf{pi}.npy', out)
+np.save(f'{O}/mrf{pi}{TAG}.npy', out)
 v = np.clip((np.nan_to_num(out, nan=-40) + 20) / 35, 0, 1); c = cv2.applyColorMap((v * 255).astype(np.uint8), cv2.COLORMAP_JET); c[np.isnan(out)] = 40
 bd = np.zeros((H, W), bool); bd[:, 1:] |= out[:, 1:] != out[:, :-1]; bd[1:, :] |= out[1:, :] != out[:-1, :]
 vis = cv2.cvtColor(sm, cv2.COLOR_GRAY2BGR); vis[bd] = (0, 255, 255)
-cv2.imwrite(f'{O}/mrf{pi}.png', np.hstack([vis, c]))
+cv2.imwrite(f'{O}/mrf{pi}{TAG}.png', np.hstack([vis, c]))
