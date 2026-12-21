@@ -176,6 +176,13 @@ internal class ScanGl {
         draw(floats(d), az * el, GLES20.GL_POINTS, mvp, sizePx)
     }
 
+    /** v0.92.0：線分（頂点 xyz・色 rgb を交互に、2 頂点で 1 本） */
+    fun drawLines(d: FloatArray, n: Int, mvp: FloatArray, width: Float) {
+        if (n < 2) return
+        GLES20.glLineWidth(width)
+        draw(floats(d), n, GLES20.GL_LINES, mvp, 1f)
+    }
+
     private fun draw(buf: FloatBuffer, count: Int, mode: Int, mvp: FloatArray, sizePx: Float) {
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glUseProgram(ovProg)

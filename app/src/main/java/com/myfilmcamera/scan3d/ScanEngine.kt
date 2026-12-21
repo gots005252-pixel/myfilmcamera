@@ -352,6 +352,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (assistUntilMs != 0L) { assistUntilMs = 0L; focusAssist?.invoke(null) }
         newPoints = null; pointsChanged = true
         startRec()
+        live = null; liveExec.execute { ScanLive.reset() }
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -565,6 +566,80 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         try { frame.recordTrackData(recTrackId, java.nio.ByteBuffer.wrap(line.toByteArray(Charsets.US_ASCII))) } catch (x: Exception) {}
     }
 
+    // v0.92.0：撮影中の部品の 2D 検出（ScanLive）。カメラの画像（CPU 画像の輝度）だけを使い、画面の描画は使わない
+    private val liveExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-live").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    @Volatile private var liveBusy = false
+    @Volatile private var live: ScanLive.Result? = null
+    private var liveLastNs = 0L
+    private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+
+    /** 0.15 s おき（検出が空いていれば）に箱の写る範囲の輝度を写し取って検出に回す */
+    private fun liveFrame(frame: Frame, bottom: FloatArray) {
+        if (liveBusy || frame.timestamp - liveLastNs < 150_000_000L) return
+        val img = try { frame.acquireCameraImage() } catch (x: Exception) { return }
+        val w: Int; val h: Int; val y: ByteArray
+        try {
+            w = img.width; h = img.height; y = ByteArray(w * h)
+            val pl = img.planes[0]; val b = pl.buffer
+            if (pl.pixelStride == 1) for (r in 0 until h) { b.position(r * pl.rowStride); b.get(y, r * w, w) }
+            else for (r in 0 until h) for (c in 0 until w) y[r * w + c] = b.get(r * pl.rowStride + c * pl.pixelStride)
+        } catch (x: Exception) { return } finally { img.close() }
+        // 箱の 8 角を画面の座標へ → 画像の画素へ（後ろに回った角があれば画像全体）
+        val hs = boxSize / 2; val ndc = FloatArray(16); var behind = false
+        var k = 0
+        for (dy in 0..1) for (dx in 0..1) for (dz in 0..1) {
+            val v = floatArrayOf(bottom[0] + (dx * 2 - 1) * hs, bottom[1] + dy * boxSize, bottom[2] + (dz * 2 - 1) * hs, 1f)
+            val o = FloatArray(4); Matrix.multiplyMV(o, 0, mvp, 0, v, 0)
+            if (o[3] <= 0.01f) behind = true else { ndc[k++] = o[0] / o[3]; ndc[k++] = o[1] / o[3] }
+        }
+        val roi = if (behind) intArrayOf(0, 0, w, h) else {
+            val px = FloatArray(16)
+            try { frame.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, ndc, Coordinates2d.IMAGE_PIXELS, px) } catch (x: Exception) { return }
+            var a = Float.MAX_VALUE; var b = Float.MAX_VALUE; var c = -Float.MAX_VALUE; var d = -Float.MAX_VALUE
+            for (i in 0 until 8) { a = min(a, px[i * 2]); c = max(c, px[i * 2]); b = min(b, px[i * 2 + 1]); d = max(d, px[i * 2 + 1]) }
+            val m = 0.1f * max(c - a, d - b)
+            intArrayOf((a - m).toInt(), (b - m).toInt(), (c + m).toInt(), (d + m).toInt())
+        }
+        liveLastNs = frame.timestamp; liveBusy = true
+        val ts = frame.timestamp
+        liveExec.execute {
+            try {
+                ScanLive.detect(ts, y, w, h, roi)?.let { res ->
+                    if (phase == Phase.SCANNING) live = res
+                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 6}" }
+                }
+            } catch (t: Throwable) { diag.error(t) } finally { liveBusy = false }
+        }
+    }
+
+    /** 検出した線（灰）と楕円（続いたものは黄、まだなら灰）を画面に描く。画像の画素 → 画面の座標は ARCore で */
+    private fun drawLive(frame: Frame) {
+        val res = live ?: return
+        val nl = res.lines.size / 4; val ne = res.ellipses.size / 6; val seg = 40
+        val xy = FloatArray((nl * 2 + ne * seg * 2) * 2)
+        res.lines.copyInto(xy, 0)
+        var o = nl * 4
+        for (i in 0 until ne) {
+            val e = res.ellipses; val cx = e[i * 6]; val cy = e[i * 6 + 1]; val a = e[i * 6 + 2]; val b = e[i * 6 + 3]
+            val th = Math.toRadians(e[i * 6 + 4].toDouble()); val ct = kotlin.math.cos(th).toFloat(); val st = kotlin.math.sin(th).toFloat()
+            for (j in 0 until seg) for (q in 0..1) {
+                val t = (j + q) * 2 * Math.PI / seg; val u = a * kotlin.math.cos(t).toFloat(); val v = b * kotlin.math.sin(t).toFloat()
+                xy[o++] = cx + u * ct - v * st; xy[o++] = cy + u * st + v * ct
+            }
+        }
+        val nd = FloatArray(xy.size)
+        try { frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, xy, Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, nd) } catch (x: Exception) { return }
+        val n = xy.size / 2
+        val d = FloatArray(n * 6)
+        for (i in 0 until n) {
+            val ei = if (i < nl * 2) -1 else (i - nl * 2) / (seg * 2)
+            val steady = ei >= 0 && res.ellipses[ei * 6 + 5] >= ScanLive.STEADY
+            d[i * 6] = nd[i * 2]; d[i * 6 + 1] = nd[i * 2 + 1]; d[i * 6 + 2] = -0.999f
+            d[i * 6 + 3] = if (steady) 1f else 0.75f; d[i * 6 + 4] = if (steady) 0.85f else 0.75f; d[i * 6 + 5] = if (steady) 0.1f else 0.75f
+        }
+        gl.drawLines(d, n, identity, 2f)
+    }
+
     private fun resetOnWorker() {
         recFile.delete()
         tsdf = null; mesh = null; textured = null; frames.clear(); clearJpegs(); dims = null; triangles = 0
@@ -633,13 +708,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
             updateMotion(frame, cam, a)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
-            gl.drawPoints(mvp, 4f)
+            if (phase != Phase.SCANNING) gl.drawPoints(mvp, 4f) // v0.92.0：撮影中は点を出さず、部品の線だけ
             boxBottom?.let {
                 val scanning = phase == Phase.SCANNING
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
                 if (scanning) {
                     val cp = a.pose.inverse().compose(cam.pose)
                     recFrame(frame, cam, cp)
+                    liveFrame(frame, it)
+                    drawLive(frame)
                     camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
