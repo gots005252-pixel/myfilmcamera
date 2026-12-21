@@ -104,6 +104,17 @@ if '--keepislands' not in sys.argv:
             isl |= m; nfill += 1
     wf = cv2.GaussianBlur(cv2.dilate(isl.astype(np.uint8), np.ones((2 * int(2 / mm) + 1,) * 2, np.uint8)).astype(np.float32), (0, 0), 1.5 / mm)
     out = wf * medf + (1 - wf) * p0; print('islands filled %d (%.1f cm2)' % (nfill, isl.sum() * mm * mm / 100))
+# 仕上げ 2b：面の縁 12 mm の帯に大半（70% 以上）が収まる、板から ±3 mm 超の塊は板（0）に戻す。
+# 角の丸みや縁の外に写る背景（カーテン・床）が格子の四角い角に入り込んだもの。ホーンなど内側へ伸びる本物の形は帯の外が多いので残る
+if '--keepedge' not in sys.argv and TAG == '':
+    p0 = np.nan_to_num(out, nan=0).astype(np.float32); bw = int(12 / mm); yy2, xx2 = np.mgrid[0:H, 0:W]
+    nearb = (xx2 < bw) | (yy2 < bw) | (xx2 >= W - bw) | (yy2 >= H - bw); eg = np.zeros((H, W), bool); ne = 0
+    nl, cl, st, _ = cv2.connectedComponentsWithStats((np.abs(p0) > 3).astype(np.uint8), connectivity=8)
+    for k in range(1, nl):
+        m = cl == k
+        if (m & nearb).sum() >= 0.7 * st[k, cv2.CC_STAT_AREA]: eg |= m; ne += 1
+    wf = cv2.GaussianBlur(cv2.dilate(eg.astype(np.uint8), np.ones((2 * int(2 / mm) + 1,) * 2, np.uint8)).astype(np.float32), (0, 0), 1.5 / mm)
+    out = (1 - wf) * p0; print('edge blobs to board %d (%.1f cm2)' % (ne, eg.sum() * mm * mm / 100))
 # 仕上げ 3：高さ自身を案内にした guided filter（半径 3 mm、ε=(0.8 mm)²）で面の中のざらつきをならす。2 mm 以上の段は残る
 if '--nosmooth' not in sys.argv:
     p0 = np.nan_to_num(out, nan=0).astype(np.float32); out = gfilt(p0, p0, int(3 / mm), 0.8 ** 2)
