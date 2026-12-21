@@ -21,7 +21,8 @@ for line in open(f'{O}/poses.txt'):
     if len(p) == 13: poses.append((p[0], np.array(p[1:10], float).reshape(3, 3), np.array(p[10:13], float)))
 cen = o + e1 * W / up * res / 2 + e2 * H / up * res / 2
 cosv = lambda t: ((t - cen) @ n) / np.linalg.norm(t - cen)
-views = sorted([q for q in poses if cosv(q[2]) >= 0.6], key=lambda q: -cosv(q[2]))[:16]
+CMIN = float(next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--cos=')), 0.6)); NVM = int(next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--views=')), 16))
+views = sorted([q for q in poses if cosv(q[2]) >= CMIN], key=lambda q: -cosv(q[2]))[:NVM]
 ims = []
 for f, R, t in views:
     im = cv2.imread(f'{S}/{f}', cv2.IMREAD_GRAYSCALE)
@@ -78,12 +79,74 @@ if MODE == 'sweep':
         if hi % 10 == 0: print('h', h, flush=True)
     sc = sc.T; base = dict(np.load(f'{O}/{SPF}'))
     base['sc'] = np.array([sc, sc]); np.savez(f'{O}/sp{pi}_in.npz', **base); print('saved sp%d_in.npz' % pi)
+elif MODE == 'quant':
+    # 網の向こうの層：高さ h で全写真を重ね、画素ごとに暗い方の半分（＝穴越しに奥が見えている標本。針金は明るい）だけを取る。
+    # 奥の高さが正しいと暗い半分がそろう → ばらつき（分散）を区画で足し、手がかり（暗い半分の平均の勾配）で割ったものを費用にする
+    sp = np.load(f'{O}/{SPF}')['sp']; NL = sp.max() + 1; L = sp.ravel()
+    HS = np.arange(-40, 31, 1.0); sc = np.full((len(HS), NL), np.nan)
+    for hi, h in enumerate(HS):
+        X = X0 + n * h / 1000; st = []
+        for im, K, R, t in ims:
+            w, ok = proj(X, K, R, t, im); st.append(np.where(ok, w, np.nan))
+        st = np.sort(np.array(st), 0); nv = (~np.isnan(st)).sum(0); k = np.maximum(nv // 2, 1)
+        idx = np.arange(st.shape[0])[:, None, None]; lo = np.where(idx < k[None], st, np.nan)
+        mu = np.nanmean(lo, 0); var = np.nanvar(lo, 0)
+        gx = cv2.Sobel(np.nan_to_num(mu), cv2.CV_32F, 1, 0); gy = cv2.Sobel(np.nan_to_num(mu), cv2.CV_32F, 0, 1); tex = np.sqrt(gx * gx + gy * gy) + 1
+        ok = (nv >= 6) & (np.asarray(h) < hG - 3)
+        sv = np.bincount(L, np.where(ok, var, 0).ravel(), NL); stx = np.bincount(L, np.where(ok, tex, 0).ravel(), NL); c = np.bincount(L, ok.ravel().astype(float), NL)
+        with np.errstate(invalid='ignore', divide='ignore'): sc[hi] = np.where(c > 50, -np.sqrt(sv / c) / (stx / c), np.nan)
+        if hi % 10 == 0: print('h', h, flush=True)
+    sc = sc.T; sc = sc - np.nanmean(sc, 1, keepdims=True); sc = sc / np.maximum(np.nanstd(sc, 1, keepdims=True), 1e-6) * 0.1   # 区画ごとに ZNCC と同じくらいの幅へ
+    sc = np.where(np.isnan(sc), np.nanmin(sc, 1, keepdims=True) - 0.05, sc)   # 探さない高さ（網より手前）は一番悪い値に（BP が空欄を選ばないように）
+    base = dict(np.load(f'{O}/{SPF}')); base['sc'] = np.array([sc, sc]); np.savez(f'{O}/sp{pi}_in.npz', **base); print('saved sp%d_in.npz (quant)' % pi)
+elif MODE == 'fit':
+    # 網のある所（穴の地図に網目の模様がある所）を決め、その中で奥の層の区画ごとの一番の高さに、なめらかな面（2 次の多項式）を
+    # 外れ値に強い重み（IRLS）で当てる。区画ごとの値は数 mm ばらつくが、面としてならすと形（コーン）が出る
+    dd = np.load(f'{O}/sp{pi}_in.npz'); sp, sc, HSs = dd['sp'], dd['sc'][0], dd['hs']
+    # 網らしさ＝網目の周期（約 2.75 mm）の帯域の強さ ÷ 4 mm より細かい細部全体の強さ（ホーンの映り込みなどは帯域が違う）
+    b1 = cv2.GaussianBlur(mesh, (0, 0), 0.5 / mm) - cv2.GaussianBlur(mesh, (0, 0), 1.0 / mm); b2 = mesh - cv2.GaussianBlur(mesh, (0, 0), 4 / mm)
+    rat = cv2.GaussianBlur(b1 * b1, (0, 0), 4 / mm) / (cv2.GaussianBlur(b2 * b2, (0, 0), 4 / mm) + 1)
+    thr = 0.5 * (np.median(rat) + np.percentile(rat, 99)); gm = (rat > thr).astype(np.uint8)
+    nl, cl, st, _ = cv2.connectedComponentsWithStats(gm); k = 1 + np.argmax(st[1:, cv2.CC_STAT_AREA]); gm = (cl == k).astype(np.uint8)
+    cs, _ = cv2.findContours(gm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE); gm = np.zeros((H, W), np.uint8); cv2.drawContours(gm, cs, -1, 1, -1)   # 中の穴（ドーム）も埋める
+    gm = cv2.morphologyEx(gm, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (int(8 / mm),) * 2)) > 0
+    # 輪郭が楕円に近ければ（重なり 85% 以上）楕円に置き換える（丸いユニットの縁をきれいに）
+    cs, _ = cv2.findContours(gm.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE); c0 = max(cs, key=cv2.contourArea)
+    if len(c0) >= 5:
+        el = np.zeros((H, W), np.uint8); cv2.ellipse(el, cv2.fitEllipse(c0), 1, -1); iou = (el.astype(bool) & gm).sum() / max((el.astype(bool) | gm).sum(), 1)
+        print('guard outline ellipse IoU %.2f' % iou)
+        if iou >= 0.85: gm = el.astype(bool)
+    NL = sp.max() + 1; ys, xs = np.mgrid[0:H, 0:W]
+    cnt = np.bincount(sp.ravel(), minlength=NL); inn = np.bincount(sp.ravel(), gm.ravel().astype(float), NL) / np.maximum(cnt, 1)
+    cxn = np.bincount(sp.ravel(), xs.ravel(), NL) / np.maximum(cnt, 1) * mm; cyn = np.bincount(sp.ravel(), ys.ravel(), NL) / np.maximum(cnt, 1) * mm
+    s0 = np.nan_to_num(sc, nan=-9); hb = HSs[s0.argmax(1)]; conf = np.clip(s0.max(1) - np.median(s0, 1), 0.01, None)
+    use = (inn > 0.8) & (cnt > 0); hG5 = np.bincount(sp.ravel(), hG.ravel(), NL) / np.maximum(cnt, 1)
+    use &= hb < hG5 - 3
+    DEG = int(next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--deg=")), 2))   # 2 次＝おわん形（3 次は縁で暴れた）
+    gx0, gy0 = cxn[use].mean(), cyn[use].mean(); sx = max(cxn[use].std(), 1)
+    AX = '--free' not in sys.argv   # 既定は軸対称：網の奥のユニットは丸い（中心＝網の領域の重心、高さは半径の 2 次式）。左右の撮り方の偏りで傾くのを防ぐ
+    ys0, xs0 = np.nonzero(gm); gcx, gcy = xs0.mean() * mm, ys0.mean() * mm
+    def basis(x, y):
+        if AX: rr = np.hypot(x - gcx, y - gcy) / sx; return np.stack([rr ** i for i in range(DEG + 1)], -1)
+        u, v = (x - gx0) / sx, (y - gy0) / sx; return np.stack([u ** i * v ** j for i in range(DEG + 1) for j in range(DEG + 1 - i)], -1)
+    A = basis(cxn[use], cyn[use]); y = hb[use]; w = conf[use]
+    for _ in range(15):
+        coef = np.linalg.lstsq(A * w[:, None], y * w, rcond=None)[0]; r = y - A @ coef; sres = 1.4826 * np.median(np.abs(r)) + 0.5
+        w = conf[use] / np.maximum(1, np.abs(r) / (2 * sres))
+    inner = (basis(xs * mm, ys * mm) @ coef).astype(np.float32); inner = np.minimum(inner, hG - 1)
+    bpl = xs * mm * bp[0] + ys * mm * bp[1] + bp[2]
+    out = np.where(gm, inner - bpl, np.nan).astype(np.float32); np.save(f'{O}/inner{pi}.npy', out); np.save(f'{O}/guardmask{pi}.npy', gm)
+    print('center (%.1f, %.1f) mm, ' % (gcx, gcy) + 'guard region %.1f cm2, regions used %d, robust residual %.1f mm, inliers %.0f%%' % (gm.sum() * mm * mm / 100, use.sum(), sres, 100 * np.mean(np.abs(r) < 2 * sres)))
 elif MODE == 'texture':
-    hI = toP5(np.load(f'{O}/mrf{pi}_in.npy')).astype(np.float32); X = X0 + n[None, None] * (hI[..., None] / 1000)
-    col = np.zeros((H, W, 3), np.float32); wsum = np.zeros((H, W), np.float32)
+    hI = toP5(np.load(f'{O}/inner{pi}.npy')).astype(np.float32); X = X0 + n[None, None] * (hI[..., None] / 1000)
+    # 穴をはっきり通る標本（透け具合 0.35 未満は捨てる）だけで画素ごとの中央値（針金の残りと映り込みを除く）
+    stk = []
     for (f, R, t), (_, K, _, _) in zip(views, ims):
         im = cv2.undistort(cv2.imread(f'{S}/{f}'), K, np.array([k1, k2, 0, 0])).astype(np.float32)
-        w, ok = proj(X, K, R, t, im); tv = (through(X, t) * ok) ** 2
-        col += w * tv[..., None]; wsum += tv
+        w, ok = proj(X, K, R, t, im); tv = through(X, t) * ok; w[tv < 0.35] = np.nan; stk.append(w)
+    stk = np.array(stk); wsum = (~np.isnan(stk[..., 0])).sum(0).astype(np.float32); col = np.nan_to_num(np.nanmedian(stk, 0)); wsum = np.maximum(wsum, 1e-3); col *= wsum[..., None]
     unit = np.clip(col / np.maximum(wsum, 1e-3)[..., None], 0, 255).astype(np.uint8)
-    cv2.imwrite(f'{O}/unit{pi}.png', unit); np.save(f'{O}/unitw{pi}.npy', wsum); print('unit texture, weight median %.2f' % np.median(wsum))
+    # 穴越しの標本が無い画素は周りから埋め（inpaint）、針金の名残りは 2 mm の中央値でならす（奥のコーンは模様が少ない）
+    miss = (np.isnan(stk[..., 0]).all(0)).astype(np.uint8)
+    unit = cv2.inpaint(unit, miss, 3, cv2.INPAINT_TELEA); unit = cv2.medianBlur(unit, 2 * int(1.0 / mm) + 1)
+    cv2.imwrite(f'{O}/unit{pi}.png', unit); np.save(f'{O}/unitw{pi}.npy', wsum); print('unit texture, samples per pixel in guard region: median %.0f' % np.median(wsum[np.load(f'{O}/guardmask{pi}.npy')]))
