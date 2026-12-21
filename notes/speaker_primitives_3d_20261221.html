@@ -98,7 +98,7 @@ const P=[ // name, group, kind, shape, height, status(m=測定 h=高さ仮 e=推
 ['お椀 ×2（左右）','ホーン','3 軸の楕円体の半分（外側の縦の面で切る）','半軸 a 18.0（口へ：正面のくびれ 幅 8.1 と動画の狭いのどから。足元の線の当てはめ 15.8 は採らない）・b 27.6（縦）・c 12.3（手前）、外側の面 軸 ±22.1、中心 y 147.3','底 −1.2、頂 +11.1','m'],
 ['お椀の外側の D 面 ×2','ホーン','平面（半楕円 b×c）','高さ 55.1、出っ張り 12.3、左右の差 0.6 mm 以内','−1.2 → +11.1','m'],
 ['ホーンの口（くびれ）','ホーン','お椀の足元の間のすき間（樋の上）','正面のくびれ 幅 29.7 → 8.1 → 31.2 は、お椀 2 つの足元の間として出る','−0.4','m'],
-['のどの上下の円弧の面','ホーン','上下の端それぞれ、横軸の円柱の内面（内側へへこむ）','動画で確認：上下の端に円弧の面、間はお椀がほぼ接するのど。天板側は縁の線 3 本を通る半径 16.3 の円。床側は鏡写し（仮）、のどの底は平面（仮）','端 −0.8 → 最も深い所 −7.8','h'],
+['のどの上下の凸の面（ラッパ形）','ホーン','楕円柱の 1/4 が上下 2 つ、凸の側で向かい合う','利用者：撮影者側が凸、縦の断面がラッパ形。外側の端（犬走の縁）で最も手前、のどへ急に下がる。縦の半径 11（動画で上下それぞれ高さの約 2 割、間はお椀に挟まれた縦長ののど）・奥行き 9 は仮。縁の線 3 本はほぼ一直線で曲がりの向きは決まらない','縁 +1.0（上）/+3.5（下）→ のど −8.0/−5.5','h'],
 ['ホーンの上下の犬走','ホーン','平らな帯（幅 3.5）','お椀の上下の端（y 119.8・174.9）の外側に幅 3.5（利用者 3〜4 mm）、横はお椀の外側の面まで','床側 +3.5、上側 +1.0（縁の線から）','h']];
 document.getElementById('tb').innerHTML=P.map(r=>`<tr><td>${r[0]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td><td class="st ${r[5]=='e'?'e':'m'}">${{m:'測定',h:'形は測定・高さ仮',e:'推定'}[r[5]]}</td></tr>`).join('');
 
@@ -206,19 +206,22 @@ add('ユニット',new THREE.Mesh(lathe([[48.0,0],[48.0,2.9],[44.6,6.3]]),mat('m
   const dv=[xc+sg*xo,yc,z0];for(let i=0;i<=48;i++){const t=-Math.PI/2+Math.PI*i/48;dv.push(xc+sg*xo,yc+b*Math.sin(t),z0+c*Math.cos(t))}
   const di=[];for(let i=1;i<=48;i++)di.push(0,i,i+1);const gd=new THREE.BufferGeometry();gd.setAttribute('position',new THREE.Float32BufferAttribute(dv,3));gd.setIndex(di);gd.computeVertexNormals();
   add('ホーン',new THREE.Mesh(gd,mat('m',{color:0x4b6f7f})),'お椀の外側の D 面 ×2')}
- // お椀以外の所（動画 2026-12-21 で確認）：上下の端それぞれに、内側へへこむ円弧の断面の面（横軸の円柱の内面）。間はのどの底。
- // 天板側：縁の線 3 本（y176・+1、174・−2、172・−4）を通る円 中心 y 161.5・z +8.5・半径 16.3（3 点で決まる）。端 y 174.9 で −0.8、最も深い y 161.5 で −7.8
- // 床側：天板側をホーンの中心 y 147.3 で鏡写し（仮）。のどの底 −7.8 は両方の円の最も深い所をつないだ平面（仮）
- {const R=16.32,zc=8.5,yt=161.5,yb=2*yc-yt,ye0=yc-b,ye1=yc+b,v=[],ix=[];let n=0;
-  const row=(y,z)=>{v.push(xc-xo,y,z,xc+xo,y,z);n++};
-  for(let i=0;i<=16;i++){const y=ye0+(yb-ye0)*i/16;row(y,zc-Math.sqrt(Math.max(0,R*R-(y-yb)**2)))}
-  for(let i=1;i<=16;i++){const y=yt+(ye1-yt)*i/16;row(y,zc-Math.sqrt(Math.max(0,R*R-(y-yt)**2)))}
-  for(let i=0;i<n-1;i++){const k=2*i;ix.push(k,k+1,k+2,k+1,k+3,k+2)}
-  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();add('ホーン',new THREE.Mesh(g,mat('m',{color:0x3a3f42})),'のどの上下の円弧の面');
-  const zt=y=>y>=yt?zc-Math.sqrt(Math.max(0,R*R-(y-yt)**2)):y<=yb?zc-Math.sqrt(Math.max(0,R*R-(y-yb)**2)):zc-R;
+ // 上下の 2 つ（利用者 2026-12-21：撮影者側が凸、上下 2 つが凸の側で向かい合い、ホーンの縦の断面がラッパ形）
+ // 形：外側の端（犬走の縁 y 174.9・119.8）で最も手前、のどへ向かって急に下がる楕円柱の 1/4（お椀と同じ考え）。
+ // 半径：縦 11（動画で上下それぞれホーンの高さの約 2 割）、奥行き 9（仮）。縁の高さは犬走の測定（上 +1.0、下 +3.5）
+ {const ry=11.0,rz=9.0,N=24,parts=[[yc+b,1.0,-1],[yc-b,3.5,1]];
+  for(const[ye,zt,dir]of parts){const zc=zt-rz,v=[],ix=[];
+   for(let i=0;i<=N;i++){const th=Math.PI/2*i/N,y=ye+dir*ry*Math.sin(th),z=zc+rz*Math.cos(th);v.push(xc-xo,y,z,xc+xo,y,z)}
+   for(let i=0;i<N;i++){const k=2*i;ix.push(k,k+1,k+2,k+1,k+3,k+2)}
+   const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();
+   add('ホーン',new THREE.Mesh(g,mat('h',{color:0x5d7f8e})),'のどの上下の凸の面（ラッパ形）');
+   // のどの奥（2 つの間の細い口、深さ −11.3 から奥へ。奥は未測定）
+  }
+  const th=new THREE.BoxGeometry(2*xo,(yc+b-ry)-(yc-b+ry),0.5);th.translate(xc,yc,-19.3);add('ホーン',new THREE.Mesh(th,new THREE.MeshBasicMaterial({color:0x050607})),'のどの上下の凸の面（ラッパ形）');
+  // お椀の足元をのどの深さまで下ろす
   for(const sg of[1,-1]){const w=[];const M=48;for(let i=0;i<M;i++){const t0=-Math.PI/2+Math.PI*i/M,t1=-Math.PI/2+Math.PI*(i+1)/M;
-   const P=t=>[xc+sg*(xo-a*Math.cos(t)),yc+b*Math.sin(t)];const p0=P(t0),p1=P(t1);
-   w.push(p0[0],p0[1],z0,p1[0],p1[1],z0,p1[0],p1[1],zt(p1[1]),p0[0],p0[1],z0,p1[0],p1[1],zt(p1[1]),p0[0],p0[1],zt(p0[1]))}
+   const P=t=>[xc+sg*(xo-a*Math.cos(t)),yc+b*Math.sin(t)];const p0=P(t0),p1=P(t1),zb=-19.3;
+   w.push(p0[0],p0[1],z0,p1[0],p1[1],z0,p1[0],p1[1],zb,p0[0],p0[1],z0,p1[0],p1[1],zb,p0[0],p0[1],zb)}
    const gw=new THREE.BufferGeometry();gw.setAttribute('position',new THREE.Float32BufferAttribute(w,3));gw.computeVertexNormals();add('ホーン',new THREE.Mesh(gw,mat('m',{color:0x5d7f8e})),'お椀 ×2（左右）')}}
  // 上下の犬走（幅 3.5、お椀の外側の面の間）
  for(const[y0,z,c]of[[yc-b-3.5,3.5,0x2a2e30],[yc+b,1.0,0x6b5440]]){add('ホーン',new THREE.Mesh(extr([[xc-xo,y0],[xc+xo,y0],[xc+xo,y0+3.5],[xc-xo,y0+3.5]],0,z),mat('h',{color:c})),'ホーンの上下の犬走')}
