@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>スピーカーの部品の 3D 配置</title>
+<meta name="claude:search" content="3D scan primitives of a small black speaker placed in three dimensions: box with chamfered edges, unit mounting octagon, screws, trapezoid pads, grille ring and perforated dome, cone, cap, horn block with funnel, bowls and mouth, and back holes. Rotate and zoom the model, exaggerate depth, toggle groups and tap a part to see its fitted size, height and whether it is measured or estimated.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fbfbf2,#0d1c24);--ink:light-dark(#13242e,#e8efe9);--sub:light-dark(#4f6470,#9fb3bb);--line:light-dark(#d9dccd,#23404c);--acc:#d6127e;--brown:#a8551b}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Overpass,system-ui,sans-serif;overflow-x:clip}
+h1{font-weight:800;font-size:clamp(26px,5vw,44px);line-height:1.05;margin:0}
+button,input{font:inherit}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{padding:18px 16px 10px;max-width:1240px;margin:auto}
+header p{margin:6px 0 0;color:var(--sub);font-size:15px}
+#stage{position:relative;height:min(62vh,640px);background:#0d1c24}
+#c{width:100%;height:100%;display:block;touch-action:none}
+#tip{position:absolute;left:12px;bottom:12px;right:12px;max-width:460px;background:rgba(13,28,36,.88);color:#e8efe9;padding:10px 12px;border-radius:8px;font-size:14px;line-height:1.4}
+#tip b{color:#ff7cc0}
+#views{position:absolute;top:10px;right:10px;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+#views button{min-height:40px;padding:0 12px;border:0;border-radius:6px;background:#e8efe9;color:#13242e;font-weight:600;cursor:pointer}
+#views button:focus-visible,.tg input:focus-visible+span{outline:3px solid var(--acc)}
+</style>
+<header>
+<h1>スピーカーの部品を立体に置く</h1>
+<p>Scan_20261220_231930 から当てはめた部品（平面・押し出し・回転体・空洞）を、測った高さのまま 3 次元に配置。ホーンが上（撮影時の置き方、ジャイロの上向き）。ドラッグで回転、2 本指で拡大、部品をタップで値。</p>
+</header>
+<div id="stage"><canvas id="c"></canvas>
+<div id="views"><button data-v="front">正面</button><button data-v="oblique">斜め</button><button data-v="side">横</button><button data-v="back">背面</button></div>
+<div id="tip">部品をタップすると、形・大きさ・高さと、測ったか推定かを表示します。</div>
+</div>
+
+<style>
+#ctl{max-width:1240px;margin:auto;padding:14px 16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px 28px;border-bottom:1px solid var(--line)}
+.tg{display:flex;flex-wrap:wrap;gap:6px 14px}
+.tg label{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
+.tg input{width:20px;height:20px;accent-color:var(--acc)}
+.sw{width:14px;height:14px;border-radius:3px;display:inline-block}
+#ex{width:100%;height:44px;accent-color:var(--acc)}
+.lab{font-weight:600;font-size:14px;color:var(--sub)}
+</style>
+<section id="ctl">
+<div><div class="lab">表示する部品</div><div class="tg" id="groups"></div></div>
+<div><div class="lab">奥行きの強調 <span id="exv">×1</span>（前面の部品だけ。高さの差を見やすく）</div><input id="ex" type="range" min="1" max="5" step="0.5" value="1"></div>
+<div><div class="lab">色の意味</div><div class="tg">
+<label><span class="sw" style="background:#4b6f7f"></span>形も高さも測った</label>
+<label><span class="sw" style="background:#e8a33b"></span>形は測った・高さは仮</label>
+<label><span class="sw" style="background:#a8551b;opacity:.55"></span>推定の面（形をつなぐ仮定）</label>
+<label><span class="sw" style="background:#d6127e"></span>測った輪（円の縁）</label></div></div>
+</section>
+
+<style>
+#list{max-width:1240px;margin:auto;padding:16px}
+#list h2{font-size:22px;line-height:1.2;margin:0 0 10px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:start;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--sub);font-weight:600;font-size:14px}
+td.st{white-space:nowrap}
+.m{color:#2e7d5b}.e{color:var(--brown)}
+#list p{color:var(--sub);font-size:14px}
+</style>
+<section id="list">
+<h2>部品の一覧（mm、前面の板＝0、手前が＋）</h2>
+<table class="stack"><thead><tr><th>部品</th><th>種類</th><th>形と大きさ</th><th>高さ</th><th>状態</th></tr></thead><tbody id="tb"></tbody></table>
+<p>座標：x は前面の左端から右、y は床から上、高さは前面の平面から手前。ユニットの軸 (67.74, 60.35)、傾き 0.6°（図では傾けていない）。網の穴は 45° 回しの正方格子 2.46 mm を表面の模様として描いた。</p>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+{
+const P=[ // name, group, kind, shape, height, status(m=測定 h=高さ仮 e=推定)
+['箱','箱','直方体','135.9 × 183.5 × 奥行き 114.9','前面 0','m'],
+['左右の縦の縁の面取り','箱','面取り（または丸み）','縁の線：内側 2.0〜2.5 で −5〜−6、0.5〜1 で −11〜−14','0 → −15','e'],
+['背面の大穴（端子カップ）','背面','円柱の空洞','r 28.5、中心 x 67.0・y 39.8','奥へ 3.4','m'],
+['背面の小穴','背面','円柱の空洞','r 15.0、中心 x 66.1・y 141.8','奥へ 4.0','m'],
+['固定金具','金具','押し出しの八角形','幅 107.1、y 5.9〜114.0、角の切り 下 9.1・上 19.0','+3.0','m'],
+['ねじの頭 ×4','金具','短い円柱','r 3.9、76.6 × 76.4 の正方形、中心＝ユニットの軸','約 0（金具より低い：要確認）','m'],
+['ねじまわりの台形 ×4','金具','押し出しの台形','軸から 45.2（幅 25.9）→ 57.6（幅 13.2）','未確定（+3 に仮置き）','h'],
+['網の縁（外周→内周）','ユニット','斜めの輪','r 48.0 → 44.6','+2.9 → +6.3','m'],
+['網（穴あきのドーム）','ユニット','回転体＋穴の格子','r 44.6、格子 2.46 mm・45°、穴 約 1000','+6.3（縁）→ +10（中央）','m'],
+['コーン','ユニット','円錐台の空洞','r 44.6 → 12.6','−5（仮）→ −14.5','e'],
+['センターキャップ','ユニット','回転体（ドーム）','縁 r 12.6','縁 −14.5、頂 −11（仮）','e'],
+['ホーンの台','ホーン','押し出しの長方形','44.1 × 59.3、y 116.9〜176.2','+6.0','m'],
+['ホーンの口','ホーン','くびれ多角形の溝','幅 29.7 → 8.1 → 31.2','縁 −0.4、奥は未測定','m'],
+['口のまわりの斜面','ホーン','台の縁と口の縁を結ぶ面','上下は台形の斜面','+6.0 → −0.4','e'],
+['お椀 ×2','ホーン','D 字の楕円体の半分','外側の線 軸 ±21.9、張り出し 16.2、高さ 53.3','縁 +4.8、ふくらみ +3（仮）','h']];
+document.getElementById('tb').innerHTML=P.map(r=>`<tr><td>${r[0]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td><td class="st ${r[5]=='e'?'e':'m'}">${{m:'測定',h:'形は測定・高さ仮',e:'推定'}[r[5]]}</td></tr>`).join('');
+
+const cv=document.getElementById('c'),stage=document.getElementById('stage'),tip=document.getElementById('tip');
+const R=new THREE.WebGLRenderer({canvas:cv,antialias:true});R.setPixelRatio(Math.min(devicePixelRatio,2));
+const S=new THREE.Scene();S.background=new THREE.Color(0x0d1c24);
+const cam=new THREE.PerspectiveCamera(35,1,1,3000);
+const ctl=new THREE.OrbitControls(cam,cv);ctl.enableDamping=true;
+S.add(new THREE.HemisphereLight(0xdfeee8,0x2a2f33,0.9));const dl=new THREE.DirectionalLight(0xffffff,0.8);dl.position.set(200,300,400);S.add(dl);
+const dl2=new THREE.DirectionalLight(0x9fc7ff,0.35);dl2.position.set(-300,-100,-200);S.add(dl2);
+const W=135.9,H=183.5,D=114.9,AX=[67.74,60.35];
+const root=new THREE.Group();root.position.set(-W/2,-H/2,D/2);S.add(root);
+const front=new THREE.Group();root.add(front);  // 奥行きの強調はここだけ
+const G={};const grp=n=>{if(!G[n]){G[n]=new THREE.Group();(n=='箱'||n=='背面'?root:front).add(G[n]);}return G[n]};
+const C={m:0x4b6f7f,h:0xe8a33b,e:0xa8551b};
+const mat=(st,o={})=>new THREE.MeshStandardMaterial(Object.assign({color:C[st],roughness:.55,metalness:.1,side:THREE.DoubleSide,transparent:st=='e',opacity:st=='e'?.6:1},o));
+const pick=[];
+function add(g,mesh,name){mesh.userData.name=name;grp(g).add(mesh);pick.push(mesh);return mesh}
+const info=n=>{const r=P.find(r=>r[0]==n);return r?`<b>${r[0]}</b>（${r[2]}）<br>${r[3]}<br>高さ ${r[4]} ・ ${{m:'測定',h:'形は測定・高さ仮',e:'推定'}[r[5]]}`:n};
+// 形 (x,y) を z0→z1 に押し出し
+function extr(pts,z0,z1,holes){const s=new THREE.Shape(pts.map(p=>new THREE.Vector2(p[0],p[1])));(holes||[]).forEach(h=>s.holes.push(new THREE.Path(h.map(p=>new THREE.Vector2(p[0],p[1])))));
+ const g=new THREE.ExtrudeGeometry(s,{depth:z1-z0,bevelEnabled:false,curveSegments:48});g.translate(0,0,z0);return g}
+// 軸 AX まわりの回転体（[r,z] の列）
+function lathe(prof,seg=96){const g=new THREE.LatheGeometry(prof.map(p=>new THREE.Vector2(p[0],p[1])),seg);g.rotateX(Math.PI/2);g.translate(AX[0],AX[1],0);return g}
+const circ=(cx,cy,r,n=48)=>Array.from({length:n},(_,i)=>[cx+r*Math.cos(i/n*2*Math.PI),cy+r*Math.sin(i/n*2*Math.PI)]);
+function ring(r,z,cx=AX[0],cy=AX[1]){const g=new THREE.BufferGeometry().setFromPoints(circ(cx,cy,r,128).map(p=>new THREE.Vector3(p[0],p[1],z)));const l=new THREE.LineLoop(g,new THREE.LineBasicMaterial({color:0xd6127e}));grp('ユニット').add(l)}
+
+// 箱：上から見た外形（面取りの縁）を y 方向に押し出す
+{const ch=[[3.6,0],[2.25,-5.5],[0.6,-12.3],[0,-15]];
+ const out=[[0,-D],[W,-D],...ch.slice().reverse().map(p=>[W-p[0],p[1]]),...ch.map(p=>[p[0],p[1]])];
+ const s=new THREE.Shape(out.map(p=>new THREE.Vector2(p[0],-p[1])));const g=new THREE.ExtrudeGeometry(s,{depth:H,bevelEnabled:false});g.rotateX(-Math.PI/2);
+ add('箱',new THREE.Mesh(g,mat('m',{color:0x26343b,roughness:.35})),'箱');
+ // 面取りの帯を推定の色で重ねる
+ for(const side of[0,1]){const pts=ch.map(p=>side?[W-p[0],p[1]]:p);const v=[];for(let i=0;i<pts.length-1;i++){const a=pts[i],b=pts[i+1];v.push(a[0],0,a[1],b[0],0,b[1],b[0],H,b[1],a[0],0,a[1],b[0],H,b[1],a[0],H,a[1])}
+  const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g2.translate(side?0.05:-0.05,0,0.05);g2.computeVertexNormals();add('箱',new THREE.Mesh(g2,mat('e')),'左右の縦の縁の面取り')}}
+// 背面の穴（背面 z=-D から奥へ）
+for(const[nm,cx,cy,r,dp]of[['背面の大穴（端子カップ）',67.0,39.8,28.5,3.4],['背面の小穴',66.1,141.8,15.0,4.0]]){
+ const g=new THREE.CylinderGeometry(r,r,dp,64,1,true);g.rotateX(Math.PI/2);g.translate(cx,cy,-D+dp/2-0.02);add('背面',new THREE.Mesh(g,mat('m',{color:0x7a8f99})),nm);
+ const f=new THREE.CircleGeometry(r,64);f.translate(cx,cy,-D+dp);f.rotateY(0);add('背面',new THREE.Mesh(f,mat('m',{color:0x1a2328})),nm)}
+// 固定金具の八角形
+const oct=(cx,y0,y1,hw,c0,c1)=>[[cx+hw-c0,y0],[cx+hw,y0+c0],[cx+hw,y1-c1],[cx+hw-c1,y1],[cx-hw+c1,y1],[cx-hw,y1-c1],[cx-hw,y0+c0],[cx-hw+c0,y0]];
+add('金具',new THREE.Mesh(extr(oct(67.47,5.92,113.95,53.57,9.09,18.96),0,3.0,[circ(AX[0],AX[1],48.0,96)]),mat('m')),'固定金具');
+// ねじの頭
+for(const[x,y]of[[29.57,22.30],[105.35,22.34],[29.51,98.24],[106.10,98.74]]){const g=new THREE.CylinderGeometry(3.9,3.9,1.6,40);g.rotateX(Math.PI/2);g.translate(x,y,-0.6);add('金具',new THREE.Mesh(g,mat('m',{color:0xb9c4c9,metalness:.5})),'ねじの頭 ×4');
+ const hx=new THREE.CircleGeometry(1.3,6);hx.translate(x,y,0.21);grp('金具').add(new THREE.Mesh(hx,new THREE.MeshBasicMaterial({color:0x111111,side:THREE.DoubleSide})))}
+// ねじまわりの台形（高さ仮：金具の上に薄く）
+{const[d1,d2,w1,w2,rot]=[45.15,57.56,25.92,13.21,1.12];for(let k=0;k<4;k++){const a=(45+90*k+rot)*Math.PI/180,u=[Math.cos(a),Math.sin(a)],v=[-u[1],u[0]];
+ const q=(d,w)=>[AX[0]+u[0]*d+v[0]*w/2,AX[1]+u[1]*d+v[1]*w/2];
+ add('金具',new THREE.Mesh(extr([q(d1,-w1),q(d2,-w2),q(d2,w2),q(d1,w1)],3.0,3.6),mat('h',{transparent:true,opacity:.85})),'ねじまわりの台形 ×4')}}
+// 網の縁（斜めの輪）
+add('ユニット',new THREE.Mesh(lathe([[48.0,0],[48.0,2.9],[44.6,6.3]]),mat('m',{color:0x5d7f8e})),'網の縁（外周→内周）');
+// 網のドーム（穴の格子を透明に抜いた模様）
+{const cvs=document.createElement('canvas');cvs.width=cvs.height=1024;const x=cvs.getContext('2d');x.fillStyle='#c9d2d6';x.fillRect(0,0,1024,1024);
+ const s=1024/96,p=2.464,hs=1.65;x.globalCompositeOperation='destination-out';
+ const e1=[Math.cos(-45.1*Math.PI/180),Math.sin(-45.1*Math.PI/180)],e2=[Math.cos(44.43*Math.PI/180),Math.sin(44.43*Math.PI/180)];
+ for(let i=-30;i<=30;i++)for(let j=-30;j<=30;j++){const cx=48+(i*e1[0]+j*e2[0])*p,cy=48+(i*e1[1]+j*e2[1])*p;if(cx<-2||cx>98||cy<-2||cy>98)continue;
+  x.save();x.translate(cx*s,cy*s);x.rotate(Math.PI/4);const r=hs*s/2;x.beginPath();x.roundRect?x.roundRect(-r,-r,2*r,2*r,r*.35):x.rect(-r,-r,2*r,2*r);x.fill();x.restore()}
+ const tex=new THREE.CanvasTexture(cvs);tex.anisotropy=4;
+ const g=lathe([[0,10],[15,10],[25,9.4],[34,8.6],[40,7.5],[44.6,6.3]],128);const pos=g.attributes.position,uv=g.attributes.uv;
+ for(let i=0;i<pos.count;i++)uv.setXY(i,(pos.getX(i)-AX[0]+48)/96,(pos.getY(i)-AX[1]+48)/96);
+ add('ユニット',new THREE.Mesh(g,new THREE.MeshStandardMaterial({map:tex,alphaTest:.5,side:THREE.DoubleSide,metalness:.35,roughness:.5})),'網（穴あきのドーム）')}
+// コーンとキャップ（推定の面）＋測った輪
+add('ユニット',new THREE.Mesh(lathe([[44.6,-5],[12.6,-14.45]]),mat('e',{color:0x8c6a4f})),'コーン');
+add('ユニット',new THREE.Mesh(lathe([[12.6,-14.45],[10,-12.6],[6,-11.4],[0,-11]]),mat('e',{color:0xd9c7a8})),'センターキャップ');
+[[48.03,2.9],[47.21,2.93],[12.55,-14.45],[9.35,-16.22],[5.83,-23.8]].forEach(([r,z])=>ring(r,z));
+// ホーン：台の側面、口の縁へ下がる面（6 点ずつ対応）、口の溝、お椀
+{const xc=67.62,hw=22.07,y0=116.88,y1=176.2,mc=67.86;
+ const top=[[xc+hw,y0],[xc+hw,142.99],[xc+hw,y1],[xc-hw,y1],[xc-hw,142.99],[xc-hw,y0]];
+ const mo=[[mc+14.85,122.03],[mc+4.06,142.99],[mc+15.6,174.67],[mc-15.6,174.67],[mc-4.06,142.99],[mc-14.85,122.03]];
+ add('ホーン',new THREE.Mesh(extr(top,0,6.0,[mo]),mat('m',{opacity:1})),'ホーンの台');
+ // 台の上面を隠して、斜面で口へ
+ const v=[];for(let i=0;i<6;i++){const a=top[i],b=top[(i+1)%6],c=mo[(i+1)%6],d=mo[i];v.push(a[0],a[1],6.01,b[0],b[1],6.01,c[0],c[1],-0.4,a[0],a[1],6.01,c[0],c[1],-0.4,d[0],d[1],-0.4)}
+ const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.computeVertexNormals();add('ホーン',new THREE.Mesh(g,mat('e')),'口のまわりの斜面');
+ // 口の溝（縁 −0.4 から奥 −10 は仮）
+ const w=[];for(let i=0;i<6;i++){const a=mo[i],b=mo[(i+1)%6];w.push(a[0],a[1],-0.4,b[0],b[1],-0.4,b[0],b[1],-10,a[0],a[1],-0.4,b[0],b[1],-10,a[0],a[1],-10)}
+ const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(w,3));g2.computeVertexNormals();add('ホーン',new THREE.Mesh(g2,mat('m',{color:0x1b2328})),'ホーンの口');
+ // お椀：外側の縦線 x=xc±xo、内へ a の半楕円の D 字。縁 +4.8 からふくらみ 3（仮）
+ const[bx,xo,yc,a,b]=[67.51,21.93,149.75,16.16,26.66];
+ for(const sg of[1,-1]){const N=28,M=20,pv=[],ix=[];
+  for(let i=0;i<=N;i++)for(let j=0;j<=M;j++){const t=-Math.PI/2+Math.PI*i/N,f=j/M;const ex=a*Math.cos(t)*f,ey=b*Math.sin(t)*f;
+   pv.push(bx+sg*(xo-ex),yc+ey,4.8+3*Math.sqrt(Math.max(0,1-f*f)))}
+  for(let i=0;i<N;i++)for(let j=0;j<M;j++){const p=i*(M+1)+j;ix.push(p,p+M+1,p+1,p+1,p+M+1,p+M+2)}
+  const gb=new THREE.BufferGeometry();gb.setAttribute('position',new THREE.Float32BufferAttribute(pv,3));gb.setIndex(ix);gb.computeVertexNormals();
+  add('ホーン',new THREE.Mesh(gb,mat('h',{color:0xe8a33b})),'お椀 ×2')}}
+
+// 表示の切り替え
+document.getElementById('groups').innerHTML=Object.keys(G).map(n=>`<label><input type="checkbox" id="g-${n}" checked><span>${n}</span></label>`).join('');
+Object.keys(G).forEach(n=>document.getElementById('g-'+n).addEventListener('change',e=>{G[n].visible=e.target.checked}));
+const ex=document.getElementById('ex');ex.addEventListener('input',()=>{front.scale.z=+ex.value;document.getElementById('exv').textContent='×'+ex.value});
+// 視点
+const V={front:[0,0,430],oblique:[230,120,300],side:[430,30,0],back:[-130,70,-400]};
+function view(k){cam.position.set(...V[k]);ctl.target.set(0,0,0);ctl.update()}
+document.querySelectorAll('#views button').forEach(b=>b.addEventListener('click',()=>view(b.dataset.v)));view('oblique');
+// タップで値
+const rc=new THREE.Raycaster(),m2=new THREE.Vector2();let down=null;
+cv.addEventListener('pointerdown',e=>{down=[e.clientX,e.clientY]});
+cv.addEventListener('pointerup',e=>{if(!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>6)return;const r=cv.getBoundingClientRect();
+ m2.set((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1);rc.setFromCamera(m2,cam);
+ const hit=rc.intersectObjects(pick.filter(o=>{let p=o;while(p){if(!p.visible)return false;p=p.parent}return true}),false)[0];
+ tip.innerHTML=hit?info(hit.object.userData.name):'部品をタップすると、形・大きさ・高さと、測ったか推定かを表示します。'});
+function size(){const w=stage.clientWidth,h=stage.clientHeight;R.setSize(w,h,false);cam.aspect=w/h;cam.updateProjectionMatrix()}
+new ResizeObserver(size).observe(stage);size();
+(function loop(){ctl.update();R.render(S,cam);requestAnimationFrame(loop)})();
+}
+</script>
+</body>
+</html>
