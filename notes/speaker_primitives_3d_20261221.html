@@ -95,10 +95,10 @@ const P=[ // name, group, kind, shape, height, status(m=測定 h=高さ仮 e=推
 ['網（穴あきのドーム）','ユニット','回転体＋穴の格子','r 44.6、格子 2.46 mm・45°、穴 約 1000','+6.3（縁）→ +10（中央）','m'],
 ['コーン','ユニット','円錐台の空洞（網越しの写真を貼った）','r 44.6 → 12.6。模様は網の奥（−12）に焦点を合わせた 20 枚の平均から網目を消したもの','−5（仮）→ −14.5','e'],
 ['センターキャップ','ユニット','回転体（ドーム）','縁 r 12.6','縁 −14.5、頂 −11（仮）','e'],
-['お椀 ×2（左右）','ホーン','3 軸の楕円体の半分（外側の縦の面で切る）','半軸 a 15.8（口へ）・b 27.6（縦）・c 12.3（手前）、外側の面 軸 ±22.1、中心 y 147.3','底 −1.2、頂 +11.1','m'],
+['お椀 ×2（左右）','ホーン','3 軸の楕円体の半分（外側の縦の面で切る）','半軸 a 18.0（口へ：正面のくびれ 幅 8.1 と動画の狭いのどから。足元の線の当てはめ 15.8 は採らない）・b 27.6（縦）・c 12.3（手前）、外側の面 軸 ±22.1、中心 y 147.3','底 −1.2、頂 +11.1','m'],
 ['お椀の外側の D 面 ×2','ホーン','平面（半楕円 b×c）','高さ 55.1、出っ張り 12.3、左右の差 0.6 mm 以内','−1.2 → +11.1','m'],
 ['ホーンの口（くびれ）','ホーン','お椀の足元の間のすき間（樋の上）','正面のくびれ 幅 29.7 → 8.1 → 31.2 は、お椀 2 つの足元の間として出る','−0.4','m'],
-['お椀以外の樋（円弧の断面）','ホーン','横軸の円柱の内面（内側へへこむ）','利用者「四角の中のお椀以外は内側へ円弧の断面」。天板側の縁の線 3 本に半径 34.3・中心 z +19.7 の円（残差 0.11 mm 以下）。ホーンの中心 y 147.3 で上下対称と仮定（床側の縁の線 y120・+3 とは 4 mm 食い違う）','両端 −0.7 → 中央 −14.6','h'],
+['のどの上下の円弧の面','ホーン','上下の端それぞれ、横軸の円柱の内面（内側へへこむ）','動画で確認：上下の端に円弧の面、間はお椀がほぼ接するのど。天板側は縁の線 3 本を通る半径 16.3 の円。床側は鏡写し（仮）、のどの底は平面（仮）','端 −0.8 → 最も深い所 −7.8','h'],
 ['ホーンの上下の犬走','ホーン','平らな帯（幅 3.5）','お椀の上下の端（y 119.8・174.9）の外側に幅 3.5（利用者 3〜4 mm）、横はお椀の外側の面まで','床側 +3.5、上側 +1.0（縁の線から）','h']];
 document.getElementById('tb').innerHTML=P.map(r=>`<tr><td>${r[0]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td><td class="st ${r[5]=='e'?'e':'m'}">${{m:'測定',h:'形は測定・高さ仮',e:'推定'}[r[5]]}</td></tr>`).join('');
 
@@ -195,7 +195,7 @@ add('ユニット',new THREE.Mesh(lathe([[48.0,0],[48.0,2.9],[44.6,6.3]]),mat('m
  add('ユニット',new THREE.Mesh(lathe([[48,0],[44.6,-5]]),mat('m',{color:0x1b2328})),'コーン');}
 [[48.03,2.9],[47.21,2.93],[12.55,-14.45],[9.35,-16.22],[5.83,-23.8]].forEach(([r,z])=>ring(r,z));
 // ホーン：お椀＝3 軸の楕円体の半分（外側の縦の面で切る、左右鏡写し）、口の溝、上下の犬走
-{const xc=67.6,[xo,yc,a,b,c,z0]=[22.05,147.33,15.8,27.55,12.28,-1.16],mc=67.86;
+{const xc=67.6,[xo,yc,a,b,c,z0]=[22.05,147.33,18.0,27.55,12.28,-1.16],mc=67.86;
  for(const sg of[1,-1]){const N=36,M=24,pv=[],ix=[];
   for(let i=0;i<=N;i++)for(let j=0;j<=M;j++){const V=-Math.PI/2+Math.PI*i/N,U=Math.PI/2*j/M;
    pv.push(xc+sg*(xo-a*Math.sin(U)*Math.cos(V)),yc+b*Math.sin(V),z0+c*Math.cos(U)*Math.cos(V))}
@@ -206,14 +206,18 @@ add('ユニット',new THREE.Mesh(lathe([[48.0,0],[48.0,2.9],[44.6,6.3]]),mat('m
   const dv=[xc+sg*xo,yc,z0];for(let i=0;i<=48;i++){const t=-Math.PI/2+Math.PI*i/48;dv.push(xc+sg*xo,yc+b*Math.sin(t),z0+c*Math.cos(t))}
   const di=[];for(let i=1;i<=48;i++)di.push(0,i,i+1);const gd=new THREE.BufferGeometry();gd.setAttribute('position',new THREE.Float32BufferAttribute(dv,3));gd.setIndex(di);gd.computeVertexNormals();
   add('ホーン',new THREE.Mesh(gd,mat('m',{color:0x4b6f7f})),'お椀の外側の D 面 ×2')}
- // お椀以外の所：内側へ円弧の断面の樋（横軸の円柱の内面）。天板側の縁の線 3 本（y176・+1、174・−2、172・−4）に中心 z +19.72・半径 34.29 の円（残差 0.11 mm 以下、ホーンの中心 y で左右対称と仮定）。最も深い所 −14.6
- {const zc=19.72,R=34.29,y0=yc-b,y1=yc+b,N=40,v=[],ix=[];
-  for(let i=0;i<=N;i++){const y=y0+(y1-y0)*i/N,z=zc-Math.sqrt(R*R-(y-yc)**2);v.push(xc-xo,y,z,xc+xo,y,z)}
-  for(let i=0;i<N;i++){const k=2*i;ix.push(k,k+1,k+2,k+1,k+3,k+2)}
-  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();add('ホーン',new THREE.Mesh(g,mat('m',{color:0x3a3f42})),'お椀以外の樋（円弧の断面）');
-  // お椀の足元から樋の面まで下ろす壁（すき間を埋める）
+ // お椀以外の所（動画 2026-12-21 で確認）：上下の端それぞれに、内側へへこむ円弧の断面の面（横軸の円柱の内面）。間はのどの底。
+ // 天板側：縁の線 3 本（y176・+1、174・−2、172・−4）を通る円 中心 y 161.5・z +8.5・半径 16.3（3 点で決まる）。端 y 174.9 で −0.8、最も深い y 161.5 で −7.8
+ // 床側：天板側をホーンの中心 y 147.3 で鏡写し（仮）。のどの底 −7.8 は両方の円の最も深い所をつないだ平面（仮）
+ {const R=16.32,zc=8.5,yt=161.5,yb=2*yc-yt,ye0=yc-b,ye1=yc+b,v=[],ix=[];let n=0;
+  const row=(y,z)=>{v.push(xc-xo,y,z,xc+xo,y,z);n++};
+  for(let i=0;i<=16;i++){const y=ye0+(yb-ye0)*i/16;row(y,zc-Math.sqrt(Math.max(0,R*R-(y-yb)**2)))}
+  for(let i=1;i<=16;i++){const y=yt+(ye1-yt)*i/16;row(y,zc-Math.sqrt(Math.max(0,R*R-(y-yt)**2)))}
+  for(let i=0;i<n-1;i++){const k=2*i;ix.push(k,k+1,k+2,k+1,k+3,k+2)}
+  const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.setIndex(ix);g.computeVertexNormals();add('ホーン',new THREE.Mesh(g,mat('m',{color:0x3a3f42})),'のどの上下の円弧の面');
+  const zt=y=>y>=yt?zc-Math.sqrt(Math.max(0,R*R-(y-yt)**2)):y<=yb?zc-Math.sqrt(Math.max(0,R*R-(y-yb)**2)):zc-R;
   for(const sg of[1,-1]){const w=[];const M=48;for(let i=0;i<M;i++){const t0=-Math.PI/2+Math.PI*i/M,t1=-Math.PI/2+Math.PI*(i+1)/M;
-   const P=t=>[xc+sg*(xo-a*Math.cos(t)),yc+b*Math.sin(t)];const p0=P(t0),p1=P(t1);const zt=y=>zc-Math.sqrt(R*R-(y-yc)**2);
+   const P=t=>[xc+sg*(xo-a*Math.cos(t)),yc+b*Math.sin(t)];const p0=P(t0),p1=P(t1);
    w.push(p0[0],p0[1],z0,p1[0],p1[1],z0,p1[0],p1[1],zt(p1[1]),p0[0],p0[1],z0,p1[0],p1[1],zt(p1[1]),p0[0],p0[1],zt(p0[1]))}
    const gw=new THREE.BufferGeometry();gw.setAttribute('position',new THREE.Float32BufferAttribute(w,3));gw.computeVertexNormals();add('ホーン',new THREE.Mesh(gw,mat('m',{color:0x5d7f8e})),'お椀 ×2（左右）')}}
  // 上下の犬走（幅 3.5、お椀の外側の面の間）
