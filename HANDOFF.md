@@ -1,5 +1,7 @@
 # HANDOFF（3D スキャン）— 2026-12-21 v0.90.0＋前面の凹凸の試作（segsweep・mrf・ortho、形の細部と影の補正、縁の帯の規則）
 
+**2026-12-21 深夜：仕様を作り直し → notes/spec_capture_primitives.md（撮影時点で部品の仮説を立て、確かめに要る写真を撮る。次は Gate 0：効果の見積もり）**
+
 経緯：前版は git 履歴。進め方：main に push → CI → release debug-latest の APK を gh api で取り、チャットにファイルで添付。
 手元の再現：`tools/scan3d/build.sh /tmp/s3d` → Harness（`-Ds3d.width=576 -Ds3d.breath=0.00453 -Ds3d.tapped=0.200 -Ds3d.threads=2 -Ds3d.reldump=<out>`、2 コアで 4.5 分）。
 試験データ：Scan_20261220_231930（v0.90.0、146 枚）。黒いスピーカー 136×114.5×189 mm。前面は平面 5、前後の平面の間は 117.5 mm
