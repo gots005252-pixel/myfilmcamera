@@ -17,7 +17,10 @@ import com.google.ar.core.Plane
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.ImageMetadata
+import com.google.ar.core.RecordingConfig
+import com.google.ar.core.RecordingStatus
 import com.google.ar.core.Session
+import com.google.ar.core.Track
 import com.google.ar.core.TrackingState
 import com.myfilmcamera.save.MediaFiles
 import java.io.File
@@ -348,6 +351,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         sharpHist.clear(); focusRef = null; focusOffSinceMs = 0L; unsharpUntilMs = 0L
         if (assistUntilMs != 0L) { assistUntilMs = 0L; focusAssist?.invoke(null) }
         newPoints = null; pointsChanged = true
+        startRec()
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -373,6 +377,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         cancelBuild = false
         // v0.79.1：静止画の数は撮影を止めた時点で写し取る（保存時に読むと、作り直された画面の新しいカメラの 0 が出ていた）
         shutterAtStop = runCatching { shutterInfo() }.getOrDefault("?")
+        stopRec()
         phase = Phase.BUILDING
         push(true)
         if (!ScanWorkService.start(context, "3D モデルを仕上げています")) diag.error(IllegalStateException("前面サービスを始められません"))
@@ -460,6 +465,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     fun discard() {
         if (phase != Phase.PREVIEW && phase != Phase.SCANNING) return
+        stopRec()
         worker.execute { resetOnWorker(); viewing = false; showModel(null); phase = Phase.READY; message = "破棄しました"; push(true) }
     }
 
@@ -519,7 +525,48 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         worker.shutdown(); driftExec.shutdown()
     }
 
+    // v0.91.0：プレビューの流れを ARCore の Recording API で mp4 に記録（試験用、ScanParams.RECORD_PREVIEW）。
+    // 撮影中に部品を見いだす処理を手元で再生して確かめるため（notes/spec_capture_primitives.md の Gate 1）。
+    // 共有カメラでも記録はできる（再生は ARCore でなく ffmpeg で読む）。各コマの姿勢（アンカー基準）とピントは自前の track と rec_poses.txt に
+    private val recTrackId = java.util.UUID.fromString("5c3d0a91-1e2b-4c7a-9f10-3a5b7c9d0e21")
+    private val recFile get() = File(context.cacheDir, "preview_rec.mp4")
+    private val recLines = ArrayList<String>()
+
+    private fun startRec() {
+        val s = session ?: return
+        if (!ScanParams.RECORD_PREVIEW) return
+        synchronized(recLines) { recLines.clear() }
+        try {
+            if (s.recordingStatus == RecordingStatus.OK) s.stopRecording()
+            recFile.delete()
+            s.startRecording(RecordingConfig(s).setMp4DatasetUri(android.net.Uri.fromFile(recFile)).setAutoStopOnPause(true)
+                .addTrack(Track(s).setId(recTrackId)))
+        } catch (e: Exception) { diag.error(e) }
+    }
+
+    private fun stopRec() {
+        val s = session ?: return
+        try { if (s.recordingStatus == RecordingStatus.OK) s.stopRecording() } catch (e: Exception) { diag.error(e) }
+    }
+
+    /** 1 行：時刻 [ns]、位置 t(3)、向き q(xyzw)、ピント [D]。最初の行の前に内部の値（fx fy cx cy w h） */
+    private fun recFrame(frame: Frame, cam: Camera, p: com.google.ar.core.Pose) {
+        val s = session ?: return
+        if (s.recordingStatus != RecordingStatus.OK) return
+        val f = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
+        val q = p.rotationQuaternion
+        val line = "%d %.6f %.6f %.6f %.7f %.7f %.7f %.7f %.3f".format(java.util.Locale.US, frame.timestamp, p.tx(), p.ty(), p.tz(), q[0], q[1], q[2], q[3], f)
+        synchronized(recLines) {
+            if (recLines.isEmpty()) cam.imageIntrinsics.let { k ->
+                recLines += "# intr %.3f %.3f %.3f %.3f %d %d".format(java.util.Locale.US, k.focalLength[0], k.focalLength[1], k.principalPoint[0], k.principalPoint[1], k.imageDimensions[0], k.imageDimensions[1])
+            }
+            recLines += line
+        }
+        try { frame.recordTrackData(recTrackId, java.nio.ByteBuffer.wrap(line.toByteArray(Charsets.US_ASCII))) } catch (x: Exception) {}
+    }
+
     private fun resetOnWorker() {
+        recFile.delete()
         tsdf = null; mesh = null; textured = null; frames.clear(); clearJpegs(); dims = null; triangles = 0
         newPoints = null; pointsChanged = true
     }
@@ -592,6 +639,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
                 if (scanning) {
                     val cp = a.pose.inverse().compose(cam.pose)
+                    recFrame(frame, cam, cp)
                     camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
@@ -998,6 +1046,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val dir = MediaFiles.DOC_DIR + "/Scan_" + MediaFiles.stamp() + "/"
         diag.shutter = shutterAtStop ?: runCatching { shutterInfo() }.getOrDefault("?")
         write(dir, "diag.txt", "text/plain") { it.write(diag.report(version, t, m, frames.size).toByteArray(Charsets.UTF_8)) }
+        // v0.91.0：プレビューの流れ（試験用）。rec_poses.txt は同じ行を mp4 の自前の track にも入れてある
+        if (recFile.length() > 0) {
+            write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
+            val txt = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
+            write(dir, "rec_poses.txt", "text/plain") { it.write(txt.toByteArray(Charsets.UTF_8)) }
+        }
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
         val origin = t.origin().also { it[1] = tableY }
