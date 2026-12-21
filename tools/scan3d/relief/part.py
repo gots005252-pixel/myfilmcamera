@@ -58,8 +58,9 @@ ys_ = np.nonzero(mouth0.any(1))[0]; ytop, ybot = ys_.min(), ys_.max()
 k0 = cv2.morphologyEx(((cls == 0) & mouth0).astype(np.uint8), cv2.MORPH_OPEN, np.ones((int(1 / mm) | 1,) * 2, np.uint8))  # 口の暗い芯
 nl, cl, st, _ = cv2.connectedComponentsWithStats(k0, connectivity=4); core0 = np.isin(cl, [k for k in range(1, nl) if (cl[:, ax_i] == k).any()])
 lgs = cv2.GaussianBlur(lg, (0, 0), 0.5 / mm)
+sides = []
 def edges(AX):
-    rr = np.arange(0, int(min(AX, cw - 1 - AX))); er, ey, erl, mid = [], [], [], []
+    rr = np.arange(0, int(min(AX, cw - 1 - AX))); er, ey, erl, mid = [], [], [], []; sides.clear()
     for y in range(ytop, ybot + 1):
         w0 = np.nonzero(core0[y])[0]
         if len(w0) == 0: continue
@@ -67,7 +68,7 @@ def edges(AX):
         lo, hi = int(max(2 / mm, r0 - 1.5 / mm)), int(min(len(rr) - 2, r0 + 3 / mm))
         if hi <= lo: continue
         pl = np.gradient(np.interp(AX - rr, np.arange(cw), lgs[y])); pr = np.gradient(np.interp(AX + rr, np.arange(cw), lgs[y]))
-        rl, rr_ = lo + np.argmax(pl[lo:hi]), lo + np.argmax(pr[lo:hi])
+        rl, rr_ = lo + np.argmax(pl[lo:hi]), lo + np.argmax(pr[lo:hi]); sides.append((y, AX - rl, AX + rr_))
         er.append(lo + np.argmax((pl + pr)[lo:hi])); ey.append(y); erl.append(abs(rl - rr_)); mid.append(AX + (rr_ - rl) / 2)
     return er, ey, erl, mid
 er, ey, erl, mid = edges(AX)
@@ -130,4 +131,5 @@ vis = c.copy(); cnt, _ = cv2.findContours(outer.astype(np.uint8), cv2.RETR_EXTER
 cnt, _ = cv2.findContours(mouth.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE); cv2.drawContours(vis, cnt, -1, (0, 0, 255), 1)
 cv2.line(vis, (ax_i, 0), (ax_i, ch - 1), (255, 255, 0), 1)
 col = lambda z: cv2.applyColorMap(np.clip((z + 2) * 20, 0, 255).astype(np.uint8), cv2.COLORMAP_TURBO)
+np.savez(f'{O}/part{pi}.npz', box=np.array([x0, y0, x1, y1]), ax=AX, sides=np.array(sides), outer=outer, mouth=mouth, walls=walls, h=h, mm=mm)  # 球の当てはめ（bowls.py）用
 cv2.imwrite(f'{O}/part{pi}.png', np.hstack([vis, col(h), col(newc)]))
