@@ -89,10 +89,10 @@ const P=[ // name, group, kind, shape, height, status(m=測定 h=高さ仮 e=推
 ['網（穴あきのドーム）','ユニット','回転体＋穴の格子','r 44.6、格子 2.46 mm・45°、穴 約 1000','+6.3（縁）→ +10（中央）','m'],
 ['コーン','ユニット','円錐台の空洞','r 44.6 → 12.6','−5（仮）→ −14.5','e'],
 ['センターキャップ','ユニット','回転体（ドーム）','縁 r 12.6','縁 −14.5、頂 −11（仮）','e'],
-['ホーンの台','ホーン','押し出しの長方形','44.1 × 59.3、y 116.9〜176.2','+6.0','m'],
+['お椀 ×2（左右）','ホーン','3 軸の楕円体の半分（外側の縦の面で切る）','半軸 a 15.8（口へ）・b 27.6（縦）・c 12.3（手前）、外側の面 軸 ±22.1、中心 y 147.3','底 −1.2、頂 +11.1','m'],
+['お椀の外側の D 面 ×2','ホーン','平面（半楕円 b×c）','高さ 55.1、出っ張り 12.3、左右の差 0.6 mm 以内','−1.2 → +11.1','m'],
 ['ホーンの口','ホーン','くびれ多角形の溝','幅 29.7 → 8.1 → 31.2','縁 −0.4、奥は未測定','m'],
-['口のまわりの斜面','ホーン','台の縁と口の縁を結ぶ面','上下は台形の斜面','+6.0 → −0.4','e'],
-['お椀 ×2','ホーン','D 字の楕円体の半分','外側の線 軸 ±21.9、張り出し 16.2、高さ 53.3','縁 +4.8、ふくらみ +3（仮）','h']];
+['口の両端の斜面','ホーン','平面（縁の線 2 本を結ぶ）','床側 y 116・+4 → 口 y 122・−0.4、上側 y 176・+1 → 口 y 174.7・−0.4','+4/+1 → −0.4','e']];
 document.getElementById('tb').innerHTML=P.map(r=>`<tr><td>${r[0]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td><td class="st ${r[5]=='e'?'e':'m'}">${{m:'測定',h:'形は測定・高さ仮',e:'推定'}[r[5]]}</td></tr>`).join('');
 
 const cv=document.getElementById('c'),stage=document.getElementById('stage'),tip=document.getElementById('tip');
@@ -157,25 +157,28 @@ add('ユニット',new THREE.Mesh(lathe([[48.0,0],[48.0,2.9],[44.6,6.3]]),mat('m
 add('ユニット',new THREE.Mesh(lathe([[44.6,-5],[12.6,-14.45]]),mat('e',{color:0x8c6a4f})),'コーン');
 add('ユニット',new THREE.Mesh(lathe([[12.6,-14.45],[10,-12.6],[6,-11.4],[0,-11]]),mat('e',{color:0xd9c7a8})),'センターキャップ');
 [[48.03,2.9],[47.21,2.93],[12.55,-14.45],[9.35,-16.22],[5.83,-23.8]].forEach(([r,z])=>ring(r,z));
-// ホーン：台の側面、口の縁へ下がる面（6 点ずつ対応）、口の溝、お椀
-{const xc=67.62,hw=22.07,y0=116.88,y1=176.2,mc=67.86;
- const top=[[xc+hw,y0],[xc+hw,142.99],[xc+hw,y1],[xc-hw,y1],[xc-hw,142.99],[xc-hw,y0]];
- const mo=[[mc+14.85,122.03],[mc+4.06,142.99],[mc+15.6,174.67],[mc-15.6,174.67],[mc-4.06,142.99],[mc-14.85,122.03]];
- add('ホーン',new THREE.Mesh(extr(top,0,6.0,[mo]),mat('m',{opacity:1})),'ホーンの台');
- // 台の上面を隠して、斜面で口へ
- const v=[];for(let i=0;i<6;i++){const a=top[i],b=top[(i+1)%6],c=mo[(i+1)%6],d=mo[i];v.push(a[0],a[1],6.01,b[0],b[1],6.01,c[0],c[1],-0.4,a[0],a[1],6.01,c[0],c[1],-0.4,d[0],d[1],-0.4)}
- const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(v,3));g.computeVertexNormals();add('ホーン',new THREE.Mesh(g,mat('e')),'口のまわりの斜面');
- // 口の溝（縁 −0.4 から奥 −10 は仮）
- const w=[];for(let i=0;i<6;i++){const a=mo[i],b=mo[(i+1)%6];w.push(a[0],a[1],-0.4,b[0],b[1],-0.4,b[0],b[1],-10,a[0],a[1],-0.4,b[0],b[1],-10,a[0],a[1],-10)}
- const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(w,3));g2.computeVertexNormals();add('ホーン',new THREE.Mesh(g2,mat('m',{color:0x1b2328})),'ホーンの口');
- // お椀：外側の縦線 x=xc±xo、内へ a の半楕円の D 字。縁 +4.8 からふくらみ 3（仮）
- const[bx,xo,yc,a,b]=[67.51,21.93,149.75,16.16,26.66];
- for(const sg of[1,-1]){const N=28,M=20,pv=[],ix=[];
-  for(let i=0;i<=N;i++)for(let j=0;j<=M;j++){const t=-Math.PI/2+Math.PI*i/N,f=j/M;const ex=a*Math.cos(t)*f,ey=b*Math.sin(t)*f;
-   pv.push(bx+sg*(xo-ex),yc+ey,4.8+3*Math.sqrt(Math.max(0,1-f*f)))}
+// ホーン：お椀＝3 軸の楕円体の半分（外側の縦の面で切る、左右鏡写し）、口の溝、口の両端の斜面
+{const xc=67.6,[xo,yc,a,b,c,z0]=[22.05,147.33,15.8,27.55,12.28,-1.16],mc=67.86;
+ for(const sg of[1,-1]){const N=36,M=24,pv=[],ix=[];
+  for(let i=0;i<=N;i++)for(let j=0;j<=M;j++){const V=-Math.PI/2+Math.PI*i/N,U=Math.PI/2*j/M;
+   pv.push(xc+sg*(xo-a*Math.sin(U)*Math.cos(V)),yc+b*Math.sin(V),z0+c*Math.cos(U)*Math.cos(V))}
   for(let i=0;i<N;i++)for(let j=0;j<M;j++){const p=i*(M+1)+j;ix.push(p,p+M+1,p+1,p+1,p+M+1,p+M+2)}
   const gb=new THREE.BufferGeometry();gb.setAttribute('position',new THREE.Float32BufferAttribute(pv,3));gb.setIndex(ix);gb.computeVertexNormals();
-  add('ホーン',new THREE.Mesh(gb,mat('h',{color:0xe8a33b})),'お椀 ×2')}}
+  add('ホーン',new THREE.Mesh(gb,mat('m',{color:0x5d7f8e})),'お椀 ×2（左右）');
+  // 外側の D 面（x=xc±xo、y-z の半楕円）
+  const dv=[xc+sg*xo,yc,z0];for(let i=0;i<=48;i++){const t=-Math.PI/2+Math.PI*i/48;dv.push(xc+sg*xo,yc+b*Math.sin(t),z0+c*Math.cos(t))}
+  const di=[];for(let i=1;i<=48;i++)di.push(0,i,i+1);const gd=new THREE.BufferGeometry();gd.setAttribute('position',new THREE.Float32BufferAttribute(dv,3));gd.setIndex(di);gd.computeVertexNormals();
+  add('ホーン',new THREE.Mesh(gd,mat('m',{color:0x4b6f7f})),'お椀の外側の D 面 ×2')}
+ const mo=[[mc+14.85,122.03],[mc+4.06,142.99],[mc+15.6,174.67],[mc-15.6,174.67],[mc-4.06,142.99],[mc-14.85,122.03]];
+ const w=[];for(let i=0;i<6;i++){const p=mo[i],q=mo[(i+1)%6];w.push(p[0],p[1],-0.4,q[0],q[1],-0.4,q[0],q[1],-10,p[0],p[1],-0.4,q[0],q[1],-10,p[0],p[1],-10)}
+ const g2=new THREE.BufferGeometry();g2.setAttribute('position',new THREE.Float32BufferAttribute(w,3));g2.computeVertexNormals();add('ホーン',new THREE.Mesh(g2,mat('m',{color:0x1b2328})),'ホーンの口');
+ const fl=new THREE.Mesh(extr(mo,-10,-9.9),mat('m',{color:0x10171b}));add('ホーン',fl,'ホーンの口');
+ // 口の両端の斜面（縁の線 2 本を結ぶ平面、推定）
+ const sl=[];for(const[e0,e1]of[[[116,4],[122.03,-0.4,14.85]],[[176,1],[174.67,-0.4,15.6]]]){
+  const A=[xc-xo,e0[0],e0[1]],B=[xc+xo,e0[0],e0[1]],Cc=[mc+e1[2],e1[0],e1[1]],Dd=[mc-e1[2],e1[0],e1[1]];sl.push(...A,...B,...Cc,...A,...Cc,...Dd)}
+ const g3=new THREE.BufferGeometry();g3.setAttribute('position',new THREE.Float32BufferAttribute(sl,3));g3.computeVertexNormals();add('ホーン',new THREE.Mesh(g3,mat('e')),'口の両端の斜面');
+ [[xc+xo],[xc-xo]].forEach(([x])=>{const pts=[];for(let i=0;i<=64;i++){const t=-Math.PI/2+Math.PI*i/64;pts.push(new THREE.Vector3(x,yc+b*Math.sin(t),z0+c*Math.cos(t)))}
+  grp('ホーン').add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),new THREE.LineBasicMaterial({color:0xd6127e})))})}
 
 // 表示の切り替え
 document.getElementById('groups').innerHTML=Object.keys(G).map(n=>`<label><input type="checkbox" id="g-${n}" checked><span>${n}</span></label>`).join('');
