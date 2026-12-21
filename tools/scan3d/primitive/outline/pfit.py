@@ -43,7 +43,8 @@ def fit(name,shape,p0,h0,hs=(-25,-20,-15,-10,-6,-3,0,3,6,10,15),step=None):
     # 高さを粗く掃引 → 形と高さを同時に
     best=min(((cost(shape(p0),h),h) for h in hs));h=best[1]
     f=lambda q:cost(shape(q[:-1]),q[-1]-50)
-    r=minimize(f,np.r_[p0,h+50],method='Nelder-Mead',options=dict(maxiter=1500,xatol=0.05,fatol=1e-3,initial_simplex=None))
+    x0=np.r_[p0,h+50];st=np.r_[np.maximum(np.abs(p0)*0.05,1.0),3.0];S0=np.vstack([x0]+[x0+np.eye(len(x0))[i]*st[i] for i in range(len(x0))])
+    r=minimize(f,x0,method='Nelder-Mead',options=dict(maxiter=3000,xatol=0.02,fatol=1e-4,initial_simplex=S0))
     q=r.x.copy();q[-1]-=50;ev=[k for k in VW if k%2==0];od=[k for k in VW if k%2==1]
     prof=[(hh,round(cost(shape(q[:-1]),hh),3)) for hh in np.r_[q[-1]-6,q[-1]-3,q[-1],q[-1]+3,q[-1]+6]]
     # 対照：形を 3 mm 外へずらした時（偶然でない一致か）
