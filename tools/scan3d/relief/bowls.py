@@ -1,9 +1,11 @@
-"""ホーンの左右の壁＝向き合ったお椀（楕円体の一部、左右は鏡写し）を、斜め・側面を含む多数の写真での一致で決める（試作）。
-z = zc − c·sqrt(1 − ((r−xc)/a)² − ((y−yc)/b)²)、r＝軸からの距離。板より手前に出る側（c<0）に限る（実物の確認、2026-12-21）。
+"""ホーンの左右の壁＝向き合ったお椀（左右は鏡写し）と、その上下の台形を、斜め・側面を含む多数の写真での一致で決める（試作）。
+お椀（実物の確認、利用者 2026-12-21）：外側（枠の左右の縁）が板に垂直な平らな D 字形の面で、そこから中央の口へ曲面で下がる＝
+中心を外側の面に置いた楕円体の半分 z = z0 + c·sqrt(1 − ((xo−r)/a)² − ((y−yc)/b)²)（r ≤ xo、r＝軸からの距離、c>0 で板より手前）。
+口の上下の台形（ホーンとお椀に挟まれた部分）は平らな斜面＝上下それぞれ平面を照合の高さに Huber で当てる。
 お椀は滑面（実物、利用者 2026-12-21）：写真の模様は艶の映り込み（見る向きで動く）で、表面の模様ではない。
 判定：斜めの写真での模型の輪郭（奥行きの段）と写真のエッジの距離だけ。模様の一致（局所 ZNCC）は映り込みどうしを合わせてしまうので
 --zncc のときだけ加える（旧方式）。テクスチャ：壁は各写真の明るさの下位 25%（映り込みを外した地の色）を 4 mm でならした一様な色。
-使い方: python3 -I bowls.py <Scan_dir> <Harness 出力> <平面番号> [--views=24] [--theta=xc,yc,a,b,zc,c] [--keep] [--render] [--zncc]
+使い方: python3 -I bowls.py <Scan_dir> <Harness 出力> <平面番号> [--views=24] [--theta=xo,yc,a,b,z0,c] [--keep] [--render] [--zncc]
 前提: part.py（part<pi>.npz）。出力: mrf<pi>.npy の壁を置き換え、tex<pi>.png（正射画像の壁を滑面の色に）、bowls<pi>.png（斜めの写真と模型の見え方の比較）"""
 import sys, numpy as np, cv2
 from scipy.optimize import least_squares, minimize
@@ -11,6 +13,17 @@ S, O, pi = sys.argv[1], sys.argv[2], int(sys.argv[3])
 NV = int(next((a.split('=')[1] for a in sys.argv if a.startswith('--views=')), 24))
 P = np.load(f'{O}/part{pi}.npz'); mm = float(P['mm']); bx0, by0, bx1, by1 = P['box']; AX = float(P['ax'])
 walls, outer, mouth, h = P['walls'], P['outer'], P['mouth'], P['h']
+# 口（奥の暗い溝）の上下の端：正面の画像の中央 4 mm の列の明るさが、外形の中の明るい所（90 パーセンタイル）の 0.3 倍未満で続く行。
+# part.py の口は上下の台形（平らな斜面、映り込みで明るい）に食い込むので、そこを台形として壁に戻す
+_g = cv2.cvtColor(cv2.imread(f'{O}/ortho{pi}.png'), cv2.COLOR_BGR2GRAY)[by0:by1, bx0:bx1].astype(np.float32)
+_a = int(round(AX)); _w = int(2 / mm); prof = np.median(_g[:, max(0, _a - _w):_a + _w + 1], 1)
+_ro = np.nonzero(outer.any(1))[0]; thr = 0.3 * np.percentile(prof[_ro], 90); _rm = np.nonzero(mouth.any(1))[0]
+yc_m = int(np.median(_rm)); dark = prof < thr; y_t = yc_m; y_b = yc_m
+while y_t > 0 and dark[y_t - 1]: y_t -= 1
+while y_b < len(dark) - 1 and dark[y_b + 1]: y_b += 1
+cut = mouth & ((np.arange(mouth.shape[0]) < y_t) | (np.arange(mouth.shape[0]) > y_b))[:, None]
+print('mouth rows %d..%d -> %d..%d (dark < %.0f), %.1f cm2 returned to the trapezoids' % (_rm.min(), _rm.max(), y_t, y_b, thr, cut.sum() * mm * mm / 100))
+mouth = mouth & ~cut; walls = outer & ~cv2.dilate(mouth.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
 g = [float(x) for x in open(f'{O}/geo{pi}.txt').read().split()]
 o, e1, e2, n = np.array(g[0:3]), np.array(g[3:6]), np.array(g[6:9]), np.array(g[9:12])
 fx, fy, cx, cy, k1, k2, W0 = [float(x) for x in open(f'{O}/intr.txt').read().split()]
@@ -19,10 +32,14 @@ base = np.load(f'{O}/mrfbase{pi}.npy')  # 板の傾き（mm 単位の高さ＝�
 st = 2; hs = h[::st, ::st]; ws = walls[::st, ::st]; os_ = outer[::st, ::st]; ms = mouth[::st, ::st]; GH, GW = hs.shape
 gy, gx = np.mgrid[0:GH, 0:GW] * st
 Xmm = (gx + bx0 + 0.5) * mm; Ymm = (gy + by0 + 0.5) * mm; Rr = np.abs(gx - AX) * mm; Yc = Ymm
+def inside(th):  # お椀の中（楕円の中で、外側の平らな面より内）
+    xo, yc, a, b = th[:4]
+    return (1 - ((xo - Rr) / a) ** 2 - ((Yc - yc) / b) ** 2 > 0) & (Rr <= xo)
 def model(th):
-    xc, yc, a, b, zc, c = th
-    q = 1 - ((Rr - xc) / a) ** 2 - ((Yc - yc) / b) ** 2
-    return zc - c * np.sqrt(np.clip(q, 0, None))
+    xo, yc, a, b, z0, c = th
+    q = 1 - ((xo - Rr) / a) ** 2 - ((Yc - yc) / b) ** 2
+    return np.where(Rr <= xo, z0 + c * np.sqrt(np.clip(q, 0, None)), 0)
+comb = lambda th: np.where(ws & inside(th), model(th), hs)  # お椀の外（台形・口）は照合の高さのまま
 def to3d(z):  # 高さ（板＝0、mm）→ 世界座標 [m]。mrf は面の高さから板の傾きを引いたもの
     zp = z + Xmm * base[0] + Ymm * base[1] + base[2]
     return o + (Xmm / 1000)[..., None] * e1 + (Ymm / 1000)[..., None] * e2 + (zp / 1000)[..., None] * n
@@ -116,15 +133,17 @@ def chamfer(z, show=False):
         ds.append(np.median(dt[jump]) * 1000 * np.median(Dm[jump]) / K[0, 0])  # 画素 → mm（奥行きで換算）
         if show: v = cv2.cvtColor(ph, cv2.COLOR_GRAY2BGR); v[ce > 0] = (0, 255, 0); v[jump] = (0, 0, 255); rows.append(cv2.resize(v, (220, 220)))
     return np.mean(ds), rows
-# 1) 照合の高さへの当てはめ（初期値、soft L1）。板より手前の膨らみ（c<0）に限る（利用者 2026-12-21：お椀は板より手前に出ている）
+# 1) 照合の高さへの当てはめ（初期値、soft L1）。外側の面 xo は外形の縁（左右の 98 パーセンタイル）の近く、c>0（板より手前）
 core = cv2.erode(ws.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
-th0 = [12, float(np.median(Yc[core])), 9, 24, 4, -8]
-r = least_squares(lambda th: (model(th) - hs)[core], th0, loss='soft_l1', f_scale=1.0, bounds=([0, Yc.min(), 3, 5, -5, -60], [40, Yc.max(), 80, 80, 30, -0.5]))
+xo0 = float(np.percentile(Rr[ws], 98)); rm0 = float(np.median(Rr[ms & (Rr > 0)])) if (ms & (Rr > 0)).any() else 4
+th0 = [xo0, float(np.median(Yc[core])), xo0 - rm0, 28, 1, 10]
+LB, UB = np.array([xo0 - 4, Yc.min(), 3, 5, -10, 0.5]), np.array([xo0 + 4, Yc.max(), 60, 80, 10, 40])
+r = least_squares(lambda th: (model(th) - hs)[core], th0, loss='soft_l1', f_scale=1.0, bounds=(LB, UB))
 th_fit = r.x; print('fit to matched heights:', np.round(th_fit, 1), 'median|e| %.2f mm' % np.median(np.abs(r.fun)))
 # 2) 輪郭（÷0.7 mm）と模様の一致（÷0.08）を合わせた点で詰める（Nelder–Mead）。--theta=xc,yc,a,b,zc,c で省略
 def obj(th):
-    if th[5] >= -0.5 or th[2] < 3 or th[3] < 5: return 9
-    z = np.where(ws, model(th), hs); c_ = chamfer(z)[0] / 0.7
+    if not (LB <= th).all() or not (th <= UB).all(): return 9  # 外側の面は外形の縁 ±4 mm、c>0 など（初期値の当てはめと同じ範囲）
+    z = comb(th); c_ = chamfer(z)[0] / 0.7
     return c_ - score(z, ws) / 0.08 if '--zncc' in sys.argv else c_
 TH = next((a.split('=')[1] for a in sys.argv if a.startswith('--theta=')), None)
 if TH: th = np.array([float(x) for x in TH.split(',')])
@@ -132,13 +151,13 @@ else:
     st0 = np.array(th_fit)
     r = minimize(obj, st0, method='Nelder-Mead', options=dict(maxfev=120, xatol=0.2, fatol=2e-3, initial_simplex=np.vstack([st0] + [st0 + np.eye(6)[i] * d for i, d in enumerate((3, 3, 3, 5, 2, 3))])))
     th = r.x
-for nm, z in (('matched (mrf raw)', hs), ('ellipsoid', np.where(ws, model(th), hs))):
+for nm, z in (('matched (mrf raw)', hs), ('half ellipsoid', comb(th))):
     print('%-18s outline %.2f mm  photo consistency %.4f' % (nm, chamfer(z)[0], score(z, ws)))
-print('theta xc %.1f yc %.1f a %.1f b %.1f zc %.1f c %.1f' % tuple(th))
+print('theta xo %.1f yc %.1f a %.1f b %.1f z0 %.1f c %.1f' % tuple(th))
 # ここから書き出し・テクスチャ・描画は 0.25 mm の格子で（0.5 mm ではお椀のほぼ垂直な縁が段々になる）
 st = 1; hs, ws, os_, ms = h, walls, outer, mouth; GH, GW = hs.shape
 gy, gx = np.mgrid[0:GH, 0:GW]; Xmm = (gx + bx0 + 0.5) * mm; Ymm = (gy + by0 + 0.5) * mm; Rr = np.abs(gx - AX) * mm; Yc = Ymm
-zb = model(th); wm = ws
+zb = model(th); wm = ws; insd = inside(th)
 # 口の中も滑面（無地・暗く照合が効かない）：照合の高さに平面を Huber の IRLS で当てる（横縞の除去）
 mc = cv2.erode(ms.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
 Am = np.stack([Xmm[mc], Ymm[mc], np.ones(mc.sum())], 1); zm_ = hs[mc]; w_ = np.ones(len(zm_))
@@ -153,27 +172,45 @@ up = lambda a: cv2.resize(a.astype(np.float32), (walls.shape[1], walls.shape[0])
 full, mfz = up(zb), up(zmouth)
 raw = np.load(f'{O}/mrf{pi}.npy'); new = raw.copy(); sub = new[by0:by1, bx0:bx1]
 wgm = cv2.GaussianBlur(mouth.astype(np.float32), (0, 0), 0.5 / mm); sub[:] = wgm * mfz + (1 - wgm) * sub
-# 壁の置き換え：楕円体の中だけ（外の口の上下の端などは part.py の面のまま。一定の高さ zc で埋めると段になる）、
-# 境は 0.5 mm でなじませ、外形の画素のギザギザは 1 mm でならした輪郭で切る
-xc_, yc_, a_, b_ = th[:4]; qf = up(1 - ((Rr - xc_) / a_) ** 2 - ((Yc - yc_) / b_) ** 2)
+# お椀：楕円体の半分の中だけ置き換え（外側の平らな面＝外形の縁の段は 0.5 mm でなじませる）
 wsm = (cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 1 / mm) > 0.5).astype(np.float32)
-wgt = cv2.GaussianBlur(wsm * (qf > 0), (0, 0), 0.5 / mm); sub[:] = wgt * full + (1 - wgt) * sub
-# 楕円の外の壁（口の上下の端・外形寄り）も滑面：まわり（楕円体と壁の外）を境の値にしたラプラス方程式で埋める（part.py の面のうねりを消す）
+wgt = cv2.GaussianBlur(wsm * insd, (0, 0), 0.5 / mm); sub[:] = wgt * full + (1 - wgt) * sub
+# 口の上下の台形（ホーンとお椀に挟まれた部分）：平らな斜面。上下それぞれ照合の高さに平面（Huber の IRLS）
+mdil = cv2.dilate(mouth.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+trap = (wsm > 0) & ~insd & ~mdil & (Rr < th[0]); ymid = float(np.median(Yc[ms])) if ms.any() else th[1]
+def plane(m):
+    A = np.stack([Xmm[m], Ymm[m], np.ones(m.sum())], 1); zz = hs[m]; w = np.ones(len(zz))
+    for _ in range(15):
+        cf = np.linalg.lstsq(A * w[:, None] ** .5, zz * w ** .5, rcond=None)[0]; e = zz - A @ cf; s_ = 1.4826 * np.median(np.abs(e)) + 1e-6
+        w = np.minimum(1, 1.345 * s_ / np.maximum(np.abs(e), 1e-9))
+    return cf, np.median(np.abs(e))
+# 正面の写真で上下対称なので、上下は口の中央の高さ ymid から鏡写しの共通の斜面 z = z1 + s·|y − ymid|（左右にも傾けない）
+tc = cv2.erode(trap.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool); uu_ = np.abs(Yc - ymid)
+A = np.stack([np.ones(tc.sum()), uu_[tc]], 1); zz = hs[tc]; w = np.ones(len(zz))
+for _ in range(15):
+    cf = np.linalg.lstsq(A * w[:, None] ** .5, zz * w ** .5, rcond=None)[0]; e = zz - A @ cf; s_ = 1.4826 * np.median(np.abs(e)) + 1e-6
+    w = np.minimum(1, 1.345 * s_ / np.maximum(np.abs(e), 1e-9))
+ztrap = np.where(trap, cf[0] + cf[1] * uu_, 0)
+for nm, half in (('top', Yc < ymid), ('bottom', Yc >= ymid)):
+    m = trap & half
+    if m.any(): print('trapezoid %s: %.1f cm2, height %.1f (mouth side) .. %.1f (frame side) mm, residual median %.2f mm' % (nm, m.sum() * mm * mm / 100, ztrap[m].min() if cf[1] > 0 else ztrap[m].max(), ztrap[m].max() if cf[1] > 0 else ztrap[m].min(), np.median(np.abs((hs - ztrap)[m & tc]))))
+print('trapezoid slope %.2f (%.0f deg)' % (cf[1], np.degrees(np.arctan(cf[1]))))
+wtr = cv2.GaussianBlur(trap.astype(np.float32), (0, 0), 0.5 / mm) * (ztrap != 0); sub[:] = np.where(trap | (wtr > 0.02), wtr * ztrap + (1 - wtr) * sub, sub)
+# 外形の外 1.5 mm の帯と、外側の面より外の壁の残り：外（板）を境の値にしたラプラス方程式（お椀との境は値を固定しない＝段のまま）
 from scipy.sparse import coo_matrix
 from scipy.sparse.linalg import spsolve
-# 外形の外 1.5 mm まで含める（part.py が外形の画素のギザギザのままなじませた帯を作り直す）
 k_ = np.ones((int(1.5 / mm) * 2 + 1,) * 2, np.uint8)
-U = (cv2.dilate((wsm > 0).astype(np.uint8), k_) > 0) & ~(cv2.dilate(mouth.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (qf <= 0)
+U = (((cv2.dilate((wsm > 0).astype(np.uint8), k_) > 0) & (wsm == 0)) | ((wsm > 0) & (Rr > th[0]))) & ~insd & ~mdil & ~trap
 U[[0, -1], :] = False; U[:, [0, -1]] = False
 idx = -np.ones(U.shape, int); idx[U] = np.arange(U.sum()); rr, cc = np.nonzero(U)
-rows, cols, vals, rhs = [], [], [], np.zeros(len(rr))
+rows, cols, vals, rhs, diag = [], [], [], np.zeros(len(rr)), np.zeros(len(rr))
 for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-    nb = idx[rr + dr, cc + dc]; inn = nb >= 0
+    nb = idx[rr + dr, cc + dc]; inn = nb >= 0; bw = insd[rr + dr, cc + dc]
     rows += [np.arange(len(rr))[inn]]; cols += [nb[inn]]; vals += [-np.ones(inn.sum())]
-    rhs[~inn] += sub[rr[~inn] + dr, cc[~inn] + dc]
-rows.append(np.arange(len(rr))); cols.append(np.arange(len(rr))); vals.append(np.full(len(rr), 4.))
+    ext = ~inn & ~bw; rhs[ext] += sub[rr[ext] + dr, cc[ext] + dc]; diag += inn | ext
+rows.append(np.arange(len(rr))); cols.append(np.arange(len(rr))); vals.append(np.maximum(diag, 1))
 A_ = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(len(rr),) * 2).tocsr()
-sub[U] = spsolve(A_, rhs); print('walls outside the ellipsoid (+1.5 mm ring) filled smoothly: %.1f cm2' % (U.sum() * mm * mm / 100))
+sub[U] = spsolve(A_, rhs); print('ring outside the outline filled smoothly: %.1f cm2' % (U.sum() * mm * mm / 100))
 if '--keep' not in sys.argv: np.save(f'{O}/mrf{pi}.npy', new)
 # 3) 滑面のテクスチャ（壁と口、どちらも滑面）：見える写真の色の下位 25%（艶の映り込みは明るい側に外れる）→ 領域ごとに 4 mm のならし（正規化畳み込み）
 zr = new[by0:by1, bx0:bx1][::st, ::st][:GH, :GW]  # 書き出した高さそのもので
