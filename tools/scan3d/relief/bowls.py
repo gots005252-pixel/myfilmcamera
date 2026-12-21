@@ -135,27 +135,44 @@ else:
 for nm, z in (('matched (mrf raw)', hs), ('ellipsoid', np.where(ws, model(th), hs))):
     print('%-18s outline %.2f mm  photo consistency %.4f' % (nm, chamfer(z)[0], score(z, ws)))
 print('theta xc %.1f yc %.1f a %.1f b %.1f zc %.1f c %.1f' % tuple(th))
+# ここから書き出し・テクスチャ・描画は 0.25 mm の格子で（0.5 mm ではお椀のほぼ垂直な縁が段々になる）
+st = 1; hs, ws, os_, ms = h, walls, outer, mouth; GH, GW = hs.shape
+gy, gx = np.mgrid[0:GH, 0:GW]; Xmm = (gx + bx0 + 0.5) * mm; Ymm = (gy + by0 + 0.5) * mm; Rr = np.abs(gx - AX) * mm; Yc = Ymm
 zb = model(th); wm = ws
+# 口の中も滑面（無地・暗く照合が効かない）：照合の高さに平面を Huber の IRLS で当てる（横縞の除去）
+mc = cv2.erode(ms.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+Am = np.stack([Xmm[mc], Ymm[mc], np.ones(mc.sum())], 1); zm_ = hs[mc]; w_ = np.ones(len(zm_))
+for _ in range(15):
+    cf = np.linalg.lstsq(Am * w_[:, None] ** .5, zm_ * w_ ** .5, rcond=None)[0]; e_ = zm_ - Am @ cf; s_ = 1.4826 * np.median(np.abs(e_)) + 1e-6
+    w_ = np.minimum(1, 1.345 * s_ / np.maximum(np.abs(e_), 1e-9))
+zmouth = cf[0] * Xmm + cf[1] * Ymm + cf[2]
+print('mouth plane: slope x %.3f y %.3f, centre %.2f mm, residual median %.2f mm' % (cf[0], cf[1], np.median(zmouth[ms]), np.median(np.abs(e_))))
 np.save(f'{O}/bowls{pi}_theta.npy', th)
 # 置き換え：壁だけ、0.25 mm に戻して
-full = cv2.resize(zb.astype(np.float32), (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR)
+up = lambda a: cv2.resize(a.astype(np.float32), (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR)
+full, mfz = up(zb), up(zmouth)
 raw = np.load(f'{O}/mrf{pi}.npy'); new = raw.copy(); sub = new[by0:by1, bx0:bx1]
-wgt = cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 0.5 / mm); sub[:] = wgt * full + (1 - wgt) * sub
+wgm = cv2.GaussianBlur(mouth.astype(np.float32), (0, 0), 0.5 / mm); sub[:] = wgm * mfz + (1 - wgm) * sub
+# 壁の置き換え：楕円体の中だけ（外の口の上下の端などは part.py の面のまま。一定の高さ zc で埋めると段になる）、
+# 境は 0.5 mm でなじませ、外形の画素のギザギザは 1 mm でならした輪郭で切る
+xc_, yc_, a_, b_ = th[:4]; qf = up(1 - ((Rr - xc_) / a_) ** 2 - ((Yc - yc_) / b_) ** 2)
+wsm = (cv2.GaussianBlur(walls.astype(np.float32), (0, 0), 1 / mm) > 0.5).astype(np.float32)
+wgt = cv2.GaussianBlur(wsm * (qf > 0), (0, 0), 0.5 / mm); sub[:] = wgt * full + (1 - wgt) * sub
 if '--keep' not in sys.argv: np.save(f'{O}/mrf{pi}.npy', new)
-# 3) 滑面のテクスチャ：見える写真の色の下位 25%（艶の映り込みは明るい側に外れる）→ 壁の中で 4 mm のならし（正規化畳み込み）
-zr = np.where(os_, np.where(wm, zb, hs), hs)
+# 3) 滑面のテクスチャ（壁と口、どちらも滑面）：見える写真の色の下位 25%（艶の映り込みは明るい側に外れる）→ 領域ごとに 4 mm のならし（正規化畳み込み）
+zr = new[by0:by1, bx0:bx1][::st, ::st][:GH, :GW]  # 書き出した高さそのもので
 stack = []
 for hp, f, mx, my, vis in project(zr):
-    c = cv2.remap(COL[f], mx, my, cv2.INTER_LINEAR).astype(np.float32); c[~(vis & wm)] = np.nan; stack.append(c)
+    c = cv2.remap(COL[f], mx, my, cv2.INTER_LINEAR).astype(np.float32); c[~(vis & os_)] = np.nan; stack.append(c)
 stack = np.array(stack); nv = np.isfinite(stack[..., 0]).sum(0)
-dif = np.nanpercentile(stack, 25, axis=0); ok = wm & (nv >= 3); dif[~ok] = 0
-sg = 4 / (mm * st); wsum = cv2.GaussianBlur(ok.astype(np.float32), (0, 0), sg)
-dif = cv2.GaussianBlur(dif.astype(np.float32), (0, 0), sg) / np.maximum(wsum, 1e-3)[..., None]
-okw = wm & (wsum > 0.05)
-print('smooth texture: views per texel median %d, covered %.0f%%, colour sd in walls %.1f' % (np.median(nv[wm]), 100 * okw[wm].mean(), dif[okw].std(0).mean()))
+d25 = np.nanpercentile(stack, 25, axis=0); sg = 4 / (mm * st); dif = np.zeros_like(d25); okw = np.zeros(ws.shape, bool)
+for reg in (ws, ms):
+    ok = reg & (nv >= 3); wsum = cv2.GaussianBlur(ok.astype(np.float32), (0, 0), sg)
+    d = cv2.GaussianBlur(np.where(ok[..., None], d25, 0).astype(np.float32), (0, 0), sg) / np.maximum(wsum, 1e-3)[..., None]
+    r_ = reg & (wsum > 0.05); dif[r_] = d[r_]; okw |= r_
+print('smooth texture: views per texel median %d, covered %.0f%%, colour sd walls %.1f mouth %.1f' % (np.median(nv[os_]), 100 * okw[os_].mean(), dif[okw & ws].std(0).mean(), dif[okw & ms].std(0).mean()))
 ortho = cv2.imread(f'{O}/ortho{pi}.png'); sub = ortho[by0:by1, bx0:bx1].astype(np.float32)
-dfull = cv2.resize(dif, (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR)
-mfull = cv2.resize(okw.astype(np.float32), (walls.shape[1], walls.shape[0]), interpolation=cv2.INTER_LINEAR) * wgt
+dfull = up(dif); mfull = np.clip(up(okw), 0, 1) * cv2.GaussianBlur(np.maximum(wsm, up(ms) > .5).astype(np.float32), (0, 0), 0.5 / mm)
 ortho[by0:by1, bx0:bx1] = np.clip(mfull[..., None] * dfull + (1 - mfull[..., None]) * sub, 0, 255).astype(np.uint8)
 cv2.imwrite(f'{O}/tex{pi}.png', ortho)
 # 4) 斜めの写真と模型の見え方：tex を模型（四角形の面）に貼り、同じ写真の視点で、向きによる明暗（拡散）を付けて描いて並べる
@@ -169,10 +186,12 @@ if '--render' in sys.argv:
         vd = t - X; vd /= np.linalg.norm(vd, axis=-1, keepdims=True); lam = 0.35 + 0.65 * np.clip((nrm * vd).sum(-1), 0, 1)
         col = np.clip(tex[:GH, :GW] * lam[..., None], 0, 255); rd = np.zeros_like(ph)
         H_, W_ = zr.shape; dz = Xc[..., 2]
-        for k in np.argsort(-dz[:-1, :-1].ravel()):  # 遠い順に四角形で塗る（点で塗ると斜面に筋の隙間が出る）
+        dq = (dz[:-1, :-1] + dz[1:, :-1] + dz[:-1, 1:] + dz[1:, 1:]) / 4
+        for k in np.argsort(-dq.ravel()):  # 四角形の中心が遠い順に塗る（点で塗ると斜面に筋の隙間、角 1 つの奥行きで並べると急な縁で前後が入れ違う）
             i, j = divmod(k, W_ - 1)
             p = np.array([[mx[i, j], my[i, j]], [mx[i, j+1], my[i, j+1]], [mx[i+1, j+1], my[i+1, j+1]], [mx[i+1, j], my[i+1, j]]]) - (x0, y0)
-            cv2.fillConvexPoly(rd, np.round(p).astype(np.int32), col[i, j].tolist())
+            ii, jj = max(((i, j), (i, j+1), (i+1, j+1), (i+1, j)), key=lambda q: zr[q])  # 段の面は高い側（お椀の唇）の色
+            cv2.fillConvexPoly(rd, np.round(p).astype(np.int32), col[ii, jj].tolist())
         nz = rd.max(-1) > 0
         if nz.any(): rd = np.clip(rd * (np.median(ph[nz]) / max(1., np.median(rd[nz]))), 0, 255).astype(np.uint8)  # 見やすさのため明るさを写真に合わせる
         sz = (240, int(240 * ph.shape[0] / max(1, ph.shape[1])))
