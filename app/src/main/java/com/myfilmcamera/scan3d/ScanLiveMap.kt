@@ -222,7 +222,7 @@ class ScanLiveMap {
     fun shown(v: View, bottom: FloatArray, size: Float): Shown {
         fun pick(list: List<Track>, n: Int, same: (Track, Track) -> Boolean): List<Track> {
             val out = ArrayList<Track>()
-            for (t in list.filter { ok(it, bottom, size) }.sortedByDescending { it.hits }) { if (out.size >= n) break; if (visible(t, v) != false && out.none { same(it, t) }) out += t }
+            for (t in list.filter { ok(it, bottom, size) }.sortedByDescending { it.hits }) { if (out.size >= n) break; if (out.none { same(it, t) }) out += t } // v0.97.0：隠れたものも返し、描くときに点線にする
             return out
         }
         val ls = pick(lines, 30) { a, b ->
@@ -247,6 +247,19 @@ class ScanLiveMap {
     internal fun segments(bottom: FloatArray, size: Float) = lines.filter { ok(it, bottom, size) }.map { it.p + it.q + doubleArrayOf(it.hits.toDouble()) }
 
     companion object {
+        /** 点（アンカー基準）が、そのコマの深度で手前の物に隠れているか。画角の外・深度なしは隠れていない扱い */
+        fun occluded(v: View, x: Float, y: Float, z: Float, tmp: FloatArray): Boolean {
+            if (v.depth.isEmpty()) return false
+            v.pose.toCam(x, y, z, tmp); if (tmp[2] < 0.05f) return false
+            val a = (tmp[0] / tmp[2] * v.k.fx + v.k.cx) / v.k.width; val b = (tmp[1] / tmp[2] * v.k.fy + v.k.cy) / v.k.height
+            if (a < 0f || b < 0f || a >= 1f || b >= 1f) return false
+            val du = ((v.uv[0] + a * v.uv[2] + b * v.uv[4]) * v.dw).toInt(); val dv = ((v.uv[1] + a * v.uv[3] + b * v.uv[5]) * v.dh).toInt()
+            if (du < 0 || dv < 0 || du >= v.dw || dv >= v.dh) return false
+            val d = v.depth[dv * v.dw + du]
+            return d > 0.1f && d < tmp[2] - HIDE_MARGIN
+        }
+        const val HIDE_MARGIN = 0.025f   // 深度の誤差より大きく、物の表と裏の差より小さく [m]
+        const val DASH = 0.004f          // 点線の 1 こま [m]
         const val CONFIRM = 5
         const val SEG = 32
         const val MIN_SPREAD = 0.002      // 視線の広がり（標準偏差 約 2.5°）

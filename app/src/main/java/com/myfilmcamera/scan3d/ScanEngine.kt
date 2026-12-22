@@ -352,7 +352,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (assistUntilMs != 0L) { assistUntilMs = 0L; focusAssist?.invoke(null) }
         newPoints = null; pointsChanged = true
         startRec()
-        live = null; liveExec.execute { liveMap.reset() }
+        liveView = null; live = null; liveExec.execute { liveMap.reset() }
         surfDraw = null; surfText = ""; surfExec.execute { surf.reset() }
         starting = true
         worker.execute {
@@ -573,6 +573,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     @Volatile private var live: ScanLiveMap.Shown? = null
     private val liveMap = ScanLiveMap()
     private var liveLastNs = 0L
+    @Volatile private var liveView: ScanLiveMap.View? = null   // 隠れの判断に使う直近の深度と姿勢
     @Volatile private var liveMs = 0L
     // v0.96.0：積み上がった面への曲面の当てはめ（ScanSurf）。積み上げを待たせないよう別のスレッドで、空いているときだけ
     private val surfExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-surf").apply { priority = Thread.MIN_PRIORITY } }
@@ -613,6 +614,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         try { frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, corner, Coordinates2d.TEXTURE_NORMALIZED, tc) } catch (x: Exception) { return }
         val uv = floatArrayOf(tc[0], tc[1], tc[2] - tc[0], tc[3] - tc[1], tc[4] - tc[0], tc[5] - tc[1])
         val view = ScanLiveMap.View(toPose(a.pose.inverse().compose(frame.camera.pose)), intr, depth, dw, dh, uv)
+        liveView = view
         val box = bottom.copyOf(); val size = boxSize
         val img = try { frame.acquireCameraImage() } catch (x: Exception) { return }
         val w: Int; val h: Int; val y: ByteArray
@@ -653,28 +655,40 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
-    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線、カメラに向いた側だけ）、直線＝緑、円弧＝赤（太線） */
+    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
     private fun drawLive(cam: com.google.ar.core.Pose) {
+        val v = liveView
         surfDraw?.let { sd ->
-            val g = sd.seg; val d = FloatArray(sd.curved.size * 12); var n = 0
+            val g = sd.seg; val out = FloatList()
             for (i in sd.curved.indices) {
                 val o = i * 9
-                if ((cam.tx() - g[o]) * g[o + 6] + (cam.ty() - g[o + 1]) * g[o + 7] + (cam.tz() - g[o + 2]) * g[o + 8] <= 0f) continue
-                for (e in 0..1) { g.copyInto(d, n * 6, o + e * 3, o + e * 3 + 3)
-                    if (sd.curved[i]) { d[n * 6 + 3] = 1f; d[n * 6 + 4] = 1f } else { d[n * 6 + 4] = 0.35f; d[n * 6 + 5] = 1f }
-                    n++ }
+                val back = (cam.tx() - g[o]) * g[o + 6] + (cam.ty() - g[o + 1]) * g[o + 7] + (cam.tz() - g[o + 2]) * g[o + 8] <= 0f
+                if (sd.curved[i]) addSeg(out, v, g, o, o + 3, back, 1f, 1f, 0f) else addSeg(out, v, g, o, o + 3, back, 0f, 0.35f, 1f)
             }
-            gl.drawLines(d, n, mvp, 3f)
+            val d = out.toArray(); gl.drawLines(d, d.size / 6, mvp, 1.5f)
         }
         val res = live ?: return
-        val nl = res.lines.size / 3; val n = nl + res.arcs.size / 3
-        val d = FloatArray(n * 6)
+        val out = FloatList()
+        for (o in 0 until res.lines.size step 6) addSeg(out, v, res.lines, o, o + 3, false, 0f, 1f, 0f)
+        for (o in 0 until res.arcs.size step 6) addSeg(out, v, res.arcs, o, o + 3, false, 1f, 0f, 0f)
+        val d = out.toArray(); gl.drawLines(d, d.size / 6, mvp, 3f)
+    }
+
+    private val occTmp = FloatArray(3)
+
+    /** 線分 src[a..]→src[b..] を短いこまに分けて足す。隠れているこまは 1 つおき（点線） */
+    private fun addSeg(out: FloatList, v: ScanLiveMap.View?, src: FloatArray, a: Int, b: Int, back: Boolean, r: Float, g: Float, bl: Float) {
+        val dx = src[b] - src[a]; val dy = src[b + 1] - src[a + 1]; val dz = src[b + 2] - src[a + 2]
+        val n = max(1, kotlin.math.ceil(kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) / (2 * ScanLiveMap.DASH)).toInt()) * 2
         for (i in 0 until n) {
-            val src = if (i < nl) res.lines else res.arcs; val o = if (i < nl) i else i - nl
-            src.copyInto(d, i * 6, o * 3, o * 3 + 3)
-            d[i * 6 + 3] = if (i < nl) 0f else 1f; d[i * 6 + 4] = if (i < nl) 1f else 0f
+            val m = (i + 0.5f) / n
+            val hidden = back || (v != null && ScanLiveMap.occluded(v, src[a] + m * dx, src[a + 1] + m * dy, src[a + 2] + m * dz, occTmp))
+            if (hidden && i % 2 == 1) continue
+            for (e in 0..1) {
+                val t = (i + e).toFloat() / n
+                out.add(src[a] + t * dx, src[a + 1] + t * dy, src[a + 2] + t * dz); out.add(r, g, bl)
+            }
         }
-        gl.drawLines(d, n, mvp, 6f)
     }
 
     private fun resetOnWorker() {
