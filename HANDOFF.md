@@ -10,6 +10,7 @@
  (1) ScanLiveMap：照合を画素への再投影で、位置を多視点の交会で（深度は仮の位置と隠れの判断だけ）。画角の外・陰では何も捨てない。円は見えた弧（32 等分）を足し合わせる。(2) ScanLive：輪郭を角で切り約 110° 以上の弧も拾う。
  (3) ScanSurf（新）：TSDF から取り出した頂点に平面・球・円柱・円錐・回転体（半径 2 次）・放物面・鞍面を当て、外れ＋複雑さで選ぶ。3 回続いて支えられたら表示（平面＝青、曲面＝黄、直線＝緑、円弧＝赤）。撮影フォルダに surfaces.txt。
  模擬：tools/scan3d/LiveTest.kt・SurfTest.kt。実機は未確認（所要時間は rec_poses.txt の # live と surfaces.txt の 1 行目）。残り：仕上げには未使用。曲面の精度は ARCore の深度が元なので、黒い面では位置が偏りうる**
+**v0.97.0（main）：部品の線を細く（直線・円弧 3、曲面 1.5）。物陰（直近の深度より 25 mm 以上奥）と曲面の裏側は点線（4 mm こま）。利用者 2026-12-22 の指定。実機未確認**
 
 経緯：前版は git 履歴。進め方：main に push → CI → release debug-latest の APK を gh api で取り、チャットにファイルで添付。
 手元の再現：`tools/scan3d/build.sh /tmp/s3d` → Harness（`-Ds3d.width=576 -Ds3d.breath=0.00453 -Ds3d.tapped=0.200 -Ds3d.threads=2 -Ds3d.reldump=<out>`、2 コアで 4.5 分）。
