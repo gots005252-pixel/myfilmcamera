@@ -31,6 +31,7 @@ class ScanLiveMap {
         var hits = 0; var miss = 0; var seenNs = 0L
         val nn = DoubleArray(9); val b = DoubleArray(3); var s = 0.0; var w = 0.0   // 正規方程式：Σnnᵀ、Σn(n·o)、Σ(n·o)²、重み
         var solved = false; var rms = 9.0
+        val apart = HashMap<Track, Int>()   // 同じコマで別々の線として見えた回数（近くても別の稜）
         // 直線：両端（c は中点）
         val p = DoubleArray(3); val q = DoubleArray(3)
         // 円：半径、向きの 2 つの仮説（楕円の傾きは鏡写しの 2 通り）とその食い違いの平均 [°]、見えた範囲
@@ -173,22 +174,36 @@ class ScanLiveMap {
             }
             addArc(best, v, r.ellipses, i * 5, r.arcs[i]); best.hits++; best.miss = 0; best.seenNs = ns
         }
-        for (i in 0 until r.lines.size / 4) {
-            val x0 = r.lines[i * 4].toDouble(); val y0 = r.lines[i * 4 + 1].toDouble(); val x1 = r.lines[i * 4 + 2].toDouble(); val y1 = r.lines[i * 4 + 3].toDouble()
-            val len = hypot(x1 - x0, y1 - y0); val ux = (x1 - x0) / len; val uy = (y1 - y0) / len
-            var best: Track? = null; var bd = 1.0
-            for (t in lines) {
-                if (t.seenNs == ns) continue
-                val p = proj(v, t.p) ?: continue; val q = proj(v, t.q) ?: continue
-                val lt = hypot(q[0] - p[0], q[1] - p[1]); if (lt < 1) continue
-                if (abs((q[0] - p[0]) * uy - (q[1] - p[1]) * ux) / lt > 0.1) continue
-                // 重なりの真ん中での垂直の距離（端は途切れてよい）
-                val tp = (p[0] - x0) * ux + (p[1] - y0) * uy; val tq = (q[0] - x0) * ux + (q[1] - y0) * uy
-                val lo = max(0.0, min(tp, tq)); val hi = min(len, max(tp, tq)); if (hi - lo < 0.3 * min(len, lt)) continue
-                val f = ((lo + hi) / 2 - tp) / (tq - tp + 1e-9)
-                val d = abs(-(p[0] + f * (q[0] - p[0]) - x0) * uy + (p[1] + f * (q[1] - p[1]) - y0) * ux) / ((if (t.solved) 10 else 30) * px)
-                if (d < bd) { bd = d; best = t }
+        // v0.99.0：直線は、近い平行線（鉛筆の稜など）を取り違えないように照合する。許すずれは同じコマの隣の線との間隔の半分までにし、
+        // 組み合わせはコマ全体で合う順に決める（検出の並び順で隣の線を取らない）
+        val nl = r.lines.size / 4
+        fun seg(i: Int) = DoubleArray(4) { r.lines[i * 4 + it].toDouble() }
+        /** 線分 (p, q) と検出 d の、重なりの真ん中での垂直の距離 [画素]。向き・重なりが合わなければ null */
+        fun gap(px0: Double, py0: Double, qx: Double, qy: Double, d: DoubleArray): Double? {
+            val len = hypot(d[2] - d[0], d[3] - d[1]); val ux = (d[2] - d[0]) / len; val uy = (d[3] - d[1]) / len
+            val lt = hypot(qx - px0, qy - py0); if (lt < 1 || len < 1) return null
+            if (abs((qx - px0) * uy - (qy - py0) * ux) / lt > 0.1) return null
+            val tp = (px0 - d[0]) * ux + (py0 - d[1]) * uy; val tq = (qx - d[0]) * ux + (qy - d[1]) * uy
+            val lo = max(0.0, min(tp, tq)); val hi = min(len, max(tp, tq)); if (hi - lo < 0.3 * min(len, lt)) return null
+            val f = ((lo + hi) / 2 - tp) / (tq - tp + 1e-9)
+            return abs(-(px0 + f * (qx - px0) - d[0]) * uy + (py0 + f * (qy - py0) - d[1]) * ux)
+        }
+        val sep = DoubleArray(nl) { i -> val d = seg(i); (0 until nl).mapNotNull { j -> if (j == i) null else seg(j).let { e -> gap(e[0], e[1], e[2], e[3], d) }?.takeIf { it > SAME_EDGE * px } }.minOrNull() ?: 1e9 }
+        class Pair3(val i: Int, val t: Track, val cost: Double)
+        val cand = ArrayList<Pair3>()
+        for (t in lines) {
+            val p = proj(v, t.p) ?: continue; val q = proj(v, t.q) ?: continue
+            for (i in 0 until nl) {
+                val g = gap(p[0], p[1], q[0], q[1], seg(i)) ?: continue
+                val gate = max(SAME_EDGE * px, min((if (t.solved) 10 else 30) * px, 0.5 * sep[i]))
+                if (g < gate) cand += Pair3(i, t, g / gate)
             }
+        }
+        val got = arrayOfNulls<Track>(nl)
+        for (c in cand.sortedBy { it.cost }) if (got[c.i] == null && c.t.seenNs != ns) { got[c.i] = c.t; c.t.seenNs = ns }
+        for (i in 0 until nl) {
+            val (x0, y0, x1, y1) = seg(i)
+            var best = got[i]
             if (best == null) {
                 val z0 = near(v, x0.toFloat(), y0.toFloat()); val z1 = near(v, x1.toFloat(), y1.toFloat())
                 if (z0 == 0f || z1 == 0f) { noDepth++; continue }
@@ -197,10 +212,17 @@ class ScanLiveMap {
                 best = Track(c).also { p.copyInto(it.p); q.copyInto(it.q); lines += it }
             }
             addLine(best, v, x0, y0, x1, y1); best.hits++; best.miss = 0; best.seenNs = ns
+            got[i] = best
+        }
+        for (i in 0 until nl) for (j in i + 1 until nl) {
+            val a = got[i] ?: continue; val b = got[j] ?: continue
+            val d = seg(i); val e = seg(j); val g = gap(e[0], e[1], e[2], e[3], d) ?: continue
+            if (a !== b && g > SAME_EDGE * px && g < 80 * px) { a.apart.merge(b, 1, Int::plus); b.apart.merge(a, 1, Int::plus) }
         }
         for (list in listOf(lines, arcs)) {
             for (t in list) if (t.seenNs != ns && visible(t, v) == true) t.miss++
-            list.removeAll { !ok(it, bottom, size) && it.miss > 25 && it.miss > 3 * it.hits }
+            // v0.99.0：確定済みでも、見えるはずなのに続けて見つからない（回数より多い）ものは、ずれた像とみなして捨てる
+            list.removeAll { (!ok(it, bottom, size) && it.miss > 25 && it.miss > 3 * it.hits) || (it.miss > 20 && it.miss > it.hits) }
             if (list.size > MAX_TRACKS) { val keep = list.sortedByDescending { it.hits * 1000 - it.miss }.take(MAX_TRACKS * 3 / 4); list.clear(); list += keep }
         }
     }
@@ -228,7 +250,7 @@ class ScanLiveMap {
         val ls = pick(lines, 30) { a, b ->
             val d = ScanSurf.unit(DoubleArray(3) { a.q[it] - a.p[it] }); val e = ScanSurf.unit(DoubleArray(3) { b.q[it] - b.p[it] })
             val g = DoubleArray(3) { b.c[it] - a.c[it] }; val s = dotD(g, d)
-            abs(dotD(d, e)) > 0.99 && abs(s) < dist(a.p, a.q) / 2 && sqrt(max(0.0, dotD(g, g) - s * s)) < 0.006
+            (a.apart[b] ?: 0) < 3 && abs(dotD(d, e)) > 0.99 && abs(s) < dist(a.p, a.q) / 2 && sqrt(max(0.0, dotD(g, g) - s * s)) < 0.006
         }
         val cs = pick(arcs, 15) { a, b -> dist(a.c, b.c) < 0.006 && abs(a.radius - b.radius) < 0.1 * a.radius }
         val fl = FloatList(); for (t in ls) { fl.add(t.p[0].toFloat(), t.p[1].toFloat(), t.p[2].toFloat()); fl.add(t.q[0].toFloat(), t.q[1].toFloat(), t.q[2].toFloat()) }
@@ -261,6 +283,7 @@ class ScanLiveMap {
         const val HIDE_MARGIN = 0.025f   // 深度の誤差より大きく、物の表と裏の差より小さく [m]
         const val DASH = 0.004f          // 点線の 1 こま [m]
         const val CONFIRM = 5
+        const val SAME_EDGE = 5.0       // これより近い 2 本は同じ縁の二重検出とみなす [横 1920 の画素]
         const val SEG = 32
         const val MIN_SPREAD = 0.002      // 視線の広がり（標準偏差 約 2.5°）
         const val MAX_RMS = 0.004         // 交会の残り [m]
