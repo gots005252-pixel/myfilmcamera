@@ -581,11 +581,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val depth: FloatArray; val dw: Int; val dh: Int
         try { frame.acquireDepthImage16Bits().use { dw = it.width; dh = it.height; depth = depthMeters(it) } } catch (x: Exception) { return }
         val ki = frame.camera.imageIntrinsics
-        val k = Intrinsics(ki.focalLength[0], ki.focalLength[1], ki.principalPoint[0], ki.principalPoint[1], ki.imageDimensions[0], ki.imageDimensions[1])
-        val corner = floatArrayOf(0f, 0f, k.width.toFloat(), 0f, 0f, k.height.toFloat()); val tc = FloatArray(6)
+        val intr = Intrinsics(ki.focalLength[0], ki.focalLength[1], ki.principalPoint[0], ki.principalPoint[1], ki.imageDimensions[0], ki.imageDimensions[1])
+        val corner = floatArrayOf(0f, 0f, intr.width.toFloat(), 0f, 0f, intr.height.toFloat()); val tc = FloatArray(6)
         try { frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, corner, Coordinates2d.TEXTURE_NORMALIZED, tc) } catch (x: Exception) { return }
         val uv = floatArrayOf(tc[0], tc[1], tc[2] - tc[0], tc[3] - tc[1], tc[4] - tc[0], tc[5] - tc[1])
-        val view = ScanLiveMap.View(toPose(a.pose.inverse().compose(frame.camera.pose)), k, depth, dw, dh, uv)
+        val view = ScanLiveMap.View(toPose(a.pose.inverse().compose(frame.camera.pose)), intr, depth, dw, dh, uv)
         val box = bottom.copyOf(); val size = boxSize
         val img = try { frame.acquireCameraImage() } catch (x: Exception) { return }
         val w: Int; val h: Int; val y: ByteArray
