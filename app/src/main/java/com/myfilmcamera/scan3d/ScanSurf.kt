@@ -36,13 +36,15 @@ class ScanSurf {
         val revolved get() = type == Type.SPHERE || type == Type.CYLINDER || type == Type.CONE || type == Type.REVOLVED
     }
 
+    /** 曲がった軸（ScanSpine）。update のたびに作り直す */
+    @Volatile var spines: List<ScanSpine.Spine> = emptyList(); private set
     val surfs = ArrayList<Surf>()
     private val rnd = java.util.Random(1)
     private var p = FloatArray(0); private var q = FloatArray(0); private var n = 0
     private var faces: List<ScanFace.Face> = emptyList(); private var axes: List<ScanAxis.Axis> = emptyList()
     private var tol = 0.004; private var cell = 0.012
 
-    fun reset() { surfs.clear(); faces = emptyList(); axes = emptyList() }
+    fun reset() { spines = emptyList(); surfs.clear(); faces = emptyList(); axes = emptyList() }
 
     private val tmp = DoubleArray(2)
 
@@ -249,6 +251,9 @@ class ScanSurf {
         for (i in 0 until n) lists.getOrPut(key(i)) { ArrayList() } += i
         for ((k, v) in lists) grid[k] = v.toIntArray()
         val free = BooleanArray(n) { true }
+        // v0.104.0：直線で囲まれた面の近くは箱の表面なので除く。まっすぐな軸（ScanAxis）と重なるものは出さない
+        spines = ScanSpine.find(p, q, voxel.toDouble()) { i -> val x = p[i * 3].toDouble(); val y = p[i * 3 + 1].toDouble(); val z = p[i * 3 + 2].toDouble(); faces.none { abs(it.dist(x, y, z)) < 0.008 && it.covers(x, y, z) } }
+            .filterNot { s -> s.kind == ScanSpine.Kind.LINE && axes.any { a -> a.off(s.path[0]) < 0.01 && a.off(s.path[1]) < 0.01 } }
 
         fun take(s: Surf, id: IntArray) {
             var e = 0.0

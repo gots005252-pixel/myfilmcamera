@@ -263,7 +263,7 @@ class ScanLiveMap {
         (t.radius == 0.0 || (t.bad[t.pick] < 20 && Integer.bitCount(t.seen[t.pick]) >= 8))
 
     /** 表示する線分（1 本 6 値、アンカー基準）。確定したもののうち、いま隠れていないもの。ほぼ重なる線は 1 本に */
-    class Shown(val lines: FloatArray, val arcs: FloatArray, val faces: List<ScanFace.Face>, val circles: List<DoubleArray>, val axes: List<ScanAxis.Axis>)
+    class Shown(val lines: FloatArray, val arcs: FloatArray, val faces: List<ScanFace.Face>, val circles: List<DoubleArray>, val axes: List<ScanAxis.Axis>, val bends: List<ScanSpine.Spine>)
 
     fun shown(v: View, bottom: FloatArray, size: Float): Shown {
         fun pick(list: List<Track>, n: Int, first: (Track) -> Double, same: (Track, Track) -> Boolean): List<Track> {
@@ -301,8 +301,12 @@ class ScanLiveMap {
             for (j in 0 until SEG) if (t.seen[t.pick] ushr j and 1 == 1) for (e in 0..1) { val g = (j + e) * 2 * PI / SEG
                 val x = DoubleArray(3) { t.c[it] + t.radius * (cos(g) * ex[it] + sin(g) * ey[it]) }; fa.add(x[0].toFloat(), x[1].toFloat(), x[2].toFloat()) } }
         val sure = held.filter { it.hits >= FACE_CONFIRM }.map { it.f }
+        // v0.104.0：同じ範囲にだけ見えている 2 本の弧（曲がった棒・板の縁）は、真ん中を通る円弧の軸にする
+        val bends = ScanSpine.fromArcs(arcs.filter { ok(it, bottom, size) && it.bad[it.pick] < 12 && abs(it.c[1] - fy) > FLOOR_M }.map { t -> val (ex, ey) = basis(t.hyp[t.pick])
+            ScanSpine.ArcEdge(t.c, t.hyp[t.pick], t.radius, (0 until SEG).filter { t.seen[t.pick] ushr it and 1 == 1 }.map { j -> val g = (j + 0.5) * 2 * PI / SEG; DoubleArray(3) { t.c[it] + t.radius * (cos(g) * ex[it] + sin(g) * ey[it]) } },
+                Integer.bitCount(t.seen[t.pick]) / SEG.toDouble(), t.hits * t.rate) })
         val axes = ScanAxis.find(all.filterNot { onFloor(it) && it !in used }.map { ScanFace.Seg(it.p, it.q) }, sure, arcs.filter { ok(it, bottom, size) && it.bad[it.pick] < 12 && abs(it.c[1] - fy) > FLOOR_M }.map { ScanAxis.Circle(it.c, it.hyp[it.pick], it.radius, it.hits * it.rate) })
-        return Shown(fl.toArray(), fa.toArray(), sure, cs.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius) }, axes)
+        return Shown(fl.toArray(), fa.toArray(), sure, cs.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius) }, axes, bends)
     }
 
     /** 線分を範囲の箱で切る。箱の外なら null */

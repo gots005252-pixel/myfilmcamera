@@ -665,8 +665,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val fd = fill.toArray(); gl.drawFill(fd, fd.size / 6, mvp)
         // 軸は物の中を通るので、隠れの判断はしない。長い線・短い線を交互に
         val ax = FloatList()
-        for (x in res.axes) { var t = x.lo - AXIS_OUT; val end = x.hi + AXIS_OUT; var k = 0
-            while (t < end) { val e = min(end, t + if (k % 2 == 0) 0.012 else 0.003); for (s in doubleArrayOf(t, e)) { val p = x.at(s); ax.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); ax.add(1f, 0f, 1f) }; t = e + 0.003; k++ } }
+        // v0.104.0：曲がった軸（弧の縁から・立体の面から）も、折れ線として同じ描き方で
+        for (path in res.axes.map { listOf(it.at(it.lo - AXIS_OUT), it.at(it.hi + AXIS_OUT)) } + (res.bends + surf.spines).map { it.path }) {
+            var k = 0; var left = 0.012 // いまの線（偶数）・切れ目（奇数）の残り。長い線・切れ目・短い線・切れ目の順
+            for (i in 1 until path.size) { val a = path[i - 1]; val b = path[i]; val l = kotlin.math.sqrt((0..2).sumOf { (b[it] - a[it]) * (b[it] - a[it]) }); var t = 0.0
+                while (t < l - 1e-9) { val e = min(l, t + left)
+                    if (k % 2 == 0) for (s in doubleArrayOf(t, e)) { ax.add((a[0] + s / l * (b[0] - a[0])).toFloat(), (a[1] + s / l * (b[1] - a[1])).toFloat(), (a[2] + s / l * (b[2] - a[2])).toFloat()); ax.add(1f, 0f, 1f) }
+                    left -= e - t; t = e; if (left < 1e-9) { k++; left = if (k % 4 == 0) 0.012 else 0.003 } } }
+        }
         val ad = ax.toArray(); gl.drawLines(ad, ad.size / 6, mvp, 4f)
         val out = FloatList()
         for (o in 0 until res.lines.size step 6) addSeg(out, v, res.lines, o, o + 3, false, 0f, 1f, 0f)
@@ -1203,7 +1209,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val rec = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
         if (rec.length > 1) write(dir, "rec_poses.txt", "text/plain") { it.write(rec.toByteArray(Charsets.UTF_8)) }
         val parts = surfText + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
-            "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" } ?: "")
+            "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" + (l.bends.map { "bend $it" } + surf.spines.map { "spine $it" }).joinToString("") { "$it\n" } } ?: "")
         if (parts.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(parts.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
