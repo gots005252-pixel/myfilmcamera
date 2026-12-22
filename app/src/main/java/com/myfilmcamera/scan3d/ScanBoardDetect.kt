@@ -1,6 +1,5 @@
 package com.myfilmcamera.scan3d
 
-import org.opencv.android.OpenCVLoader
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgcodecs.Imgcodecs
@@ -17,11 +16,10 @@ import java.io.File
  * tryRefineMarkers：取りこぼした記号を板の並びから拾い直す（Scan_20261219_232507 で角 22→54 点、検出 120→142 枚）。
  */
 object ScanBoardDetect {
-    private val ready: Boolean by lazy { try { OpenCVLoader.initLocal() } catch (t: Throwable) { false } }
     private val detector = ThreadLocal<CharucoDetector?>()
 
     private fun det(): CharucoDetector? {
-        if (!ready) return null
+        if (!ScanCv.ready) return null
         detector.get()?.let { return it }
         val dict = Objdetect.getPredefinedDictionary(Objdetect.DICT_4X4_50)
         val sq = ScanBoard.squareM.toFloat()

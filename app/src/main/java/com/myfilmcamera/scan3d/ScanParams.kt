@@ -63,8 +63,6 @@ data class ScanParams(
         const val PHOTO_BLUR_MAX_PX = 2.4f
         /** 三角形の数が全体のこの割合未満の塊は捨てる */
         const val SMALL_PART_RATIO = 0.01f
-        /** v0.91.0：プレビューの流れを preview.mp4 に記録（試験用。部品の検出を手元で再生して確かめる） */
-        const val RECORD_PREVIEW = true
         /** 撮った方向の升目：方位 12 × 仰角 5 */
         const val COVER_AZ = 12
         const val COVER_EL = 5

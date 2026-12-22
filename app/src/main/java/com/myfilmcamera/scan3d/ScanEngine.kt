@@ -2,9 +2,6 @@ package com.myfilmcamera.scan3d
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.ImageFormat
-import android.graphics.Rect
-import android.graphics.YuvImage
 import android.media.Image
 import android.opengl.GLES20
 import android.opengl.Matrix
@@ -138,15 +135,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     @Volatile private var driftUntilMs = 0L
 
     // v0.90.0：ピントの補助とぼけた写真の除外。実機 203355：無地の黒い側面で AF が迷い（0〜5.5 D）、像がぼけて ARCore の位置もずれた。
-    // 目安は「直前の鮮明な写真の AF の位置＋物までの距離の変化 [D]」（距離だけの目安は鮮明な写真の AF より平均 0.9 D 近かった。
-    // この目安との差は中央値 0.23 D・p90 0.74 D）。外れが続けば共有カメラでピントをその目安へ送り、少しの間だけ保つ
-    /** 共有カメラのピントを送る（null で AF に戻す）。共有カメラでないときは null */
-    @Volatile var focusAssist: ((Float?) -> Unit)? = null
+    // 目安は「直前の鮮明な写真の AF の位置＋物までの距離の変化 [D]」。v0.100.0：外れた回数を数えるだけ（レンズは送らない。
+    // 送り直しは ARCore の流れを乱し、2 s ごとに AF と入れ替わって迷いを増やしえた）
     private val sharpHist = ArrayDeque<Float>()
     private var focusRef: FloatArray? = null // AF の位置 [D]、そのときの 1/距離
     private var focusOffSinceMs = 0L
-    private var assistUntilMs = 0L
-    private var assistTarget = -1f
     @Volatile private var unsharpUntilMs = 0L
 
     /** ジャイロの生の値（主スレッドから） */
@@ -170,14 +163,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
-    /** 走査中の追跡の見張り。true なら、このコマは使ってよい */
-    private fun watchTracking(cam: Camera, a: Anchor): Boolean {
+    private fun markLost() {
+        if (lostSinceNs != 0L) return
+        synchronized(gq) { gq[0] = 1.0; gq[1] = 0.0; gq[2] = 0.0; gq[3] = 0.0 }; turnDeg = 0f; lostSinceNs = System.nanoTime()
+    }
+
+    /** 走査中、追跡できているコマで呼ぶ（rel：アンカー基準の姿勢）。true なら、このコマは使ってよい */
+    private fun watchTracking(rel: com.google.ar.core.Pose): Boolean {
         val now = System.nanoTime()
-        if (!tracking) {
-            if (lostSinceNs == 0L) { synchronized(gq) { gq[0] = 1.0; gq[1] = 0.0; gq[2] = 0.0; gq[3] = 0.0 }; turnDeg = 0f; lostSinceNs = now }
-            return false
-        }
-        val rel = a.pose.inverse().compose(cam.pose)
         if (lostSinceNs != 0L) {
             val gapMs = (now - lostSinceNs) / 1_000_000
             val lg = lastGoodRel
@@ -245,7 +238,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         cellCount[slot] = rest.size; cellWorst[slot] = rest.maxOfOrNull { it.blurPx } ?: 0f
     }
     private val photoPending = AtomicInteger(0)
-    private var lastFrameTs = 0L
     private var depthK: Intrinsics? = null
     private var colorK: Intrinsics? = null
     private var mesh: Mesh? = null
@@ -349,7 +341,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         segment = 0; lostSinceNs = 0L; resumeAtNs = 0L; lastGoodRel = null; lastThumb = null
         driftUntilMs = 0L; driftExec.execute { drift.reset() }
         sharpHist.clear(); focusRef = null; focusOffSinceMs = 0L; unsharpUntilMs = 0L
-        if (assistUntilMs != 0L) { assistUntilMs = 0L; focusAssist?.invoke(null) }
         newPoints = null; pointsChanged = true
         startRec()
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
@@ -472,10 +463,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     /**
-     * v0.75.0：写真を静止画でも撮る（共有カメラのとき）。stillTaker(番号, 露出量, ピント [D]) が false なら撮れない（前の 1 枚が届く前など）。
+     * v0.75.0：写真を静止画でも撮る（共有カメラのとき）。stillTaker(番号, 露出量) が false なら撮れない（前の 1 枚が届く前など）。
      * 届いた静止画は onStill で受け、GL のスレッドでその時刻の姿勢を前後のコマから補間して持つ
      */
-    @Volatile var stillTaker: ((Int, Float, Float) -> Boolean)? = null
+    @Volatile var stillTaker: ((Int, Float) -> Boolean)? = null
     /** レンズの焦点距離 [m]（0 は不明）。仕上げのブリージング補正に使う */
     @Volatile var lensFocalM: () -> Float = { 0f }
     @Volatile var stillBusy: () -> Boolean = { false }
@@ -524,23 +515,25 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun release() {
         anchor?.detach(); anchor = null
         worker.execute { clearJpegs() }
-        worker.shutdown(); driftExec.shutdown()
+        worker.shutdown(); driftExec.shutdown(); liveExec.shutdown(); surfExec.shutdown()
     }
 
-    // v0.91.0：プレビューの流れを ARCore の Recording API で mp4 に記録（試験用、ScanParams.RECORD_PREVIEW）。
+    // v0.91.0：プレビューの流れを ARCore の Recording API で mp4 に記録（解析用。重いので画面の「解析用の動画」が入のときだけ）。
     // 撮影中に部品を見いだす処理を手元で再生して確かめるため（notes/spec_capture_primitives.md の Gate 1）。
     // 共有カメラでも記録はできる（再生は ARCore でなく ffmpeg で読む）。各コマの姿勢（アンカー基準）とピントは自前の track と rec_poses.txt に
+    // （v0.100.0：rec_poses.txt は軽いので、動画を切っていても残す）
+    @Volatile var recordPreview = false
     private val recTrackId = java.util.UUID.fromString("5c3d0a91-1e2b-4c7a-9f10-3a5b7c9d0e21")
     private val recFile get() = File(context.cacheDir, "preview_rec.mp4")
     private val recLines = ArrayList<String>()
 
     private fun startRec() {
-        val s = session ?: return
-        if (!ScanParams.RECORD_PREVIEW) return
         synchronized(recLines) { recLines.clear() }
+        recFile.delete()
+        val s = session ?: return
+        if (!recordPreview) return
         try {
             if (s.recordingStatus == RecordingStatus.OK) s.stopRecording()
-            recFile.delete()
             s.startRecording(RecordingConfig(s).setMp4DatasetUri(android.net.Uri.fromFile(recFile)).setAutoStopOnPause(true)
                 .addTrack(Track(s).setId(recTrackId)))
         } catch (e: Exception) { diag.error(e) }
@@ -553,9 +546,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     /** 1 行：時刻 [ns]、位置 t(3)、向き q(xyzw)、ピント [D]。最初の行の前に内部の値（fx fy cx cy w h） */
     private fun recFrame(frame: Frame, cam: Camera, p: com.google.ar.core.Pose) {
-        val s = session ?: return
-        if (s.recordingStatus != RecordingStatus.OK) return
-        val f = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
+        val f = meta(frame).focus
         val q = p.rotationQuaternion
         val line = "%d %.6f %.6f %.6f %.7f %.7f %.7f %.7f %.3f".format(java.util.Locale.US, frame.timestamp, p.tx(), p.ty(), p.tz(), q[0], q[1], q[2], q[3], f)
         synchronized(recLines) {
@@ -564,7 +555,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             recLines += line
         }
-        try { frame.recordTrackData(recTrackId, java.nio.ByteBuffer.wrap(line.toByteArray(Charsets.US_ASCII))) } catch (x: Exception) {}
+        if (session?.recordingStatus == RecordingStatus.OK) try { frame.recordTrackData(recTrackId, java.nio.ByteBuffer.wrap(line.toByteArray(Charsets.US_ASCII))) } catch (x: Exception) {}
     }
 
     // v0.92.0：撮影中の部品の 2D 検出（ScanLive）。カメラの画像（CPU 画像の輝度）だけを使い、画面の描画は使わない
@@ -594,16 +585,16 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 val seg = FloatArray(good.sumOf { it.grid.size }); val cv = BooleanArray(seg.size / 9); var o = 0
                 for (g in good) { g.grid.copyInto(seg, o); cv.fill(g.type != ScanSurf.Type.PLANE, o / 9, (o + g.grid.size) / 9); o += g.grid.size }
                 if (phase == Phase.SCANNING) surfDraw = SurfDraw(seg, cv)
-                surfText = "# surf 所要 ${(System.nanoTime() - t0) / 1_000_000} ms（種類 点数 回数 残り[mm] 原点 軸 係数）\n" + surf.surfs.joinToString("\n") { g ->
+                val took = (System.nanoTime() - t0) / 1_000_000; diag.surf(took)
+                surfText = "# surf 所要 $took ms（種類 点数 回数 残り[mm] 原点 軸 係数）\n" + surf.surfs.joinToString("\n") { g ->
                     "surf ${g.type} ${g.n} ${g.hits} %.2f ".format(java.util.Locale.US, g.rms * 1000) + (g.o + g.ez + g.c).joinToString(" ") { "%.5f".format(java.util.Locale.US, it) } }
             } catch (e: Throwable) { diag.error(e) } finally { surfBusy.set(false) }
         }
     }
 
-    /** 0.1 s 以上おき（検出の所要の 2 倍は空ける）に箱の写る範囲の輝度を写し取って検出に回す */
-    private fun liveFrame(frame: Frame, bottom: FloatArray) {
+    /** 0.1 s 以上おき（検出と積み上げの所要の 2 倍は空ける）に箱の写る範囲の輝度を写し取って検出に回す */
+    private fun liveFrame(frame: Frame, bottom: FloatArray, rel: com.google.ar.core.Pose) {
         if (liveBusy || frame.timestamp - liveLastNs < max(100L, 2 * liveMs) * 1_000_000L) return
-        val a = anchor ?: return
         // v0.95.0：検出を 3D にするための、このコマの深度・姿勢・内部の値
         // 深度が取れないコマも使う（位置は多視点の交会で決まり、深度は新しい候補の仮の位置だけ）
         var depth = FloatArray(0); var dw = 0; var dh = 0
@@ -613,17 +604,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val corner = floatArrayOf(0f, 0f, intr.width.toFloat(), 0f, 0f, intr.height.toFloat()); val tc = FloatArray(6)
         try { frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, corner, Coordinates2d.TEXTURE_NORMALIZED, tc) } catch (x: Exception) { return }
         val uv = floatArrayOf(tc[0], tc[1], tc[2] - tc[0], tc[3] - tc[1], tc[4] - tc[0], tc[5] - tc[1])
-        val view = ScanLiveMap.View(toPose(a.pose.inverse().compose(frame.camera.pose)), intr, depth, dw, dh, uv)
+        val view = ScanLiveMap.View(toPose(rel), intr, depth, dw, dh, uv)
         liveView = view
         val box = bottom.copyOf(); val size = boxSize
-        val img = try { frame.acquireCameraImage() } catch (x: Exception) { return }
-        val w: Int; val h: Int; val y: ByteArray
-        try {
-            w = img.width; h = img.height; y = ByteArray(w * h)
-            val pl = img.planes[0]; val b = pl.buffer
-            if (pl.pixelStride == 1) for (r in 0 until h) { b.position(r * pl.rowStride); b.get(y, r * w, w) }
-            else for (r in 0 until h) for (c in 0 until w) y[r * w + c] = b.get(r * pl.rowStride + c * pl.pixelStride)
-        } catch (x: Exception) { return } finally { img.close() }
+        val img = grab(frame) ?: return
+        val w = img.w; val h = img.h
         // 箱の 8 角を画面の座標へ → 画像の画素へ（後ろに回った角があれば画像全体）
         val hs = boxSize / 2; val ndc = FloatArray(16); var behind = false
         var k = 0
@@ -643,15 +628,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         liveLastNs = frame.timestamp; liveBusy = true
         val ts = frame.timestamp
         liveExec.execute {
+            val t0 = System.nanoTime()
             try {
-                ScanLive.detect(ts, y, w, h, roi)?.let { res ->
-                    liveMs = res.ms
+                ScanLive.detect(ts, img.y, w, h, roi)?.let { res ->
                     liveMap.add(res, view, box, size)
                     if (phase == Phase.SCANNING) live = liveMap.shown(view, box, size)
                     // 時刻 ms 検出（直線 楕円）積み上げ（直線 候補 確定、楕円 候補 確定）深度なし 箱の外
                     synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)}" }
                 }
-            } catch (t: Throwable) { diag.error(t) } finally { liveBusy = false }
+            } catch (t: Throwable) { diag.error(t) } finally { liveMs = (System.nanoTime() - t0) / 1_000_000; diag.live(liveMs); liveBusy = false }
         }
     }
 
@@ -721,6 +706,28 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     @Volatile var camFrames = 0L
     private var camTsSeen = 0L
 
+    // v0.100.0：同じコマの画像の写しと撮影情報は 1 回だけ取り、部品の検出・積み上げの色・写真で使い回す（以前はそれぞれが取り直していた）
+    private class Meta(val exposureS: Float, val iso: Int, val focus: Float)
+    private var metaTs = 0L; private var metaLast = Meta(1f / 30, -1, -1f)
+    private fun meta(frame: Frame): Meta {
+        if (metaTs != frame.timestamp) {
+            val m = try { frame.imageMetadata } catch (e: Exception) { null }
+            fun <T> get(def: T, f: (ImageMetadata) -> T): T = try { if (m == null) def else f(m) } catch (e: Exception) { def }
+            metaLast = Meta(get(1f / 30) { it.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME) / 1e9f }, get(-1) { it.getInt(ImageMetadata.SENSOR_SENSITIVITY) },
+                get(-1f) { it.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) })
+            metaTs = frame.timestamp
+        }
+        return metaLast
+    }
+    private var grabTs = 0L; private var grabLast: YuvCopy? = null
+    private fun grab(frame: Frame): YuvCopy? {
+        if (grabTs != frame.timestamp || grabLast == null) {
+            grabLast = try { frame.acquireCameraImage().use { YuvCopy(it) } } catch (x: Exception) { null }
+            grabTs = frame.timestamp
+        }
+        return grabLast
+    }
+
     fun onDrawFrame() {
         if (meshChanged) { meshChanged = false; gl.setMesh(viewMesh, viewTex) }
         if (viewing) { drawModel(); push(false); return }
@@ -734,7 +741,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             frame.transformCoordinates2d(Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, gl.quadNdc,
                 Coordinates2d.TEXTURE_NORMALIZED, gl.quadUv)
         if (frame.timestamp == 0L) return
-        if (frame.timestamp != camTsSeen) { camTsSeen = frame.timestamp; camFrames++ }
+        val t0 = System.nanoTime()
+        val fresh = frame.timestamp != camTsSeen // 待ち時間切れで前と同じコマが返ることがある。そのときは描くだけ
+        if (fresh) {
+            if (phase == Phase.SCANNING && camTsSeen != 0L) diag.camGap((frame.timestamp - camTsSeen) / 1e6)
+            camTsSeen = frame.timestamp; camFrames++
+        }
         gl.drawBackground()
 
         val cam = frame.camera
@@ -757,27 +769,27 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             cam.getViewMatrix(view, 0)
             a.pose.toMatrix(anchorM, 0)
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
-            updateMotion(frame, cam, a)
+            val rel = a.pose.inverse().compose(cam.pose) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
+            updateMotion(frame, rel)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
             gl.drawPoints(mvp, 4f) // v0.93.0：特徴点は半透明の灰色（部品の線を目立たせる）
             boxBottom?.let {
                 val scanning = phase == Phase.SCANNING
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
                 if (scanning) {
-                    val cp = a.pose.inverse().compose(cam.pose)
-                    recFrame(frame, cam, cp)
-                    liveFrame(frame, it)
-                    drawLive(cp)
-                    camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
+                    if (fresh) { recFrame(frame, cam, rel); liveFrame(frame, it, rel) }
+                    drawLive(rel)
+                    camCell = coverage.cell(floatArrayOf(rel.tx(), rel.ty(), rel.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
             }
-            if (phase == Phase.SCANNING && watchTracking(cam, a)) try { processFrame(frame, cam, a) } catch (e: Throwable) { diag.error(e) }
+            if (fresh && phase == Phase.SCANNING && watchTracking(rel)) try { processFrame(frame, cam, rel) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
-            if (lostSinceNs == 0L) { synchronized(gq) { gq[0] = 1.0; gq[1] = 0.0; gq[2] = 0.0; gq[3] = 0.0 }; turnDeg = 0f; lostSinceNs = System.nanoTime() }
+            markLost()
             verdict = ScanGuide.Verdict.NOT_TRACKING
             diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
         }
+        if (phase == Phase.SCANNING) diag.gl((System.nanoTime() - t0) / 1e6)
         push(false)
     }
 
@@ -825,9 +837,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var lastPosTs = 0L
     private var fastUntil = 0L
 
-    private fun updateMotion(frame: Frame, cam: Camera, a: Anchor) {
+    private fun updateMotion(frame: Frame, rel: com.google.ar.core.Pose) {
         val b = boxBottom ?: return
-        val rel = a.pose.inverse().compose(cam.pose)
         val cx = rel.tx(); val cy = rel.ty() - (b[1] + boxSize / 2); val cz = rel.tz()
         distM = kotlin.math.sqrt(cx * cx + cy * cy + cz * cz)
         val p = floatArrayOf(rel.tx(), rel.ty(), rel.tz())
@@ -843,13 +854,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         lastPos = p; lastPosTs = frame.timestamp
     }
 
-    private fun processFrame(frame: Frame, cam: Camera, a: Anchor) {
-        // v0.79.1：描画は 60 Hz、カメラは 30 Hz。同じコマを 2 回数え・2 回処理していた（統計の n が倍、深度の取得も倍）
-        if (frame.timestamp == lastFrameTs) return
+    private fun processFrame(frame: Frame, cam: Camera, rel: com.google.ar.core.Pose) {
         diag.tracking++
         val t = tsdf ?: return
         // 1) 映像のコマごとに、姿勢・ぶれ・重力の食い違いを覚えておく
-        val exposureS = try { frame.imageMetadata.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME) / 1e9f } catch (e: Exception) { 1f / 30 }
+        val mt = meta(frame); val exposureS = mt.exposureS
         val ki = cam.imageIntrinsics
         val fl = ki.focalLength; val pp = ki.principalPoint; val dim = ki.imageDimensions
         val imgK = Intrinsics(fl[0], fl[1], pp[0], pp[1], dim[0], dim[1])
@@ -864,12 +873,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val gDeg = if (gRaw > 90f) 180f - gRaw else gRaw
         diag.gravity(gRaw); diag.blur(blur); diag.exposure(exposureS)
         // 評価用（v0.63.1）：感度と、像の流れる速さ [px/s、横 1920]（シャッター速度を決めるため）
-        try { diag.iso(frame.imageMetadata.getInt(ImageMetadata.SENSOR_SENSITIVITY)) } catch (e: Exception) {}
+        if (mt.iso >= 0) diag.iso(mt.iso)
         diag.motion((kotlin.math.abs(omega) + speedMps / (distM ?: 0.45f).coerceAtLeast(0.1f)) * fl[0] * 1920f / dim[0])
-        // カメラの姿勢をアンカー基準に直す（地図の補正があってもアンカーと一緒に動く）
-        val rel = a.pose.inverse().compose(cam.pose)
         val pose = toPose(rel)
-        lastFrameTs = frame.timestamp
         run {
             seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3), frame.androidCameraTimestamp))
             // v0.76.7：静止画は JPEG にしてから届くので数秒遅れる。60 コマ（2 秒）では前のコマが消えていた → 20 秒分持つ
@@ -901,7 +907,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val depth = depthMeters(raw)
             val conf = try { frame.acquireRawDepthConfidenceImage().use { confidence(it, dw, dh) } } catch (x: Exception) { null }
             // 色は今のコマの画像。深度より新しいので、今のコマの姿勢で投影する（v0.58.0 までは深度の姿勢で、色がずれていた）
-            val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { null }
+            val yuv = grab(frame)
             val colorPose = pose
             val rec = FrameRecord(e.ts, e.pose, e.gravity, e.exposureS, e.blur, e.gDeg)
             // 深度は縦横比が同じ画像の内部パラメータを縮めて使う。v0.56.3 の実機では深度 160×90（16:9）に
@@ -1009,48 +1015,44 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val dx = pose.t[0] - lp.t[0]; val dy = pose.t[1] - lp.t[1]; val dz = pose.t[2] - lp.t[2]
             if (kotlin.math.sqrt(dx * dx + dy * dy + dz * dz) < PHOTO_MOVE_M && ScanGuide.angleDeg(pose.forward(), lp.forward()) < PHOTO_ROT_DEG) return
         }
-        val yuv = try { frame.acquireCameraImage().use { nv21(it) } } catch (x: Exception) { return }
+        val yuv = grab(frame) ?: return
         // v0.90.0：ぼけた写真は撮らない（直近の写真の鮮明さの中央値の SHARP_MIN_RATIO 未満）
-        val sharp = sharpness(yuv.first, yuv.second, yuv.third)
+        val sharp = sharpness(yuv.y, yuv.w, yuv.h)
         val med = if (sharpHist.size >= SHARP_MIN_PHOTOS) sharpHist.sorted()[sharpHist.size / 2] else -1f
         if (med > 0f && sharp < SHARP_MIN_RATIO * med) { diag.unsharp++; unsharpUntilMs = System.currentTimeMillis() + 1500; return }
         sharpHist.addLast(sharp); while (sharpHist.size > SHARP_HIST) sharpHist.removeFirst()
-        val fNow = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
+        val fNow = meta(frame).focus
         val dm = distM
         if (fNow >= 0f && dm != null && dm > 0.05f && (med < 0f || sharp >= SHARP_REF_RATIO * med)) focusRef = floatArrayOf(fNow, 1f / dm)
         lastPhoto = pose
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
-        val focusNow = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { -1f }
-        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment, focusNow)
+        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment, fNow)
         watchDrift(frame, yuv, pose, idx)
         if (taker != null) {
             // 静止画の露出：物（箱の写る範囲の中央）の明るさを目標に、プレビューの露出量から決める（逆光・明暗差の対策）
-            val iso = try { frame.imageMetadata.getInt(ImageMetadata.SENSOR_SENSITIVITY) } catch (x: Exception) { 100 }
+            val iso = meta(frame).iso.let { if (it >= 0) it else 100 }
             val t = tsdf
             val ii = frame.camera.imageIntrinsics
             val f = ii.focalLength; val pp = ii.principalPoint; val dims = ii.imageDimensions
-            val (nv, w, h) = yuv
+            val nv = yuv.y; val w = yuv.w; val h = yuv.h
             val sx = w.toFloat() / dims[0]
             val yObj = if (t != null) ScanStill.objectLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
             val yHi = if (t != null) ScanStill.boxHighLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
             val e = if (yObj > 0) ScanStill.exposure(exposureS * iso, yObj, yHi) else exposureS * iso
             lastObjLuma = yObj
-            // ピント：見えている面（箱の手前の面〜中心）の真ん中（ディオプターの平均）に合わせる。被写界深度を前後に等しく使う
-            val focus = distM?.let { d -> val near = (d - (t?.boxSize ?: 0f) / 2f).coerceAtLeast(0.08f); (1f / near + 1f / d) / 2f } ?: -1f
-            taker(idx, e, focus)
+            taker(idx, e)
         }
         photoPending.incrementAndGet()
         worker.execute {
             try {
-                val (nv, w, h) = yuv
                 val t1 = System.nanoTime()
                 val f = File(context.cacheDir, "photo_%04d.jpg".format(idx))
-                FileOutputStream(f).use { YuvImage(nv, ImageFormat.NV21, w, h, null).compressToJpeg(Rect(0, 0, w, h), 92, it) }
+                FileOutputStream(f).use { yuv.jpeg(it) }
                 jpegs += idx to f; photos += rec; photoCell[idx] = slot
                 prune(slot)
                 lastThumb = android.graphics.BitmapFactory.decodeFile(f.path, android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })
-                diag.photo((System.nanoTime() - t1) / 1_000_000, w, h)
+                diag.photo((System.nanoTime() - t1) / 1_000_000, yuv.w, yuv.h)
             } catch (x: Throwable) { diag.error(x) } finally { photoPending.decrementAndGet() }
         }
     }
@@ -1074,37 +1076,25 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         return (s2 / n - m * m).toFloat()
     }
 
-    /** v0.90.0：プレビューの AF が目安から FOCUS_OFF_D 以上外れて FOCUS_OFF_MS 続いたら、目安へピントを送って FOCUS_HOLD_MS 保つ */
+    /** AF が目安から FOCUS_OFF_D 以上外れて FOCUS_OFF_MS 続いた回数を数える（AF の迷いを diag で確かめる） */
     private fun watchFocus(frame: Frame) {
-        val assist = focusAssist ?: return
         val ref = focusRef ?: return
-        if (sharpHist.size < SHARP_MIN_PHOTOS) return
         val dm = distM ?: return
-        val f = try { frame.imageMetadata.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) } catch (x: Exception) { return }
-        val tgt = (ref[0] + (1f / dm - ref[1])).coerceAtLeast(0f)
+        val f = meta(frame).focus
         val now = System.currentTimeMillis()
-        if (assistUntilMs != 0L) {
-            if (now - (assistUntilMs - FOCUS_HOLD_MS) > 300) diag.focusErr(abs(f - assistTarget))
-            if (now >= assistUntilMs) { assistUntilMs = 0L; focusOffSinceMs = 0L; assist(null) }
-            else if (abs(tgt - assistTarget) > 0.15f) { assistTarget = tgt; assist(tgt) }
-            return
-        }
-        if (abs(f - tgt) <= FOCUS_OFF_D) { focusOffSinceMs = 0L; return }
-        if (focusOffSinceMs == 0L) { focusOffSinceMs = now; return }
-        if (now - focusOffSinceMs < FOCUS_OFF_MS) return
-        assistTarget = tgt; assistUntilMs = now + FOCUS_HOLD_MS; diag.focusAssists++
-        assist(tgt)
+        if (f < 0f || abs(f - (ref[0] + (1f / dm - ref[1])).coerceAtLeast(0f)) <= FOCUS_OFF_D) { focusOffSinceMs = 0L; return }
+        if (focusOffSinceMs == 0L) focusOffSinceMs = now
+        else if (focusOffSinceMs > 0L && now - focusOffSinceMs >= FOCUS_OFF_MS) { diag.focusOff++; focusOffSinceMs = -1L } // 同じ外れは 1 回だけ
     }
 
     /** v0.89.0：前の写真と照合して、ARCore の姿勢と食い違えば知らせる（見張りが詰まっていれば、この写真は飛ばす） */
-    private fun watchDrift(frame: Frame, yuv: Triple<ByteArray, Int, Int>, pose: Pose, idx: Int) {
+    private fun watchDrift(frame: Frame, yuv: YuvCopy, pose: Pose, idx: Int) {
         if (!driftBusy.compareAndSet(false, true)) return
         val ii = frame.camera.imageIntrinsics
-        val f = ii.focalLength; val pp = ii.principalPoint; val sx = yuv.second.toFloat() / ii.imageDimensions[0]
+        val f = ii.focalLength; val pp = ii.principalPoint; val sx = yuv.w.toFloat() / ii.imageDimensions[0]
         driftExec.execute {
             try {
-                val (nv, w, h) = yuv
-                val r = drift.check(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx) ?: return@execute
+                val r = drift.check(yuv.y, yuv.w, yuv.h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx) ?: return@execute
                 diag.drift(idx, r.pairs, r.medPx, r.drift, r.pairs >= ScanDrift.MIN_PAIRS)
                 if (r.drift) { driftPx = r.medPx; driftUntilMs = System.currentTimeMillis() + ScanDrift.HOLD_MS }
                 else if (r.pairs >= ScanDrift.MIN_PAIRS) driftUntilMs = 0L
@@ -1113,14 +1103,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     private fun integrate(t: Tsdf, depth: FloatArray, conf: FloatArray?, dK: Intrinsics, pose: Pose,
-                          yuv: Triple<ByteArray, Int, Int>?, imgK: Intrinsics, rec: FrameRecord, colorPose: Pose) {
+                          yuv: YuvCopy?, imgK: Intrinsics, rec: FrameRecord, colorPose: Pose) {
         if (tsdf !== t || phase != Phase.SCANNING) return
         val t0 = System.nanoTime()
         depthK = dK; colorK = imgK
         if (yuv != null) {
-            val (nv, w, h) = yuv
+            val w = yuv.w; val h = yuv.h
             val step = colorStep(w)
-            val rgb = nv21ToRgb(nv, w, h, step)
+            val rgb = nv21ToRgb(yuv.nv21, w, h, step)
             t.integrate(depth, conf, dK, pose, rgb, imgK.scaled(w / step, h / step), colorPose)
         } else t.integrate(depth, conf, dK, pose)
         frames += rec
@@ -1140,14 +1130,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private fun publishPoints(m: Mesh) {
         val n = m.vertexCount
         val step = max(1, n / MAX_POINTS)
-        val out = FloatArray(((n + step - 1) / step) * 6)
+        val out = FloatArray(((n + step - 1) / step) * 3)
         var o = 0
         var i = 0
         while (i < n) {
             out[o++] = m.positions[i * 3]; out[o++] = m.positions[i * 3 + 1]; out[o++] = m.positions[i * 3 + 2]
-            // v0.78.3：点の色は写真の色ではなく「測れた回数（TSDF の重み）」の階級で塗る。紫＝まだ少ない、青、水色、黄＝十分（向きの点の赤・緑と混ざらない色）
-            val c = POINT_CLASS_COLORS[pointClass(m.weights[i])]
-            out[o++] = c[0]; out[o++] = c[1]; out[o++] = c[2]
             i += step
         }
         newPoints = out.copyOf(o); pointsChanged = true
@@ -1176,11 +1163,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         diag.shutter = shutterAtStop ?: runCatching { shutterInfo() }.getOrDefault("?")
         write(dir, "diag.txt", "text/plain") { it.write(diag.report(version, t, m, frames.size).toByteArray(Charsets.UTF_8)) }
         // v0.91.0：プレビューの流れ（試験用）。rec_poses.txt は同じ行を mp4 の自前の track にも入れてある
-        if (recFile.length() > 0) {
-            write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
-            val txt = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
-            write(dir, "rec_poses.txt", "text/plain") { it.write(txt.toByteArray(Charsets.UTF_8)) }
-        }
+        if (recFile.length() > 0) write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
+        val rec = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
+        if (rec.length > 1) write(dir, "rec_poses.txt", "text/plain") { it.write(rec.toByteArray(Charsets.UTF_8)) }
         if (surfText.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(surfText.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
@@ -1257,19 +1242,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val SHARP_REF_RATIO = 0.8f
         const val SHARP_MIN_PHOTOS = 5
         const val SHARP_HIST = 15
-        /** ピントの補助：目安との差 [D]・続く時間・保つ時間 */
+        /** AF の外れの見張り：目安との差 [D]・続く時間（数えるだけ） */
         const val FOCUS_OFF_D = 1.0f
         const val FOCUS_OFF_MS = 300L
-        const val FOCUS_HOLD_MS = 2000L
         /** 入れ替えるのは、新しい写真のぶれが升目で一番ぶれた写真のこれ倍未満のとき */
         const val REPLACE_RATIO = 0.8f
         /** 仕上げを行う写真の最少枚数（上限・幅は ScanFinish） */
         const val MIN_REFINE_PHOTOS = ScanFinish.MIN_PHOTOS
-        /** 撮影中の点の階級の境目（TSDF の重み。上限 ScanParams.WEIGHT_MAX＝64） */
-        val POINT_CLASS_LIMITS = floatArrayOf(4f, 12f, 32f)
-        val POINT_CLASS_COLORS = arrayOf(
-            floatArrayOf(0.75f, 0.3f, 1f), floatArrayOf(0.2f, 0.45f, 1f), floatArrayOf(0.2f, 0.9f, 0.95f), floatArrayOf(1f, 0.9f, 0.15f))
-        fun pointClass(w: Float): Int { var k = 0; while (k < POINT_CLASS_LIMITS.size && w >= POINT_CLASS_LIMITS[k]) k++; return k }
         /** v0.60.0：写真を増やす（v0.59.0 は 38 枚で、まわりを埋めきれなかった） */
         const val PHOTO_MOVE_M = 0.03f
         const val PHOTO_ROT_DEG = 5f
@@ -1325,25 +1304,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val out = FloatArray(w * h)
             for (v in 0 until h) for (u in 0 until w) out[v * w + u] = (b.get(v * rs + u * ps).toInt() and 0xFF) / 255f
             return out
-        }
-
-        /** YUV_420_888 → NV21（幅・高さと一緒に） */
-        internal fun nv21(img: Image): Triple<ByteArray, Int, Int> {
-            val w = img.width; val h = img.height
-            val out = ByteArray(w * h * 3 / 2)
-            val y = img.planes[0]; val u = img.planes[1]; val v = img.planes[2]
-            val yb = y.buffer; val ub = u.buffer; val vb = v.buffer
-            var o = 0
-            for (r in 0 until h) {
-                val base = r * y.rowStride
-                if (y.pixelStride == 1) { yb.position(base); yb.get(out, o, w); o += w }
-                else for (c in 0 until w) out[o++] = yb.get(base + c * y.pixelStride)
-            }
-            for (r in 0 until h / 2) for (c in 0 until w / 2) {
-                out[o++] = vb.get(r * v.rowStride + c * v.pixelStride)
-                out[o++] = ub.get(r * u.rowStride + c * u.pixelStride)
-            }
-            return Triple(out, w, h)
         }
 
         /** NV21 → sRGB（0xRRGGBB）、step 画素ごとに間引く */

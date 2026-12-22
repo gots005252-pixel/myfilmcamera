@@ -17,6 +17,11 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+/** OpenCV の用意。撮影中の検出・見張りが全コアを奪って ARCore を待たせないよう、OpenCV の中の並列は切る（v0.100.0） */
+internal object ScanCv {
+    val ready: Boolean by lazy { try { OpenCVLoader.initLocal().also { if (it) org.opencv.core.Core.setNumThreads(1) } } catch (t: Throwable) { false } }
+}
+
 /**
  * v0.92.0：撮影中の部品の 2D 検出（notes/spec_capture_primitives.md の L1）。
  * 入力はカメラの画像そのもの（ARCore の CPU 画像の輝度）。画面に描いた箱・部品の線は入らない（描画は GL の画面だけ）。
@@ -32,15 +37,14 @@ object ScanLive {
     const val MIN_ARC_PTS = 30
     const val MAX_LINES = 150       // 1 コマで積み上げに回す上限
     const val MAX_ELLIPSES = 30
-    private val ready: Boolean by lazy { try { OpenCVLoader.initLocal() } catch (t: Throwable) { false } }
 
-    /** y：輝度（w×h）、roi：元の画像での範囲 x0 y0 x1 y1。検出の専用スレッドから呼ぶ */
+    /** y：先頭の w×h が輝度、roi：元の画像での範囲 x0 y0 x1 y1。検出の専用スレッドから呼ぶ */
     fun detect(ts: Long, y: ByteArray, w: Int, h: Int, roi: IntArray): ScanLiveMap.Result? {
-        if (!ready) return null
+        if (!ScanCv.ready) return null
         val t0 = System.nanoTime()
         val x0 = roi[0].coerceIn(0, w - 2); val y0 = roi[1].coerceIn(0, h - 2)
         val x1 = roi[2].coerceIn(x0 + 2, w); val y1 = roi[3].coerceIn(y0 + 2, h)
-        val full = Mat(h, w, CvType.CV_8UC1); full.put(0, 0, y)
+        val full = Mat(h, w, CvType.CV_8UC1); full.put(0, 0, y, 0, w * h)
         val crop = full.submat(Rect(x0, y0, x1 - x0, y1 - y0))
         val s = min(1.0, DET_W.toDouble() / max(x1 - x0, y1 - y0))
         val im = Mat(); Imgproc.resize(crop, im, Size(), s, s, Imgproc.INTER_AREA)

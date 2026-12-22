@@ -17,7 +17,8 @@ internal class ScanGl {
     private var ovProg = 0
     val quadNdc: FloatBuffer = floats(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     val quadUv: FloatBuffer = floats(FloatArray(8))
-    private var pointBuf: FloatBuffer? = null
+    private var pointVbo = 0         // 0 なら点なし
+    private var scratch: FloatBuffer = floats(FloatArray(1024)) // 線・箱・向きの点の受け渡し用（毎コマ作らない）
     private var pointCount = 0
     private var meshProg = 0
     private var meshVerts: FloatBuffer? = null   // 位置 3・法線 3・色 3・テクスチャ座標 2
@@ -39,7 +40,7 @@ internal class ScanGl {
         ovProg = program(OV_VS, OV_FS)
         meshProg = program(MESH_VS, MESH_FS)
         texProg = program(TEX_VS, TEX_FS)
-        meshTex = 0 // GL の文脈を作り直したら、前のテクスチャは無い
+        pointVbo = 0; pointCount = 0; meshTex = 0 // GL の文脈を作り直したら、前のテクスチャは無い
     }
 
     /** 見る画面のメッシュを差し替える（null で消す） */
@@ -118,18 +119,29 @@ internal class ScanGl {
         GLES20.glDepthMask(true)
     }
 
-    /** 点を差し替える（位置 xyz・色 rgb 0〜1 を交互に） */
+    /** 点（位置 xyz）を差し替える。v0.100.0：GPU に 1 回だけ送る（以前は最大 12 万点を描くたびに送っていた） */
     fun setPoints(data: FloatArray?) {
-        if (data == null || data.isEmpty()) { pointBuf = null; pointCount = 0; return }
-        pointBuf = floats(data); pointCount = data.size / 6
+        if (data == null || data.isEmpty()) { pointCount = 0; return }
+        if (pointVbo == 0) { val t = IntArray(1); GLES20.glGenBuffers(1, t, 0); pointVbo = t[0] }
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, pointVbo)
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, data.size * 4, floats(data), GLES20.GL_STATIC_DRAW)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        pointCount = data.size / 3
     }
 
     fun drawPoints(mvp: FloatArray, sizePx: Float) {
-        val b = pointBuf ?: return
+        if (pointCount == 0) return
         // v0.93.0：半透明の灰色。奥行きは書かない（後から描く箱・部品の線を隠さない）
         GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
         GLES20.glDepthMask(false)
-        draw(b, pointCount, GLES20.GL_POINTS, mvp, sizePx, POINT_TINT)
+        useOverlay(mvp, sizePx, POINT_TINT)
+        val aPos = GLES20.glGetAttribLocation(ovProg, "aPos")
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, pointVbo)
+        GLES20.glVertexAttribPointer(aPos, 3, GLES20.GL_FLOAT, false, 0, 0)
+        GLES20.glEnableVertexAttribArray(aPos)
+        GLES20.glDrawArrays(GLES20.GL_POINTS, 0, pointCount)
+        GLES20.glDisableVertexAttribArray(aPos)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
         GLES20.glDepthMask(true); GLES20.glDisable(GLES20.GL_BLEND)
     }
 
@@ -150,7 +162,7 @@ internal class ScanGl {
             d[i * 6 + 3] = r; d[i * 6 + 4] = g; d[i * 6 + 5] = b
         }
         GLES20.glLineWidth(3f)
-        draw(floats(d), n, GLES20.GL_LINES, mvp, 1f)
+        draw(d, n, GLES20.GL_LINES, mvp, 1f)
     }
 
     /**
@@ -177,22 +189,29 @@ internal class ScanGl {
             }
             d[i * 6 + 3] = r; d[i * 6 + 4] = g; d[i * 6 + 5] = b
         }
-        draw(floats(d), az * el, GLES20.GL_POINTS, mvp, sizePx)
+        draw(d, az * el, GLES20.GL_POINTS, mvp, sizePx)
     }
 
     /** v0.92.0：線分（頂点 xyz・色 rgb を交互に、2 頂点で 1 本） */
     fun drawLines(d: FloatArray, n: Int, mvp: FloatArray, width: Float) {
         if (n < 2) return
         GLES20.glLineWidth(width)
-        draw(floats(d), n, GLES20.GL_LINES, mvp, 1f)
+        draw(d, n, GLES20.GL_LINES, mvp, 1f)
     }
 
-    private fun draw(buf: FloatBuffer, count: Int, mode: Int, mvp: FloatArray, sizePx: Float, tint: FloatArray = NO_TINT) {
+    private fun useOverlay(mvp: FloatArray, sizePx: Float, tint: FloatArray) {
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glUseProgram(ovProg)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ovProg, "uMvp"), 1, false, mvp, 0)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(ovProg, "uSize"), sizePx)
         GLES20.glUniform4fv(GLES20.glGetUniformLocation(ovProg, "uTint"), 1, tint, 0)
+    }
+
+    /** 頂点（位置 xyz・色 rgb を交互に）count 個を描く */
+    private fun draw(d: FloatArray, count: Int, mode: Int, mvp: FloatArray, sizePx: Float) {
+        if (scratch.capacity() < d.size) scratch = floats(FloatArray(d.size * 2))
+        val buf = scratch; buf.clear(); buf.put(d)
+        useOverlay(mvp, sizePx, NO_TINT)
         val aPos = GLES20.glGetAttribLocation(ovProg, "aPos")
         val aCol = GLES20.glGetAttribLocation(ovProg, "aCol")
         buf.position(0)

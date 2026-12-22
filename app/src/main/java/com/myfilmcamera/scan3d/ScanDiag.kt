@@ -38,11 +38,16 @@ class ScanDiag {
     }
     /** v0.89.0：箱のずれの見張り（写真ごとの照合の数・食い違い） */
     @Volatile var driftChecks = 0
-    /** v0.90.0：ぼけで撮らなかった写真、ピントの補助の回数、補助中の AF の位置と目安の差 [D] */
+    /** v0.90.0：ぼけで撮らなかった写真、AF が目安から外れた回数（v0.100.0：数えるだけで、レンズは動かさない） */
     @Volatile var unsharp = 0
-    @Volatile var focusAssists = 0
-    private val focusE = Stat()
-    fun focusErr(d: Float) = synchronized(this) { focusE.add(d.toDouble()) }
+    @Volatile var focusOff = 0
+    // v0.100.0：詰まりの見張り。カメラのコマの間（100 ms 超＝映像が止まった）、GL の 1 コマの所要、部品の検出・曲面の当てはめの所要
+    @Volatile var stalls = 0
+    private val camGapS = Stat(); private val glS = Stat(); private val liveS = Stat(); private val surfS = Stat()
+    fun camGap(ms: Double) = synchronized(this) { camGapS.add(ms); if (ms > 100) stalls++ }
+    fun gl(ms: Double) = synchronized(this) { glS.add(ms) }
+    fun live(ms: Long) = synchronized(this) { liveS.add(ms.toDouble()) }
+    fun surf(ms: Long) = synchronized(this) { surfS.add(ms.toDouble()) }
     private val drifts = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val driftS = Stat()
     /** counted：組が判定に足りた（ScanDrift.MIN_PAIRS 以上） */
@@ -58,6 +63,7 @@ class ScanDiag {
     class Stat {
         var n = 0; var sum = 0.0; var min = Double.MAX_VALUE; var max = -Double.MAX_VALUE
         fun add(x: Double) { n++; sum += x; if (x < min) min = x; if (x > max) max = x }
+        fun reset() { n = 0; sum = 0.0; min = Double.MAX_VALUE; max = -Double.MAX_VALUE }
         fun avg() = if (n == 0) 0.0 else sum / n
         override fun toString() = if (n == 0) "-" else "avg %.2f min %.2f max %.2f (n=%d)".format(avg(), min, max, n)
     }
@@ -65,13 +71,8 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); unsharp = 0; focusAssists = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
-        synchronized(this) { lag.n = 0; lag.sum = 0.0; lag.min = Double.MAX_VALUE; lag.max = -Double.MAX_VALUE
-            blurS.n = 0; blurS.sum = 0.0; blurS.min = Double.MAX_VALUE; blurS.max = -Double.MAX_VALUE
-            grav.n = 0; grav.sum = 0.0; grav.min = Double.MAX_VALUE; grav.max = -Double.MAX_VALUE
-            matchS.n = 0; matchS.sum = 0.0; matchS.min = Double.MAX_VALUE; matchS.max = -Double.MAX_VALUE
-            expo.n = 0; expo.sum = 0.0; expo.min = Double.MAX_VALUE; expo.max = -Double.MAX_VALUE
-            for (st in listOf(isoS, motionS, driftS, focusE)) { st.n = 0; st.sum = 0.0; st.min = Double.MAX_VALUE; st.max = -Double.MAX_VALUE } }
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); unsharp = 0; focusOff = 0; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        synchronized(this) { for (st in listOf(lag, blurS, grav, matchS, expo, isoS, motionS, driftS, camGapS, glS, liveS, surfS)) st.reset() }
     }
 
     fun verdict(v: ScanGuide.Verdict) { verdicts[v.ordinal]++ }
@@ -92,7 +93,7 @@ class ScanDiag {
         if (glFrames == 0) return ""
         val avg = if (used == 0) 0 else integrateMsSum / used
         return "映像$glFrames 深度 新$depth 同$sameDepth 無$noDepth 姿勢無$noPose\n" +
-            "可${v(ScanGuide.Verdict.OK)} ぶれ${v(ScanGuide.Verdict.BLUR)} 重力${v(ScanGuide.Verdict.GRAVITY)} 近${v(ScanGuide.Verdict.TOO_CLOSE)} 待$busy 使$used ${avg}ms" +
+            "可${v(ScanGuide.Verdict.OK)} ぶれ${v(ScanGuide.Verdict.BLUR)} 重力${v(ScanGuide.Verdict.GRAVITY)} 近${v(ScanGuide.Verdict.TOO_CLOSE)} 待$busy 使$used ${avg}ms 停止$stalls" +
             (if (errors > 0) "\n誤り$errors $lastError" else "")
     }
 
@@ -100,7 +101,9 @@ class ScanDiag {
         append("MyFilmCamera 3D scan diag\napp $version\n")
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
-        append("focus assists $focusAssists errD $focusE unsharpSkipped $unsharp\n")
+        append("focus off $focusOff unsharpSkipped $unsharp\n")
+        append("camGapMs ${synchronized(this@ScanDiag) { camGapS.toString() }} over100ms $stalls\n")
+        append("glMs ${synchronized(this@ScanDiag) { glS.toString() }}\nliveMs ${synchronized(this@ScanDiag) { liveS.toString() }}\nsurfMs ${synchronized(this@ScanDiag) { surfS.toString() }}\n")
         append("drift checks $driftChecks medPx $driftS flagged ${drifts.size}\n")
         if (drifts.isNotEmpty()) append("  " + drifts.joinToString("\n  ") + "\n")
         append("depthIntrinsics $depthBase\n")

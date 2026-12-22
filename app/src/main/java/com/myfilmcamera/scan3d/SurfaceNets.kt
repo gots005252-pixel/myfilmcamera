@@ -32,10 +32,18 @@ object SurfaceNets {
         val pos = FloatList(); val nrm = FloatList(); val wts = FloatList(); val cols = IntList()
         val cd = FloatArray(8); val cw = FloatArray(8); val cc = IntArray(8)
 
+        // v0.100.0：続けて同じブロックを引くことがほとんどなので、直前のブロックを覚えておく（引くたびの Long の箱詰めを省く）
+        var lastKey = Long.MIN_VALUE; var lastBlock: Tsdf.Block? = null
+        fun find(i: Int, j: Int, k: Int): Tsdf.Block? {
+            val key = Tsdf.blockKey(Math.floorDiv(i, Tsdf.N), Math.floorDiv(j, Tsdf.N), Math.floorDiv(k, Tsdf.N))
+            if (key != lastKey) { lastKey = key; lastBlock = tsdf.blocks[key] }
+            return lastBlock
+        }
+
         fun corners(i: Int, j: Int, k: Int): Boolean {
             for (n in 0 until 8) {
                 val ii = i + (n and 1); val jj = j + ((n shr 1) and 1); val kk = k + ((n shr 2) and 1)
-                val b = tsdf.find(ii, jj, kk) ?: return false
+                val b = find(ii, jj, kk) ?: return false
                 val l = tsdf.local(ii, jj, kk)
                 if (b.weight[l] < minWeight) return false
                 cd[n] = b.dist[l]; cw[n] = b.weight[l]; cc[n] = b.color[l]
@@ -110,7 +118,7 @@ object SurfaceNets {
                 val a = b.dist[n]
                 for (axis in 0 until 3) {
                     val ni = i + if (axis == 0) 1 else 0; val nj = j + if (axis == 1) 1 else 0; val nk = k + if (axis == 2) 1 else 0
-                    val nb = tsdf.find(ni, nj, nk) ?: continue
+                    val nb = find(ni, nj, nk) ?: continue
                     val l = tsdf.local(ni, nj, nk)
                     if (nb.weight[l] < minWeight) continue
                     val c = nb.dist[l]

@@ -68,6 +68,8 @@ class ScanActivity : ComponentActivity() {
     /** 速いシャッター（v0.73.0、ARCore の共有カメラ）。設定は scan3d の prefs、既定は入 */
     private val prefs by lazy { getSharedPreferences("scan3d", MODE_PRIVATE) }
     private var fastShutter = true
+    /** 解析用にプレビューの動画（preview.mp4）も残すか。重いので既定は切（v0.100.0） */
+    private var recordPreview by mutableStateOf(false)
     private var camera: ScanSharedCamera? = null
     private var shutterText by mutableStateOf<String?>(null)
 
@@ -102,6 +104,7 @@ class ScanActivity : ComponentActivity() {
         kept = engine
         engine.checkInterrupted()
         fastShutter = prefs.getBoolean(KEY_FAST, true)
+        recordPreview = prefs.getBoolean(KEY_RECORD, false); engine.recordPreview = recordPreview
         fallbackNote?.let { android.widget.Toast.makeText(this, it, android.widget.Toast.LENGTH_LONG).show(); fallbackNote = null }
         ScanWorkService.clearResult(this)
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
@@ -183,7 +186,6 @@ class ScanActivity : ComponentActivity() {
             engine.stillTaker = if (stillOn) c::takeStill else null
             engine.stillBusy = { c.busy }
             engine.lensFocalM = { c.lensFocalM }
-            engine.focusAssist = c::assistFocus
             c.open()
             // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
             val n0 = engine.camFrames
@@ -214,7 +216,7 @@ class ScanActivity : ComponentActivity() {
     override fun onDestroy() {
         // 処理中・保存前の仕上がりがあれば engine を残す（通知から開き直すとつながる）
         if (engine.keep) engine.onUi = {} else { engine.release(); if (kept === engine) kept = null }
-        engine.stillTaker = null; engine.stillBusy = { false }; engine.focusAssist = null
+        engine.stillTaker = null; engine.stillBusy = { false }
         camera?.onStill = null
         camera?.release(); camera = null
         session?.close()
@@ -238,13 +240,14 @@ class ScanActivity : ComponentActivity() {
                 else -> {}
             }
             val s = if (fastShutter) Session(this, java.util.EnumSet.of(Session.Feature.SHARED_CAMERA)) else Session(this)
-            if (!fastShutter) { engine.shutterInfo = { "auto (ARCore)" }; engine.stillTaker = null; engine.stillBusy = { false }; engine.focusAssist = null }
+            if (!fastShutter) { engine.shutterInfo = { "auto (ARCore)" }; engine.stillTaker = null; engine.stillBusy = { false } }
             chooseCameraConfig(s)
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
             cfg.depthMode = if (depthOk) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
             cfg.focusMode = Config.FocusMode.AUTO
-            cfg.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+            // v0.100.0：新しいコマが来るまで待つ（約 30 fps）。以前は画面の速さ（60〜120 Hz）で同じコマを何度も処理・描画していた
+            cfg.updateMode = Config.UpdateMode.BLOCKING
             cfg.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL
             cfg.lightEstimationMode = Config.LightEstimationMode.DISABLED
             s.configure(cfg)
@@ -401,6 +404,10 @@ class ScanActivity : ComponentActivity() {
                 ScanEngine.Phase.AIM, ScanEngine.Phase.READY -> {
                     Btn("開始", u.phase == ScanEngine.Phase.READY && error == null) { engine.start() }
                     Btn(if (fastShutter) "シャッター：速い ⇄" else "シャッター：自動 ⇄", true) { toggleShutter() }
+                    Btn(if (recordPreview) "解析用の動画：入 ⇄" else "解析用の動画：切 ⇄", true) {
+                        recordPreview = !recordPreview; engine.recordPreview = recordPreview
+                        prefs.edit().putBoolean(KEY_RECORD, recordPreview).apply()
+                    }
                     Btn("保存したものを見る", true) {
                         Thread { val l = runCatching { ScanLibrary.list(applicationContext) }.getOrDefault(emptyList()); runOnUiThread { library = l } }.start()
                     }
@@ -482,6 +489,7 @@ class ScanActivity : ComponentActivity() {
         /** 画面を閉じても残す engine（処理中・保存前の仕上がりがあるときだけ） */
         @Volatile private var kept: ScanEngine? = null
         private const val KEY_FAST = "fast_shutter"
+        private const val KEY_RECORD = "record_preview"
         private const val KEY_STILL_TIER = "still_tier2" // v0.76.4：段の意味が変わったので前の値は使わない
         /** 静止画の幅の上限の段（4K 相当 → 2.5K → FHD） */
         private val STILL_TIERS = intArrayOf(4096, 1920, 0) // v0.76.4：YUV 4K 相当 → YUV FHD → 静止画なし

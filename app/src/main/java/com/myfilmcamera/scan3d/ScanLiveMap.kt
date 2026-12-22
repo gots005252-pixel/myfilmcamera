@@ -219,12 +219,15 @@ class ScanLiveMap {
             val d = seg(i); val e = seg(j); val g = gap(e[0], e[1], e[2], e[3], d) ?: continue
             if (a !== b && g > SAME_EDGE * px && g < 80 * px) { a.apart.merge(b, 1, Int::plus); b.apart.merge(a, 1, Int::plus) }
         }
+        val alive = lines.size
         for (list in listOf(lines, arcs)) {
             for (t in list) if (t.seenNs != ns && visible(t, v) == true) t.miss++
             // v0.99.0：確定済みでも、見えるはずなのに続けて見つからない（回数より多い）ものは、ずれた像とみなして捨てる
             list.removeAll { (!ok(it, bottom, size) && it.miss > 25 && it.miss > 3 * it.hits) || (it.miss > 20 && it.miss > it.hits) }
             if (list.size > MAX_TRACKS) { val keep = list.sortedByDescending { it.hits * 1000 - it.miss }.take(MAX_TRACKS * 3 / 4); list.clear(); list += keep }
         }
+        // v0.100.0：捨てた線の記録を apart から外す（残すと撮影中ずっと溜まり続ける）
+        if (lines.size != alive) { val live = lines.toHashSet(); for (t in lines) t.apart.keys.retainAll(live) }
     }
 
     /** いまの画角の中で、手前の物に隠れていないか。深度がなくて分からないときは null */

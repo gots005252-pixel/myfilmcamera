@@ -1,6 +1,5 @@
 package com.myfilmcamera.scan3d
 
-import org.opencv.android.OpenCVLoader
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -24,7 +23,6 @@ import kotlin.math.sqrt
 class ScanDrift {
     class Result(val pairs: Int, val medPx: Float) { val drift get() = pairs >= MIN_PAIRS && medPx > LIMIT_PX }
 
-    private val ready: Boolean by lazy { try { OpenCVLoader.initLocal() } catch (t: Throwable) { false } }
     private val orb by lazy { ORB.create(3000) }
     private val matcher by lazy { BFMatcher.create(Core.NORM_HAMMING, true) }
     private var prevKp: MatOfKeyPoint? = null
@@ -35,7 +33,7 @@ class ScanDrift {
 
     /** nv21 の輝度（w×h）、写真の姿勢（カメラ→アンカー、CV の約束）、その画像の fx, fy, cx, cy。前の写真がなければ null */
     fun check(nv: ByteArray, w: Int, h: Int, pose: Pose, fx: Float, fy: Float, cx: Float, cy: Float): Result? {
-        if (!ready) return null
+        if (!ScanCv.ready) return null
         val y = Mat(h, w, CvType.CV_8UC1); y.put(0, 0, nv, 0, w * h)
         val s = WIDTH.toDouble() / w
         val g = Mat(); Imgproc.resize(y, g, Size(WIDTH.toDouble(), Math.round(h * s).toDouble()), 0.0, 0.0, Imgproc.INTER_AREA); y.release()
