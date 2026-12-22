@@ -40,7 +40,7 @@ class ScanDiag {
     @Volatile var driftChecks = 0
     /** v0.90.0：ぼけで撮らなかった写真、AF が目安から外れた回数（v0.100.0：数えるだけで、レンズは動かさない） */
     @Volatile var unsharp = 0
-    @Volatile var focusOff = 0
+    @Volatile var focusOff = 0; @Volatile var focusN = 0; @Volatile var focusInfo = ""
     // v0.100.0：詰まりの見張り。カメラのコマの間（100 ms 超＝映像が止まった）、GL の 1 コマの所要、部品の検出・曲面の当てはめの所要
     @Volatile var stalls = 0
     private val camGapS = Stat(); private val glS = Stat(); private val liveS = Stat(); private val surfS = Stat()
@@ -71,7 +71,7 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); unsharp = 0; focusOff = 0; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); unsharp = 0; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
         synchronized(this) { for (st in listOf(lag, blurS, grav, matchS, expo, isoS, motionS, driftS, camGapS, glS, liveS, surfS)) st.reset() }
     }
 
@@ -101,7 +101,7 @@ class ScanDiag {
         append("MyFilmCamera 3D scan diag\napp $version\n")
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
-        append("focus off $focusOff unsharpSkipped $unsharp\n")
+        append("focus off $focusOff / $focusN frames; $focusInfo; unsharpSkipped $unsharp\n")
         append("camGapMs ${synchronized(this@ScanDiag) { camGapS.toString() }} over100ms $stalls\n")
         append("glMs ${synchronized(this@ScanDiag) { glS.toString() }}\nliveMs ${synchronized(this@ScanDiag) { liveS.toString() }}\nsurfMs ${synchronized(this@ScanDiag) { surfS.toString() }}\n")
         append("drift checks $driftChecks medPx $driftS flagged ${drifts.size}\n")

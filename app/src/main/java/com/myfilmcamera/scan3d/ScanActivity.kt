@@ -189,6 +189,7 @@ class ScanActivity : ComponentActivity() {
             val stillOn = STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)] > 0
             engine.stillTaker = if (stillOn) c::takeStill else null
             engine.stillBusy = { c.busy }
+            engine.focusLock = { lock, mode -> c.afMode = mode; c.lockFocus(lock) }
             engine.lensFocalM = { c.lensFocalM }
             c.open()
             // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
@@ -220,7 +221,7 @@ class ScanActivity : ComponentActivity() {
     override fun onDestroy() {
         // 処理中・保存前の仕上がりがあれば engine を残す（通知から開き直すとつながる）
         if (engine.keep) engine.onUi = {} else { engine.release(); if (kept === engine) kept = null }
-        engine.stillTaker = null; engine.stillBusy = { false }
+        engine.stillTaker = null; engine.stillBusy = { false }; engine.focusLock = null
         camera?.onStill = null
         camera?.release(); camera = null
         session?.close()
@@ -244,7 +245,7 @@ class ScanActivity : ComponentActivity() {
                 else -> {}
             }
             val s = if (fastShutter) Session(this, java.util.EnumSet.of(Session.Feature.SHARED_CAMERA)) else Session(this)
-            if (!fastShutter) { engine.shutterInfo = { "auto (ARCore)" }; engine.stillTaker = null; engine.stillBusy = { false } }
+            if (!fastShutter) { engine.shutterInfo = { "auto (ARCore)" }; engine.stillTaker = null; engine.stillBusy = { false }; engine.focusLock = null }
             chooseCameraConfig(s)
             val cfg = Config(s)
             val depthOk = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)

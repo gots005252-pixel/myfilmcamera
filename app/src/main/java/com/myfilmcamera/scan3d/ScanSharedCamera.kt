@@ -75,6 +75,8 @@ class ScanSharedCamera(
     private var focusCalib = "?"
     private var activeW = 0; private var activeH = 0
     private val saver = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-still").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    /** ARCore が使っている AF のモード（撮影情報から）。1 枚だけの要求もこれに合わせる（違うと AF がやり直しになり、ロックも外れる） */
+    @Volatile var afMode = CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
     @Volatile var stillsLensMoving = 0; private set
 
     // 撮った静止画：Image と結果はどちらが先に届くか決まっていないので、センサーの時刻で組にする
@@ -178,7 +180,7 @@ class ScanSharedCamera(
     /** プレビューと静止画で同じにする設定：中央を見る連続 AF、手ぶれ補正は切る */
     private fun common(b: CaptureRequest.Builder) {
         b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        b.set(CaptureRequest.CONTROL_AF_MODE, afMode)
         if (activeW > 0) {
             // 物は案内で画面の中央に来る（0.43 m で幅 136 mm の物は画面の約 1/4）。中央 AF_REGION_SHARE だけを見る
             val rw = (activeW * AF_REGION_SHARE).toInt(); val rh = (activeH * AF_REGION_SHARE).toInt()
@@ -187,6 +189,24 @@ class ScanSharedCamera(
         }
         b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+    }
+
+    /**
+     * v0.103.0：連続 AF をいまの位置で止める（true）・再開する（false）。1 コマだけの要求で合図を送る（合図の効き目は次の合図まで続く）。
+     * ARCore の繰り返しの要求は触らない
+     */
+    fun lockFocus(lock: Boolean) {
+        handler.post {
+            val d = device ?: return@post; val s = capture ?: return@post; if (!arActive || closing) return@post
+            try {
+                val b = d.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                val r = reader; if (r != null) b.addTarget(r.surface) else for (x in shared.arCoreSurfaces) b.addTarget(x)
+                common(b)
+                b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                b.set(CaptureRequest.CONTROL_AF_TRIGGER, if (lock) CameraMetadata.CONTROL_AF_TRIGGER_START else CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                s.capture(b.build(), null, handler)
+            } catch (x: Exception) {} // 効かなければ ScanFocus が気づいてやめる
+        }
     }
 
     /** 前の 1 枚がまだ届いていない（2 s を過ぎたら諦める） */

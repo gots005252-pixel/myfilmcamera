@@ -138,8 +138,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // 目安は「直前の鮮明な写真の AF の位置＋物までの距離の変化 [D]」。v0.100.0：外れた回数を数えるだけ（レンズは送らない。
     // 送り直しは ARCore の流れを乱し、2 s ごとに AF と入れ替わって迷いを増やしえた）
     private val sharpHist = ArrayDeque<Float>()
-    private var focusRef: FloatArray? = null // AF の位置 [D]、そのときの 1/距離
-    private var focusOffSinceMs = 0L
+    @Volatile private var focus = ScanFocus()
+    @Volatile private var focusPts: FloatArray? = null // 物の面の点（間引き）
+    private var focusDist: Float? = null; private var focusDistMs = 0L; private var focusLast = -1f
+    /** (止める, AF のモード) */
+    @Volatile var focusLock: ((Boolean, Int) -> Unit)? = null
     @Volatile private var unsharpUntilMs = 0L
 
     /** ジャイロの生の値（主スレッドから） */
@@ -340,7 +343,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
         segment = 0; lostSinceNs = 0L; resumeAtNs = 0L; lastGoodRel = null; lastThumb = null
         driftUntilMs = 0L; driftExec.execute { drift.reset() }
-        sharpHist.clear(); focusRef = null; focusOffSinceMs = 0L; unsharpUntilMs = 0L
+        sharpHist.clear(); focus = ScanFocus(); focusPts = null; focusDist = null; unsharpUntilMs = 0L
         newPoints = null; pointsChanged = true
         startRec()
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
@@ -719,14 +722,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var camTsSeen = 0L
 
     // v0.100.0：同じコマの画像の写しと撮影情報は 1 回だけ取り、部品の検出・積み上げの色・写真で使い回す（以前はそれぞれが取り直していた）
-    private class Meta(val exposureS: Float, val iso: Int, val focus: Float)
+    private class Meta(val exposureS: Float, val iso: Int, val focus: Float, val afMode: Int = -1, val afState: Int = -1)
     private var metaTs = 0L; private var metaLast = Meta(1f / 30, -1, -1f)
     private fun meta(frame: Frame): Meta {
         if (metaTs != frame.timestamp) {
             val m = try { frame.imageMetadata } catch (e: Exception) { null }
             fun <T> get(def: T, f: (ImageMetadata) -> T): T = try { if (m == null) def else f(m) } catch (e: Exception) { def }
             metaLast = Meta(get(1f / 30) { it.getLong(ImageMetadata.SENSOR_EXPOSURE_TIME) / 1e9f }, get(-1) { it.getInt(ImageMetadata.SENSOR_SENSITIVITY) },
-                get(-1f) { it.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) })
+                get(-1f) { it.getFloat(ImageMetadata.LENS_FOCUS_DISTANCE) }, get(-1) { it.getByte(ImageMetadata.CONTROL_AF_MODE).toInt() }, get(-1) { it.getByte(ImageMetadata.CONTROL_AF_STATE).toInt() })
             metaTs = frame.timestamp
         }
         return metaLast
@@ -797,11 +800,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             if (fresh && phase == Phase.SCANNING && watchTracking(rel)) try { processFrame(frame, cam, rel) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
-            markLost()
+            markLost(); freeFocus(frame.timestamp / 1_000_000)
             verdict = ScanGuide.Verdict.NOT_TRACKING
             diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
         }
-        if (phase == Phase.SCANNING) diag.gl((System.nanoTime() - t0) / 1e6)
+        if (phase == Phase.SCANNING) diag.gl((System.nanoTime() - t0) / 1e6) else freeFocus(frame.timestamp / 1_000_000)
         push(false)
     }
 
@@ -893,7 +896,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             // v0.76.7：静止画は JPEG にしてから届くので数秒遅れる。60 コマ（2 秒）では前のコマが消えていた → 20 秒分持つ
             while (seen.size > 600) seen.removeFirst()
             resolveStills(frame.androidCameraTimestamp)
-            watchFocus(frame)
+            watchFocus(frame, pose)
             maybePhoto(frame, pose, exposureS, fl[0])
         }
 
@@ -1031,11 +1034,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         // v0.90.0：ぼけた写真は撮らない（直近の写真の鮮明さの中央値の SHARP_MIN_RATIO 未満）
         val sharp = sharpness(yuv.y, yuv.w, yuv.h)
         val med = if (sharpHist.size >= SHARP_MIN_PHOTOS) sharpHist.sorted()[sharpHist.size / 2] else -1f
-        if (med > 0f && sharp < SHARP_MIN_RATIO * med) { diag.unsharp++; unsharpUntilMs = System.currentTimeMillis() + 1500; return }
+        if (med > 0f && sharp < SHARP_MIN_RATIO * med) { diag.unsharp++; focus.unsharp(); unsharpUntilMs = System.currentTimeMillis() + 1500; return }
         sharpHist.addLast(sharp); while (sharpHist.size > SHARP_HIST) sharpHist.removeFirst()
         val fNow = meta(frame).focus
-        val dm = distM
-        if (fNow >= 0f && dm != null && dm > 0.05f && (med < 0f || sharp >= SHARP_REF_RATIO * med)) focusRef = floatArrayOf(fNow, 1f / dm)
+        if (med > 0f && sharp >= SHARP_REF_RATIO * med) focus.sharp(fNow, focusDist)
         lastPhoto = pose
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
@@ -1088,16 +1090,35 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         return (s2 / n - m * m).toFloat()
     }
 
-    /** AF が目安から FOCUS_OFF_D 以上外れて FOCUS_OFF_MS 続いた回数を数える（AF の迷いを diag で確かめる） */
-    private fun watchFocus(frame: Frame) {
-        val ref = focusRef ?: return
-        val dm = distM ?: return
-        val f = meta(frame).focus
-        val now = System.currentTimeMillis()
-        if (f < 0f || abs(f - (ref[0] + (1f / dm - ref[1])).coerceAtLeast(0f)) <= FOCUS_OFF_D) { focusOffSinceMs = 0L; return }
-        if (focusOffSinceMs == 0L) focusOffSinceMs = now
-        else if (focusOffSinceMs > 0L && now - focusOffSinceMs >= FOCUS_OFF_MS) { diag.focusOff++; focusOffSinceMs = -1L } // 同じ外れは 1 回だけ
+    /** 画面の中央に写っている物の面までの距離 [m]（作っている立体の点から。床は除く）。写っていなければ null */
+    private fun surfaceDist(pose: Pose): Float? {
+        val p = focusPts ?: return null; val R = pose.R; val t = pose.t; val z = FloatArray(p.size / 3); var n = 0
+        for (i in z.indices) {
+            val x = p[i * 3] - t[0]; val y = p[i * 3 + 1] - t[1]; val w = p[i * 3 + 2] - t[2]; val d = x * R[2] + y * R[5] + w * R[8]
+            if (d > 0.05f && x * x + y * y + w * w - d * d < FOCUS_CONE * FOCUS_CONE * d * d) z[n++] = d
+        }
+        if (n < 20) return null
+        java.util.Arrays.sort(z, 0, n); return z[n / 10] // 手前の面（裏側の点も入っているので中央値にしない）
     }
+
+    /** v0.103.0：観測した距離から AF の合うべき位置を決め、迷わないように止める・外す（ScanFocus） */
+    private fun watchFocus(frame: Frame, pose: Pose) {
+        val act = focusLock ?: return; val now = frame.timestamp / 1_000_000; val m = meta(frame)
+        if (now - focusDistMs >= 100) { focusDistMs = now; focusDist = surfaceDist(pose) }
+        val want = focus.want(focusDist)
+        if (want != null && m.focus >= 0f) { diag.focusN++; if (abs(m.focus - want) > FOCUS_OFF_D) diag.focusOff++ }
+        if (m.afMode >= 0 && m.afMode != 3 && m.afMode != 4) return // 連続 AF でなければ合図の意味が違う
+        val still = abs(m.focus - focusLast) < 0.02f; focusLast = m.focus
+        when (focus.step(now, m.focus, focusDist, if (m.afState >= 0) m.afState == 4 || m.afState == 5 else still)) {
+            ScanFocus.Act.LOCK -> act(true, if (m.afMode == 4) 4 else 3)
+            ScanFocus.Act.FREE -> act(false, if (m.afMode == 4) 4 else 3)
+            ScanFocus.Act.NONE -> {}
+        }
+        diag.focusInfo = "$focus afMode ${m.afMode} state ${m.afState}"
+    }
+
+    /** 追跡が外れた・撮り終えたときは AF を自由に戻す */
+    private fun freeFocus(ms: Long) { if (focus.release(ms) == ScanFocus.Act.FREE) focusLock?.invoke(false, if (metaLast.afMode == 4) 4 else 3) }
 
     /** v0.89.0：前の写真と照合して、ARCore の姿勢と食い違えば知らせる（見張りが詰まっていれば、この写真は飛ばす） */
     private fun watchDrift(frame: Frame, yuv: YuvCopy, pose: Pose, idx: Int) {
@@ -1150,6 +1171,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             i += step
         }
         newPoints = out.copyOf(o); pointsChanged = true
+        val obj = FloatList(); val fl = tableY + 3 * (tsdf?.voxel ?: 0.003f); val st = max(1, n / 3000)
+        for (v in 0 until n step st) if (m.positions[v * 3 + 1] > fl) obj.add(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2])
+        focusPts = obj.toArray()
     }
 
     /** 机より 3 ボクセル上の頂点で幅・奥行きを、机からの高さを測る [mm] */
@@ -1259,7 +1283,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val SHARP_HIST = 15
         /** AF の外れの見張り：目安との差 [D]・続く時間（数えるだけ） */
         const val FOCUS_OFF_D = 1.0f
-        const val FOCUS_OFF_MS = 300L
+        const val FOCUS_CONE = 0.12f // 画面の中央とみなす広がり（tan）
         /** 入れ替えるのは、新しい写真のぶれが升目で一番ぶれた写真のこれ倍未満のとき */
         const val REPLACE_RATIO = 0.8f
         /** 仕上げを行う写真の最少枚数（上限・幅は ScanFinish） */
