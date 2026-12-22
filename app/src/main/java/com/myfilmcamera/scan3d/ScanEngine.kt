@@ -612,7 +612,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
-    /** 検出した線（灰）と楕円（続いたものは黄、まだなら灰）を画面に描く。画像の画素 → 画面の座標は ARCore で */
+    /** 検出した直線（緑）と楕円（続いたものは赤、まだなら黄）を画面に描く。画像の画素 → 画面の座標は ARCore で */
     private fun drawLive(frame: Frame) {
         val res = live ?: return
         val nl = res.lines.size / 4; val ne = res.ellipses.size / 6; val seg = 40
@@ -635,9 +635,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val ei = if (i < nl * 2) -1 else (i - nl * 2) / (seg * 2)
             val steady = ei >= 0 && res.ellipses[ei * 6 + 5] >= ScanLive.STEADY
             d[i * 6] = nd[i * 2]; d[i * 6 + 1] = nd[i * 2 + 1]; d[i * 6 + 2] = -0.999f
-            d[i * 6 + 3] = if (steady) 1f else 0.75f; d[i * 6 + 4] = if (steady) 0.85f else 0.75f; d[i * 6 + 5] = if (steady) 0.1f else 0.75f
+            // v0.93.0：部品は原色。直線＝緑、楕円（まだ）＝黄、楕円（3 回続いた）＝赤
+            d[i * 6 + 3] = if (ei < 0) 0f else 1f; d[i * 6 + 4] = if (steady) 0f else 1f; d[i * 6 + 5] = 0f
         }
-        gl.drawLines(d, n, identity, 2f)
+        gl.drawLines(d, n, identity, 6f)
     }
 
     private fun resetOnWorker() {
@@ -708,7 +709,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
             updateMotion(frame, cam, a)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
-            if (phase != Phase.SCANNING) gl.drawPoints(mvp, 4f) // v0.92.0：撮影中は点を出さず、部品の線だけ
+            gl.drawPoints(mvp, 4f) // v0.93.0：特徴点は半透明の灰色（部品の線を目立たせる）
             boxBottom?.let {
                 val scanning = phase == Phase.SCANNING
                 gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)

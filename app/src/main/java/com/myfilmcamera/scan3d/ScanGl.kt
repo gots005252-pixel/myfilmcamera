@@ -126,7 +126,11 @@ internal class ScanGl {
 
     fun drawPoints(mvp: FloatArray, sizePx: Float) {
         val b = pointBuf ?: return
-        draw(b, pointCount, GLES20.GL_POINTS, mvp, sizePx)
+        // v0.93.0：半透明の灰色。奥行きは書かない（後から描く箱・部品の線を隠さない）
+        GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glDepthMask(false)
+        draw(b, pointCount, GLES20.GL_POINTS, mvp, sizePx, POINT_TINT)
+        GLES20.glDepthMask(true); GLES20.glDisable(GLES20.GL_BLEND)
     }
 
     /** 範囲の箱（底の中心 bottom、一辺 size）の 12 本の線 */
@@ -183,11 +187,12 @@ internal class ScanGl {
         draw(floats(d), n, GLES20.GL_LINES, mvp, 1f)
     }
 
-    private fun draw(buf: FloatBuffer, count: Int, mode: Int, mvp: FloatArray, sizePx: Float) {
+    private fun draw(buf: FloatBuffer, count: Int, mode: Int, mvp: FloatArray, sizePx: Float, tint: FloatArray = NO_TINT) {
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glUseProgram(ovProg)
         GLES20.glUniformMatrix4fv(GLES20.glGetUniformLocation(ovProg, "uMvp"), 1, false, mvp, 0)
         GLES20.glUniform1f(GLES20.glGetUniformLocation(ovProg, "uSize"), sizePx)
+        GLES20.glUniform4fv(GLES20.glGetUniformLocation(ovProg, "uTint"), 1, tint, 0)
         val aPos = GLES20.glGetAttribLocation(ovProg, "aPos")
         val aCol = GLES20.glGetAttribLocation(ovProg, "aCol")
         buf.position(0)
@@ -201,6 +206,8 @@ internal class ScanGl {
     }
 
     companion object {
+        private val NO_TINT = floatArrayOf(0f, 0f, 0f, 0f)
+        private val POINT_TINT = floatArrayOf(0.85f, 0.85f, 0.85f, 0.35f)
         fun floats(a: FloatArray): FloatBuffer =
             ByteBuffer.allocateDirect(a.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(a); position(0) }
 
@@ -288,7 +295,8 @@ void main() { vCol = aCol; gl_Position = uMvp * vec4(aPos, 1.0); gl_PointSize = 
         private const val OV_FS = """
 precision mediump float;
 varying vec3 vCol;
-void main() { gl_FragColor = vec4(vCol, 1.0); }
+uniform vec4 uTint;
+void main() { gl_FragColor = uTint.a > 0.0 ? uTint : vec4(vCol, 1.0); }
 """
     }
 }
