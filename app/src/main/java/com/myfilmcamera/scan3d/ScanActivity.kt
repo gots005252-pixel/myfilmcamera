@@ -103,6 +103,9 @@ class ScanActivity : ComponentActivity() {
         engine.onUi = { ui = it }
         kept = engine
         engine.checkInterrupted()
+        // v0.102.0：カメラの一時的な誤りで「静止画なし」に落ちると、ずっとそのままだった（231505 は静止画 0 枚）。版が替わったら段を最初から試し直す
+        val ver = packageManager.getPackageInfo(packageName, 0).longVersionCode
+        if (prefs.getLong(KEY_TIER_VER, -1L) != ver) prefs.edit().putLong(KEY_TIER_VER, ver).putInt(KEY_STILL_TIER, 0).putBoolean(KEY_FAST, true).putString(KEY_FALLBACK, null).apply()
         fastShutter = prefs.getBoolean(KEY_FAST, true)
         recordPreview = prefs.getBoolean(KEY_RECORD, false); engine.recordPreview = recordPreview
         fallbackNote?.let { android.widget.Toast.makeText(this, it, android.widget.Toast.LENGTH_LONG).show(); fallbackNote = null }
@@ -179,7 +182,8 @@ class ScanActivity : ComponentActivity() {
             // 共有カメラ：カメラを開いて流し始めてから ARCore を再開する（ScanSharedCamera.onActive）
             val c = camera ?: ScanSharedCamera(applicationContext, s, cacheDir, STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)], onFail = { why -> runOnUiThread { fallBack(why) } },
                 onInfo = { t -> runOnUiThread { shutterText = t } }).also { camera = it }
-            engine.shutterInfo = c::summary
+            val fell = prefs.getString(KEY_FALLBACK, null)
+            engine.shutterInfo = { c.summary() + (fell?.let { " fallback: $it" } ?: "") }
             // v0.75.0：写真を静止画で撮る（露出は物に合わせる）
             c.onStill = engine::onStill
             val stillOn = STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)] > 0
@@ -266,6 +270,7 @@ class ScanActivity : ComponentActivity() {
     private fun fallBack(why: String) {
         if (!fastShutter || isFinishing || restarting) return
         restarting = true
+        prefs.edit().putString(KEY_FALLBACK, ((prefs.getString(KEY_FALLBACK, null)?.plus(" | ")) ?: "") + why).apply() // 理由を diag に残す
         // v0.76.2：静止画（JPEG）が大きすぎるとカメラの誤り（4 など）になる。小さくして 3 段まで試し、だめなら自動に戻す
         val tier = prefs.getInt(KEY_STILL_TIER, 0)
         if (tier + 1 < STILL_TIERS.size) {
@@ -489,6 +494,8 @@ class ScanActivity : ComponentActivity() {
         /** 画面を閉じても残す engine（処理中・保存前の仕上がりがあるときだけ） */
         @Volatile private var kept: ScanEngine? = null
         private const val KEY_FAST = "fast_shutter"
+        private const val KEY_TIER_VER = "still_tier_version"
+        private const val KEY_FALLBACK = "still_fallback"
         private const val KEY_RECORD = "record_preview"
         private const val KEY_STILL_TIER = "still_tier2" // v0.76.4：段の意味が変わったので前の値は使わない
         /** 静止画の幅の上限の段（4K 相当 → 2.5K → FHD） */

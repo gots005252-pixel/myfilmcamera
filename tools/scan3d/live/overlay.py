@@ -11,6 +11,6 @@ for i in map(int, sys.argv[4:]):
     im = cv2.addWeighted(ov, .3, im, .7, 0)
     for r in R:
         q = pr(list(map(float, r[1:])))
-        if q is not None and r[0] != 'F': cv2.line(im, tuple(map(int, q[0])), tuple(map(int, q[1])), (0, 255, 0) if r[0] == 'L' else (0, 0, 255), 3)
+        if q is not None and r[0] != 'F': cv2.line(im, tuple(map(int, q[0])), tuple(map(int, q[1])), {'L': (0, 255, 0), 'A': (0, 0, 255), 'X': (255, 0, 255)}[r[0]], 5 if r[0] == 'X' else 2)
     ims.append(cv2.resize(im, (800, 450)))
 cv2.imwrite(o, np.vstack([np.hstack(ims[i:i + 2]) for i in range(0, len(ims), 2)]))

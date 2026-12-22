@@ -581,7 +581,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 if (tsdf !== t || phase != Phase.SCANNING) return@execute
                 val t0 = System.nanoTime()
                 val lv = live
-                surf.update(m, t.origin()[1] + 2 * t.voxel, t.voxel, lv?.faces ?: emptyList(), lv?.circles ?: emptyList()) // 机は箱の底より 2 ボクセル上
+                surf.update(m, t.origin()[1] + 2 * t.voxel, t.voxel, lv?.faces ?: emptyList(), lv?.axes ?: emptyList()) // 机は箱の底より 2 ボクセル上
                 val good = surf.confirmed().filterNot { it.face }.sortedByDescending { it.n }.take(12)
                 val seg = FloatArray(good.sumOf { it.grid.size }); val cv = BooleanArray(seg.size / 9); var o = 0
                 for (g in good) { g.grid.copyInto(seg, o); cv.fill(g.type != ScanSurf.Type.PLANE, o / 9, (o + g.grid.size) / 9); o += g.grid.size }
@@ -641,7 +641,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
-    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線で囲まれた平面＝半透明の青の塗り（v0.101.0）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
+    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線で囲まれた平面＝半透明の青の塗り（v0.101.0）、立体の軸＝紫の一点鎖線（v0.102.0、いつも見える）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
     private fun drawLive(cam: com.google.ar.core.Pose) {
         val v = liveView
         surfDraw?.let { sd ->
@@ -660,6 +660,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             for (i in 1 until f.pts.size - 1) for (p in arrayOf(f.pts[0], f.pts[i], f.pts[i + 1])) { fill.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); fill.add(0f, 0.35f, 1f) }
         }
         val fd = fill.toArray(); gl.drawFill(fd, fd.size / 6, mvp)
+        // 軸は物の中を通るので、隠れの判断はしない。長い線・短い線を交互に
+        val ax = FloatList()
+        for (x in res.axes) { var t = x.lo - AXIS_OUT; val end = x.hi + AXIS_OUT; var k = 0
+            while (t < end) { val e = min(end, t + if (k % 2 == 0) 0.012 else 0.003); for (s in doubleArrayOf(t, e)) { val p = x.at(s); ax.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); ax.add(1f, 0f, 1f) }; t = e + 0.003; k++ } }
+        val ad = ax.toArray(); gl.drawLines(ad, ad.size / 6, mvp, 4f)
         val out = FloatList()
         for (o in 0 until res.lines.size step 6) addSeg(out, v, res.lines, o, o + 3, false, 0f, 1f, 0f)
         for (o in 0 until res.arcs.size step 6) addSeg(out, v, res.arcs, o, o + 3, false, 1f, 0f, 0f)
@@ -1173,7 +1178,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (recFile.length() > 0) write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
         val rec = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
         if (rec.length > 1) write(dir, "rec_poses.txt", "text/plain") { it.write(rec.toByteArray(Charsets.UTF_8)) }
-        if (surfText.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(surfText.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
+        val parts = surfText + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
+            "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" } ?: "")
+        if (parts.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(parts.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
         val origin = t.origin().also { it[1] = tableY }
@@ -1238,6 +1245,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     companion object {
+        const val AXIS_OUT = 0.015 // 軸の線を立体の外へ延ばす長さ [m]
         /** v0.76.7：静止画の姿勢の補間で許す前後のコマの間（撮る間プレビューが抜ける）と、片側だけのときに許すずれ */
         const val STILL_MAX_GAP_NS = 1_500_000_000L
         const val STILL_EDGE_NS = 60_000_000L

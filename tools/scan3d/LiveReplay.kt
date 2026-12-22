@@ -17,5 +17,7 @@ fun main(a: Array<String>) {
     val len = (0 until sh.lines.size / 6).map { k -> Math.sqrt((0..2).sumOf { ((sh.lines[k * 6 + it] - sh.lines[k * 6 + 3 + it]) * 1000.0).let { x -> x * x } }).toInt() }.sorted()
     println("平均 ${ns / n / 1000} µs 表示の線 ${len.size} 長さ mm $len 円弧の線分 ${sh.arcs.size / 6} 円 ${m.circles(bot, size).size}")
     for (f in sh.faces) println("面 %.0f cm2 辺 ${f.segs.size} 向き %.2f %.2f %.2f 角 ".format(f.area * 1e4, f.n[0], f.n[1], f.n[2]) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } })
-    File(a[1]).printWriter().use { w -> for (k in 0 until sh.lines.size / 6) w.println("L " + (0..5).joinToString(" ") { sh.lines[k * 6 + it].toString() }); for (k in 0 until sh.arcs.size / 6) w.println("A " + (0..5).joinToString(" ") { sh.arcs[k * 6 + it].toString() }); for (f in sh.faces) w.println("F " + f.pts.joinToString(" ") { it.joinToString(" ") }) }
+    for (x in sh.axes) println("軸 $x")
+    for (c in m.circles(bot, size)) println("円 " + c.joinToString(" ") { "%.3f".format(it) })
+    File(a[1]).printWriter().use { w -> for (k in 0 until sh.lines.size / 6) w.println("L " + (0..5).joinToString(" ") { sh.lines[k * 6 + it].toString() }); for (k in 0 until sh.arcs.size / 6) w.println("A " + (0..5).joinToString(" ") { sh.arcs[k * 6 + it].toString() }); for (x in sh.axes) w.println("X " + (x.at(x.lo - 0.02) + x.at(x.hi + 0.02)).joinToString(" ")); for (f in sh.faces) w.println("F " + f.pts.joinToString(" ") { it.joinToString(" ") }) }
 }

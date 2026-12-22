@@ -39,9 +39,10 @@ class ScanSurf {
     val surfs = ArrayList<Surf>()
     private val rnd = java.util.Random(1)
     private var p = FloatArray(0); private var q = FloatArray(0); private var n = 0
+    private var faces: List<ScanFace.Face> = emptyList(); private var axes: List<ScanAxis.Axis> = emptyList()
     private var tol = 0.004; private var cell = 0.012
 
-    fun reset() { surfs.clear() }
+    fun reset() { surfs.clear(); faces = emptyList(); axes = emptyList() }
 
     private val tmp = DoubleArray(2)
 
@@ -236,7 +237,8 @@ class ScanSurf {
     }
 
     /** m：積み上がった面、bottom：机の高さの下端、voxel：ボクセル [m] */
-    fun update(m: Mesh, bottomY: Float, voxel: Float, faces: List<ScanFace.Face> = emptyList(), circles: List<DoubleArray> = emptyList()) {
+    fun update(m: Mesh, bottomY: Float, voxel: Float, faces: List<ScanFace.Face> = emptyList(), axes: List<ScanAxis.Axis> = emptyList()) {
+        this.faces = faces; this.axes = axes
         val use = ArrayList<Int>(); val step = 1
         for (i in 0 until m.vertexCount step step) if (m.weights[i] >= MIN_WEIGHT && m.positions[i * 3 + 1] > bottomY + 3 * voxel) use += i
         n = min(use.size, MAX_POINTS); tol = 1.0 * voxel; cell = 2.5 * voxel
@@ -259,17 +261,20 @@ class ScanSurf {
         // 前の曲面を大きい順に確かめて引き継ぐ
         val old = surfs.sortedByDescending { it.n * min(it.hits, 5) }; surfs.clear()
         // 直線で囲まれた平面を先に取る。面から離れた点・輪郭の中の円の内側（凹み・出っ張り）は残す
+        val round = axes.filter { it.rings.isNotEmpty() }
         for (f in faces) {
-            val hit = ArrayList<Int>(); var inside = 0
+            val hit = ArrayList<Int>()
             for (i in 0 until n) {
                 val x = p[i * 3].toDouble(); val y = p[i * 3 + 1].toDouble(); val z = p[i * 3 + 2].toDouble(); val d = abs(f.dist(x, y, z))
                 if (d > FACE_FAR || !f.covers(x, y, z)) continue
-                inside++
+                // 軸の分かった回転体（ユニット・穴）の中は、凹み・出っ張りとして残す
+                if (d > tol && round.any { a -> abs(a.d[0] * f.n[0] + a.d[1] * f.n[1] + a.d[2] * f.n[2]) > 0.94 && a.off(doubleArrayOf(x, y, z)) < 1.1 * a.rings.maxOf { it[1] } + tol }) continue
+                // v0.102.0：深度が面から外れていても、輪郭の方を信じて曲面の種にしない（黒い面の深度は丸くふくらみ、箱が円柱・円錐になっていた）
+                free[i] = false
                 if (d > FACE_TOL || abs(q[i * 3] * f.n[0] + q[i * 3 + 1] * f.n[1] + q[i * 3 + 2] * f.n[2]) < 0.7) continue
-                if (circles.any { c -> abs(f.dist(c[0], c[1], c[2])) < 0.02 && d > tol && (x - c[0]) * (x - c[0]) + (y - c[1]) * (y - c[1]) + (z - c[2]) * (z - c[2]) < c[3] * c[3] }) continue
                 hit += i
             }
-            if (hit.size < MIN_POINTS || hit.size < 0.3 * inside) continue
+            if (hit.size < MIN_POINTS) continue
             val fr = frame(f.o.copyOf(), f.n); val s = Surf(Type.PLANE, fr[0], fr[1], fr[2], fr[3], DoubleArray(6)); s.face = true
             old.firstOrNull { it.type == Type.PLANE && abs(it.ez[0] * f.n[0] + it.ez[1] * f.n[1] + it.ez[2] * f.n[2]) > 0.95 && abs(f.dist(it.o[0], it.o[1], it.o[2])) < 0.01 }?.let { s.hits = it.hits + 1 }
             s.hits = max(s.hits, CONFIRM); take(s, hit.toIntArray()); surfs += s
@@ -401,7 +406,22 @@ class ScanSurf {
     }
 
     /** 表示する曲面：CONFIRM 回以上続けて支えられたもの */
-    fun confirmed() = surfs.filter { it.hits >= CONFIRM && (it.rms < 0.6 * tol || it.type == Type.PLANE && it.rms < 1.2 * tol) || it.face && it.misses == 0 }
+    fun confirmed() = surfs.filter { !blob(it) && (it.supported()) }
+
+    /**
+     * v0.102.0：直線から箱・角柱と分かっているのに、その表面の近くに当たった曲面（深度の丸まり）。
+     * 本物の回転体なら縁の円から同じ軸が見つかるので、軸の裏づけがあるものだけ残す
+     */
+    private fun blob(s: Surf): Boolean {
+        if (s.type == Type.PLANE || s.pts.isEmpty() || axes.none { it.kind == ScanAxis.Kind.PRISM }) return false
+        if (s.revolved && axes.any { a -> a.rings.isNotEmpty() && (s.type == Type.SPHERE || abs(a.d[0] * s.ez[0] + a.d[1] * s.ez[1] + a.d[2] * s.ez[2]) > 0.95) && a.off(s.o) < 0.015 }) return false
+        val m = s.pts.size / 6
+        val near = (0 until m).count { i -> val x = DoubleArray(3) { s.pts[i * 6 + it].toDouble() }
+            faces.any { abs(it.dist(x[0], x[1], x[2])) < 0.02 } && axes.any { a -> a.kind == ScanAxis.Kind.PRISM && (0..2).sumOf { (x[it] - a.o[it]) * a.d[it] } in a.lo - 0.02..a.hi + 0.02 } }
+        return near > 0.6 * m
+    }
+
+    private fun Surf.supported() = let { it.hits >= CONFIRM && (it.rms < 0.6 * tol || it.type == Type.PLANE && it.rms < 1.2 * tol) || it.face && it.misses == 0 }
 
     companion object {
         const val CONFIRM = 3

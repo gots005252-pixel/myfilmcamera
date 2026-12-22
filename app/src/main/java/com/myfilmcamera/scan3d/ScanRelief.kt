@@ -15,6 +15,9 @@ import kotlin.math.sqrt
  * 3) 確かな所の外（黒い穴の底・模様のない所）は縁から埋める（ラプラス）。面の縁 EDGE_MM は 0 へ寄せる（稜・角を動かさない）
  * 4) |高さ| < FLAT_MM は 0（平らな所は平らに）。外への高さは平らにする前の面（輪郭の交わり）＋HULL_MM を超えたら捨てる
  *    （物は必ず交わりの中にある。前面の左に +20 mm の偽の帯が出ていた）。確かな値は BLOCK 升の中央値にしてから埋める
+ *    v0.102.0：高さの地図に回転体（軸が面に垂直。ユニットの網・コーン・ドーム）があれば、軸を探して輪ごとの中央値の断面に置き換える
+ *    （測れた輪が一部でも全周が決まり、左右も必ずそろう）。残りの凹凸は、測れた所が塊の COVER_MIN 以上のものだけ残す
+ *    （ホーンは 1/4 しか測れず、あいだを埋めた面がくしゃくしゃになっていた。平らなまま写真を貼る方がよい）
  * 5) displace：平面の三角形を、高さの地図が直線で表せない所（TOL_MM を超える）だけ辺の 2 分割で細かくし、頂点を法線の向きに動かす。
  *    平面に合わせた形と面ごとに 1 枚の写真はそのまま（場を彫って面を作り直すと、減らしで前面全体ががたがたになった）
  */
@@ -46,6 +49,11 @@ object ScanRelief {
     val TOL_MM = System.getProperty("s3d.reltol")?.toFloat() ?: 1.5f       // 細かくする：地図と三角形の直線の差
     const val SPLIT_MIN = 0.0025   // これより短い辺は分けない [m]
     const val MAX_ADD = 8000       // 足す三角形の上限
+    const val COVER_MIN = 0.5f
+    const val LOW_MM = 4f          // 直方体に置き換えたとき、これより低い段（枠など）は雑音と区別できないので平らにする
+    const val RING = 2             // 輪の幅 [mm]
+    const val REV_MM = 1.2f        // 輪の中央値からこの範囲なら断面に合う
+    const val REV_MIN = 1500       // 断面に合う升（mm²）の下限
     const val WORK_W = 960         // 掃引の画像の幅
 
     class Map(val plane: Int, val n: DoubleArray, val d: Double, val o: DoubleArray, val e1: DoubleArray, val e2: DoubleArray,
@@ -91,7 +99,7 @@ object ScanRelief {
      * mesh・plane：ScanPlanes の結果（三角形ごとの平面の番号、−1 は平面なし）、planes：(nx, ny, nz, d)。
      * poses：写真ごとの姿勢（選ぶため）、hi：写真の読み込み（null なら飛ばす）
      */
-    fun measure(mesh: Mesh, plane: IntArray, planes: List<DoubleArray>, hull: Mesh, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?): List<Map> {
+    fun measure(mesh: Mesh, plane: IntArray, planes: List<DoubleArray>, hull: Mesh, poses: List<Pose>, box: Boolean = false, hi: (Int) -> ScanRefine.Img?): List<Map> {
         val log = StringBuilder(); val out = ArrayList<Map>()
         val p = mesh.positions; val F = mesh.indices
         val cache = HashMap<Int, G?>()
@@ -167,6 +175,9 @@ object ScanRelief {
             val inner = (0 until w * h).count { edge[it] > EDGE_SKIP }; val meas = (0 until w * h).count { edge[it] > EDGE_SKIP && !hm[it].isNaN() }
             if (inner == 0 || meas < MIN_MEASURED * inner) {
                 log.append("relief plane $pi area %.0f cm² refs$used measured %.2f of inner: skip\n".format(area * 1e4, meas.toFloat() / max(1, inner))); continue }
+            val rev = revolve(hm, foot, edge, w, h)
+            if (rev != null) log.append(rev.first)
+            val known = BooleanArray(w * h) { !hm[it].isNaN() }
             // BLOCK 升ごとの中央値（はずれに強く）→ 縁は 0、確かでない所はラプラスで埋める → 元の升へ双一次
             run {
                 val cw = (w + BLOCK - 1) / BLOCK; val chh = (h + BLOCK - 1) / BLOCK
@@ -186,7 +197,12 @@ object ScanRelief {
             for (i in 0 until w * h) if (foot[i]) {
                 val t = min(1f, (edge[i] - EDGE_MM).coerceAtLeast(0) / TAPER_MM)   // 縁から TAPER_MM の間でなだらかに（狭いと側面との稜に段が出た）
                 var v = hm[i] * t; if (abs(v) < FLAT_MM) v = 0f
-                hm[i] = min(v, min(BUMP_MAX_MM, (if (hh[i].isNaN()) 0f else hh[i]) + HULL_MM)) }
+                // 直方体に作り直したとき（box）は、稜の丸みは面の方に入っているので、交わりの引っ込みで二重に下げない
+                val inRev = rev != null && (i % w - rev.second[0]).let { it * it } + (i / w - rev.second[1]).let { it * it } <= rev.second[2] * rev.second[2]
+                if (inRev) { hm[i] = v.coerceAtMost(BUMP_MAX_MM); continue } // 断面は輪の中央値で決まっているので、1 升ごとの交わりで欠けさせない
+                val top = if (hh[i].isNaN()) 0f else if (box) max(0f, hh[i]) else hh[i]
+                hm[i] = min(v, min(BUMP_MAX_MM, top + HULL_MM)) }
+            dropGuessed(hm, known, rev?.second, if (box) LOW_MM else 0f, w, h)
             blur3(hm, foot, w, h)
             System.getProperty("s3d.reldump")?.let { dir -> java.io.DataOutputStream(java.io.File(dir, "fin$pi.bin").outputStream().buffered()).use { o ->
                 o.writeInt(w); o.writeInt(h); o.writeInt(0); for (i in 0 until w * h) o.writeFloat(if (foot[i]) hm[i] else Float.NaN) } }
@@ -202,7 +218,7 @@ object ScanRelief {
     /**
      * 平面の三角形を細かくして凹凸を付ける。戻り値は新しい面と三角形ごとの平面の番号（細かくした三角形も元の平面のまま＝写真は面に 1 枚）
      */
-    fun displace(m: Mesh, plane: IntArray, maps: List<Map>): Pair<Mesh, IntArray> {
+    fun displace(m: Mesh, plane: IntArray, maps: List<Map>, tolMm: Float = TOL_MM): Pair<Mesh, IntArray> {
         val byPlane = HashMap<Int, Map>(); for (mp in maps) byPlane[mp.plane] = mp
         val P = FloatList(); for (x in m.positions) P.add(x)
         val C = ArrayList<Int>(m.colors.toList()); val Wt = FloatList(); for (x in m.weights) Wt.add(x)
@@ -236,7 +252,7 @@ object ScanRelief {
                 val x = a * px(v[0], 0) + b * px(v[1], 0) + c * px(v[2], 0); val y = a * px(v[0], 1) + b * px(v[1], 1) + c * px(v[2], 1); val z = a * px(v[0], 2) + b * px(v[1], 2) + c * px(v[2], 2)
                 val dv = abs(H(mp, x, y, z) - (a * hv[0] + b * hv[1] + c * hv[2]).toFloat())
                 if (dv > worst) { worst = dv; we = longest } }
-            return if (worst > TOL_MM) longest else -1   // いつも一番長い辺（細い三角形を作らない）
+            return if (worst > tolMm) longest else -1   // いつも一番長い辺（細い三角形を作らない）
         }
         var added = 0; var passes = 0
         while (added < MAX_ADD && passes < 60) {
@@ -446,6 +462,58 @@ object ScanRelief {
                 for (dy in -1..1) for (dx in -1..1) { val xx = x + dx; val yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
                     val j = yy * w + xx; if (!seen[j] && bump(j)) { seen[j] = true; q[tl++] = j } } }
             if (tl < MIN_BLOB) for (k in 0 until tl) a[q[k]] = Float.NaN }
+    }
+
+    /** 測れた所が COVER_MIN 未満、または高さの中央値が low 未満の凹凸の塊は 0 に戻す */
+    private fun dropGuessed(a: FloatArray, known: BooleanArray, rev: IntArray?, low: Float, w: Int, h: Int) {
+        // 回転体の円の中は断面で決まっているので触らず、外の塊とつながっているとも数えない
+        val seen = BooleanArray(w * h) { i -> rev != null && (i % w - rev[0]) * (i % w - rev[0]) + (i / w - rev[1]) * (i / w - rev[1]) <= rev[2] * rev[2] }; val q = IntArray(w * h)
+        for (s0 in 0 until w * h) { if (seen[s0] || a[s0] == 0f || a[s0].isNaN()) continue
+            var hd = 0; var tl = 0; var ok = 0; q[tl++] = s0; seen[s0] = true
+            while (hd < tl) { val i = q[hd++]; if (known[i]) ok++; val x = i % w; val y = i / w
+                for (dy in -1..1) for (dx in -1..1) { val xx = x + dx; val yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
+                    val j = yy * w + xx; if (!seen[j] && a[j] != 0f && !a[j].isNaN()) { seen[j] = true; q[tl++] = j } } }
+            val top = if (low > 0f) (0 until tl).map { abs(a[q[it]]) }.sorted()[tl / 2] else Float.MAX_VALUE
+            if (ok < COVER_MIN * tl || top < low) for (k in 0 until tl) a[q[k]] = 0f }
+    }
+
+    /**
+     * 面に垂直な軸の回転体を探し、見つかれば hm のその円の中を断面（輪ごとの中央値）で置き換える。戻り値は記録と（中心 u, v, 半径）。
+     * 中心の候補を 3 mm おきに試し、「平らでない輪で、輪の値がそろう升の数」が最大の中心を 1 mm おきに詰める
+     */
+    private fun revolve(hm: FloatArray, foot: BooleanArray, edge: IntArray, w: Int, h: Int): Pair<String, IntArray>? {
+        val nr = 80 / RING; val buf = Array(nr) { FloatArray(4000) }
+        class R(val score: Int, val rMax: Int, val med: FloatArray)
+        fun eval(cu: Int, cv: Int, st: Int): R {
+            val n = IntArray(nr); val all = IntArray(nr); val lim = nr * RING
+            for (y in max(0, cv - lim) until min(h, cv + lim) step st) for (x in max(0, cu - lim) until min(w, cu + lim) step st) {
+                val k = (sqrt(((x - cu) * (x - cu) + (y - cv) * (y - cv)).toFloat()) / RING).toInt(); if (k >= nr) continue
+                val i = y * w + x; all[k]++; if (foot[i] && !hm[i].isNaN() && n[k] < 4000) buf[k][n[k]++] = hm[i] }
+            val med = FloatArray(nr) { Float.NaN }; var score = 0; var rm = 0; var miss = 0
+            for (k in 0 until nr) {
+                val full = 2 * Math.PI * (k + 0.5) * RING * RING / (st * st)
+                var ok = false
+                if (n[k] >= 0.35 * full && n[k] >= 4) { java.util.Arrays.sort(buf[k], 0, n[k]); val m = buf[k][n[k] / 2]; val c = (0 until n[k]).count { abs(buf[k][it] - m) < REV_MM }
+                    if (c >= 0.7 * n[k]) { ok = true; med[k] = m; if (abs(m) >= FLAT_MM) { score += c * st * st; rm = k } } }
+                if (ok) miss = 0 else if (score > 0 && ++miss > 3) break // 途切れたら、そこまでが回転体
+            }
+            return R(score, rm, med)
+        }
+        var bu = 0; var bv = 0; var best = R(0, 0, FloatArray(0))
+        for (v in 12 until h - 12 step 3) for (u in 12 until w - 12 step 3) { if (edge[v * w + u] < 12) continue; val r = eval(u, v, 2); if (r.score > best.score) { best = r; bu = u; bv = v } }
+        if (best.score < REV_MIN) return null
+        val u0 = bu; val v0 = bv; best = eval(bu, bv, 1); for (v in v0 - 3..v0 + 3) for (u in u0 - 3..u0 + 3) { val r = eval(u, v, 1); if (r.score > best.score) { best = r; bu = u; bv = v } }
+        // 断面 h = a + b r²（測れない中ほどを補う）と、測れた輪の中央値
+        var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var t0 = 0.0; var t1 = 0.0
+        for (k in 0..best.rMax) { val m = best.med[k]; if (m.isNaN()) continue; val r2 = ((k + 0.5) * RING).let { it * it }; val wt = k + 0.5; s0 += wt; s1 += wt * r2; s2 += wt * r2 * r2; t0 += wt * m; t1 += wt * r2 * m }
+        val den = s0 * s2 - s1 * s1; if (abs(den) < 1e-9) return null
+        val a = (t0 * s2 - t1 * s1) / den; val b = (s0 * t1 - s1 * t0) / den
+        val prof = FloatArray(best.rMax + 2) { k -> if (k in 3..best.rMax && !best.med[k].isNaN()) best.med[k] else (a + b * ((k + 0.5) * RING).let { it * it }).toFloat() }
+        val rr = (best.rMax + 1) * RING
+        for (y in max(0, bv - rr) until min(h, bv + rr + 1)) for (x in max(0, bu - rr) until min(w, bu + rr + 1)) {
+            val r = sqrt(((x - bu) * (x - bu) + (y - bv) * (y - bv)).toFloat()); if (r > rr || !foot[y * w + x]) continue
+            val f = (r / RING - 0.5f).coerceAtLeast(0f); val k = min(f.toInt(), prof.size - 2); hm[y * w + x] = prof[k] + (f - k) * (prof[k + 1] - prof[k]) }
+        return "relief revolve axis at $bu,$bv r $rr mm support ${best.score} mm² height %.1f..%.1f mm (rim %.1f)\n".format(prof.min(), prof.max(), prof[best.rMax]) to intArrayOf(bu, bv, rr)
     }
 
     private fun blur3(a: FloatArray, foot: BooleanArray, w: Int, h: Int) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ScanLive.detect と同じ手順の 2D 検出を写真（撮影フォルダの photos）にかけ、LiveReplay.kt が読む dets.bin を作る。
-  python3 live_dets.py <Scan_dir> <out.bin> [--old] [--seg=1]
+  python3 live_dets.py <Scan_dir> <out.bin> [--old] [--seg=1] [--floor=床の高さ m（diag の floor y）]
 深度は points.ply の点と床から作り、コマごとの偏り（25 mm）と揺らぎを足す（撮影中の深度は記録に残らないため）。"""
 import sys, json, struct, math, numpy as np, cv2
 d, out = sys.argv[1], sys.argv[2]; old = '--old' in sys.argv
@@ -10,7 +10,7 @@ S = json.load(open(d + '/scan.json')); K = S['colorIntrinsics']; bc = np.array(S
 raw = open(d + '/points.ply', 'rb').read(); h = raw.index(b'end_header\n') + 11; hd = raw[:h].decode(); n = int(hd.split('element vertex ')[1].split()[0])
 props = [l.split()[1:] for l in hd.splitlines() if l.startswith('property')]
 dt = np.dtype([(p[1], {'float': '<f4', 'uchar': 'u1'}[p[0]]) for p in props]); v = np.frombuffer(raw, dt, n, h)
-floor = 0.027; pts = np.stack([v['x'], v['y'], v['z']], 1) + [bc[0], floor, bc[2]]
+floor = next((float(a[8:]) for a in sys.argv if a.startswith("--floor=")), 0.027); pts = np.stack([v['x'], v['y'], v['z']], 1) + [bc[0], floor, bc[2]]
 rnd = np.random.default_rng(1); SEG = 32
 def split(c):
     n = len(c); k = 7; a = np.roll(c, k, 0); e = np.roll(c, -k, 0); u = c - a; w = e - c

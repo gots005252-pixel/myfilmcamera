@@ -957,17 +957,27 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m)
             lap("simplify tris ${s.triangleCount}")
-            // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
-            val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
-            sp?.let { log.append(it.log) }
-            // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
-            val rp = if (sp == null || texHi == null || System.getProperty("s3d.relief") == "0") null else try {
-                val maps = ScanRelief.measure(sp.mesh, sp.plane, sp.planes, s, imgs.map { it.pose }) { k -> texHi(k) }
-                log.append(ScanRelief.lastLog)
-                if (maps.isEmpty()) null else ScanRelief.displace(sp.mesh, sp.plane, maps).also { log.append(ScanRelief.lastLog); lap("relief") }
-            } catch (e: OutOfMemoryError) { log.append("relief failed: out of memory\n"); null }
-            ScanTexture.run(rp?.first ?: sp?.mesh ?: s, imgs, texHiScale, texPaint ?: texHi, rp?.second ?: sp?.plane).also { log.append(it.log); lap("texture") }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint) { lap(it) }
+            log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
+    }
+
+    /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
+    fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+        val log = StringBuilder()
+        // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
+        val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
+        sp?.let { log.append(it.log) }
+        // v0.102.0：直方体とみなせるなら、軸と寸法から作り直す
+        val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else ScanBox.fit(sp.mesh, sp.plane, sp.planes).also { log.append(ScanBox.lastLog) }
+        val mesh = bx?.mesh ?: sp?.mesh ?: s; val plane = bx?.plane ?: sp?.plane; val planes = bx?.planes ?: sp?.planes
+        // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
+        val rp = if (plane == null || planes == null || texHi == null || System.getProperty("s3d.relief") == "0") null else try {
+            val maps = ScanRelief.measure(mesh, plane, planes, s, imgs.map { it.pose }, bx != null) { k -> texHi(k) }
+            log.append(ScanRelief.lastLog)
+            if (maps.isEmpty()) null else ScanRelief.displace(mesh, plane, maps, if (bx != null) 0.8f else ScanRelief.TOL_MM).also { log.append(ScanRelief.lastLog); lap("relief") }
+        } catch (e: OutOfMemoryError) { log.append("relief failed: out of memory\n"); null }
+        return ScanTexture.run(rp?.first ?: mesh, imgs, hiScale, texPaint ?: texHi, rp?.second ?: plane) to log.toString()
     }
 }

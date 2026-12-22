@@ -263,7 +263,7 @@ class ScanLiveMap {
         (t.radius == 0.0 || (t.bad[t.pick] < 20 && Integer.bitCount(t.seen[t.pick]) >= 8))
 
     /** 表示する線分（1 本 6 値、アンカー基準）。確定したもののうち、いま隠れていないもの。ほぼ重なる線は 1 本に */
-    class Shown(val lines: FloatArray, val arcs: FloatArray, val faces: List<ScanFace.Face>, val circles: List<DoubleArray>)
+    class Shown(val lines: FloatArray, val arcs: FloatArray, val faces: List<ScanFace.Face>, val circles: List<DoubleArray>, val axes: List<ScanAxis.Axis>)
 
     fun shown(v: View, bottom: FloatArray, size: Float): Shown {
         fun pick(list: List<Track>, n: Int, first: (Track) -> Double, same: (Track, Track) -> Boolean): List<Track> {
@@ -300,7 +300,9 @@ class ScanLiveMap {
         for (t in cs) { val (ex, ey) = basis(t.hyp[t.pick])
             for (j in 0 until SEG) if (t.seen[t.pick] ushr j and 1 == 1) for (e in 0..1) { val g = (j + e) * 2 * PI / SEG
                 val x = DoubleArray(3) { t.c[it] + t.radius * (cos(g) * ex[it] + sin(g) * ey[it]) }; fa.add(x[0].toFloat(), x[1].toFloat(), x[2].toFloat()) } }
-        return Shown(fl.toArray(), fa.toArray(), held.filter { it.hits >= FACE_CONFIRM }.map { it.f }, cs.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius) })
+        val sure = held.filter { it.hits >= FACE_CONFIRM }.map { it.f }
+        val axes = ScanAxis.find(all.filterNot { onFloor(it) && it !in used }.map { ScanFace.Seg(it.p, it.q) }, sure, arcs.filter { ok(it, bottom, size) && it.bad[it.pick] < 12 && abs(it.c[1] - fy) > FLOOR_M }.map { ScanAxis.Circle(it.c, it.hyp[it.pick], it.radius, it.hits * it.rate) })
+        return Shown(fl.toArray(), fa.toArray(), sure, cs.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius) }, axes)
     }
 
     /** 線分を範囲の箱で切る。箱の外なら null */
@@ -326,7 +328,7 @@ class ScanLiveMap {
     fun stats(bottom: FloatArray, size: Float) = "${lines.size} ${lines.count { ok(it, bottom, size) }} ${arcs.size} ${arcs.count { ok(it, bottom, size) }} $noDepth $outside"
 
     /** 確定した円の中心・半径・向き（確かめ用） */
-    internal fun circles(bottom: FloatArray, size: Float) = arcs.filter { ok(it, bottom, size) }.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius, it.hits.toDouble(), it.hyp[it.pick][0], it.hyp[it.pick][1], it.hyp[it.pick][2]) }
+    internal fun circles(bottom: FloatArray, size: Float) = arcs.filter { ok(it, bottom, size) }.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius, it.hits.toDouble(), it.hyp[it.pick][0], it.hyp[it.pick][1], it.hyp[it.pick][2], it.rms, it.rate, it.bad[it.pick], Integer.bitCount(it.seen[it.pick]).toDouble()) }
     internal fun segments(bottom: FloatArray, size: Float) = lines.filter { ok(it, bottom, size) }.map { it.p + it.q + doubleArrayOf(it.hits.toDouble()) }
 
     companion object {
