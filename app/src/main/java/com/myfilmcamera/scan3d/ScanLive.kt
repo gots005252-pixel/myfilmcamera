@@ -25,20 +25,21 @@ import kotlin.math.sqrt
  */
 object ScanLive {
     const val DET_W = 960
-    const val MIN_LINE_PX = 30.0       // 縮めた画像で
+    const val MIN_LINE_PX = 60.0       // 縮めた画像で
     const val MIN_AXIS_PX = 8.0
-    const val FIT_ERR_PX = 1.5
-    const val MIN_COVER = 0.6           // 輪郭の長さ ÷ 楕円の周
-    const val MAX_LINES = 150
-    const val MAX_ELLIPSES = 30
-    const val TRACK_PX = 20f            // 前回の楕円と同じとみなす中心の距離（元の画像で）
-    const val STEADY = 3                // この回数続いたら「検証中」
+    const val FIT_ERR_PX = 1.0
+    const val MIN_COVER = 0.75          // 輪郭の長さ ÷ 楕円の周
+    const val MAX_LINES = 30        // 表示する本数の上限
+    const val MAX_ELLIPSES = 10
+    const val TRACK_PX = 60f            // 前回の部品と同じとみなす中心の距離（元の画像で。手持ちで 0.15 s の間に動く分）
+    const val STEADY = 4                // この回数続けて見つかったものだけ表示する
 
     class Result(val ts: Long, val lines: FloatArray, val ellipses: FloatArray, val ms: Long)
     // ellipses：1 個 6 値（cx, cy, 長半径, 短半径, 角度°, 続いた回数）
 
     private val ready: Boolean by lazy { try { OpenCVLoader.initLocal() } catch (t: Throwable) { false } }
     private var prev = FloatArray(0)
+    private var prevL = emptyList<FloatArray>()   // x0 y0 x1 y1 続いた回数
 
     /** y：輝度（w×h）、roi：元の画像での範囲 x0 y0 x1 y1。検出の専用スレッドから呼ぶ */
     fun detect(ts: Long, y: ByteArray, w: Int, h: Int, roi: IntArray): Result? {
@@ -59,10 +60,22 @@ object ScanLive {
         for (i in 0 until lm.rows()) {
             val v = lm.get(i, 0) ?: continue
             if (hypot(v[2] - v[0], v[3] - v[1]) < MIN_LINE_PX) continue
-            ls += floatArrayOf(back(v[0], x0), back(v[1], y0), back(v[2], x0), back(v[3], y0))
+            ls += floatArrayOf(back(v[0], x0), back(v[1], y0), back(v[2], x0), back(v[3], y0), 1f)
         }
         ls.sortByDescending { hypot((it[2] - it[0]).toDouble(), (it[3] - it[1]).toDouble()) }
-        val lines = FloatArray(min(ls.size, MAX_LINES) * 4).also { a -> for (i in 0 until a.size / 4) ls[i].copyInto(a, i * 4) }
+        // 前回と同じ直線（中点が近く、向きの差 5° 以内、長さの差 3 割以内）なら続いた回数を足す。表示は続いたものだけ
+        for (l in ls) {
+            val dx = l[2] - l[0]; val dy = l[3] - l[1]; val len = hypot(dx, dy)
+            var bd = TRACK_PX
+            for (q in prevL) {
+                val qx = q[2] - q[0]; val qy = q[3] - q[1]; val ql = hypot(qx, qy)
+                val d = hypot((l[0] + l[2] - q[0] - q[2]) / 2, (l[1] + l[3] - q[1] - q[3]) / 2)
+                if (d < bd && abs(dx * qy - dy * qx) < 0.087f * len * ql && abs(len - ql) < 0.3f * len) { bd = d; l[4] = q[4] + 1 }
+            }
+        }
+        prevL = ls
+        val shown = ls.filter { it[4] >= STEADY }.take(MAX_LINES)
+        val lines = FloatArray(shown.size * 4).also { a -> shown.forEachIndexed { i, l -> l.copyInto(a, i * 4, 0, 4) } }
 
         // 楕円
         val bl = Mat(); Imgproc.GaussianBlur(im, bl, Size(5.0, 5.0), 0.0)
@@ -106,11 +119,12 @@ object ScanLive {
             }
             if (best >= 0) e[5] = prev[best * 6 + 5] + 1
         }
-        val ell = FloatArray(min(keep.size, MAX_ELLIPSES) * 6).also { a -> for (i in 0 until a.size / 6) keep[i].copyInto(a, i * 6) }
-        prev = ell
+        prev = FloatArray(keep.size * 6).also { a -> keep.forEachIndexed { i, e -> e.copyInto(a, i * 6) } }
+        val good = keep.filter { it[5] >= STEADY }.take(MAX_ELLIPSES)
+        val ell = FloatArray(good.size * 6).also { a -> good.forEachIndexed { i, e -> e.copyInto(a, i * 6) } }
         listOf(full, crop, im, lm, bl, ed, hier).forEach { it.release() }
         return Result(ts, lines, ell, (System.nanoTime() - t0) / 1_000_000)
     }
 
-    fun reset() { prev = FloatArray(0) }
+    fun reset() { prev = FloatArray(0); prevL = emptyList() }
 }
