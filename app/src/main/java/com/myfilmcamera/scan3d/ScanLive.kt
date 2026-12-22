@@ -20,7 +20,7 @@ import kotlin.math.sqrt
 /**
  * v0.92.0：撮影中の部品の 2D 検出（notes/spec_capture_primitives.md の L1）。
  * 入力はカメラの画像そのもの（ARCore の CPU 画像の輝度）。画面に描いた箱・部品の線は入らない（描画は GL の画面だけ）。
- * 箱の写る範囲だけを横 DET_W 画素に縮めて、直線（LSD）と楕円（Canny の輪郭に fitEllipse、当てはまりと周の長さで選ぶ）を探す。
+ * 箱の写る範囲だけを横 DET_W 画素に縮めて、直線（LSD）と楕円（Canny の輪郭を角で切って fitEllipse、当てはまりと見えた範囲で選ぶ）を探す。
  * 座標はすべて元の画像の画素。コマをまたぐ積み上げは ScanLiveMap（3D）。
  */
 object ScanLive {
@@ -28,16 +28,14 @@ object ScanLive {
     const val MIN_LINE_PX = 40.0       // 縮めた画像で
     const val MIN_AXIS_PX = 8.0
     const val FIT_ERR_PX = 1.2
-    const val MIN_COVER = 0.65          // 輪郭の長さ ÷ 楕円の周
+    const val MIN_COVER = 0.3           // 見えた範囲の割合（弧は約 110° 以上）
+    const val MIN_ARC_PTS = 30
     const val MAX_LINES = 150       // 1 コマで積み上げに回す上限
     const val MAX_ELLIPSES = 30
-    class Result(val ts: Long, val lines: FloatArray, val ellipses: FloatArray, val ms: Long)
-    // ellipses：1 個 5 値（cx, cy, 長半径, 短半径, 角度°）
-
     private val ready: Boolean by lazy { try { OpenCVLoader.initLocal() } catch (t: Throwable) { false } }
 
     /** y：輝度（w×h）、roi：元の画像での範囲 x0 y0 x1 y1。検出の専用スレッドから呼ぶ */
-    fun detect(ts: Long, y: ByteArray, w: Int, h: Int, roi: IntArray): Result? {
+    fun detect(ts: Long, y: ByteArray, w: Int, h: Int, roi: IntArray): ScanLiveMap.Result? {
         if (!ready) return null
         val t0 = System.nanoTime()
         val x0 = roi[0].coerceIn(0, w - 2); val y0 = roi[1].coerceIn(0, h - 2)
@@ -65,37 +63,58 @@ object ScanLive {
         val ed = Mat(); Imgproc.Canny(bl, ed, 30.0, 90.0)
         val cs = ArrayList<MatOfPoint>(); val hier = Mat()
         Imgproc.findContours(ed, cs, hier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_NONE)
-        val es = ArrayList<FloatArray>()
+        val es = ArrayList<FloatArray>(); val ms = ArrayList<Int>()
         for (c in cs) {
-            val n = c.rows()
-            if (n < 40) { c.release(); continue }
-            val p2 = MatOfPoint2f(*c.toArray())
-            val r = Imgproc.fitEllipse(p2)
-            val a = r.size.width / 2; val b = r.size.height / 2
-            val big = max(a, b); val small = min(a, b)
-            if (small >= MIN_AXIS_PX && small / big > 0.15 && big < DET_W / 2.0) {
-                val th = r.angle * PI / 180; val ct = cos(th); val st = sin(th)
-                var err = 0.0
-                for (q in p2.toArray()) {
+            // v0.96.0：輪郭を角で切り、なめらかな部分ごとに楕円の弧を当てる（閉じていなくてよい）
+            if (c.rows() >= MIN_ARC_PTS) for (part in split(c.toArray())) {
+                val n = part.size
+                val p2 = MatOfPoint2f(*part)
+                val r = Imgproc.fitEllipse(p2); p2.release()
+                val a = r.size.width / 2; val b = r.size.height / 2
+                val big = max(a, b); val small = min(a, b)
+                if (!(small >= MIN_AXIS_PX && small / big > 0.15 && big < DET_W / 2.0)) continue
+                val th = (if (a >= b) r.angle else r.angle + 90) * PI / 180; val ct = cos(th); val st = sin(th)
+                var err = 0.0; var mask = 0
+                for (q in part) {
                     val dx = q.x - r.center.x; val dy = q.y - r.center.y
-                    val u = (dx * ct + dy * st) / a; val v = (-dx * st + dy * ct) / b
+                    val u = (dx * ct + dy * st) / big; val v = (-dx * st + dy * ct) / small
                     err += abs(sqrt(u * u + v * v) - 1) * small
+                    mask = mask or (1 shl Math.floorMod(Math.floor(kotlin.math.atan2(v, u) / (2 * PI) * ScanLiveMap.SEG).toInt(), ScanLiveMap.SEG))
                 }
                 err /= n
-                val per = PI * (3 * (a + b) - sqrt((3 * a + b) * (a + 3 * b)))
-                if (err < FIT_ERR_PX && n >= MIN_COVER * per)
-                    es += floatArrayOf(back(r.center.x, x0), back(r.center.y, y0), (big / s).toFloat(), (small / s).toFloat(),
-                        (if (a >= b) r.angle else r.angle + 90).toFloat())
+                // 短い弧ほど楕円が決まらないので、当てはまりを厳しくする
+                val cov = Integer.bitCount(mask) / ScanLiveMap.SEG.toDouble()
+                if (cov < MIN_COVER || err > FIT_ERR_PX * min(1.0, 0.4 + cov)) continue
+                es += floatArrayOf(back(r.center.x, x0), back(r.center.y, y0), (big / s).toFloat(), (small / s).toFloat(), (th * 180 / PI).toFloat()); ms += mask
             }
-            p2.release(); c.release()
+            c.release()
         }
-        // 縁の内外で二重に出た楕円は 1 つに（大きい方を残す）
-        es.sortByDescending { it[2] }
-        val keep = ArrayList<FloatArray>()
-        for (e in es) if (keep.none { k -> hypot((k[0] - e[0]).toDouble(), (k[1] - e[1]).toDouble()) < 6 && abs(k[2] - e[2]) < 0.08f * k[2] }) keep += e
-        val ell = FloatArray(min(keep.size, MAX_ELLIPSES) * 5).also { a -> for (k in 0 until a.size / 5) keep[k].copyInto(a, k * 5, 0, 5) }
+        // 縁の内外・同じ円の別の弧は 1 つに（大きい方を残し、見えた範囲を足す）
+        val keep = ArrayList<Int>()
+        for (i in es.indices.sortedByDescending { Integer.bitCount(ms[it]) * 1000 + es[it][2].toInt() }) {
+            val e = es[i]
+            val k = keep.firstOrNull { val g = es[it]; hypot((g[0] - e[0]).toDouble(), (g[1] - e[1]).toDouble()) < max(6f, 0.05f * g[2]) && abs(g[2] - e[2]) < 0.08f * g[2] }
+            if (k == null) keep += i else if (abs(es[k][4] - e[4]) < 15) ms[k] = ms[k] or ms[i]
+        }
+        val sel = keep.take(MAX_ELLIPSES)
+        val ell = FloatArray(sel.size * 5).also { a -> sel.forEachIndexed { k, i -> es[i].copyInto(a, k * 5, 0, 5) } }
+        val arcs = IntArray(sel.size) { ms[sel[it]] }
         listOf(full, crop, im, lm, bl, ed, hier).forEach { it.release() }
-        return Result(ts, lines, ell, (System.nanoTime() - t0) / 1_000_000)
+        return ScanLiveMap.Result(ts, lines, ell, arcs, (System.nanoTime() - t0) / 1_000_000)
     }
 
+    /** 輪郭を、曲がりの急な所（前後 7 点の向きの差 50° 超。開いた輪郭の端の折り返しも含む）で切る */
+    private fun split(c: Array<org.opencv.core.Point>): List<Array<org.opencv.core.Point>> {
+        val n = c.size; val k = 7
+        val cut = BooleanArray(n) { i ->
+            val a = c[(i - k + n) % n]; val b = c[i]; val d = c[(i + k) % n]
+            val x1 = b.x - a.x; val y1 = b.y - a.y; val x2 = d.x - b.x; val y2 = d.y - b.y
+            x1 * x2 + y1 * y2 < 0.64 * hypot(x1, y1) * hypot(x2, y2) || (x1 == 0.0 && y1 == 0.0)
+        }
+        val i0 = cut.indexOf(true)
+        if (i0 < 0) return listOf(c)
+        val out = ArrayList<Array<org.opencv.core.Point>>(); val run = ArrayList<org.opencv.core.Point>()
+        for (j in 1..n) { val i = (i0 + j) % n; if (cut[i]) { if (run.size >= MIN_ARC_PTS) out += run.toTypedArray(); run.clear() } else run += c[i] }
+        return out
+    }
 }

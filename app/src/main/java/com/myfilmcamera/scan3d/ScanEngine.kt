@@ -353,6 +353,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = null; pointsChanged = true
         startRec()
         live = null; liveExec.execute { liveMap.reset() }
+        surfDraw = null; surfText = ""; surfExec.execute { surf.reset() }
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -572,14 +573,40 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     @Volatile private var live: ScanLiveMap.Shown? = null
     private val liveMap = ScanLiveMap()
     private var liveLastNs = 0L
+    @Volatile private var liveMs = 0L
+    // v0.96.0：積み上がった面への曲面の当てはめ（ScanSurf）。積み上げを待たせないよう別のスレッドで、空いているときだけ
+    private val surfExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-surf").apply { priority = Thread.MIN_PRIORITY } }
+    private val surfBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val surf = ScanSurf()
+    private class SurfDraw(val seg: FloatArray, val curved: BooleanArray)
+    @Volatile private var surfDraw: SurfDraw? = null
+    @Volatile private var surfText = ""
 
-    /** 0.15 s おき（検出が空いていれば）に箱の写る範囲の輝度を写し取って検出に回す */
+    private fun fitSurfaces(m: Mesh, t: Tsdf) {
+        if (!surfBusy.compareAndSet(false, true)) return
+        surfExec.execute {
+            try {
+                if (tsdf !== t || phase != Phase.SCANNING) return@execute
+                val t0 = System.nanoTime()
+                surf.update(m, t.origin()[1] + 2 * t.voxel, t.voxel) // 机は箱の底より 2 ボクセル上
+                val good = surf.confirmed().sortedByDescending { it.n }.take(12)
+                val seg = FloatArray(good.sumOf { it.grid.size }); val cv = BooleanArray(seg.size / 9); var o = 0
+                for (g in good) { g.grid.copyInto(seg, o); cv.fill(g.type != ScanSurf.Type.PLANE, o / 9, (o + g.grid.size) / 9); o += g.grid.size }
+                if (phase == Phase.SCANNING) surfDraw = SurfDraw(seg, cv)
+                surfText = "# surf 所要 ${(System.nanoTime() - t0) / 1_000_000} ms（種類 点数 回数 残り[mm] 原点 軸 係数）\n" + surf.surfs.joinToString("\n") { g ->
+                    "surf ${g.type} ${g.n} ${g.hits} %.2f ".format(java.util.Locale.US, g.rms * 1000) + (g.o + g.ez + g.c).joinToString(" ") { "%.5f".format(java.util.Locale.US, it) } }
+            } catch (e: Throwable) { diag.error(e) } finally { surfBusy.set(false) }
+        }
+    }
+
+    /** 0.1 s 以上おき（検出の所要の 2 倍は空ける）に箱の写る範囲の輝度を写し取って検出に回す */
     private fun liveFrame(frame: Frame, bottom: FloatArray) {
-        if (liveBusy || frame.timestamp - liveLastNs < 150_000_000L) return
+        if (liveBusy || frame.timestamp - liveLastNs < max(100L, 2 * liveMs) * 1_000_000L) return
         val a = anchor ?: return
         // v0.95.0：検出を 3D にするための、このコマの深度・姿勢・内部の値
-        val depth: FloatArray; val dw: Int; val dh: Int
-        try { frame.acquireDepthImage16Bits().use { dw = it.width; dh = it.height; depth = depthMeters(it) } } catch (x: Exception) { return }
+        // 深度が取れないコマも使う（位置は多視点の交会で決まり、深度は新しい候補の仮の位置だけ）
+        var depth = FloatArray(0); var dw = 0; var dh = 0
+        try { frame.acquireDepthImage16Bits().use { dw = it.width; dh = it.height; depth = depthMeters(it) } } catch (x: Exception) { depth = FloatArray(0) }
         val ki = frame.camera.imageIntrinsics
         val intr = Intrinsics(ki.focalLength[0], ki.focalLength[1], ki.principalPoint[0], ki.principalPoint[1], ki.imageDimensions[0], ki.imageDimensions[1])
         val corner = floatArrayOf(0f, 0f, intr.width.toFloat(), 0f, 0f, intr.height.toFloat()); val tc = FloatArray(6)
@@ -616,22 +643,34 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         liveExec.execute {
             try {
                 ScanLive.detect(ts, y, w, h, roi)?.let { res ->
+                    liveMs = res.ms
                     liveMap.add(res, view, box, size)
-                    if (phase == Phase.SCANNING) live = liveMap.shown(res.ts)
+                    if (phase == Phase.SCANNING) live = liveMap.shown(view, box, size)
                     // 時刻 ms 検出（直線 楕円）積み上げ（直線 候補 確定、楕円 候補 確定）深度なし 箱の外
-                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats()}" }
+                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)}" }
                 }
             } catch (t: Throwable) { diag.error(t) } finally { liveBusy = false }
         }
     }
 
-    /** 積み上がった直線（緑）と楕円（赤）を 3D の位置に描く */
-    private fun drawLive() {
+    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線、カメラに向いた側だけ）、直線＝緑、円弧＝赤（太線） */
+    private fun drawLive(cam: com.google.ar.core.Pose) {
+        surfDraw?.let { sd ->
+            val g = sd.seg; val d = FloatArray(sd.curved.size * 12); var n = 0
+            for (i in sd.curved.indices) {
+                val o = i * 9
+                if ((cam.tx() - g[o]) * g[o + 6] + (cam.ty() - g[o + 1]) * g[o + 7] + (cam.tz() - g[o + 2]) * g[o + 8] <= 0f) continue
+                for (e in 0..1) { g.copyInto(d, n * 6, o + e * 3, o + e * 3 + 3)
+                    if (sd.curved[i]) { d[n * 6 + 3] = 1f; d[n * 6 + 4] = 1f } else { d[n * 6 + 4] = 0.35f; d[n * 6 + 5] = 1f }
+                    n++ }
+            }
+            gl.drawLines(d, n, mvp, 3f)
+        }
         val res = live ?: return
-        val nl = res.lines.size / 3; val n = nl + res.ellipses.size / 3
+        val nl = res.lines.size / 3; val n = nl + res.arcs.size / 3
         val d = FloatArray(n * 6)
         for (i in 0 until n) {
-            val src = if (i < nl) res.lines else res.ellipses; val o = if (i < nl) i else i - nl
+            val src = if (i < nl) res.lines else res.arcs; val o = if (i < nl) i else i - nl
             src.copyInto(d, i * 6, o * 3, o * 3 + 3)
             d[i * 6 + 3] = if (i < nl) 0f else 1f; d[i * 6 + 4] = if (i < nl) 1f else 0f
         }
@@ -714,7 +753,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     val cp = a.pose.inverse().compose(cam.pose)
                     recFrame(frame, cam, cp)
                     liveFrame(frame, it)
-                    drawLive()
+                    drawLive(cp)
                     camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
@@ -1077,7 +1116,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (now - lastPreviewMs > max(PREVIEW_MS, diag.previewMs * 6)) {
             lastPreviewMs = now
             val t1 = System.nanoTime()
-            publishPoints(SurfaceNets.extract(t, removeSmallParts = false, minWeight = ScanParams.EXTRACT_MIN_WEIGHT))
+            val m = SurfaceNets.extract(t, removeSmallParts = false, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+            publishPoints(m); fitSurfaces(m, t)
             diag.previewMs = (System.nanoTime() - t1) / 1_000_000
             lastPreviewMs = System.currentTimeMillis() // 取り出しにかかった時間のあとから数える
         }
@@ -1127,6 +1167,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val txt = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
             write(dir, "rec_poses.txt", "text/plain") { it.write(txt.toByteArray(Charsets.UTF_8)) }
         }
+        if (surfText.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(surfText.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
         val origin = t.origin().also { it[1] = tableY }
