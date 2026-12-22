@@ -16,6 +16,8 @@ import kotlin.math.sqrt
  *   平面／球／円柱／円錐／曲がった回転体（半径が軸の高さの 2 次式）／放物面／鞍面（高さが 2 次式）
  * 種から広げて当てはめ直し、「外れた量＋関数の複雑さ」がいちばん小さい関数を選ぶ（単純な関数で足りるなら単純な方）。
  * 前の回の曲面は、今の頂点で支えられている限り引き継ぐ。呼ぶのは 1 つのスレッドから。
+ * v0.98.0：毎回、引き継ぎ・追加のあとに整理する。同じ面を指す組は、1 つの式で両方を説明できれば当てはめ直して統合し、
+ * できなければ弱い方（支えを失った古い像が先）を捨てる。関数の種類は、はっきり良くなるときだけ替える。
  */
 class ScanSurf {
     enum class Type { PLANE, SPHERE, CYLINDER, CONE, REVOLVED, PARABOLOID, SADDLE }
@@ -23,7 +25,9 @@ class ScanSurf {
     /** o：原点、ex・ey・ez：軸（高さの式は ez が高さ、回転体は ez が軸）、c：係数 */
     class Surf(var type: Type, val o: DoubleArray, val ex: DoubleArray, val ey: DoubleArray, val ez: DoubleArray, val c: DoubleArray) {
         var hits = 1; var misses = 0; var n = 0; var rms = 0.0
+        var id = IntArray(0)                // 支えた点の番号（その回の中だけ有効）
         var grid = FloatArray(0)            // 表示の線分（1 本 9 値：始点・終点・面の向き）
+        var pts = FloatArray(0)             // 支えた点の間引き（位置と向き 6 値ずつ、最大 PTS 個）。重なりの判定に使う
         val revolved get() = type == Type.SPHERE || type == Type.CYLINDER || type == Type.CONE || type == Type.REVOLVED
     }
 
@@ -211,7 +215,7 @@ class ScanSurf {
             var e = 0.0
             for (i in 0 until n) if (inAny[i]) e += if (mine[i]) { eval(s, i); (tmp[0] / sg) * (tmp[0] / sg) } else 6.25
             val k = when (s.type) { Type.PLANE -> 3; Type.SPHERE -> 4; Type.CYLINDER -> 5; Type.CONE -> 6; Type.REVOLVED -> 7; else -> 8 }
-            e / 4 + 2 * k * ln(max(8.0, inAny.count { it } / 4.0))
+            e / 4 + 2 * k * ln(max(8.0, inAny.count { it } / 4.0)) - if (s.type == start?.type) KEEP else 0.0
         }
     }
 
@@ -231,8 +235,11 @@ class ScanSurf {
         fun take(s: Surf, id: IntArray) {
             var e = 0.0
             for (i in id) { eval(s, i); e += tmp[0] * tmp[0]; free[i] = false }
-            s.n = id.size; s.rms = sqrt(e / id.size); s.grid = lines(s, id)
+            s.id = id; s.n = id.size; s.rms = sqrt(e / id.size); s.grid = lines(s, id)
+            val m = min(id.size, PTS)
+            s.pts = FloatArray(m * 6) { val i = id[it / 6 * id.size / m]; if (it % 6 < 3) p[i * 3 + it % 6] else q[i * 3 + it % 6 - 3] }
         }
+        surfs.forEach { it.id = IntArray(0) }
         // 前の曲面を大きい順に確かめて引き継ぐ
         val old = surfs.sortedByDescending { it.n * min(it.hits, 5) }; surfs.clear()
         for (s in old) {
@@ -253,6 +260,32 @@ class ScanSurf {
             if (b == null) { fail++; continue }
             take(b.first, b.second); surfs += b.first; fail = 0
         }
+        consolidate(::take)
+    }
+
+    /** 整理：強い順（今回も支えられた → 点数×回数）に見て、同じ面を指すものを 1 つにまとめる */
+    private fun consolidate(take: (Surf, IntArray) -> Unit) {
+        val order = surfs.sortedWith(compareBy<Surf> { it.misses > 0 }.thenByDescending { it.n * min(it.hits, 5) })
+        surfs.clear()
+        for (b in order) {
+            val at = surfs.indexOfFirst { same(it, b) }
+            if (at < 0) { surfs += b; continue }
+            var a = surfs[at]
+            // 1 つの式で両方の点を説明できるなら、合わせて当てはめ直す（分かれて見つかった面のつなぎ合わせ）
+            if (a.id.isNotEmpty() && b.id.isNotEmpty()) {
+                val all = a.id + b.id; val free = BooleanArray(n); for (i in all) free[i] = true
+                val m = best(all, free, a)
+                if (m != null && m.second.size >= MERGE * all.size) { m.first.hits = a.hits; take(m.first, m.second); a = m.first }
+            }
+            a.hits = max(a.hits, b.hits) // 像が入れ替わっても表示が途切れないように
+            surfs[at] = a
+        }
+    }
+
+    /** どちらかの支えの大半が、もう一方の面の上（3×tol 以内）にあり、実際に近くで向きも同じ */
+    private fun same(a: Surf, b: Surf): Boolean {
+        fun hit(x: Surf, y: Surf) = overlap(x, y, 3 * tol).let { it.first > 0.6 && it.second > 0.05 }
+        return hit(a, b) || hit(b, a)
     }
 
     private fun d2(i: Int, j: Int): Float { val x = p[i * 3] - p[j * 3]; val y = p[i * 3 + 1] - p[j * 3 + 1]; val z = p[i * 3 + 2] - p[j * 3 + 2]; return x * x + y * y + z * z }
@@ -313,6 +346,25 @@ class ScanSurf {
         return out.toArray()
     }
 
+    /** b の支えのうち、a の面の上（距離 d 以内・向きが合う）にある割合と、そのうち a の支えの点が近く（NEAR）にある割合 */
+    internal fun overlap(a: Surf, b: Surf, d: Double): Pair<Double, Double> {
+        val m = b.pts.size / 6; if (m == 0 || a.pts.isEmpty()) return 0.0 to 0.0
+        val keepP = p; val keepQ = q
+        p = FloatArray(m * 3) { b.pts[it / 3 * 6 + it % 3] }; q = FloatArray(m * 3) { b.pts[it / 3 * 6 + 3 + it % 3] }
+        var on = 0; var near = 0
+        for (i in 0 until m) {
+            eval(a, i); if (abs(tmp[0]) >= d || tmp[1] <= 0.85) continue
+            on++
+            for (j in 0 until a.pts.size / 6) {
+                val x = a.pts[j * 6] - p[i * 3]; val y = a.pts[j * 6 + 1] - p[i * 3 + 1]; val z = a.pts[j * 6 + 2] - p[i * 3 + 2]
+                var dot = 0f; for (k in 0..2) dot += a.pts[j * 6 + 3 + k] * q[i * 3 + k]   // 薄い板の表裏は別の面
+                if (dot > 0.7f && x * x + y * y + z * z < NEAR * NEAR) { near++; break }
+            }
+        }
+        p = keepP; q = keepQ
+        return on.toDouble() / m to near.toDouble() / m
+    }
+
     /** 表示する曲面：CONFIRM 回以上続けて支えられたもの */
     fun confirmed() = surfs.filter { it.hits >= CONFIRM && it.rms < 0.6 * tol }
 
@@ -323,6 +375,10 @@ class ScanSurf {
         const val MAX_SURFS = 24
         const val MIN_WEIGHT = 3f
         const val MAX_R = 0.5
+        const val PTS = 80
+        const val NEAR = 0.015f
+        const val KEEP = 10.0       // 今の種類を続けるときの下駄（評価値）
+        const val MERGE = 0.85      // 当てはめ直しがこの割合の点を説明できれば統合
         private const val NG = 8
 
         internal fun crossD(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
