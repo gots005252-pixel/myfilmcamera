@@ -1,6 +1,6 @@
-# HANDOFF（3D スキャン）— 2026-12-22 v0.102.1
+# HANDOFF（3D スキャン）— 2026-12-22 v0.103.0
 
-コードは `main`（3847b99）、このメモと notes は枝 `handoff-20261221b`。前版の全文（前面の凹凸・ホーン・反射・各版の詳細）は notes/handoff_full_20261222.md。
+コードは `main`（da6d075）、このメモと notes は枝 `handoff-20261221b`。前版の全文（前面の凹凸・ホーン・反射・各版の詳細）は notes/handoff_full_20261222.md。
 
 ## 現状
 - 撮影中にプレビューから部品（直線・円弧・曲面）を見いだし、積み上げて画面に出すところまで実装。CI は成功。**v0.91.0 以降の実機の記録（撮影フォルダ）は未入手**で、精度・所要時間は模擬だけ
@@ -11,6 +11,13 @@
   - ScanSurf.kt：TSDF の頂点に平面・球・円柱・円錐・回転体・放物面・鞍面を当て、consolidate で重なりを統合
   - ScanEngine.kt：liveFrame・fitSurfaces・drawLive、プレビューの記録（recordPreview）
 - 撮影フォルダに出る記録：preview.mp4、rec_poses.txt（`# live` 行に所要 ms と候補・確定の数）、surfaces.txt（1 行目に所要時間）
+
+## v0.103.0（終盤の AF の迷いを止める。実機の確認待ち）
+- 231505 の分析：鮮明な写真 145 枚の AF の位置は「1/面までの距離 − 0.50 D」の四分位 ±0.25 D に収まる → 距離から予測できる
+- ScanFocus：鮮明な写真 12 枚（ばらつき 0.8 D 未満）でずれを学び、連続 AF が正しい位置（±0.3 D）に来たら AF ロックの合図、0.6 D 超外れたら解除。ぼけ 3 回続けば 3 s 任せる
+  レンズは送らない。合図は 1 コマだけの要求（ScanSharedCamera.lockFocus）で、ARCore の繰り返しの要求は触らない。CONTINUOUS_VIDEO は合図でその場で止まる（source.android.com の 3A modes）
+- 記録の再生（FocusReplay、ロックは 3 コマ遅れと仮定）：0.7 D 超の外れ 序盤 12.9→8.3%、中盤 4.2→2.1%、終盤 23.4→8.0%
+- 未確認：ARCore の AF モード、Pixel 9a が合図に従うか。diag の focus 行（locks / confirmed / afMode / state）を見る。8 回掛けて 1 回も効かなければ自動でやめる（no effect, off）
 
 ## v0.102.1（Scan_20261222_231505＝v0.101.0 の実機記録の分析。実機の確認待ち）
 - フリーズ・追跡：直った。追跡外れ 0、コマの間 100 ms 超は 23374 コマ中 2 回（最大 133 ms）、GL 平均 5.7 ms。liveMs 143、surfMs 150
