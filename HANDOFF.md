@@ -4,6 +4,7 @@
 **2026-12-22：v0.91.0（main）撮影中のプレビューを preview.mp4（ARCore Recording API）に記録、各コマの姿勢・ピントは rec_poses.txt と自前の track（UUID 5c3d0a91-…）。ScanParams.RECORD_PREVIEW で切る。利用者の試験撮影待ち → 手元で再生して L1・L2 を作る（Gate 1）**
 **v0.92.0（main）：L1 の第 1 段 ScanLive.kt（CPU 画像の輝度だけ、箱の範囲を横 960 に縮め LSD の直線＋Canny→fitEllipse の楕円、0.15 s おき）を画面に表示（直線＝灰、3 回続いた楕円＝黄）。撮影中は点の表示をやめた。rec_poses.txt に「# live 時刻 ms 線数 楕円数」。未：L2（3D 化）、表示は検出の時点の位置（動くと遅れる）**
 **v0.93.0（main）：撮影中の特徴点は半透明の灰色で表示を戻し、部品の線は原色で太く（直線＝緑、楕円＝黄、3 回続いたら赤）。利用者 2026-12-22 の指定**
+**v0.94.0（main）：部品は精度の高いものだけ表示（直線・楕円とも 4 回続けて検出、直線は横 960 で 60 px 以上・最大 30 本、楕円は当てはまり 1 px 未満・周の 75% 以上・最大 10 個）。黄の表示はなくなり、直線＝緑、楕円＝赤**
 
 経緯：前版は git 履歴。進め方：main に push → CI → release debug-latest の APK を gh api で取り、チャットにファイルで添付。
 手元の再現：`tools/scan3d/build.sh /tmp/s3d` → Harness（`-Ds3d.width=576 -Ds3d.breath=0.00453 -Ds3d.tapped=0.200 -Ds3d.threads=2 -Ds3d.reldump=<out>`、2 コアで 4.5 分）。
