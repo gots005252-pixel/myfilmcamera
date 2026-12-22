@@ -352,7 +352,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (assistUntilMs != 0L) { assistUntilMs = 0L; focusAssist?.invoke(null) }
         newPoints = null; pointsChanged = true
         startRec()
-        live = null; liveExec.execute { ScanLive.reset() }
+        live = null; liveExec.execute { liveMap.reset() }
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -569,13 +569,24 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // v0.92.0：撮影中の部品の 2D 検出（ScanLive）。カメラの画像（CPU 画像の輝度）だけを使い、画面の描画は使わない
     private val liveExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-live").apply { priority = Thread.NORM_PRIORITY - 1 } }
     @Volatile private var liveBusy = false
-    @Volatile private var live: ScanLive.Result? = null
+    @Volatile private var live: ScanLiveMap.Shown? = null
+    private val liveMap = ScanLiveMap()
     private var liveLastNs = 0L
-    private val identity = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
     /** 0.15 s おき（検出が空いていれば）に箱の写る範囲の輝度を写し取って検出に回す */
     private fun liveFrame(frame: Frame, bottom: FloatArray) {
         if (liveBusy || frame.timestamp - liveLastNs < 150_000_000L) return
+        val a = anchor ?: return
+        // v0.95.0：検出を 3D にするための、このコマの深度・姿勢・内部の値
+        val depth: FloatArray; val dw: Int; val dh: Int
+        try { frame.acquireDepthImage16Bits().use { dw = it.width; dh = it.height; depth = depthMeters(it) } } catch (x: Exception) { return }
+        val ki = frame.camera.imageIntrinsics
+        val k = Intrinsics(ki.focalLength[0], ki.focalLength[1], ki.principalPoint[0], ki.principalPoint[1], ki.imageDimensions[0], ki.imageDimensions[1])
+        val corner = floatArrayOf(0f, 0f, k.width.toFloat(), 0f, 0f, k.height.toFloat()); val tc = FloatArray(6)
+        try { frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, corner, Coordinates2d.TEXTURE_NORMALIZED, tc) } catch (x: Exception) { return }
+        val uv = floatArrayOf(tc[0], tc[1], tc[2] - tc[0], tc[3] - tc[1], tc[4] - tc[0], tc[5] - tc[1])
+        val view = ScanLiveMap.View(toPose(a.pose.inverse().compose(frame.camera.pose)), k, depth, dw, dh, uv)
+        val box = bottom.copyOf(); val size = boxSize
         val img = try { frame.acquireCameraImage() } catch (x: Exception) { return }
         val w: Int; val h: Int; val y: ByteArray
         try {
@@ -605,40 +616,26 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         liveExec.execute {
             try {
                 ScanLive.detect(ts, y, w, h, roi)?.let { res ->
-                    if (phase == Phase.SCANNING) live = res
-                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 6}" }
+                    liveMap.add(res, view, box, size)
+                    if (phase == Phase.SCANNING) live = liveMap.shown(res.ts)
+                    // 時刻 ms 検出（直線 楕円）積み上げ（直線 候補 確定、楕円 候補 確定）深度なし 箱の外
+                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats()}" }
                 }
             } catch (t: Throwable) { diag.error(t) } finally { liveBusy = false }
         }
     }
 
-    /** 検出した直線（緑）と楕円（続いたものは赤、まだなら黄）を画面に描く。画像の画素 → 画面の座標は ARCore で */
-    private fun drawLive(frame: Frame) {
+    /** 積み上がった直線（緑）と楕円（赤）を 3D の位置に描く */
+    private fun drawLive() {
         val res = live ?: return
-        val nl = res.lines.size / 4; val ne = res.ellipses.size / 6; val seg = 40
-        val xy = FloatArray((nl * 2 + ne * seg * 2) * 2)
-        res.lines.copyInto(xy, 0)
-        var o = nl * 4
-        for (i in 0 until ne) {
-            val e = res.ellipses; val cx = e[i * 6]; val cy = e[i * 6 + 1]; val a = e[i * 6 + 2]; val b = e[i * 6 + 3]
-            val th = Math.toRadians(e[i * 6 + 4].toDouble()); val ct = kotlin.math.cos(th).toFloat(); val st = kotlin.math.sin(th).toFloat()
-            for (j in 0 until seg) for (q in 0..1) {
-                val t = (j + q) * 2 * Math.PI / seg; val u = a * kotlin.math.cos(t).toFloat(); val v = b * kotlin.math.sin(t).toFloat()
-                xy[o++] = cx + u * ct - v * st; xy[o++] = cy + u * st + v * ct
-            }
-        }
-        val nd = FloatArray(xy.size)
-        try { frame.transformCoordinates2d(Coordinates2d.IMAGE_PIXELS, xy, Coordinates2d.OPENGL_NORMALIZED_DEVICE_COORDINATES, nd) } catch (x: Exception) { return }
-        val n = xy.size / 2
+        val nl = res.lines.size / 3; val n = nl + res.ellipses.size / 3
         val d = FloatArray(n * 6)
         for (i in 0 until n) {
-            val ei = if (i < nl * 2) -1 else (i - nl * 2) / (seg * 2)
-            val steady = ei >= 0 && res.ellipses[ei * 6 + 5] >= ScanLive.STEADY
-            d[i * 6] = nd[i * 2]; d[i * 6 + 1] = nd[i * 2 + 1]; d[i * 6 + 2] = -0.999f
-            // v0.93.0：部品は原色。直線＝緑、楕円（まだ）＝黄、楕円（3 回続いた）＝赤
-            d[i * 6 + 3] = if (ei < 0) 0f else 1f; d[i * 6 + 4] = if (steady) 0f else 1f; d[i * 6 + 5] = 0f
+            val src = if (i < nl) res.lines else res.ellipses; val o = if (i < nl) i else i - nl
+            src.copyInto(d, i * 6, o * 3, o * 3 + 3)
+            d[i * 6 + 3] = if (i < nl) 0f else 1f; d[i * 6 + 4] = if (i < nl) 1f else 0f
         }
-        gl.drawLines(d, n, identity, 6f)
+        gl.drawLines(d, n, mvp, 6f)
     }
 
     private fun resetOnWorker() {
@@ -717,7 +714,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     val cp = a.pose.inverse().compose(cam.pose)
                     recFrame(frame, cam, cp)
                     liveFrame(frame, it)
-                    drawLive(frame)
+                    drawLive()
                     camCell = coverage.cell(floatArrayOf(cp.tx(), cp.ty(), cp.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
