@@ -1092,7 +1092,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     /** 画面の中央に写っている物の面までの距離 [m]（作っている立体の点から。床は除く）。写っていなければ null */
     private fun surfaceDist(pose: Pose): Float? {
-        val p = focusPts ?: return null; val R = pose.R; val t = pose.t; val z = FloatArray(p.size / 3); var n = 0
+        val p = focusPts ?: return null; val R = pose.r; val t = pose.t; val z = FloatArray(p.size / 3); var n = 0
         for (i in z.indices) {
             val x = p[i * 3] - t[0]; val y = p[i * 3 + 1] - t[1]; val w = p[i * 3 + 2] - t[2]; val d = x * R[2] + y * R[5] + w * R[8]
             if (d > 0.05f && x * x + y * y + w * w - d * d < FOCUS_CONE * FOCUS_CONE * d * d) z[n++] = d
