@@ -970,7 +970,7 @@ object ScanRefine {
         val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
         sp?.let { log.append(it.log) }
         // v0.102.0：直方体とみなせるなら、軸と寸法から作り直す
-        val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else ScanBox.fit(sp.mesh, sp.plane, sp.planes).also { log.append(ScanBox.lastLog) }
+        val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s).also { log.append(ScanBox.lastLog) }
         val mesh = bx?.mesh ?: sp?.mesh ?: s; val plane = bx?.plane ?: sp?.plane; val planes = bx?.planes ?: sp?.planes
         // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
         val rp = if (plane == null || planes == null || texHi == null || System.getProperty("s3d.relief") == "0") null else try {

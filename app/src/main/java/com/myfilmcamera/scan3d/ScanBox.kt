@@ -24,7 +24,7 @@ object ScanBox {
     class Fit(val mesh: Mesh, val plane: IntArray, val planes: List<DoubleArray>, val size: DoubleArray, val log: String)
     var lastLog = ""
 
-    fun fit(m: Mesh, plane: IntArray, planes: List<DoubleArray>): Fit? {
+    fun fit(m: Mesh, plane: IntArray, planes: List<DoubleArray>, raw: Mesh = m): Fit? {
         lastLog = ""
         val p = m.positions; val F = m.indices; val nt = m.triangleCount; if (nt == 0 || planes.size < 4) return null
         val area = DoubleArray(nt); val c = DoubleArray(nt * 3); val pa = DoubleArray(planes.size); var total = 0.0
@@ -67,13 +67,14 @@ object ScanBox {
         if (nf < MIN_FACES || r < MIN_NEAR) { lastLog += ": not a box\n"; return null }
         lastLog += ": replaced ${nt} tris\n"
         // 稜の丸み：稜の中ほど（両端 15% を除く）で、面の角（45° の向き）からの引っ込みの中央値 g → 半径 g/(√2−1)
-        val rad = Array(3) { DoubleArray(4) }
+        // raw＝平面に合わせる前の面（合わせた後の面は稜が角張っていて、丸みが消えている）
+        val rad = Array(3) { DoubleArray(4) }; val rp = raw.positions; val rF = raw.indices
         for (k in 0..2) { val a = (k + 1) % 3; val b = (k + 2) % 3
             for (e in 0..3) { val sa = e and 1; val sb = e shr 1; val bins = HashMap<Int, Double>()
                 // 稜に沿って 5 mm おきに、角にいちばん近い点までの引っ込み
-                for (t in 0 until nt) for (w in 0..9) {
+                for (t in 0 until raw.triangleCount) for (w in 0..9) {
                     val u = (w % 4) / 3.0; val v = (w / 4) / 3.0; if (u + v > 1.0001) continue
-                    val x = DoubleArray(3) { p[F[t * 3] * 3 + it] * (1 - u - v) + p[F[t * 3 + 1] * 3 + it] * u + p[F[t * 3 + 2] * 3 + it] * v }
+                    val x = DoubleArray(3) { rp[rF[t * 3] * 3 + it] * (1 - u - v) + rp[rF[t * 3 + 1] * 3 + it] * u + rp[rF[t * 3 + 2] * 3 + it] * v }
                     val q = DoubleArray(3) { m2 -> (0..2).sumOf { x[it] * ax[m2][it] } }
                     val along = (q[k] - pos[k][0]) / size[k]; if (along < 0.15 || along > 0.85) continue
                     val da = abs(q[a] - pos[a][sa]); val db = abs(q[b] - pos[b][sb]); if (da > ROUND_MAX || db > ROUND_MAX || abs(da - db) > 0.004) continue
@@ -90,7 +91,7 @@ object ScanBox {
         val cuts = Array(3) { k ->
             val lo = ArrayList<Double>(); for (j in 0..2) if (j != k) { val a = (j + 1) % 3; for (e in 0..3) { val r = rad[j][e]; if (r <= 0) continue; val s = if (a == k) e and 1 else e shr 1
                 for (f in listOf(r, r * 0.4142)) lo += if (s == 0) f else size[k] - f } }
-            val n = max(1, Math.round(size[k] / CELL).toInt()); val all = ArrayList(listOf(0.0, size[k])); for (x in lo.sorted()) if (all.none { abs(it - x) < 0.0008 }) all += x
+            val n = max(1, Math.round(size[k] / CELL).toInt()); val all = ArrayList(listOf(0.0, size[k])); for (x in lo.sorted()) if (all.none { abs(it - x) < 0.003 }) all += x // 細長い三角形を作らない（写真の割り当てが乱れた）
             for (i in 1 until n) { val x = size[k] * i / n; if (all.none { abs(it - x) < 0.3 * CELL }) all += x }; all.sorted() }
         val div = IntArray(3) { cuts[it].size - 1 }
         fun round(q: DoubleArray) { for (k in 0..2) { val a = (k + 1) % 3; val b = (k + 2) % 3
