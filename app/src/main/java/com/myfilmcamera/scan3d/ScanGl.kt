@@ -199,6 +199,14 @@ internal class ScanGl {
         draw(d, n, GLES20.GL_LINES, mvp, 1f)
     }
 
+    /** v0.101.0：半透明の塗り（頂点は draw と同じ並び、3 頂点で 1 枚）。奥行きは書かない */
+    fun drawFill(d: FloatArray, n: Int, mvp: FloatArray) {
+        if (n < 3) return
+        GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA); GLES20.glDepthMask(false)
+        draw(d, n, GLES20.GL_TRIANGLES, mvp, 1f, FACE_TINT)
+        GLES20.glDepthMask(true); GLES20.glDisable(GLES20.GL_BLEND)
+    }
+
     private fun useOverlay(mvp: FloatArray, sizePx: Float, tint: FloatArray) {
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
         GLES20.glUseProgram(ovProg)
@@ -208,10 +216,10 @@ internal class ScanGl {
     }
 
     /** 頂点（位置 xyz・色 rgb を交互に）count 個を描く */
-    private fun draw(d: FloatArray, count: Int, mode: Int, mvp: FloatArray, sizePx: Float) {
+    private fun draw(d: FloatArray, count: Int, mode: Int, mvp: FloatArray, sizePx: Float, tint: FloatArray = NO_TINT) {
         if (scratch.capacity() < d.size) scratch = floats(FloatArray(d.size * 2))
         val buf = scratch; buf.clear(); buf.put(d)
-        useOverlay(mvp, sizePx, NO_TINT)
+        useOverlay(mvp, sizePx, tint)
         val aPos = GLES20.glGetAttribLocation(ovProg, "aPos")
         val aCol = GLES20.glGetAttribLocation(ovProg, "aCol")
         buf.position(0)
@@ -226,6 +234,7 @@ internal class ScanGl {
 
     companion object {
         private val NO_TINT = floatArrayOf(0f, 0f, 0f, 0f)
+        private val FACE_TINT = floatArrayOf(0f, 0.35f, 1f, 0.25f)
         private val POINT_TINT = floatArrayOf(0.85f, 0.85f, 0.85f, 0.35f)
         fun floats(a: FloatArray): FloatBuffer =
             ByteBuffer.allocateDirect(a.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(a); position(0) }

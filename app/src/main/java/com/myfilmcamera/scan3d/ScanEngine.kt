@@ -580,14 +580,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             try {
                 if (tsdf !== t || phase != Phase.SCANNING) return@execute
                 val t0 = System.nanoTime()
-                surf.update(m, t.origin()[1] + 2 * t.voxel, t.voxel) // 机は箱の底より 2 ボクセル上
-                val good = surf.confirmed().sortedByDescending { it.n }.take(12)
+                val lv = live
+                surf.update(m, t.origin()[1] + 2 * t.voxel, t.voxel, lv?.faces ?: emptyList(), lv?.circles ?: emptyList()) // 机は箱の底より 2 ボクセル上
+                val good = surf.confirmed().filterNot { it.face }.sortedByDescending { it.n }.take(12)
                 val seg = FloatArray(good.sumOf { it.grid.size }); val cv = BooleanArray(seg.size / 9); var o = 0
                 for (g in good) { g.grid.copyInto(seg, o); cv.fill(g.type != ScanSurf.Type.PLANE, o / 9, (o + g.grid.size) / 9); o += g.grid.size }
                 if (phase == Phase.SCANNING) surfDraw = SurfDraw(seg, cv)
                 val took = (System.nanoTime() - t0) / 1_000_000; diag.surf(took)
                 surfText = "# surf 所要 $took ms（種類 点数 回数 残り[mm] 原点 軸 係数）\n" + surf.surfs.joinToString("\n") { g ->
-                    "surf ${g.type} ${g.n} ${g.hits} %.2f ".format(java.util.Locale.US, g.rms * 1000) + (g.o + g.ez + g.c).joinToString(" ") { "%.5f".format(java.util.Locale.US, it) } }
+                    "surf ${g.type}${if (g.face) "*" else ""} ${g.n} ${g.hits} %.2f ".format(java.util.Locale.US, g.rms * 1000) + (g.o + g.ez + g.c).joinToString(" ") { "%.5f".format(java.util.Locale.US, it) } }
             } catch (e: Throwable) { diag.error(e) } finally { surfBusy.set(false) }
         }
     }
@@ -640,7 +641,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
-    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
+    /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線で囲まれた平面＝半透明の青の塗り（v0.101.0）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
     private fun drawLive(cam: com.google.ar.core.Pose) {
         val v = liveView
         surfDraw?.let { sd ->
@@ -653,10 +654,16 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val d = out.toArray(); gl.drawLines(d, d.size / 6, mvp, 1.5f)
         }
         val res = live ?: return
+        val fill = FloatList()
+        for (f in res.faces) {
+            if (v != null && ScanLiveMap.occluded(v, f.o[0].toFloat(), f.o[1].toFloat(), f.o[2].toFloat(), occTmp)) continue // 裏・物陰の面は塗らない
+            for (i in 1 until f.pts.size - 1) for (p in arrayOf(f.pts[0], f.pts[i], f.pts[i + 1])) { fill.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); fill.add(0f, 0.35f, 1f) }
+        }
+        val fd = fill.toArray(); gl.drawFill(fd, fd.size / 6, mvp)
         val out = FloatList()
         for (o in 0 until res.lines.size step 6) addSeg(out, v, res.lines, o, o + 3, false, 0f, 1f, 0f)
         for (o in 0 until res.arcs.size step 6) addSeg(out, v, res.arcs, o, o + 3, false, 1f, 0f, 0f)
-        val d = out.toArray(); gl.drawLines(d, d.size / 6, mvp, 3f)
+        val d = out.toArray(); gl.drawLines(d, d.size / 6, mvp, 2f)
     }
 
     private val occTmp = FloatArray(3)

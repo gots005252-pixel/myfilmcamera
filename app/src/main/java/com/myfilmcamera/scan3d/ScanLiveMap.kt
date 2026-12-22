@@ -32,6 +32,10 @@ class ScanLiveMap {
         val nn = DoubleArray(9); val b = DoubleArray(3); var s = 0.0; var w = 0.0   // 正規方程式：Σnnᵀ、Σn(n·o)、Σ(n·o)²、重み
         var solved = false; var rms = 9.0
         val apart = HashMap<Track, Int>()   // 同じコマで別々の線として見えた回数（近くても別の稜）
+        // v0.101.0：見えるはずのコマで実際に見つかった割合（直近 約 20 コマの平均）。前に何回見えたかによらず、間違いなら消える
+        var rate = 1.0
+        /** 直近の検出の両端（直線上の 3D の点、2 点ずつ）。何度も見えた区間だけを線の長さにする */
+        val obs = ArrayDeque<DoubleArray>()
         // 直線：両端（c は中点）
         val p = DoubleArray(3); val q = DoubleArray(3)
         // 円：半径、向きの 2 つの仮説（楕円の傾きは鏡写しの 2 通り）とその食い違いの平均 [°]、見えた範囲
@@ -49,10 +53,12 @@ class ScanLiveMap {
 
     private val lines = ArrayList<Track>()
     private val arcs = ArrayList<Track>()
+    private class Held(var f: ScanFace.Face) { var hits = 1; var miss = 0; var fresh = true }
+    private val held = ArrayList<Held>()
     var noDepth = 0; private set
     var outside = 0; private set
 
-    fun reset() { lines.clear(); arcs.clear(); noDepth = 0; outside = 0 }
+    fun reset() { lines.clear(); arcs.clear(); held.clear(); noDepth = 0; outside = 0 }
 
     private fun depthAt(v: View, x: Float, y: Float): Float {
         if (v.depth.isEmpty()) return 0f
@@ -97,14 +103,28 @@ class ScanLiveMap {
         for (r in 0..2) { for (c in 0..2) a[r * 3 + c] += t.w * dir[r] * dir[c]; b[r] += t.w * dir[r] * k }
         val x = ScanBA.solve(a, b, 3) ?: return
         if (dist(x, t.c) > 0.08 && t.solved) return
-        // 両端：前の両端と、いまの両端の視線にいちばん近い直線上の点
-        fun along(r: DoubleArray): Double { val m = dotD(dir, r); val g = DoubleArray(3) { o[it] - x[it] }; val den = 1 - m * m; return if (den < 0.01) 0.0 else (dotD(g, dir) - m * dotD(g, r)) / den }
-        val first = !t.solved
-        val ts = doubleArrayOf(along(r0), along(r1), dotD(dir, DoubleArray(3) { t.p[it] - x[it] }), dotD(dir, DoubleArray(3) { t.q[it] - x[it] }))
-        val lo = if (first) min(ts[0], ts[1]) else ts.min(); val hi = if (first) max(ts[0], ts[1]) else ts.max()
+        // いまの両端の視線にいちばん近い直線上の点
+        fun along(r: DoubleArray): Double { val m = dotD(dir, r); val g = DoubleArray(3) { o[it] - x[it] }; val den = 1 - m * m; return if (den < 0.01) Double.NaN else (dotD(g, dir) - m * dotD(g, r)) / den }
+        // v0.101.0：以前は見えた端の最小〜最大で、1 回の取り違え・床の板目で伸びたまま戻らなかった。直近の検出を重ね、よく見えた区間だけにする
+        val s0 = along(r0); val s1 = along(r1)
+        if (!s0.isNaN() && !s1.isNaN()) { t.obs.addLast(DoubleArray(6) { x[it % 3] + (if (it < 3) s0 else s1) * dir[it % 3] }); if (t.obs.size > MAX_OBS) t.obs.removeFirst() }
+        if (t.obs.isEmpty()) return
+        val iv = t.obs.map { e -> val u = (0..2).sumOf { (e[it] - x[it]) * dir[it] }; val w = (0..2).sumOf { (e[3 + it] - x[it]) * dir[it] }; doubleArrayOf(min(u, w), max(u, w)) }
+        val (lo, hi) = support(iv)
         for (i in 0..2) { t.p[i] = x[i] + lo * dir[i]; t.q[i] = x[i] + hi * dir[i]; t.c[i] = (t.p[i] + t.q[i]) / 2 }
         t.solved = true
         t.rms = sqrt(max(0.0, (quad(t.nn, x) - 2 * dotD(x, t.b) + t.s) / t.w))
+    }
+
+    /** 区間の重なりがいちばん多い所から、その SUPPORT 倍以上（2 回以上）重なっている範囲まで広げた区間 */
+    private fun support(iv: List<DoubleArray>): Pair<Double, Double> {
+        val at = iv.flatMap { listOf(it[0], it[1]) }.sorted(); val n = at.size - 1
+        val cnt = IntArray(n) { k -> val m = (at[k] + at[k + 1]) / 2; iv.count { it[0] <= m && m <= it[1] } }
+        var b = 0; for (k in 1 until n) if (cnt[k] > cnt[b]) b = k
+        val need = max(min(2, cnt[b]).toDouble(), SUPPORT * cnt[b]); var i = b; var j = b
+        while (i > 0 && (cnt[i - 1] >= need || at[i] - at[i - 1] < 1e-9)) i--
+        while (j < n - 1 && (cnt[j + 1] >= need || at[j + 2] - at[j + 1] < 1e-9)) j++
+        return at[i] to at[j + 1]
     }
 
     private fun quad(a: DoubleArray, x: DoubleArray): Double { var s = 0.0; for (r in 0..2) for (c in 0..2) s += x[r] * a[r * 3 + c] * x[c]; return s }
@@ -177,7 +197,8 @@ class ScanLiveMap {
         // v0.99.0：直線は、近い平行線（鉛筆の稜など）を取り違えないように照合する。許すずれは同じコマの隣の線との間隔の半分までにし、
         // 組み合わせはコマ全体で合う順に決める（検出の並び順で隣の線を取らない）
         val nl = r.lines.size / 4
-        fun seg(i: Int) = DoubleArray(4) { r.lines[i * 4 + it].toDouble() }
+        val segs = Array(nl) { i -> DoubleArray(4) { r.lines[i * 4 + it].toDouble() } }
+        fun seg(i: Int) = segs[i]
         /** 線分 (p, q) と検出 d の、重なりの真ん中での垂直の距離 [画素]。向き・重なりが合わなければ null */
         fun gap(px0: Double, py0: Double, qx: Double, qy: Double, d: DoubleArray): Double? {
             val len = hypot(d[2] - d[0], d[3] - d[1]); val ux = (d[2] - d[0]) / len; val uy = (d[3] - d[1]) / len
@@ -221,9 +242,9 @@ class ScanLiveMap {
         }
         val alive = lines.size
         for (list in listOf(lines, arcs)) {
-            for (t in list) if (t.seenNs != ns && visible(t, v) == true) t.miss++
-            // v0.99.0：確定済みでも、見えるはずなのに続けて見つからない（回数より多い）ものは、ずれた像とみなして捨てる
-            list.removeAll { (!ok(it, bottom, size) && it.miss > 25 && it.miss > 3 * it.hits) || (it.miss > 20 && it.miss > it.hits) }
+            for (t in list) if (t.seenNs == ns) t.rate += 0.05 * (1 - t.rate) else if (visible(t, v) == true) { t.miss++; t.rate -= 0.05 * t.rate }
+            // v0.101.0：確定済みでも、見えるはずなのに最近ほとんど見つからないものは、間違い・ずれた像とみなして捨てる（以前は回数の貯金で残り続けた）
+            list.removeAll { (!ok(it, bottom, size) && it.miss > 25 && it.miss > 3 * it.hits) || it.rate < MIN_RATE }
             if (list.size > MAX_TRACKS) { val keep = list.sortedByDescending { it.hits * 1000 - it.miss }.take(MAX_TRACKS * 3 / 4); list.clear(); list += keep }
         }
         // v0.100.0：捨てた線の記録を apart から外す（残すと撮影中ずっと溜まり続ける）
@@ -238,30 +259,67 @@ class ScanLiveMap {
         return z > p[2] - 0.03
     }
 
-    private fun ok(t: Track, bottom: FloatArray, size: Float) = t.hits >= CONFIRM && t.solved && t.rms < MAX_RMS && inside(t.c, bottom, size, 0.01) &&
+    private fun ok(t: Track, bottom: FloatArray, size: Float, confirm: Int = CONFIRM) = t.hits >= confirm && t.solved && t.rms < MAX_RMS && inside(t.c, bottom, size, 0.01) &&
         (t.radius == 0.0 || (t.bad[t.pick] < 20 && Integer.bitCount(t.seen[t.pick]) >= 8))
 
     /** 表示する線分（1 本 6 値、アンカー基準）。確定したもののうち、いま隠れていないもの。ほぼ重なる線は 1 本に */
-    class Shown(val lines: FloatArray, val arcs: FloatArray)
+    class Shown(val lines: FloatArray, val arcs: FloatArray, val faces: List<ScanFace.Face>, val circles: List<DoubleArray>)
 
     fun shown(v: View, bottom: FloatArray, size: Float): Shown {
-        fun pick(list: List<Track>, n: Int, same: (Track, Track) -> Boolean): List<Track> {
+        fun pick(list: List<Track>, n: Int, first: (Track) -> Double, same: (Track, Track) -> Boolean): List<Track> {
             val out = ArrayList<Track>()
-            for (t in list.filter { ok(it, bottom, size) }.sortedByDescending { it.hits }) { if (out.size >= n) break; if (out.none { same(it, t) }) out += t } // v0.97.0：隠れたものも返し、描くときに点線にする
+            for (t in list.filter { ok(it, bottom, size) }.sortedByDescending(first)) { if (out.size >= n) break; if (out.none { same(it, t) }) out += t } // v0.97.0：隠れたものも返し、描くときに点線にする
             return out
         }
-        val ls = pick(lines, 30) { a, b ->
+        val fy = floorY(bottom)
+        fun onFloor(t: Track) = abs(t.p[1] - fy) < FLOOR_M && abs(t.q[1] - fy) < FLOOR_M
+        val all = lines.filter { ok(it, bottom, size, 3) && // 面は輪がそろうことが確かめになるので、まだ回数の少ない線からも探す
+             dist(it.p, it.q) > 0.008 }.sortedByDescending { it.hits }.take(120)
+        // 床（板目など）の上だけにある面は数えない
+        val faces = ScanFace.find(all.map { ScanFace.Seg(it.p, it.q) }).filterNot { f -> f.segs.all { onFloor(all[it]) } || f.pts.any { !inside(it, bottom, size, 0.02) } }
+        // 続けて FACE_CONFIRM 回見つかった面だけ出す（線の組み合わせの偶然を避ける）。見つからなくても少しの間は残す
+        for (h in held) h.fresh = false
+        for (f in faces) {
+            val h = held.firstOrNull { !it.fresh && abs(dotD(it.f.n, f.n)) > 0.95 && abs(it.f.dist(f.o[0], f.o[1], f.o[2])) < 0.01 && (it.f.covers(f.o[0], f.o[1], f.o[2]) || f.covers(it.f.o[0], it.f.o[1], it.f.o[2])) }
+            if (h == null) held += Held(f) else { h.f = f; h.hits++; h.miss = 0; h.fresh = true }
+        }
+        held.removeAll { !it.fresh && ++it.miss > (if (it.hits >= FACE_CONFIRM) 12 else 2) }
+        val used = faces.flatMap { it.segs }.map { all[it] }.toHashSet()
+        // v0.101.0：床の模様の線は出さない（物の下の縁のように、面の辺になっているものは出す）
+        val ls = pick(lines.filter { it in used || !onFloor(it) }, MAX_SHOWN, { it.hits * it.rate + (if (it in used) 1e6 else 0.0) }) { a, b ->
             val d = ScanSurf.unit(DoubleArray(3) { a.q[it] - a.p[it] }); val e = ScanSurf.unit(DoubleArray(3) { b.q[it] - b.p[it] })
             val g = DoubleArray(3) { b.c[it] - a.c[it] }; val s = dotD(g, d)
             (a.apart[b] ?: 0) < 3 && abs(dotD(d, e)) > 0.99 && abs(s) < dist(a.p, a.q) / 2 && sqrt(max(0.0, dotD(g, g) - s * s)) < 0.006
         }
-        val cs = pick(arcs, 15) { a, b -> dist(a.c, b.c) < 0.006 && abs(a.radius - b.radius) < 0.1 * a.radius }
-        val fl = FloatList(); for (t in ls) { fl.add(t.p[0].toFloat(), t.p[1].toFloat(), t.p[2].toFloat()); fl.add(t.q[0].toFloat(), t.q[1].toFloat(), t.q[2].toFloat()) }
+        val cs = pick(arcs.filter { abs(it.c[1] - fy) > FLOOR_M }, 25, { it.hits * it.rate }) { a, b ->
+            // 同じ円の像、または大きさの近い円が半分以上重なるもの（位置のずれで二重になった像）は 1 つに
+            abs(a.radius - b.radius) < 0.1 * a.radius && dist(a.c, b.c) < 0.006 || abs(a.radius - b.radius) < 0.3 * a.radius && dist(a.c, b.c) < 0.8 * a.radius
+        }
+        val fl = FloatList(); for (t in ls) clip(t.p, t.q, bottom, size)?.let { (p, q) -> fl.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); fl.add(q[0].toFloat(), q[1].toFloat(), q[2].toFloat()) }
         val fa = FloatList()
         for (t in cs) { val (ex, ey) = basis(t.hyp[t.pick])
             for (j in 0 until SEG) if (t.seen[t.pick] ushr j and 1 == 1) for (e in 0..1) { val g = (j + e) * 2 * PI / SEG
                 val x = DoubleArray(3) { t.c[it] + t.radius * (cos(g) * ex[it] + sin(g) * ey[it]) }; fa.add(x[0].toFloat(), x[1].toFloat(), x[2].toFloat()) } }
-        return Shown(fl.toArray(), fa.toArray())
+        return Shown(fl.toArray(), fa.toArray(), held.filter { it.hits >= FACE_CONFIRM }.map { it.f }, cs.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius) })
+    }
+
+    /** 線分を範囲の箱で切る。箱の外なら null */
+    private fun clip(p: DoubleArray, q: DoubleArray, bottom: FloatArray, size: Float): Pair<DoubleArray, DoubleArray>? {
+        var a = 0.0; var b = 1.0
+        for (k in 0..2) {
+            val lo = if (k == 1) bottom[1].toDouble() else bottom[k] - size / 2.0; val hi = lo + size; val d = q[k] - p[k]
+            if (abs(d) < 1e-9) { if (p[k] < lo || p[k] > hi) return null; continue }
+            val u = (lo - p[k]) / d; val v = (hi - p[k]) / d; a = max(a, min(u, v)); b = min(b, max(u, v))
+        }
+        return if (b <= a) null else DoubleArray(3) { p[it] + a * (q[it] - p[it]) } to DoubleArray(3) { p[it] + b * (q[it] - p[it]) }
+    }
+
+    /** 床の高さ：箱の底の近く（±6 cm）にある水平な線がいちばん集まる高さ（ARCore の床は 3 cm ほどずれることがある）。線が少なければ箱の底 */
+    private fun floorY(bottom: FloatArray): Double {
+        val h = lines.filter { it.solved && it.hits >= CONFIRM && abs(it.p[1] - it.q[1]) < 0.05 * dist(it.p, it.q) && abs(it.c[1] - bottom[1]) < 0.06 }.map { it.c[1] to dist(it.p, it.q) }
+        if (h.size < 4) return bottom[1].toDouble()
+        val y = h.maxByOrNull { a -> h.filter { abs(it.first - a.first) < 0.004 }.sumOf { it.second } }!!.first
+        return h.map { it.first }.filter { abs(it - y) < 0.004 }.average()
     }
 
     /** 記録用：直線の候補・確定、円弧の候補・確定、深度なし、箱の外 */
@@ -286,6 +344,12 @@ class ScanLiveMap {
         const val HIDE_MARGIN = 0.025f   // 深度の誤差より大きく、物の表と裏の差より小さく [m]
         const val DASH = 0.004f          // 点線の 1 こま [m]
         const val CONFIRM = 5
+        const val MAX_OBS = 24           // 線の長さを決めるのに使う直近の検出の数
+        const val SUPPORT = 0.3          // いちばん重なった所のこの割合以上見えた区間までを線とする
+        const val MIN_RATE = 0.15        // 見えるはずのコマで見つかる割合がこれを切ったら捨てる
+        const val FLOOR_M = 0.012        // 床の線とみなす高さの幅 [m]
+        const val MAX_SHOWN = 45
+        const val FACE_CONFIRM = 3
         const val SAME_EDGE = 5.0       // これより近い 2 本は同じ縁の二重検出とみなす [横 1920 の画素]
         const val SEG = 32
         const val MIN_SPREAD = 0.002      // 視線の広がり（標準偏差 約 2.5°）

@@ -30,13 +30,13 @@ internal object ScanCv {
  */
 object ScanLive {
     const val DET_W = 960
-    const val MIN_LINE_PX = 40.0       // 縮めた画像で
-    const val MIN_AXIS_PX = 8.0
+    const val MIN_LINE_PX = 16.0       // 縮めた画像で
+    const val MIN_AXIS_PX = 5.0
     const val FIT_ERR_PX = 1.2
-    const val MIN_COVER = 0.3           // 見えた範囲の割合（弧は約 110° 以上）
-    const val MIN_ARC_PTS = 30
-    const val MAX_LINES = 150       // 1 コマで積み上げに回す上限
-    const val MAX_ELLIPSES = 30
+    const val MIN_COVER = 0.2           // 見えた範囲の割合（弧は約 70° 以上。v0.101.0：短い線・弧も拾う）
+    const val MIN_ARC_PTS = 18
+    const val MAX_LINES = 250       // 1 コマで積み上げに回す上限
+    const val MAX_ELLIPSES = 40
 
     /** y：先頭の w×h が輝度、roi：元の画像での範囲 x0 y0 x1 y1。検出の専用スレッドから呼ぶ */
     fun detect(ts: Long, y: ByteArray, w: Int, h: Int, roi: IntArray): ScanLiveMap.Result? {

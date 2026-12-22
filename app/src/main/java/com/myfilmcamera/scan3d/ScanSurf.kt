@@ -18,12 +18,17 @@ import kotlin.math.sqrt
  * 前の回の曲面は、今の頂点で支えられている限り引き継ぐ。呼ぶのは 1 つのスレッドから。
  * v0.98.0：毎回、引き継ぎ・追加のあとに整理する。同じ面を指す組は、1 つの式で両方を説明できれば当てはめ直して統合し、
  * できなければ弱い方（支えを失った古い像が先）を捨てる。関数の種類は、はっきり良くなるときだけ替える。
+ * v0.101.0：
+ *  - 深度の偏り（映り込み・黒い面）で波打った平面を曲面としない：平面からの外れが小さく、面の向きもそろっていれば平面にする
+ *  - 直線で囲まれた面（ScanFace）があれば、先に平面として取る。その中の近い点から別の曲面を作らない
+ *  - 引き継ぐときに形を疑う：前の式に合う点だけでなく、まわりの点も入れて、前の式の続きと白紙の当てはめを同じ物差しで比べる
  */
 class ScanSurf {
     enum class Type { PLANE, SPHERE, CYLINDER, CONE, REVOLVED, PARABOLOID, SADDLE }
 
     /** o：原点、ex・ey・ez：軸（高さの式は ez が高さ、回転体は ez が軸）、c：係数 */
     class Surf(var type: Type, val o: DoubleArray, val ex: DoubleArray, val ey: DoubleArray, val ez: DoubleArray, val c: DoubleArray) {
+        var face = false                    // 直線の輪郭から決めた平面
         var hits = 1; var misses = 0; var n = 0; var rms = 0.0
         var id = IntArray(0)                // 支えた点の番号（その回の中だけ有効）
         var grid = FloatArray(0)            // 表示の線分（1 本 9 値：始点・終点・面の向き）
@@ -191,9 +196,20 @@ class ScanSurf {
         return out.copyOf(m)
     }
 
-    private fun best(seeds: IntArray, free: BooleanArray, start: Surf?): Pair<Surf, IntArray>? {
-        val cand = ArrayList<Pair<Surf, IntArray>>()
-        for (t in 0..5) {
+    /** 平面で足りるか：平面からの外れ（90%）が小さく、向きのばらつき（90%）も FLAT_COS 以内 */
+    private fun flat(id: IntArray): Surf? {
+        val s = plane(id) ?: return null; val r = DoubleArray(id.size); val c = DoubleArray(id.size); val w = DoubleArray(id.size)
+        for ((k, i) in id.withIndex()) { eval(s, i); r[k] = abs(tmp[0]); c[k] = tmp[1]
+            w[k] = sqrt((0..2).sumOf { val d = p[i * 3 + it] - s.o[it]; d * d }) }
+        r.sort(); c.sort(); w.sort(); val at = id.size * 9 / 10
+        return s.takeIf { r[at] < max(1.5 * tol, FLAT_RATIO * 2 * w[at]) && c[id.size / 10] > FLAT_COS }
+    }
+
+    /** starts：軸などの出発点（null は白紙から）。どれも同じ点の集まりで比べて、いちばん良い式を返す */
+    private fun best(seeds: IntArray, free: BooleanArray, vararg starts: Surf?): Pair<Surf, IntArray>? {
+        val cand = ArrayList<Pair<Surf, IntArray>>(); val old = starts.firstOrNull()
+        for (start in starts) for (t in 0..5) {
+            if (start == null && starts.size > 1 && t !in 2..4) continue // 出発点を使うのは回転体だけ
             var id = seeds; var s = fit(t, id, start) ?: continue
             for (it in 0 until 5) {
                 val g = grow(s, seeds, free)
@@ -204,7 +220,7 @@ class ScanSurf {
             }
             if (id.size < MIN_POINTS) continue
             id = grow(s, seeds, free)
-            if (id.size >= MIN_POINTS) cand += s to id
+            if (id.size >= MIN_POINTS) cand += (if (s.type == Type.PLANE) s else flat(id) ?: s) to id
         }
         if (cand.isEmpty()) return null
         // どれかの関数で説明できた点の全部で比べる。となり同士の誤差は似るので点の数は 1/4 とみなす
@@ -215,12 +231,12 @@ class ScanSurf {
             var e = 0.0
             for (i in 0 until n) if (inAny[i]) e += if (mine[i]) { eval(s, i); (tmp[0] / sg) * (tmp[0] / sg) } else 6.25
             val k = when (s.type) { Type.PLANE -> 3; Type.SPHERE -> 4; Type.CYLINDER -> 5; Type.CONE -> 6; Type.REVOLVED -> 7; else -> 8 }
-            e / 4 + 2 * k * ln(max(8.0, inAny.count { it } / 4.0)) - if (s.type == start?.type) KEEP else 0.0
+            e / 4 + 2 * k * ln(max(8.0, inAny.count { it } / 4.0)) - if (s.type == old?.type) KEEP else 0.0
         }
     }
 
     /** m：積み上がった面、bottom：机の高さの下端、voxel：ボクセル [m] */
-    fun update(m: Mesh, bottomY: Float, voxel: Float) {
+    fun update(m: Mesh, bottomY: Float, voxel: Float, faces: List<ScanFace.Face> = emptyList(), circles: List<DoubleArray> = emptyList()) {
         val use = ArrayList<Int>(); val step = 1
         for (i in 0 until m.vertexCount step step) if (m.weights[i] >= MIN_WEIGHT && m.positions[i * 3 + 1] > bottomY + 3 * voxel) use += i
         n = min(use.size, MAX_POINTS); tol = 1.0 * voxel; cell = 2.5 * voxel
@@ -242,9 +258,27 @@ class ScanSurf {
         surfs.forEach { it.id = IntArray(0) }
         // 前の曲面を大きい順に確かめて引き継ぐ
         val old = surfs.sortedByDescending { it.n * min(it.hits, 5) }; surfs.clear()
+        // 直線で囲まれた平面を先に取る。面から離れた点・輪郭の中の円の内側（凹み・出っ張り）は残す
+        for (f in faces) {
+            val hit = ArrayList<Int>(); var inside = 0
+            for (i in 0 until n) {
+                val x = p[i * 3].toDouble(); val y = p[i * 3 + 1].toDouble(); val z = p[i * 3 + 2].toDouble(); val d = abs(f.dist(x, y, z))
+                if (d > FACE_FAR || !f.covers(x, y, z)) continue
+                inside++
+                if (d > FACE_TOL || abs(q[i * 3] * f.n[0] + q[i * 3 + 1] * f.n[1] + q[i * 3 + 2] * f.n[2]) < 0.7) continue
+                if (circles.any { c -> abs(f.dist(c[0], c[1], c[2])) < 0.02 && d > tol && (x - c[0]) * (x - c[0]) + (y - c[1]) * (y - c[1]) + (z - c[2]) * (z - c[2]) < c[3] * c[3] }) continue
+                hit += i
+            }
+            if (hit.size < MIN_POINTS || hit.size < 0.3 * inside) continue
+            val fr = frame(f.o.copyOf(), f.n); val s = Surf(Type.PLANE, fr[0], fr[1], fr[2], fr[3], DoubleArray(6)); s.face = true
+            old.firstOrNull { it.type == Type.PLANE && abs(it.ez[0] * f.n[0] + it.ez[1] * f.n[1] + it.ez[2] * f.n[2]) > 0.95 && abs(f.dist(it.o[0], it.o[1], it.o[2])) < 0.01 }?.let { s.hits = it.hits + 1 }
+            s.hits = max(s.hits, CONFIRM); take(s, hit.toIntArray()); surfs += s
+        }
         for (s in old) {
-            val near = (0 until n).filter { free[it] && run { eval(s, it); abs(tmp[0]) < tol && tmp[1] > 0.85 } && nearGrid(s, it) }.toIntArray()
-            val b = if (near.size >= MIN_POINTS && near.size > 0.4 * s.n) best(near, free, s) else null
+            val near = (0 until n).filter { free[it] && nearGrid(s, it) && run { eval(s, it); abs(tmp[0]) < WIDE * tol && tmp[1] > 0.5 } }.toIntArray()
+            val fits = near.count { eval(s, it); abs(tmp[0]) < tol && tmp[1] > 0.85 }
+            // 前の式に合う点が減っていても、まわりの点で別の式が立つなら作り直す（合う点が足りなければ消える）
+            val b = if (near.size >= MIN_POINTS && near.size > 0.4 * s.n) best(near, free, s, null)?.takeIf { it.second.size > 0.4 * min(s.n, max(fits, near.size / 2)) } else null
             if (b == null) { if (++s.misses < 4) surfs += s; continue }
             b.first.hits = s.hits + 1; take(b.first, b.second); surfs += b.first
         }
@@ -271,6 +305,7 @@ class ScanSurf {
             val at = surfs.indexOfFirst { same(it, b) }
             if (at < 0) { surfs += b; continue }
             var a = surfs[at]
+            if (a.face) continue // 輪郭から決めた面は動かさない
             // 1 つの式で両方の点を説明できるなら、合わせて当てはめ直す（分かれて見つかった面のつなぎ合わせ）
             if (a.id.isNotEmpty() && b.id.isNotEmpty()) {
                 val all = a.id + b.id; val free = BooleanArray(n); for (i in all) free[i] = true
@@ -366,7 +401,7 @@ class ScanSurf {
     }
 
     /** 表示する曲面：CONFIRM 回以上続けて支えられたもの */
-    fun confirmed() = surfs.filter { it.hits >= CONFIRM && it.rms < 0.6 * tol }
+    fun confirmed() = surfs.filter { it.hits >= CONFIRM && (it.rms < 0.6 * tol || it.type == Type.PLANE && it.rms < 1.2 * tol) || it.face && it.misses == 0 }
 
     companion object {
         const val CONFIRM = 3
@@ -376,6 +411,11 @@ class ScanSurf {
         const val MIN_WEIGHT = 3f
         const val MAX_R = 0.5
         const val PTS = 80
+        const val FLAT_RATIO = 0.05   // 広がりのこの割合より小さい反りは、深度の偏りとみなす
+        const val FLAT_COS = 0.82     // 向きのばらつき 約 35°
+        const val FACE_TOL = 0.010    // 輪郭から決めた面に属するとみなす深度の外れ [m]
+        const val FACE_FAR = 0.030
+        const val WIDE = 3.0          // 見直しのとき、前の式からこの倍まで離れた点も入れる
         const val NEAR = 0.015f
         const val KEEP = 10.0       // 今の種類を続けるときの下駄（評価値）
         const val MERGE = 0.85      // 当てはめ直しがこの割合の点を説明できれば統合
