@@ -11,8 +11,8 @@ props = [l.split()[1:] for l in hd.splitlines() if l.startswith('property')]
 dt = np.dtype([(p[1], {'float': '<f4', 'uchar': 'u1'}[p[0]]) for p in props]); v = np.frombuffer(raw, dt, n, h)
 floor = next((float(a[8:]) for a in sys.argv if a.startswith("--floor=")), 0.027); pts = np.stack([v['x'], v['y'], v['z']], 1) + [bc[0], floor, bc[2]]
 rnd = np.random.default_rng(1); SEG = 32
-from detect2d import detect
-f = open(out, 'wb'); ph = [p for p in S['photos'] if not seg or p['segment'] in seg]
+from detect2d import detect, put_edges
+f = open(out, 'wb'); fe = open(out + '.edge', 'wb'); ph = [p for p in S['photos'] if not seg or p['segment'] in seg]
 f.write(struct.pack('>i', len(ph))); f.write(struct.pack('>4f', bc[0], bc[1] - bs / 2, bc[2], bs)); f.write(struct.pack('>6f', K['fx'], K['fy'], K['cx'], K['cy'], 1920, 1080)); nl = ne = 0
 for p in ph:
     R = np.array(p['R']).reshape(3, 3); t = np.array(p['t']); g = cv2.imread(f"{d}/{p['file']}", 0)
@@ -20,7 +20,7 @@ for p in ph:
     if (c[:, 2] < .02).any(): roi = [0, 0, 1920, 1080]
     else:
         x = c[:, 0] / c[:, 2] * K['fx'] + K['cx']; y = c[:, 1] / c[:, 2] * K['fy'] + K['cy']; m = .1 * max(np.ptp(x), np.ptp(y)); roi = [int(x.min() - m), int(y.min() - m), int(x.max() + m), int(y.max() + m)]
-    L, E = detect(g, roi); nl += len(L); ne += len(E)
+    put_edges(fe, g); L, E = detect(g, roi); nl += len(L); ne += len(E)
     vv, uu = np.mgrid[0:90, 0:160]; ry = np.stack([(uu * 12 + 6 - K['cx']) / K['fx'], (vv * 12 + 6 - K['cy']) / K['fy'], np.ones((90, 160))], -1) @ R.T
     with np.errstate(all='ignore'): z = (floor - t[1]) / ry[..., 1]
     z = np.where((z > .05) & (z < 2), z, 0); c = (pts - t) @ R; c = c[c[:, 2] > .05]; a = (c[:, 0] / c[:, 2] * K['fx'] + K['cx']) / 12; b = (c[:, 1] / c[:, 2] * K['fy'] + K['cy']) / 12

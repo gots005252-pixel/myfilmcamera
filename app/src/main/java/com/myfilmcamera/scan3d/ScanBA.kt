@@ -138,7 +138,7 @@ object ScanBA {
      * rot0・pos0：ARCore のカメラ→世界の回転と位置。k0：fx, fy, cx, cy（OpenCV の約束、作業の幅）
      */
     fun run(kp: List<FloatArray>, pairs: List<Pair>, rot0: List<FloatArray>, pos0: List<FloatArray>, k0: DoubleArray,
-            epiPx: Double = 12.0, progress: (Int, Int) -> Unit = { _, _ -> }): Result {
+            epiPx: Double = 12.0, fixK: Boolean = false, rounds0: DoubleArray? = null, progress: (Int, Int) -> Unit = { _, _ -> }): Result {
         val n = kp.size; val log = StringBuilder()
         // cam_from_world
         val R = Array(n) { i -> DoubleArray(9) { val r = it / 3; val c = it % 3; rot0[i][c * 3 + r].toDouble() } }
@@ -333,13 +333,13 @@ object ScanBA {
         }
         var npts = 0; var rep = -1.0
         // v0.72.0：ARCore の姿勢に頼らない組があれば、粗いしきい値から始めて、ずれた写真のまとまりを引き寄せる
-        val rounds = if (pairs.any { it.free }) COARSE + ROUNDS else ROUNDS
+        val rounds = rounds0 ?: if (pairs.any { it.free }) COARSE + ROUNDS else ROUNDS
         for ((rnd, thr) in rounds.withIndex()) {
             progress(rnd + 1, rounds.size)
             npts = triangulate(thr)
             var o = obsOf()
             for (i in 0 until n) refinePose(i, o[i])
-            if (thr <= ROUNDS[2]) { refineIntrinsics(o) }
+            if (!fixK && thr <= ROUNDS[2]) { refineIntrinsics(o) }
             o = obsOf(); rep = meanReproj(o)
             log.append("round $rnd thr $thr points $npts lowAngle $lowAngle reproj %.2f fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f\n".format(rep, K.fx, K.fy, K.cx, K.cy, K.k1, K.k2))
         }

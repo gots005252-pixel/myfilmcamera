@@ -45,14 +45,14 @@ object ScanJointBA {
     }
 
     fun run(feats: List<ScanMatch.Features>, init: ScanBA.Result, threads: Int, extra: List<ScanBA.Pair> = emptyList(),
-            board: List<ScanBoard.Obs?>? = null, progress: (Int, Int) -> Unit = { _, _ -> }): ScanBA.Result {
+            board: List<ScanBoard.Obs?>? = null, given: List<ScanBA.Pair>? = null, iters: Int = ITERS, fixK: Boolean = false, progress: (Int, Int) -> Unit = { _, _ -> }): ScanBA.Result {
         val n = feats.size; val log = StringBuilder()
         val t0 = System.nanoTime()
         // 1) 歪みを除いた特徴点で、全部の組を狭い帯で照合
         val und = feats.map { f -> ScanMatch.Features(undistort(f.kp, init.fx, init.fy, init.cx, init.cy, init.k1, init.k2), f.des, f.width, f.height) }
         val cand = ArrayList<kotlin.Pair<Int, Int>>()
         val cosMax = cos(Math.toRadians(PAIR_MAX_DEG))
-        for (a in 0 until n) for (b in a + 1 until n) {
+        if (given == null) for (a in 0 until n) for (b in a + 1 until n) {
             val ra = init.rot[a]; val rb = init.rot[b]
             val c = ra[2] * rb[2] + ra[5] * rb[5] + ra[8] * rb[8]
             if (c > cosMax) cand += a to b
@@ -60,8 +60,7 @@ object ScanJointBA {
         val zr = List(n) { floatArrayOf(0.08f, 4f) }
         val k = doubleArrayOf(init.fx, init.fy, init.cx, init.cy)
         // 姿勢に頼らない組（記述子＋基礎行列、ScanMatch.matchFree）も足す：追跡が戻ったあと区切りごと姿勢がずれていてもつながる
-        val pairs = matchAll(und, cand, init.rot, init.pos, k, threads, progress) + extra
-        lastPairs = pairs
+        val pairs = given ?: (matchAll(und, cand, init.rot, init.pos, k, threads, progress) + extra).also { lastPairs = it }
         log.append("joint: candidate pairs ${cand.size} matched ${pairs.size} (free ${extra.size}) matches ${pairs.sumOf { it.m.size / 2 }} %.1f s\n".format((System.nanoTime() - t0) / 1e9))
         // 2) 追跡（同じ写真の点が 2 つ入るものは捨てる）
         val base = IntArray(n + 1); for (i in 0 until n) base[i + 1] = base[i] + feats[i].count
@@ -91,15 +90,15 @@ object ScanJointBA {
         }
         log.append("joint: tracks ${trackImg.size} (len>=3 ${trackImg.count { it.size >= 3 }})\n")
         // 3) 最小二乗
-        val st = State(n, init)
+        val st = State(n, init); st.fixK = fixK
         st.setTracks(trackImg, trackFeat, feats)
         st.triangulate()
         st.prefilter(8.0)
         if (board != null) st.setBoard(board)?.let { log.append(it) }
-        var it1 = st.lm(ITERS)
+        var it1 = st.lm(iters)
         st.removeOutliers(OUTLIER_PX)
         st.removeBoardOutliers(BOARD_OUTLIER_PX)
-        val it2 = st.lm(ITERS)
+        val it2 = st.lm(iters)
         val rep = st.reprojMedian()
         st.boardLog()?.let { log.append(it) }
         log.append("joint: obs ${st.nObs} points ${st.nP} iters $it1+$it2 reproj med %.3f px fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f move med %.1f mm max %.1f mm %.1f s\n".format(
@@ -197,6 +196,7 @@ object ScanJointBA {
         var tStart = IntArray(0); var nP = 0; var P = DoubleArray(0)
         val nObs get() = obsImg.size
         // 板（ScanBoard）：板→世界の姿勢と、角の観測（写真・u・v・板の座標）
+        var fixK = false   // 内部パラメータを動かさない（コマが少なく視点の幅が狭いとき、焦点距離・歪みと奥行きが入れ替わって狂う）
         var hasBoard = false; val Rb = DoubleArray(9); val tb = DoubleArray(3)
         var bImg = IntArray(0); var bU = DoubleArray(0); var bV = DoubleArray(0); var bX = DoubleArray(0)
         val nB get() = bImg.size
@@ -450,7 +450,7 @@ object ScanJointBA {
                     for (b in 0 until 6) S[(i * 6 + a) * NN + i * 6 + b] = U[i * 36 + a * 6 + b] * (if (a == b) 1 + lam else 1.0)
                     for (b in 0 until 6) { S[(i * 6 + a) * NN + 6 * n + b] = Uck[i * 36 + a * 6 + b]; S[(6 * n + b) * NN + i * 6 + a] = Uck[i * 36 + a * 6 + b] }
                 }
-                for (a in 0 until 6) { g[6 * n + a] = gk[a]; for (b in 0 until 6) S[(6 * n + a) * NN + 6 * n + b] = Ukk[a * 6 + b] * (if (a == b) 1 + lam else 1.0) + (if (a == b) 1e-6 else 0.0) }
+                for (a in 0 until 6) { g[6 * n + a] = gk[a]; for (b in 0 until 6) S[(6 * n + a) * NN + 6 * n + b] = Ukk[a * 6 + b] * (if (a == b) 1 + lam else 1.0) + (if (a == b) (if (fixK) 1e15 else 1e-6) else 0.0) }
                 if (hasBoard) { val B0 = 6 * n + 6
                     for (a in 0 until 6) { g[B0 + a] = gb[a]
                         for (b in 0 until 6) {

@@ -348,6 +348,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         startRec()
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
         surfDraw = null; surfText = ""; surfExec.execute { surf.reset() }
+        forms.reset(); formShow = null; formRound++
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -518,7 +519,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun release() {
         anchor?.detach(); anchor = null
         worker.execute { clearJpegs() }
-        worker.shutdown(); driftExec.shutdown(); liveExec.shutdown(); surfExec.shutdown()
+        worker.shutdown(); driftExec.shutdown(); liveExec.shutdown(); surfExec.shutdown(); formExec.shutdown()
     }
 
     // v0.91.0：プレビューの流れを ARCore の Recording API で mp4 に記録（解析用。重いので画面の「解析用の動画」が入のときだけ）。
@@ -596,6 +597,28 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
+    // v0.106.0：代表コマの姿勢を調整し、角丸の輪郭・曲線・回転面・曲がった棒を見いだす（ScanForms）。数秒かかるので別のスレッドで、代表コマが増えたときだけ。かかった時間の 1.5 倍は休む
+    private val formExec = Executors.newSingleThreadExecutor { r -> Thread { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }.apply { name = "scan3d-form" } }
+    private val formBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val forms = ScanForms()
+    private class FormShow(val forms: ScanForms.Forms, val curves: FloatArray, val bent: BooleanArray, val wires: FloatArray)
+    @Volatile private var formShow: FormShow? = null
+    @Volatile private var formRound = 0
+    @Volatile private var formNext = 0L; @Volatile private var formSeen = 0
+    private fun findForms(box: FloatArray, size: Float) {
+        val n = forms.count; if (n < 8 || n - formSeen < 4 && n >= formSeen || System.nanoTime() < formNext || !formBusy.compareAndSet(false, true)) return
+        formSeen = n; val round = formRound
+        formExec.execute {
+            val t0 = System.nanoTime()
+            try {
+                val f = forms.run(box, size); val cl = FloatList(); val b = ArrayList<Boolean>(); val wl = FloatList()
+                for (c in f.curves) for (k in 0 until (if (c.closed) c.pts.size else c.pts.size - 1)) { for (p in arrayOf(c.pts[k], c.pts[(k + 1) % c.pts.size])) cl.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); b += c.bent[k] }
+                for (g in f.bodies.map { ScanForms.wire(it) } + f.bars.map { ScanForms.wire(it) }) for ((p, q) in g) { wl.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat()); wl.add(q[0].toFloat(), q[1].toFloat(), q[2].toFloat()) }
+                if (round == formRound && phase == Phase.SCANNING) formShow = FormShow(f, cl.toArray(), b.toBooleanArray(), wl.toArray())
+            } catch (e: Throwable) { diag.error(e) } finally { formNext = System.nanoTime() + (System.nanoTime() - t0) * 3 / 2; formBusy.set(false) }
+        }
+    }
+
     /** 0.1 s 以上おき（検出と積み上げの所要の 2 倍は空ける）に箱の写る範囲の輝度を写し取って検出に回す */
     private fun liveFrame(frame: Frame, bottom: FloatArray, rel: com.google.ar.core.Pose) {
         if (liveBusy || frame.timestamp - liveLastNs < max(100L, 2 * liveMs) * 1_000_000L) return
@@ -634,9 +657,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         liveExec.execute {
             val t0 = System.nanoTime()
             try {
-                ScanLive.detect(ts, img.y, w, h, roi)?.let { res ->
+                val want = phase == Phase.SCANNING && forms.wants(view.pose)
+                ScanLive.detect(ts, img.y, w, h, roi, want)?.let { found ->
+                    val res = found.res
                     liveMap.add(res, view, box, size)
-                    if (phase == Phase.SCANNING) live = liveMap.shown(view, box, size)
+                    if (want) { forms.add(ScanForms.Shot(res, view, found.edges, found.kp, found.des)); findForms(box, size) } else if (phase == Phase.SCANNING) forms.addRest(res, view)
+                    if (phase == Phase.SCANNING) live = liveMap.shown(view, box, size).let { s -> formShow?.forms?.let { ScanForms.tidy(s, it) } ?: s }
                     // 時刻 ms 検出（直線 楕円）積み上げ（直線 候補 確定、楕円 候補 確定）深度なし 箱の外
                     synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)}" }
                 }
@@ -656,6 +682,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             val d = out.toArray(); gl.drawLines(d, d.size / 6, mvp, 1.5f)
         }
+        formShow?.let { f -> val out = FloatList()
+            for (i in f.bent.indices) if (f.bent[i]) addSeg(out, v, f.curves, i * 6, i * 6 + 3, false, 1f, 0f, 0f) else addSeg(out, v, f.curves, i * 6, i * 6 + 3, false, 0f, 1f, 0f)
+            val c = out.toArray(); gl.drawLines(c, c.size / 6, mvp, 2f)
+            val wire = FloatList(); for (o in 0 until f.wires.size step 6) addSeg(wire, v, f.wires, o, o + 3, false, 1f, 1f, 0f); val d = wire.toArray(); gl.drawLines(d, d.size / 6, mvp, 1.5f) }
         val res = live ?: return
         val fill = FloatList()
         for (f in res.faces) {
@@ -1208,7 +1238,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (recFile.length() > 0) write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
         val rec = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
         if (rec.length > 1) write(dir, "rec_poses.txt", "text/plain") { it.write(rec.toByteArray(Charsets.UTF_8)) }
-        val parts = surfText + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
+        val parts = surfText + (formShow?.forms?.let { f -> "\n# 形 ${forms.times}\n閉じた輪 ${f.curves.count { it.closed }} 曲線 ${f.curves.count { !it.closed }}\n" + (f.bodies + f.bars).joinToString("") { "$it\n" } } ?: "") + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
             "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" + (l.bends.map { "bend $it" } + surf.spines.map { "spine $it" }).joinToString("") { "$it\n" } } ?: "")
         if (parts.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(parts.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir

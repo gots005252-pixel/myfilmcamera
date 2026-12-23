@@ -435,6 +435,10 @@ class ScanLiveMap {
         val v = l.flatMap { listOf(it.p[k], it.q[k]) }.map { it.coerceIn(bottom[k] - size / 2.0, bottom[k] + size / 2.0) }.sorted(); v[v.size * 95 / 100] - v[v.size * 5 / 100] > 0.6 * size
     }
 
+    /** 形（ScanForms）を探すのに使う、床の上でない確定した直線 */
+    fun offFloor(bottom: FloatArray, size: Float): List<ScanFace.Seg> { val fy = floorY(bottom, size)
+        return lines.filter { ok(it, bottom, size) && !(abs(it.p[1] - fy) < FLOOR_M && abs(it.q[1] - fy) < FLOOR_M) }.map { ScanFace.Seg(it.p.copyOf(), it.q.copyOf()) } }
+
     /** 記録用：直線の候補・確定、円弧の候補・確定、深度なし、箱の外 */
     fun stats(bottom: FloatArray, size: Float) = "${lines.size} ${lines.count { ok(it, bottom, size) }} ${arcs.size} ${arcs.count { ok(it, bottom, size) }} $noDepth $outside"
 

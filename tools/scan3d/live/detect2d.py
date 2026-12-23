@@ -100,3 +100,24 @@ def dump(ims,out):
         f.write(struct.pack('>di',s,len(cs)))
         for c in cs: f.write(struct.pack('>i',len(c))+c.astype('>f8').tobytes())
         f.write(struct.pack('>i',len(L))+L.astype('>f8').tobytes())
+def edges(g):
+    """ScanForms に渡す輪郭（元の画像の画素の列）"""
+    s=min(1.,960/max(g.shape)); im=cv2.resize(g,None,fx=s,fy=s,interpolation=cv2.INTER_AREA)
+    return [(c.reshape(-1,2)/s).astype('>f4') for c in cv2.findContours(cv2.Canny(cv2.GaussianBlur(im,(5,5),0),30,90),cv2.RETR_LIST,cv2.CHAIN_APPROX_NONE)[0] if len(c)>=12]
+def put_edges(f,g):
+    import struct
+    e=edges(g); f.write(struct.pack('>i',len(e)))
+    for c in e: f.write(struct.pack('>i',c.size)+c.tobytes())
+    x,d=orb(g); f.write(struct.pack('>i',len(x))+x.astype('>f4').tobytes()+d.tobytes())
+def orb(g):
+    """代表コマの特徴点（ScanLive.features と同じ）：横 1280、角を 1/10 画素まで求めて ORB の記述子をつける"""
+    s=min(1.,1280/max(g.shape)); im=cv2.resize(g,None,fx=s,fy=s,interpolation=cv2.INTER_AREA); c=cv2.goodFeaturesToTrack(im,1800,.002,6,blockSize=5)
+    if c is None: return np.zeros((0,2),np.float32),np.zeros((0,32),np.uint8)
+    c=cv2.cornerSubPix(im,c,(4,4),(-1,-1),(3,20,.03)).reshape(-1,2); o=cv2.ORB_create(1800)
+    k,d=o.compute(cv2.GaussianBlur(im,(0,0),1.2),[cv2.KeyPoint(float(x),float(y),31.,float(a)) for (x,y),a in zip(c,angles(im,c))])
+    return (np.array([p.pt for p in k],np.float32).reshape(-1,2)+.5)/np.float32(s)-.5,(np.zeros((0,32),np.uint8) if d is None else d)
+def angles(im,c):
+    """点のまわり半径 15 の明るさの重心の向き（ORB と同じ。compute は向きを計算しない）"""
+    y,x=np.mgrid[-15:16,-15:16]; m=(x*x+y*y<=225); p=cv2.copyMakeBorder(im,16,16,16,16,cv2.BORDER_REFLECT).astype(np.float32)
+    mx=cv2.filter2D(p,-1,(x*m).astype(np.float32)); my=cv2.filter2D(p,-1,(y*m).astype(np.float32)); q=np.round(c).astype(int)+16
+    return np.degrees(np.arctan2(my[q[:,1],q[:,0]],mx[q[:,1],q[:,0]]))%360
