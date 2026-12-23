@@ -28,9 +28,9 @@ class ScanLiveMap {
     // ellipses：1 個 5 値（cx, cy, 長半径, 短半径, 角度°）。arcs：見えた範囲（楕円の媒介変数の角を 32 等分したビット）
 
     private class Track(val c: DoubleArray) {
-        var hits = 0; var miss = 0; var seenNs = 0L
+        var hits = 0; var miss = 0; var guess = false; var seenNs = 0L
         val nn = DoubleArray(9); val b = DoubleArray(3); var s = 0.0; var w = 0.0   // 正規方程式：Σnnᵀ、Σn(n·o)、Σ(n·o)²、重み
-        var solved = false; var rms = 9.0
+        var solved = false; var rms = 9.0; var z = 0.0   // z：直近のコマでの奥行き
         val apart = HashMap<Track, Int>()   // 同じコマで別々の線として見えた回数（近くても別の稜）
         // v0.101.0：見えるはずのコマで実際に見つかった割合（直近 約 20 コマの平均）。前に何回見えたかによらず、間違いなら消える
         var rate = 1.0
@@ -41,6 +41,9 @@ class ScanLiveMap {
         // 円：半径、向きの 2 つの仮説（楕円の傾きは鏡写しの 2 通り）とその食い違いの平均 [°]、見えた範囲
         var radius = 0.0
         val hyp = arrayOf(DoubleArray(3), DoubleArray(3)); val bad = DoubleArray(2); val seen = IntArray(2)
+        /** 円の見えた弧（カメラの位置と、弧の点への視線）。refine が使う */
+        class ArcObs(val o: DoubleArray, val q: List<DoubleArray>)
+        val seenArcs = ArrayList<ArcObs>(); var refined = false
         val pick get() = if (bad[0] <= bad[1]) 0 else 1
 
         fun decay() { val f = if (w > 40) 40 / w else 1.0; for (i in 0..8) nn[i] *= f; for (i in 0..2) b[i] *= f; s *= f; w *= f }
@@ -91,7 +94,28 @@ class ScanLiveMap {
         return abs(p[0] - bottom[0]) <= h && abs(p[2] - bottom[2]) <= h && p[1] >= bottom[1] - m && p[1] <= bottom[1] + size + m
     }
 
+    /**
+     * v0.105.0：画素 x・y の仮の位置。深度が使えない（透明・つや・白い無地は深度が無いか、素通しで後ろの面を返す）ときは、視線が箱の中を通る区間の真ん中に置く。
+     * 本当の位置は多視点の交会で決まるので、仮の位置は照合が続く程度に近ければよい。視線が箱を通らなければ null
+     */
+    private var guessed = false   // place が深度を使わずに置いたか
+    private fun place(v: View, x: Double, y: Double, z: Float, bottom: FloatArray, size: Float): DoubleArray? {
+        guessed = false
+        if (z > 0f) { val p = world(v, x, y, z.toDouble()); if (inside(p, bottom, size, 0.04)) return p }
+        guessed = true
+        val d = world(v, x, y, 1.0); val o = v.pose.t; var a = 0.1; var b = 1.5
+        for (k in 0..2) {
+            val lo = if (k == 1) bottom[1].toDouble() else bottom[k] - size / 2.0; val g = d[k] - o[k]; if (abs(g) < 1e-9) continue
+            val s = (lo - o[k]) / g; val e = (lo + size - o[k]) / g; a = max(a, min(s, e)); b = min(b, max(s, e))
+        }
+        return if (b <= a) null else world(v, x, y, (a + b) / 2)
+    }
+
     private fun addLine(t: Track, v: View, x0: Double, y0: Double, x1: Double, y1: Double) {
+        // v0.105.0：位置が決まるまでは、仮の奥行きのまま、いま見えた所へ置き直す（奥行きが違っていても、コマの間のわずかな動きだけなら照合が続く）
+        if (!t.solved) { val a = proj(v, t.p); val b = proj(v, t.q); if (a != null && b != null) {
+            val same = (b[0] - a[0]) * (x1 - x0) + (b[1] - a[1]) * (y1 - y0) >= 0
+            world(v, x0, y0, (if (same) a else b)[2]).copyInto(t.p); world(v, x1, y1, (if (same) b else a)[2]).copyInto(t.q); for (i in 0..2) t.c[i] = (t.p[i] + t.q[i]) / 2 } }
         val r0 = ray(v, x0, y0); val r1 = ray(v, x1, y1); val n = ScanSurf.unit(ScanSurf.crossD(r0, r1))
         val o = DoubleArray(3) { v.pose.t[it].toDouble() }; val d = dotD(n, o)
         t.decay(); for (r in 0..2) { for (c in 0..2) t.nn[r * 3 + c] += n[r] * n[c]; t.b[r] += n[r] * d }; t.s += d * d; t.w += 1.0
@@ -112,7 +136,7 @@ class ScanLiveMap {
         val iv = t.obs.map { e -> val u = (0..2).sumOf { (e[it] - x[it]) * dir[it] }; val w = (0..2).sumOf { (e[3 + it] - x[it]) * dir[it] }; doubleArrayOf(min(u, w), max(u, w)) }
         val (lo, hi) = support(iv)
         for (i in 0..2) { t.p[i] = x[i] + lo * dir[i]; t.q[i] = x[i] + hi * dir[i]; t.c[i] = (t.p[i] + t.q[i]) / 2 }
-        t.solved = true
+        t.solved = true; proj(v, t.c)?.let { t.z = it[2] }
         t.rms = sqrt(max(0.0, (quad(t.nn, x) - 2 * dotD(x, t.b) + t.s) / t.w))
     }
 
@@ -131,39 +155,103 @@ class ScanLiveMap {
 
     private fun addArc(t: Track, v: View, e: FloatArray, i: Int, mask: Int) {
         val cx = e[i].toDouble(); val cy = e[i + 1].toDouble(); val a = e[i + 2].toDouble(); val b = e[i + 3].toDouble(); val th = Math.toRadians(e[i + 4].toDouble())
-        val r = ray(v, cx, cy); val o = DoubleArray(3) { v.pose.t[it].toDouble() }
+        val o = DoubleArray(3) { v.pose.t[it].toDouble() }
+        // v0.105.0：円の中心の像は、楕円の中心とは一致しない（近くの大きな円で数 mm ずれる）。いまの推定から、そのずれを引いて交会する
+        val e0 = if (t.hits < 3 || t.refined) null else proj(v, t.c)?.let { c ->
+            val f = world(v, v.k.cx.toDouble(), v.k.cy.toDouble(), 1.0); val zz = DoubleArray(3) { f[it] - o[it] }; val n = t.hyp[t.pick]; val nz = dotD(n, zz)
+            proj(v, DoubleArray(3) { o[it] + (t.c[it] - o[it]) - t.radius * t.radius / c[2] * (zz[it] - nz * n[it]) })?.let { doubleArrayOf(c[0] - it[0], c[1] - it[1]) } }
+        val r = ray(v, cx + (e0?.get(0) ?: 0.0), cy + (e0?.get(1) ?: 0.0))
         t.decay()
         val ro = dotD(r, o)
         for (k in 0..2) { for (c in 0..2) t.nn[k * 3 + c] += (if (k == c) 1.0 else 0.0) - r[k] * r[c]; t.b[k] += o[k] - r[k] * ro }
         t.s += dotD(o, o) - ro * ro; t.w += 1.0
-        if (t.solve()) ScanBA.solve(t.nn, t.b, 3)?.let { x ->
+        if (!t.refined && t.solve()) ScanBA.solve(t.nn, t.b, 3)?.let { x ->
             if (!t.solved || dist(x, t.c) < 0.08) {
                 x.copyInto(t.c); t.solved = true
                 t.rms = sqrt(max(0.0, (quad(t.nn, x) - 2 * dotD(x, t.b) + t.s) / t.w))
             }
         }
-        val z = proj(v, t.c)?.get(2) ?: return
-        val rad = a * z / v.k.fx; t.radius += (rad - t.radius) / min(t.hits + 1, 20)
+        val z = proj(v, t.c)?.get(2) ?: return; t.z = z
+        t.seenArcs += Track.ArcObs(o, arcRays(v, e, i, mask))
+        // 溜まりすぎたら、隣と視点がいちばん近いコマを捨てる（視差を残す）
+        if (t.seenArcs.size > MAX_OBS) t.seenArcs.removeAt((1 until t.seenArcs.size - 1).minByOrNull { dist(t.seenArcs[it].o, t.seenArcs[it - 1].o) }!!)
+        val rad = a * z / v.k.fx; if (!t.refined) t.radius += (rad - t.radius) / min(t.hits + 1, 20)
         // 円の向き：長軸のまわりに ±acos(短/長) 傾けた 2 通り
         val m0 = world(v, cx, cy, 1.0); val m1 = world(v, cx + 100 * cos(th), cy + 100 * sin(th), 1.0)
         val mj = DoubleArray(3) { m1[it] - m0[it] }.let { d -> val k = dotD(d, r); ScanSurf.unit(DoubleArray(3) { d[it] - k * r[it] }) }
         val mi = ScanSurf.crossD(r, mj); val tilt = acos((b / a).coerceIn(0.0, 1.0))
         val cand = Array(2) { s -> val g = if (s == 0) tilt else -tilt; ScanSurf.unit(DoubleArray(3) { -cos(g) * r[it] + sin(g) * mi[it] }) }
-        for (h in 0..1) {
+        if (!t.refined) for (h in 0..1) {
             if (t.hits == 0) { cand[h].copyInto(t.hyp[h]); continue }
             val d = cand.maxByOrNull { dotD(it, t.hyp[h]) }!!; val ang = Math.toDegrees(acos(dotD(d, t.hyp[h]).coerceIn(-1.0, 1.0)))
             val w = 1.0 / min(t.hits + 1, 20)
             t.bad[h] += w * (ang - t.bad[h]); ScanSurf.unit(DoubleArray(3) { t.hyp[h][it] + w * (d[it] - t.hyp[h][it]) }).copyInto(t.hyp[h])
         }
+        if (t.solved && t.hits >= 4 && t.hits % 2 == 0) refine(t, v.k.fx * 1920.0 / v.k.width)
         // 見えた弧を円の面に写して、見えた範囲に足す
-        for (h in 0..1) { val (ex, ey) = basis(t.hyp[h])
-            for (j in 0 until SEG) if (mask ushr j and 1 == 1) {
-                val g = (j + 0.5) * 2 * PI / SEG; val u = a * cos(g); val w = b * sin(g)
-                val q = ray(v, cx + u * cos(th) - w * sin(th), cy + u * sin(th) + w * cos(th)); val den = dotD(q, t.hyp[h]); if (abs(den) < 0.1) continue
-                val s = dotD(DoubleArray(3) { t.c[it] - o[it] }, t.hyp[h]) / den
-                val d = DoubleArray(3) { o[it] + s * q[it] - t.c[it] }
-                t.seen[h] = t.seen[h] or (1 shl Math.floorMod((atan2(dotD(d, ey), dotD(d, ex)) / (2 * PI) * SEG).let { Math.floor(it).toInt() }, SEG))
-            } }
+        for (h in 0..1) mark(t, h, o, t.seenArcs.last().q)
+    }
+
+    /** 検出した弧の点への視線（長さ 1） */
+    private fun arcRays(v: View, e: FloatArray, i: Int, mask: Int): List<DoubleArray> {
+        val th = Math.toRadians(e[i + 4].toDouble())
+        return (0 until SEG).filter { mask ushr it and 1 == 1 }.map { j -> val g = (j + 0.5) * 2 * PI / SEG; val u = e[i + 2] * cos(g); val w = e[i + 3] * sin(g)
+            ray(v, e[i] + u * cos(th) - w * sin(th), e[i + 1] + u * sin(th) + w * cos(th)) }
+    }
+
+    /** 視線 q の点と、円（中心 c・向き n・半径 r）の像との距離 [ラジアン]。面とほぼ平行・後ろなら大きな値 */
+    private fun off(o: DoubleArray, q: DoubleArray, c: DoubleArray, n: DoubleArray, r: Double): Double {
+        val den = dotD(q, n); if (abs(den) < 0.05) return 0.05
+        val s = ((c[0] - o[0]) * n[0] + (c[1] - o[1]) * n[1] + (c[2] - o[2]) * n[2]) / den; if (s < 0.05) return 0.05
+        val x = o[0] + s * q[0] - c[0]; val y = o[1] + s * q[1] - c[1]; val z = o[2] + s * q[2] - c[2]; val l = sqrt(x * x + y * y + z * z) + 1e-9
+        val t = ((n[1] * z - n[2] * y) * q[0] + (n[2] * x - n[0] * z) * q[1] + (n[0] * y - n[1] * x) * q[2]) / l   // 接線の、視線方向の成分
+        return ((l - r) * abs(den) / sqrt(max(0.01, 1 - t * t)) / s).coerceIn(-0.05, 0.05)
+    }
+
+    /**
+     * v0.105.0：円の中心・向き・半径を、各コマで見えた弧の点すべてに合わせる（6 変数のガウス・ニュートン）。
+     * 楕円の中心だけの交会は、一部しか見えない弧（注ぎ口のある縁・物の陰）で中心がふらついて確定できなかった。向きの 2 つの仮説も、合う方に決まる。
+     * 動かない円でないもの（丸い面の見かけの輪郭・映り込み・角の丸み）は合わないので、確定しない
+     */
+    private fun refine(t: Track, f: Double) {
+        var bs = 1e9; var bc = t.c; var bn = t.hyp[t.pick]; var br = t.radius
+        fun err(c: DoubleArray, n: DoubleArray, r: Double) = sqrt(t.seenArcs.map { a -> a.q.sumOf { q -> off(a.o, q, c, n, r).let { it * it } } / a.q.size }.sorted().let { it.take(max(1, it.size * 4 / 5)).average() }) * f
+        for (h in (if (t.refined) listOf(t.pick) else listOf(0, 1))) {
+            var c = t.c.copyOf(); var n = t.hyp[h].copyOf(); var r = t.radius
+            for (k in 0 until (if (t.refined) 2 else 8)) {
+                val (ex, ey) = basis(n); val a = DoubleArray(36); val b = DoubleArray(6); val j = DoubleArray(6)
+                for (ob in t.seenArcs) for (q in ob.q) {
+                    val e = off(ob.o, q, c, n, r); val w = 1 / (1 + (e * f / 4) * (e * f / 4))
+                    for (m in 0..5) j[m] = when (m) {
+                        in 0..2 -> { val c2 = c.copyOf(); c2[m] += 1e-4; (off(ob.o, q, c2, n, r) - e) / 1e-4 }
+                        5 -> (off(ob.o, q, c, n, r + 1e-4) - e) / 1e-4
+                        else -> { val d = if (m == 3) ex else ey; (off(ob.o, q, c, DoubleArray(3) { n[it] + 1e-3 * d[it] }, r) - e) / 1e-3 }
+                    }
+                    for (x in 0..5) { b[x] -= w * j[x] * e; for (y in 0..5) a[x * 6 + y] += w * j[x] * j[y] }
+                }
+                for (x in 0..5) a[x * 7] = a[x * 7] * 1.001 + 1e-9
+                val x = ScanBA.solve(a, b, 6) ?: break
+                val lim = min(1.0, 0.3 * r / (sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) + 1e-9))
+                c = DoubleArray(3) { c[it] + lim * x[it] }; n = ScanSurf.unit(DoubleArray(3) { n[it] + (x[3].coerceIn(-0.3, 0.3)) * ex[it] + (x[4].coerceIn(-0.3, 0.3)) * ey[it] }); r = (r + x[5].coerceIn(-0.3 * r, 0.3 * r))
+            }
+            val s = err(c, n, r); if (r > 0.001 && s < bs) { bs = s; bc = c; bn = n; br = r }
+        }
+        if (bs > 2 * ARC_FIT_PX) { if (t.refined) { t.rms = 9.0 }; return }   // まだ合わない。確定にはしない
+        if (!t.refined) t.seen.fill(0)
+        t.refined = true; bc.copyInto(t.c); t.radius = br; for (h in 0..1) { bn.copyInto(t.hyp[h]); t.bad[h] = bs }
+        t.rms = if (bs < ARC_FIT_PX) 0.0 else 9.0
+        if (t.seen[0] == 0) for (o in t.seenArcs) mark(t, 0, o.o, o.q)
+    }
+
+    /** 見えた弧の点を円の面に写して、見えた範囲に足す */
+    private fun mark(t: Track, h: Int, o: DoubleArray, rays: List<DoubleArray>) {
+        val (ex, ey) = basis(t.hyp[h])
+        for (q in rays) {
+            val den = dotD(q, t.hyp[h]); if (abs(den) < 0.1) continue
+            val s = dotD(DoubleArray(3) { t.c[it] - o[it] }, t.hyp[h]) / den
+            val d = DoubleArray(3) { o[it] + s * q[it] - t.c[it] }
+            t.seen[h] = t.seen[h] or (1 shl Math.floorMod((atan2(dotD(d, ey), dotD(d, ex)) / (2 * PI) * SEG).let { Math.floor(it).toInt() }, SEG))
+        }
     }
 
     private fun basis(n: DoubleArray): Pair<DoubleArray, DoubleArray> {
@@ -179,6 +267,12 @@ class ScanLiveMap {
             for (t in arcs) {
                 if (t.seenNs == ns) continue
                 val p = proj(v, t.c) ?: continue
+                if (t.refined) {   // 位置が決まった円とは、弧の点そのもので照合する（一部しか見えないと楕円の中心・大きさはふらつく）
+                    val rays = arcRays(v, r.ellipses, i * 5, r.arcs[i]); val o = DoubleArray(3) { v.pose.t[it].toDouble() }
+                    val g = sqrt(rays.sumOf { q -> off(o, q, t.c, t.hyp[0], t.radius).let { it * it } } / rays.size) * v.k.fx / (12 * px)
+                    if (g < 1 && g < bd) { bd = g; best = t }
+                    continue
+                }
                 val d = hypot(p[0] - cx, p[1] - cy) / ((if (t.solved) 25 else 45) * px)
                 val dr = abs(a * p[2] / v.k.fx / t.radius - 1) / (if (t.solved) 0.12 else 0.25)
                 if (d < 1 && dr < 1 && (d + dr) / 2 < bd) { bd = (d + dr) / 2; best = t }
@@ -187,10 +281,10 @@ class ScanLiveMap {
                 val th = Math.toRadians(r.ellipses[i * 5 + 4].toDouble()); val b = r.ellipses[i * 5 + 3]
                 val z = median((0 until SEG).filter { r.arcs[i] ushr it and 1 == 1 }.map { j -> val g = (j + 0.5) * 2 * PI / SEG
                     depthAt(v, (cx + a * cos(g) * cos(th) - b * sin(g) * sin(th)).toFloat(), (cy + a * cos(g) * sin(th) + b * sin(g) * cos(th)).toFloat()) }.filter { it > 0f })
-                if (z == 0f) { noDepth++; continue }
-                val c = world(v, cx.toDouble(), cy.toDouble(), z.toDouble())
-                if (!inside(c, bottom, size, 0.04)) { outside++; continue }
-                best = Track(c).also { it.radius = (a * z / v.k.fx).toDouble(); arcs += it }
+                if (z == 0f) noDepth++
+                val c = place(v, cx.toDouble(), cy.toDouble(), z, bottom, size)
+                if (c == null || guessed && arcs.count { it.guess } >= MAX_GUESS) { outside++; continue }
+                best = Track(c).also { it.guess = guessed; it.radius = a * proj(v, c)!![2] / v.k.fx; arcs += it }
             }
             addArc(best, v, r.ellipses, i * 5, r.arcs[i]); best.hits++; best.miss = 0; best.seenNs = ns
         }
@@ -227,10 +321,12 @@ class ScanLiveMap {
             var best = got[i]
             if (best == null) {
                 val z0 = near(v, x0.toFloat(), y0.toFloat()); val z1 = near(v, x1.toFloat(), y1.toFloat())
-                if (z0 == 0f || z1 == 0f) { noDepth++; continue }
-                val p = world(v, x0, y0, z0.toDouble()); val q = world(v, x1, y1, z1.toDouble()); val c = DoubleArray(3) { (p[it] + q[it]) / 2 }
-                if (!inside(c, bottom, size, 0.04)) { outside++; continue }
-                best = Track(c).also { p.copyInto(it.p); q.copyInto(it.q); lines += it }
+                if (z0 == 0f || z1 == 0f) noDepth++
+                val c = place(v, (x0 + x1) / 2, (y0 + y1) / 2, if (z0 == 0f || z1 == 0f) 0f else (z0 + z1) / 2, bottom, size)
+                if (c == null || guessed && lines.count { it.guess } >= MAX_GUESS) { outside++; continue }
+                val z = proj(v, c)!![2]; val p = world(v, x0, y0, if (guessed) z else z0.toDouble()); val q = world(v, x1, y1, if (guessed) z else z1.toDouble())
+                if (!guessed) for (k in 0..2) c[k] = (p[k] + q[k]) / 2
+                best = Track(c).also { it.guess = guessed; p.copyInto(it.p); q.copyInto(it.q); lines += it }
             }
             addLine(best, v, x0, y0, x1, y1); best.hits++; best.miss = 0; best.seenNs = ns
             got[i] = best
@@ -247,6 +343,7 @@ class ScanLiveMap {
             list.removeAll { (!ok(it, bottom, size) && it.miss > 25 && it.miss > 3 * it.hits) || it.rate < MIN_RATE }
             if (list.size > MAX_TRACKS) { val keep = list.sortedByDescending { it.hits * 1000 - it.miss }.take(MAX_TRACKS * 3 / 4); list.clear(); list += keep }
         }
+        for (l in listOf(lines, arcs)) for (t in l) if (t.guess && ok(t, bottom, size)) t.guess = false
         // v0.100.0：捨てた線の記録を apart から外す（残すと撮影中ずっと溜まり続ける）
         if (lines.size != alive) { val live = lines.toHashSet(); for (t in lines) t.apart.keys.retainAll(live) }
     }
@@ -259,7 +356,7 @@ class ScanLiveMap {
         return z > p[2] - 0.03
     }
 
-    private fun ok(t: Track, bottom: FloatArray, size: Float, confirm: Int = CONFIRM) = t.hits >= confirm && t.solved && t.rms < MAX_RMS && inside(t.c, bottom, size, 0.01) &&
+    private fun ok(t: Track, bottom: FloatArray, size: Float, confirm: Int = CONFIRM) = t.hits >= confirm && (confirm < CONFIRM || t.hits * t.rate >= CONFIRM - 1) && t.solved && t.rms < min(MAX_RMS, REL_RMS * t.z) && inside(t.c, bottom, size, 0.01) &&
         (t.radius == 0.0 || (t.bad[t.pick] < 20 && Integer.bitCount(t.seen[t.pick]) >= 8))
 
     /** 表示する線分（1 本 6 値、アンカー基準）。確定したもののうち、いま隠れていないもの。ほぼ重なる線は 1 本に */
@@ -271,7 +368,7 @@ class ScanLiveMap {
             for (t in list.filter { ok(it, bottom, size) }.sortedByDescending(first)) { if (out.size >= n) break; if (out.none { same(it, t) }) out += t } // v0.97.0：隠れたものも返し、描くときに点線にする
             return out
         }
-        val fy = floorY(bottom)
+        val fy = floorY(bottom, size)
         fun onFloor(t: Track) = abs(t.p[1] - fy) < FLOOR_M && abs(t.q[1] - fy) < FLOOR_M
         val all = lines.filter { ok(it, bottom, size, 3) && // 面は輪がそろうことが確かめになるので、まだ回数の少ない線からも探す
              dist(it.p, it.q) > 0.008 }.sortedByDescending { it.hits }.take(120)
@@ -292,6 +389,7 @@ class ScanLiveMap {
             (a.apart[b] ?: 0) < 3 && abs(dotD(d, e)) > 0.99 && abs(s) < dist(a.p, a.q) / 2 && sqrt(max(0.0, dotD(g, g) - s * s)) < 0.006
         }
         val cs = pick(arcs.filter { abs(it.c[1] - fy) > FLOOR_M }, 25, { it.hits * it.rate }) { a, b ->
+            if (a.refined && b.refined) abs(a.radius - b.radius) < 0.15 * a.radius && dist(a.c, b.c) < max(0.003, 0.15 * a.radius) else   // 位置の決まった円どうしは、上下に並ぶ別の円（縁と液面など）を残す
             // 同じ円の像、または大きさの近い円が半分以上重なるもの（位置のずれで二重になった像）は 1 つに
             abs(a.radius - b.radius) < 0.1 * a.radius && dist(a.c, b.c) < 0.006 || abs(a.radius - b.radius) < 0.3 * a.radius && dist(a.c, b.c) < 0.8 * a.radius
         }
@@ -320,12 +418,21 @@ class ScanLiveMap {
         return if (b <= a) null else DoubleArray(3) { p[it] + a * (q[it] - p[it]) } to DoubleArray(3) { p[it] + b * (q[it] - p[it]) }
     }
 
-    /** 床の高さ：箱の底の近く（±6 cm）にある水平な線がいちばん集まる高さ（ARCore の床は 3 cm ほどずれることがある）。線が少なければ箱の底 */
-    private fun floorY(bottom: FloatArray): Double {
-        val h = lines.filter { it.solved && it.hits >= CONFIRM && abs(it.p[1] - it.q[1]) < 0.05 * dist(it.p, it.q) && abs(it.c[1] - bottom[1]) < 0.06 }.map { it.c[1] to dist(it.p, it.q) }
-        if (h.size < 4) return bottom[1].toDouble()
-        val y = h.maxByOrNull { a -> h.filter { abs(it.first - a.first) < 0.004 }.sumOf { it.second } }!!.first
-        return h.map { it.first }.filter { abs(it - y) < 0.004 }.average()
+    /**
+     * 床の高さ：箱の底の近く（±6 cm）にある水平な線がいちばん集まる高さ（ARCore の床は 3 cm ほどずれることがある）。線が少なければ箱の底。
+     * v0.105.0：その高さより下にも線があるなら、床ではなく薄い物の上面（以前は電卓の上面を床とみなし、キーや画面の線をすべて隠していた）。
+     * 床の模様は箱いっぱいに広がるので、狭い範囲に集まっている高さも床とはみなさない
+     */
+    private fun floorY(bottom: FloatArray, size: Float): Double {
+        val all = lines.filter { ok(it, bottom, 9f) && abs(it.c[1] - bottom[1]) < 0.06 }
+        val h = all.filter { abs(it.p[1] - it.q[1]) < 0.05 * dist(it.p, it.q) }
+        val y = h.filter { a -> h.count { abs(it.c[1] - a.c[1]) < 0.004 } >= 4 && all.count { it.c[1] < a.c[1] - 0.008 } < 0.1 * all.size && wide(h.filter { abs(it.c[1] - a.c[1]) < 0.004 }, bottom, size) }
+            .maxByOrNull { a -> h.filter { abs(it.c[1] - a.c[1]) < 0.004 }.sumOf { dist(it.p, it.q) } }?.let { it.c[1] } ?: return bottom[1].toDouble()
+        return h.map { it.c[1] }.filter { abs(it - y) < 0.004 }.average()
+    }
+
+    private fun wide(l: List<Track>, bottom: FloatArray, size: Float) = intArrayOf(0, 2).all { k ->
+        val v = l.flatMap { listOf(it.p[k], it.q[k]) }.map { it.coerceIn(bottom[k] - size / 2.0, bottom[k] + size / 2.0) }.sorted(); v[v.size * 95 / 100] - v[v.size * 5 / 100] > 0.6 * size
     }
 
     /** 記録用：直線の候補・確定、円弧の候補・確定、深度なし、箱の外 */
@@ -333,7 +440,8 @@ class ScanLiveMap {
 
     /** 確定した円の中心・半径・向き（確かめ用） */
     internal fun circles(bottom: FloatArray, size: Float) = arcs.filter { ok(it, bottom, size) }.map { doubleArrayOf(it.c[0], it.c[1], it.c[2], it.radius, it.hits.toDouble(), it.hyp[it.pick][0], it.hyp[it.pick][1], it.hyp[it.pick][2], it.rms, it.rate, it.bad[it.pick], Integer.bitCount(it.seen[it.pick]).toDouble()) }
-    internal fun segments(bottom: FloatArray, size: Float) = lines.filter { ok(it, bottom, size) }.map { it.p + it.q + doubleArrayOf(it.hits.toDouble()) }
+    internal fun debug(bottom: FloatArray, size: Float) = "床 %.4f\n".format(floorY(bottom, size)) + arcs.filter { it.hits >= 5 }.sortedByDescending { it.hits }.joinToString("\n") { "弧 %d r %.1f 中心 %.0f %.0f %.0f rms %.1f 率 %.2f 向きの差 %.0f 範囲 %d ".format(it.hits, it.radius * 1000, it.c[0] * 1000, it.c[1] * 1000, it.c[2] * 1000, it.rms * 1000, it.rate, it.bad[it.pick], Integer.bitCount(it.seen[it.pick])) + (if (it.solved) "" else "未") + (if (ok(it, bottom, size)) "○" else "") }
+    internal fun segments(bottom: FloatArray, size: Float) = lines.filter { ok(it, bottom, size) }.map { it.p + it.q + doubleArrayOf(it.hits.toDouble(), it.rms, it.rate) }
 
     companion object {
         /** 点（アンカー基準）が、そのコマの深度で手前の物に隠れているか。画角の外・深度なしは隠れていない扱い */
@@ -349,17 +457,20 @@ class ScanLiveMap {
         }
         const val HIDE_MARGIN = 0.025f   // 深度の誤差より大きく、物の表と裏の差より小さく [m]
         const val DASH = 0.004f          // 点線の 1 こま [m]
-        const val CONFIRM = 5
+        const val CONFIRM = 6
         const val MAX_OBS = 24           // 線の長さを決めるのに使う直近の検出の数
         const val SUPPORT = 0.3          // いちばん重なった所のこの割合以上見えた区間までを線とする
         const val MIN_RATE = 0.15        // 見えるはずのコマで見つかる割合がこれを切ったら捨てる
-        const val FLOOR_M = 0.012        // 床の線とみなす高さの幅 [m]
-        const val MAX_SHOWN = 45
+        const val FLOOR_M = 0.008        // 床の線とみなす高さの幅 [m]
+        const val MAX_SHOWN = 90
         const val FACE_CONFIRM = 3
         const val SAME_EDGE = 5.0       // これより近い 2 本は同じ縁の二重検出とみなす [横 1920 の画素]
         const val SEG = 32
         const val MIN_SPREAD = 0.002      // 視線の広がり（標準偏差 約 2.5°）
         const val MAX_RMS = 0.004         // 交会の残り [m]
+        const val ARC_FIT_PX = 4.0        // 円の像と見えた弧のずれ [横 1920 の画素]
+        const val MAX_GUESS = 120         // 深度によらず仮に置いた、まだ確定していない候補の数の上限（背景の線で候補が埋まらないように）
+        const val REL_RMS = 0.008         // 同、奥行きに対する割合（近くの物で 4 mm は大きすぎる）
         const val MAX_TRACKS = 500
     }
 }
