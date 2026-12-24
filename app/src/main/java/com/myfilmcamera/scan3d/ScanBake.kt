@@ -43,8 +43,9 @@ object ScanBake {
             for (i in 0 until g.rows - 1) for (j in 0 until g.nc - 1) { val a = b + i * g.nc + j; for (t in intArrayOf(a, a + g.nc, a + 1, a + 1, a + g.nc, a + g.nc + 1)) idx[q++] = t }; b += g.rows * g.nc }
         val pool = Executors.newFixedThreadPool(max(1, threads)); fun par(n: Int, f: (Int) -> Unit) = pool.invokeAll((0 until n).map { i -> Callable { f(i) } }).forEach { try { it.get() } catch (e: java.util.concurrent.ExecutionException) { throw e.cause ?: e } }
         try {
-            val depth = arrayOfNulls<FloatArray>(imgs.size); par(imgs.size) { depth[it] = zbuf(pos, idx, imgs[it]) }
-            fun seen(k: Int, x: Float, y: Float, zz: Float, X: Float, Y: Float): Boolean { val im = imgs[k]; val i = (y + 0.5f).toInt() * im.w + (x + 0.5f).toInt(); return zz < depth[k]!![i] + 0.004f + 0.004f * zz }
+            // 奥行きは 0.1 mm 刻みの 16 ビット（6.5 m まで）で持つ：90 枚で 67 → 34 MB
+            val depth = arrayOfNulls<ShortArray>(imgs.size); par(imgs.size) { val z = zbuf(pos, idx, imgs[it]); depth[it] = ShortArray(z.size) { i -> min(65535f, z[i] * 1e4f).toInt().toShort() } }
+            fun seen(k: Int, x: Float, y: Float, zz: Float, X: Float, Y: Float): Boolean { val im = imgs[k]; val i = (y + 0.5f).toInt() * im.w + (x + 0.5f).toInt(); return zz < d(depth[k]!!, i) + 0.004f + 0.004f * zz }
             // 1) 頂点ごとの、色の多数派（明るさの中央値とその近くの平均）
             val med = FloatArray(nv * 4); par(nv) { o -> val l = ArrayList<FloatArray>(); val c = FloatArray(3)
                 for ((k, im) in imgs.withIndex()) { im.pose.toCam(pos[o * 3], pos[o * 3 + 1], pos[o * 3 + 2], c); if (c[2] < 0.05f) continue; val x = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; val y = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset; if (x < 1 || y < 1 || x >= im.w - 2 || y >= im.h - 2) continue
@@ -53,7 +54,8 @@ object ScanBake {
             for ((n, g) in ps.withIndex()) spread(med, base[n], g.rows, g.nc)
             // 2) 展開図の画素ごとに重ねる
             val acc = FloatArray(size * used * 4)
-            for (k in imgs.indices) { val im = hi?.invoke(k) ?: imgs[k]; val s = im.w.toFloat() / imgs[k].w; val dk = depth[k]!!; val lo = imgs[k]
+            var coarse = 0
+            for (k in imgs.indices) { val im = (try { hi?.invoke(k) } catch (e: OutOfMemoryError) { System.gc(); coarse++; null }) ?: imgs[k]; val s = im.w.toFloat() / imgs[k].w; val dk = depth[k]!!; val lo = imgs[k]
                 for ((n, g) in ps.withIndex()) { val (x0, y0, w, h) = sp[n].toList(); par(h) { r -> val vv = r / (h - 1.0) * g.v.last(); var i = 0; while (i < g.rows - 2 && g.v[i + 1] < vv) i++; val fv = ((vv - g.v[i]) / (g.v[i + 1] - g.v[i])).toFloat().coerceIn(0f, 1f); var j = 0; val X = FloatArray(3); val N = FloatArray(3); val c = FloatArray(3); val M = FloatArray(3)
                     for (cx in 0 until w) { val uu = cx / (w - 1.0) * g.u.last(); while (j < g.nc - 2 && g.u[j + 1] < uu) j++; val fu = ((uu - g.u[j]) / (g.u[j + 1] - g.u[j])).toFloat().coerceIn(0f, 1f)
                         val a = base[n] + i * g.nc + j; val a1 = a + g.nc; val w0 = (1 - fu) * (1 - fv); val w1 = fu * (1 - fv); val w2 = (1 - fu) * fv; val w3 = fu * fv
@@ -61,7 +63,7 @@ object ScanBake {
                         lo.pose.toCam(X[0], X[1], X[2], c); if (c[2] < 0.05f) continue; val x = lo.k.fx * c[0] / c[2] + lo.k.cx - lo.k.centerOffset; val y = lo.k.fy * c[1] / c[2] + lo.k.cy - lo.k.centerOffset; if (x < 1 || y < 1 || x >= lo.w - 2 || y >= lo.h - 2) continue
                         val dx = lo.pose.t[0] - X[0]; val dy = lo.pose.t[1] - X[1]; val dz = lo.pose.t[2] - X[2]; val dl = sqrt(dx * dx + dy * dy + dz * dz); val cs = (dx * N[0] + dy * N[1] + dz * N[2]) / dl / (sqrt(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]) + 1e-9f); if (cs < MIN_COS) continue
                         // 見えるか：まわりの点でも確かめ、隠れる境目へ向けて重みを 0 へ下げる（内側に弧の段が出ないように）
-                        val lim = c[2] - 0.004f - 0.004f * c[2]; val ix = (x + 0.5f).toInt(); val iy = (y + 0.5f).toInt(); if (dk[iy * lo.w + ix] < lim) continue; var vis = 0; for (e in 0 until 16) { val rr = if (e < 8) 4 else 8; val xx = (ix + DX[e % 8] * rr).coerceIn(0, lo.w - 1); val yy = (iy + DY[e % 8] * rr).coerceIn(0, lo.h - 1); if (dk[yy * lo.w + xx] >= lim) vis++ }; val vf = vis / 16f
+                        val lim = c[2] - 0.004f - 0.004f * c[2]; val ix = (x + 0.5f).toInt(); val iy = (y + 0.5f).toInt(); if (d(dk, iy * lo.w + ix) < lim) continue; var vis = 0; for (e in 0 until 16) { val rr = if (e < 8) 4 else 8; val xx = (ix + DX[e % 8] * rr).coerceIn(0, lo.w - 1); val yy = (iy + DY[e % 8] * rr).coerceIn(0, lo.h - 1); if (d(dk, yy * lo.w + xx) >= lim) vis++ }; val vf = vis / 16f
                         val o = im.k.centerOffset; val sm = sample(im, (x + o) * s - o, (y + o) * s - o)
                         // 重み：正面・近いほど大きい。画面の端では 0 へなめらかに下げる（写真の端が筋にならないように）
                         var q2 = (cs - MIN_COS) * z.toFloat() / dl * (0.2f + 0.8f * vf); q2 *= q2; q2 *= q2; val ed = min(1f, min(min(x, lo.w - 1 - x), min(y, lo.h - 1 - y)) / (0.06f * lo.w)); val dd = (abs(sm[0] - M[0]) + abs(sm[1] - M[1]) + abs(sm[2] - M[2])) / 3
@@ -72,7 +74,7 @@ object ScanBake {
                 val col = if (acc[t + 3] > 1e-20f) floatArrayOf(acc[t] / acc[t + 3], acc[t + 1] / acc[t + 3], acc[t + 2] / acc[t + 3]) else { if (r == rr && cx == cc) empty++; val i = nearest(g.v, rr / (h - 1.0) * g.v.last()); val j = nearest(g.u, cc / (w - 1.0) * g.u.last()); val o = (base[n] + i * g.nc + j) * 4; floatArrayOf(med[o], med[o + 1], med[o + 2]) }
                 if (r == rr && cx == cc) tot++; atlas[y * size + x] = (0..2).fold(0) { a, e -> (a shl 8) or (col[e] + 0.5f).toInt().coerceIn(0, 255) } } }
             val col = IntArray(nv) { o -> (0..2).fold(0) { a, e -> (a shl 8) or (med[o * 4 + e] + 0.5f).toInt().coerceIn(0, 255) } }
-            return ScanTexture.Result(pos, nor, uv, col, idx, atlas, size, "bake patches ${ps.size} tris ${idx.size / 3} atlas $size px/mm %.1f empty %.3f\n".format(java.util.Locale.US, dens / 1000, empty / tot.toFloat()))
+            return ScanTexture.Result(pos, nor, uv, col, idx, atlas, size, "bake patches ${ps.size} tris ${idx.size / 3} atlas $size px/mm %.1f empty %.3f memory-coarse $coarse\n".format(java.util.Locale.US, dens / 1000, empty / tot.toFloat()))
         } finally { pool.shutdownNow() }
     }
 
@@ -93,6 +95,7 @@ object ScanBake {
         for ((a, c) in listOf(i - 1 to j, i + 1 to j, i to j - 1, i to j + 1)) { if (a !in 0 until rows || c !in 0 until cols) continue; val q = (b + a * cols + c) * 4; if (m[q + 3] > 0f) { n++; for (k in 0..2) s[k] += m[q + k] } }; if (n > 0) add += o to FloatArray(3) { s[it] / n } else left++ }
         for ((o, s) in add) { s.copyInto(m, o); m[o + 3] = 1f }; if (left == 0 || add.isEmpty()) return } }
     private fun cosine(p: Pose, x: FloatArray, n: FloatArray, o: Int): Float { val a = p.t[0] - x[o * 3]; val b = p.t[1] - x[o * 3 + 1]; val c = p.t[2] - x[o * 3 + 2]; return (a * n[o * 3] + b * n[o * 3 + 1] + c * n[o * 3 + 2]) / sqrt(a * a + b * b + c * c) }
+    private fun d(a: ShortArray, i: Int) = (a[i].toInt() and 0xFFFF) * 1e-4f
     private fun lum(s: FloatArray) = 0.299f * s[0] + 0.587f * s[1] + 0.114f * s[2]
     private fun sample(im: ScanRefine.Img, x0: Float, y0: Float): FloatArray { val x = x0.coerceIn(0f, im.w - 1.001f); val y = y0.coerceIn(0f, im.h - 1.001f); val i = x.toInt(); val j = y.toInt(); val u = x - i; val v = y - j; val o = j * im.w + i; val r = FloatArray(3); val a = im.rgb[o]; val b = im.rgb[o + 1]; val c = im.rgb[o + im.w]; val d = im.rgb[o + im.w + 1]
         for (k in 0..2) { val s = 16 - 8 * k; r[k] = ((a shr s) and 255) * (1 - u) * (1 - v) + ((b shr s) and 255) * u * (1 - v) + ((c shr s) and 255) * (1 - u) * v + ((d shr s) and 255) * u * v }; return r }
