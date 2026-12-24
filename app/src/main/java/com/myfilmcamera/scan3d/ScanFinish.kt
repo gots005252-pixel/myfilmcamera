@@ -195,7 +195,7 @@ object ScanFinish {
 
         // 3.5) 回転体（器・びん・ミルなど）なら、輪郭から軸と側面を求め、写真の位置もその物を基準に直す（v0.107.0）
         val latheLog = StringBuilder()
-        val lathe = if (System.getProperty("s3d.lathe") == "0") null else try {
+        fun findLathe(): ScanLathe.Result? = try {
             // 輪郭の画像は 1 枚あたり 幅×高さ×2 バイト。空きが少なければ幅を落とす
             System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
             val doneL = AtomicInteger(0)
@@ -207,6 +207,7 @@ object ScanFinish {
             ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }),
                 doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
+        val lathe = if (System.getProperty("s3d.lathe") == "0") null else findLathe()   // 輪郭の画像（約 90 MB）を抱えたままにしないよう関数に分ける
         fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])
 
         // 4) 歪み取り・静止画の補正（写真ごとに独立なので並列）。形はプレビュー（調整の姿勢）、直した静止画は貼り付けだけ

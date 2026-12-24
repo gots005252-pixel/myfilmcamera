@@ -816,6 +816,7 @@ object ScanRefine {
     fun recolor(m: Mesh, imgs: List<Img>, threads: Int): Int {
         val nv = m.vertexCount; val p = m.positions; val no = m.normals
         val pool = Executors.newFixedThreadPool(max(1, threads)); val chunk = (nv + 63) / 64
+        try {
         // 写真ごとに、面そのものの奥行き（頂点を 3×3 画素に置いた一番近い値）
         val depths = imgs.map { im ->
             pool.submit<FloatArray> {
@@ -866,8 +867,8 @@ object ScanRefine {
                 }
             }
         }.forEach { it.get() }
-        pool.shutdown()
         return cnt.get()
+        } finally { pool.shutdownNow() }
     }
 
     /**
@@ -994,7 +995,9 @@ object ScanRefine {
 
     /** 部品から作った面 m に写真を貼るだけ（v0.107.0、ScanLathe）。深度は使わないので一致は 1 とする */
     fun paint(m: Mesh, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
-        progress("写真を貼る", 0, 1); recolor(m, imgs, threads)
+        progress("写真を貼る", 0, 1)
+        // 頂点の色は点群用。写真を貼る方が主なので、メモリが足りなければ半分の写真で
+        try { recolor(m, imgs, threads) } catch (e: Throwable) { if (generateSequence(e) { it.cause }.none { it is OutOfMemoryError }) throw e; System.gc(); recolor(m, imgs.filterIndexed { i, _ -> i % 3 == 0 }, 1) }
         val vox = max(0.0015f, size / 160); val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox * 4, depthMaxM = 3f), center, size)
         val l = StringBuilder(); val tx = try { ScanTexture.run(m, imgs, hiScale, hi) } catch (e: Exception) { l.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, l.toString() + (tx?.log ?: ""), 1f, tx)

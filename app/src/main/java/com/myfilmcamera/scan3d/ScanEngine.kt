@@ -1040,7 +1040,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (!o.ok) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(o.result.kept * 100); null } else o.result
         } catch (e: Throwable) {
             if (cancelBuild || e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
-            refineOom = e is OutOfMemoryError
+            refineOom = generateSequence(e) { it.cause }.any { it is OutOfMemoryError }   // 別スレッドで落ちると ExecutionException に包まれる
             diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}" + e.stackTrace.take(4).joinToString("") { " @${it.fileName}:${it.lineNumber}" }; message = null; null
         }
     }
