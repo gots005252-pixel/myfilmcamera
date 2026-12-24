@@ -29,6 +29,8 @@ object ScanFinish {
     const val FLOOR_MARGIN_M = 0.006f
     /** 深度の一致がこれ未満なら使わない（ARCore の姿勢のままだと 0.08、照合で詰めると 0.27〜0.33） */
     const val MIN_KEPT = 0.15f
+    /** 写真 1 枚にこれだけ 3D の点があれば、特徴点の姿勢を信用する */
+    const val FIRM_POINTS = 100
     /** 静止画を色に使うのは、写真の 8 割以上（かつ 8 枚以上）に静止画があるとき */
     const val STILL_SHARE = 0.8f
     /** 静止画の補正は静止画の特徴点でヒープを使うのでスレッドを絞る */
@@ -204,8 +206,10 @@ object ScanFinish {
                 progress("輪郭", doneL.incrementAndGet(), recs.size); ScanLathe.view(u.rgb, pw, ph, w) }
             val s = views[0].w / ScanMatch.WORK_WIDTH.toDouble(); val fl0 = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY
             latheLog.append("輪郭の幅 ${views[0].w}\n")
+            // 特徴点が写真ごとに十分あれば姿勢は確か（220745 は 1 枚 400〜500 点、残り 0.4 画素）。模様のない所（ミル 091942）では足りない
+            val firm = ba.obs3d.count { it.size / 4 >= FIRM_POINTS } >= 0.8 * recs.size
             ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }),
-                doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog) { i, n -> progress("回転体を探しています", i, n) }
+                doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog, firm) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
         val lathe = if (System.getProperty("s3d.lathe") == "0") null else findLathe()   // 輪郭の画像（約 90 MB）を抱えたままにしないよう関数に分ける
         fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])

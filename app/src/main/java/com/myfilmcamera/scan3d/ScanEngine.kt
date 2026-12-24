@@ -351,7 +351,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
         surfDraw = null; surfText = ""; surfExec.execute { surf.reset() }
         forms.reset(); formShow = null; formRound++
-        follow = ScanFollow(center, size, tableY); followNs = 0L; followMs = 0L
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -622,9 +621,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         }
     }
 
-    /** 0.1 s 以上おき（検出と積み上げの所要の 2 倍は空ける）に箱の写る範囲の輝度を写し取って検出に回す */
+    /** LIVE_MS 以上おき（検出と積み上げの所要の 3 倍は空ける。表示だけに使う計算なので ARCore に CPU を譲る）に箱の写る範囲の輝度を写し取って検出に回す */
     private fun liveFrame(frame: Frame, bottom: FloatArray, rel: com.google.ar.core.Pose) {
-        if (liveBusy || frame.timestamp - liveLastNs < max(100L, 2 * liveMs) * 1_000_000L) return
+        if (liveBusy || frame.timestamp - liveLastNs < max(LIVE_MS, 3 * liveMs) * 1_000_000L) return
         // v0.95.0：検出を 3D にするための、このコマの深度・姿勢・内部の値
         // 深度が取れないコマも使う（位置は多視点の交会で決まり、深度は新しい候補の仮の位置だけ）
         var depth = FloatArray(0); var dw = 0; var dh = 0
@@ -655,12 +654,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val m = 0.1f * max(c - a, d - b)
             intArrayOf((a - m).toInt(), (b - m).toInt(), (c + m).toInt(), (d + m).toInt())
         }
-        liveLastNs = frame.timestamp; liveBusy = true; val mv = lastMoved
+        liveLastNs = frame.timestamp; liveBusy = true
         val ts = frame.timestamp
         liveExec.execute {
             val t0 = System.nanoTime()
             try {
-                followFrame(ts, img.y, w, h, view, mv)
                 val want = phase == Phase.SCANNING && forms.wants(view.pose)
                 ScanLive.detect(ts, img.y, w, h, roi, want)?.let { found ->
                     val res = found.res
@@ -668,22 +666,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     if (want) { forms.add(ScanForms.Shot(res, view, found.edges, found.kp, found.des)); findForms(box, size) } else if (phase == Phase.SCANNING) forms.addRest(res, view)
                     if (phase == Phase.SCANNING) live = liveMap.shown(view, box, size).let { s -> formShow?.forms?.let { ScanForms.tidy(s, it) } ?: s }
                     // 時刻 ms 検出（直線 楕円）積み上げ（直線 候補 確定、楕円 候補 確定）深度なし 箱の外
-                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)} moved ${mv.joinToString(" ") { "%.4f".format(java.util.Locale.US, it) }}" }
+                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)}" }
                 }
             } catch (t: Throwable) { diag.error(t) } finally { liveMs = (System.nanoTime() - t0) / 1_000_000; diag.live(liveMs); liveBusy = false }
         }
-    }
-
-    // v0.107.0：物の追従（ScanFollow）。0.6 s おきに輪郭を渡し、別のスレッドで測る
-    @Volatile private var follow: ScanFollow? = null
-    private val followExec = Executors.newSingleThreadExecutor { r -> Thread { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }.apply { name = "scan3d-follow" } }
-    private val followBusy = java.util.concurrent.atomic.AtomicBoolean(false)
-    private var followNs = 0L; @Volatile private var followMs = 0L
-    private fun followFrame(ts: Long, y: ByteArray, w: Int, h: Int, view: ScanLiveMap.View, mv: FloatArray) {
-        val f = follow ?: return; if (phase != Phase.SCANNING || ts - followNs < 600_000_000L || !followBusy.compareAndSet(false, true)) return
-        followNs = ts; val v = ScanLathe.view(y, w, h, ScanFollow.WIDTH); val s = ScanFollow.WIDTH / view.k.width.toDouble(); val k = view.k
-        val p = Pose(view.pose.r, FloatArray(3) { view.pose.t[it] + mv[it] })   // ARCore の姿勢に戻す
-        followExec.execute { val t0 = System.nanoTime(); try { f.add(v, p, doubleArrayOf(k.fx * s, k.fy * s, k.cx * s - 0.5, k.cy * s - 0.5)) } catch (e: Throwable) { diag.error(e) } finally { followMs = max(followMs, (System.nanoTime() - t0) / 1_000_000); followBusy.set(false) } }
     }
 
     /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線で囲まれた平面＝半透明の青の塗り（v0.101.0）、立体の軸＝紫の一点鎖線（v0.102.0、いつも見える）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
@@ -835,12 +821,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             cam.getProjectionMatrix(proj, 0, 0.05f, 20f)
             cam.getViewMatrix(view, 0)
             a.pose.toMatrix(anchorM, 0)
-            // v0.107.0：座標の基準は ARCore のアンカーでなく物。撮影中に ARCore の世界の中で物がずれた分（ScanFollow が回転体の輪郭から求める。見つからなければ 0）だけ基準を動かす
-            val mv = if (phase == Phase.SCANNING) follow?.moved ?: ZERO3 else ZERO3
-            if (mv !== lastMoved) { lastMoved = mv; lastPos = null }
-            Matrix.translateM(anchorM, 0, mv[0], mv[1], mv[2])
+            // v0.110.0：座標の基準は ARCore のアンカーのまま動かさない。v0.107〜0.109 は輪郭から見いだした回転体に基準を合わせていたが、
+            //  箱を円柱と誤って、正しい ARCore の座標を最大 20 cm 動かした（220745）。ずれは知らせる（ScanDrift）だけにし、直すのは仕上げで
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
-            val rel = com.google.ar.core.Pose.makeTranslation(-mv[0], -mv[1], -mv[2]).compose(a.pose.inverse().compose(cam.pose)) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
+            val rel = a.pose.inverse().compose(cam.pose) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
             updateMotion(frame, rel)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
             gl.drawPoints(mvp, 4f) // v0.93.0：特徴点は半透明の灰色（部品の線を目立たせる）
@@ -909,7 +893,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var lastPosTs = 0L
     private var fastUntil = 0L
 
-    private val ZERO3 = FloatArray(3); private var lastMoved = ZERO3
     private fun updateMotion(frame: Frame, rel: com.google.ar.core.Pose) {
         val b = boxBottom ?: return
         val cx = rel.tx(); val cy = rel.ty() - (b[1] + boxSize / 2); val cz = rel.tz()
@@ -1269,7 +1252,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (recFile.length() > 0) write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
         val rec = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
         if (rec.length > 1) write(dir, "rec_poses.txt", "text/plain") { it.write(rec.toByteArray(Charsets.UTF_8)) }
-        val parts = (follow?.let { "# 物の追従 ${it.log} 動いた量 mm ${it.moved.joinToString(" ") { m -> "%.1f".format(java.util.Locale.US, m * 1000) }} 一致 %.2f 所要 $followMs ms\n".format(java.util.Locale.US, it.last) } ?: "") + surfText + (formShow?.forms?.let { f -> "\n# 形 ${forms.times}\n閉じた輪 ${f.curves.count { it.closed }} 曲線 ${f.curves.count { !it.closed }}\n" + (f.bodies + f.bars).joinToString("") { "$it\n" } } ?: "") + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
+        val parts = surfText + (formShow?.forms?.let { f -> "\n# 形 ${forms.times}\n閉じた輪 ${f.curves.count { it.closed }} 曲線 ${f.curves.count { !it.closed }}\n" + (f.bodies + f.bars).joinToString("") { "$it\n" } } ?: "") + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
             "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" + (l.bends.map { "bend $it" } + surf.spines.map { "spine $it" }).joinToString("") { "$it\n" } } ?: "")
         if (parts.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(parts.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir
@@ -1361,6 +1344,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val MAX_POINTS = 120_000
         const val PREVIEW_MS = 800L
         /** 積み上げの色は CPU 画像を横 480 画素前後に間引いて使う（640 → 1 画素おき、1920 → 4 画素おき） */
+        /** 撮影中の部品の検出の間隔の下限 [ms] */
+        private const val LIVE_MS = 600L
         fun colorStep(width: Int) = max(1, width / 480)
 
         /**

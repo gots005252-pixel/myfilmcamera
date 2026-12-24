@@ -49,10 +49,6 @@ object ScanLathe {
         }
         return gradient(a, b, w, h)
     }
-    /** 輝度（1 画素 1 バイト）から */
-    fun view(y8: ByteArray, sw: Int, sh: Int, w: Int): View { val h = (sh.toLong() * w / sw).toInt(); val s = sw.toFloat() / w; val a = FloatArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) { val x0 = (x * s).toInt(); val y0 = (y * s).toInt(); val m = max(1, s.toInt()); var t = 0; var n = 0; for (yy in y0 until min(sh, y0 + m)) for (xx in x0 until min(sw, x0 + m)) { t += y8[yy * sw + xx].toInt() and 255; n++ }; a[y * w + x] = t.toFloat() / max(1, n) }
-        return gradient(a, FloatArray(w * h), w, h) }
     private fun gradient(a: FloatArray, b: FloatArray, w: Int, h: Int): View {
         val u = blur(a, w, h); val v = blur(b, w, h); val gx = ByteArray(w * h); val gy = ByteArray(w * h)
         for (y in 1 until h - 1) for (x in 1 until w - 1) { val i = y * w + x
@@ -198,15 +194,16 @@ object ScanLathe {
     // ---------------------------------------------------------------- 全体
 
     /**
-     * bases：姿勢の候補（特徴点で調整した姿勢、ARCore の姿勢）。intr：View の画素での fx, fy, cx, cy。xyz：特徴点の 3D 点（くぼみの判定に使う）
+     * bases：姿勢の候補（特徴点で調整した姿勢、ARCore の姿勢）。intr：View の画素での fx, fy, cx, cy。
+     * firm：姿勢が特徴点で確かに決まっている。そのとき本当の回転体なら写真はほとんど動かないので、大きく動かさないと合わない物は回転体としない。xyz：特徴点の 3D 点（くぼみの判定に使う）
      */
-    fun run(views: List<View>, bases: List<Pair<String, List<Pose>>>, intr: DoubleArray, box: FloatArray, size: Float, floorY: Float, threads: Int, log: StringBuilder = StringBuilder(), progress: (Int, Int) -> Unit = { _, _ -> }): Result? {
+    fun run(views: List<View>, bases: List<Pair<String, List<Pose>>>, intr: DoubleArray, box: FloatArray, size: Float, floorY: Float, threads: Int, log: StringBuilder = StringBuilder(), firm: Boolean = false, progress: (Int, Int) -> Unit = { _, _ -> }): Result? {
         if (views.size < 16) return null
         val pool = Executors.newFixedThreadPool(max(1, threads))
-        try { return find(views, bases, intr, box, size.toDouble(), floorY.toDouble(), pool, log, progress) } finally { pool.shutdownNow() }
+        try { return find(views, bases, intr, box, size.toDouble(), floorY.toDouble(), pool, log, firm, progress) } finally { pool.shutdownNow() }
     }
 
-    private fun find(views: List<View>, bases: List<Pair<String, List<Pose>>>, intr: DoubleArray, box: FloatArray, size: Double, floorY: Double, pool: java.util.concurrent.ExecutorService, log: StringBuilder, progress: (Int, Int) -> Unit): Result? {
+    private fun find(views: List<View>, bases: List<Pair<String, List<Pose>>>, intr: DoubleArray, box: FloatArray, size: Double, floorY: Double, pool: java.util.concurrent.ExecutorService, log: StringBuilder, firm: Boolean, progress: (Int, Int) -> Unit): Result? {
         val u = size / 140; val n = views.size; val t0 = System.nanoTime(); fun sec() = "%.1f s".format(java.util.Locale.US, (System.nanoTime() - t0) / 1e9)
         fun cams(ps: List<Pose>) = Array(n) { i -> Cam(DoubleArray(12) { k -> (if (k < 9) ps[i].r[k] else ps[i].t[k - 9]).toDouble() }, intr[0], intr[1], intr[2], intr[3]) }
         // 1/3 に縮めた輪郭で粗く探す
@@ -249,6 +246,8 @@ object ScanLathe {
         val move = DoubleArray(n) { k -> sqrt((9..11).sumOf { (c.cams[k].p[it] - base[k].p[it]).let { d -> d * d } }) * 1000 }
         log.append("写真の置き直し 合った ${good.size}/$n 動いた距離 中央 %.1f 最大 %.1f mm 一致 中央 %.2f 最小 %.2f ${sec()}\n".format(java.util.Locale.US, move.sorted()[n / 2], move.max(), sc.sorted()[n / 2], sc.min()))
         if (good.size < n * 0.7 || sc.sorted()[n / 2] < MIN_MEDIAN) { log.append("合う写真が足りない\n"); return null }
+        // v0.110.0：箱でも、写真を 1 枚ずつ動かせば円柱の輪郭に合ってしまう（220745：中央 35 mm 動かして一致 0.59、輪 0.38 で通っていた）
+        if (firm && move.sorted()[n / 2] > MAX_MOVE * size * 1000) { log.append("特徴点の姿勢と食い違う（回転体ではない）\n"); return null }
 
         // 側面の筋：外側の壁（透明な容器）を優先して、確かな筋をつなぐ
         val vs = good.map { views[it] }; val cs = good.map { c.cams[it] }; inner = null; val solid = outer(c, vs, cs, ax, u, floorY, top, log) ?: return null
@@ -452,32 +451,6 @@ object ScanLathe {
         for (i in 1 until p.size - 1) { val e = abs((b[0] - a[0]) * (p[i][1] - a[1]) - (b[1] - a[1]) * (p[i][0] - a[0])) / l; if (e > m) { m = e; k = i } }
         return if (m < tol) listOf(a, b) else simplify(p.subList(0, k + 1), tol).dropLast(1) + simplify(p.subList(k, p.size), tol) }
 
-    // ---------------------------------------------------------------- 撮影中の追従（ScanFollow）
-
-    private fun cam(p: Pose, k: DoubleArray, m: DoubleArray? = null) = Cam(DoubleArray(12) { if (it < 9) p.r[it].toDouble() else p.t[it - 9] - (m?.get(it - 9) ?: 0.0) }, k[0], k[1], k[2], k[3])
-
-    /** 続いた数枚の写真だけから、回転体を見いだす（姿勢は動かさない）。輪が見えなければ null */
-    internal fun first(vs: List<View>, ps: List<Pose>, k: DoubleArray, box: FloatArray, size: Double, floorY: Double): Solid? {
-        val u = size / 140; val cs = ps.map { cam(it, k) }; val top = box[1] + size / 2; val hc = DoubleArray(((top - floorY) / (4 * u)).toInt()) { floorY + (it + 0.5) * 4 * u }; val rc = DoubleArray(24) { (5 + 2 * it) * u }; val z0 = DoubleArray(hc.size)
-        var b = 0.0; var bx = 0.0; var bz = 0.0; val v3 = vs.filterIndexed { i, _ -> i % 2 == 0 }; val c3 = cs.filterIndexed { i, _ -> i % 2 == 0 }; val g = 5 * u; val m = (size * 0.45 / g).toInt()
-        for (i in -m..m) for (j in -m..m) { val x = box[0] + i * g; val z = box[2] + j * g; val q = quality(limb(v3, c3, doubleArrayOf(x, 0.0, z), UP, hc, rc, z0, 2, G0, 1.2, 3.0), 0.5); if (q > b) { b = q; bx = x; bz = z } }
-        val r2 = DoubleArray(60) { (4 + 0.8 * it) * u }; for (st in doubleArrayOf(2 * u, u, 0.5 * u)) repeat(2) { val x0 = bx; val y0 = bz; b = 0.0; for (i in -1..1) for (j in -1..1) { val q = quality(limb(vs, cs, doubleArrayOf(x0 + i * st, 0.0, y0 + j * st), UP, hc, r2, z0, 1, G0, 1.2, 5.0), 0.5); if (q > b) { b = q; bx = x0 + i * st; bz = y0 + j * st } } }
-        if (b < MIN_WINDOW) return null
-        val o = doubleArrayOf(bx, 0.0, bz); val hs = DoubleArray(((top - floorY + 10 * u) / (2 * u)).toInt()) { floorY - 10 * u + it * 2 * u }; var sl = DoubleArray(hs.size); var r = DoubleArray(0); var q = DoubleArray(0)
-        repeat(3) { val S = limb(vs, cs, o, UP, hs, r2, sl, 1, G0, 1.5, 5.0); val j = path(S); r = smooth(DoubleArray(hs.size) { r2[j[it]] }, 1); q = DoubleArray(hs.size) { S[it][j[it]] }; sl = slope(r, hs) }
-        // いちばん長く続く確かな区間
-        var bi = 0; var bl = -1; var i = 0; while (i < q.size) { if (q[i] < 0.4) { i++; continue }; var e = i; while (e + 1 < q.size && q[e + 1] >= 0.4) e++; if (e - i > bl) { bl = e - i; bi = i }; i = e + 1 }
-        if (bl < 8) return null
-        val s = Solid(o, UP, hs.copyOfRange(bi, bi + bl + 1), r.copyOfRange(bi, bi + bl + 1), (bi..bi + bl).map { q[it] }.average())
-        val rg = (max(0, bi - 3)..min(hs.size - 1, bi + bl + 3)).maxOf { h -> doubleArrayOf(-u, 0.0, u).maxOf { ring(vs, cs, o, UP, hs[h], r[h] + it, 2.0) } }
-        System.getProperty("s3d.log")?.let { println("追従の候補 $s 輪 %.2f".format(rg)) }; // 物は箱の真ん中あたりにあり、箱より十分細いはず（水道の記録で、箱の隅の背景を選んだ）
-        return if (rg < 0.5 || s.score < 0.64 || s.r.max() > 0.42 * size || hypot(bx - box[0], bz - box[2]) > 0.3 * size) null else s
-    }
-
-    /** 基準の側面 s を m だけ動かした所に、いまの写真の輪郭があるか（0〜1） */
-    internal fun match(vs: List<View>, ps: List<Pose>, k: DoubleArray, s: Solid, m: DoubleArray, rad: Int = 1): Double { val a = Axis(s.o, s.d, 0.0); val p = Profile(s.h, s.r, s.h); val on = BooleanArray(s.h.size) { true }; var t = 0.0
-        for (i in vs.indices) { val c = cam(ps[i], k, m); t += score(vs[i], lines(c, outline(c, a, p, on, emptyList(), emptyList())), 0.0, 0.0, rad) }; return t / vs.size }
-
     // ---------------------------------------------------------------- 小道具
 
     private fun pose(p: DoubleArray) = Pose(FloatArray(9) { p[it].toFloat() }, FloatArray(3) { p[9 + it].toFloat() })
@@ -498,41 +471,9 @@ object ScanLathe {
     private const val G0 = 4.0      // 輪郭とみなす勾配の強さ [階調/画素]
     private const val WIN = 10      // 始めの区間の写真の枚数
     const val MIN_WINDOW = 0.42; const val MIN_MEDIAN = 0.55; const val MIN_RING = 0.36; const val MIN_VIEW = 0.3; const val MIN_RIDGE = 0.26; const val MIN_EXTRA = 0.33; const val MIN_BAR = 0.33
+    /** firm のときに許す、写真の動きの中央値（箱の一辺に対する割合） */
+    private const val MAX_MOVE = 0.05
     private const val SEG = 96
-}
-
-/**
- * v0.107.0：撮影中に、物が ARCore の世界の中でどれだけ動いたかを測る（模様のない机では 1 回の撮影で何 cm もずれる）。
- * 最近の写真の輪郭から回転体を見いだしたら、その側面を基準として覚え、以後は「基準の側面がどこにあれば、いまの輪郭に重なるか」を求める。
- * 回転体と確かめられない物では何もしない（moved は 0 のまま）。1 つのスレッドから呼ぶ
- */
-class ScanFollow(private val box: FloatArray, private val size: Float, private val floorY: Float) {
-    /** 物が動いた量 [m]。カメラの位置からこれを引くと、物に固定した座標になる */
-    @Volatile var moved = FloatArray(3); private set
-    var log = "回転体なし"; private set
-    private val views = ArrayDeque<ScanLathe.View>(); private val poses = ArrayDeque<Pose>(); private var ref: ScanLathe.Solid? = null; private var base = 0.0; private var seenAt: DoubleArray? = null; private var tries = 0
-    /** 直近の一致（基準を決めたときを 1 とする） */
-    var last = 0.0; private set
-    val locked get() = ref != null
-
-    /** 輪郭 v と、ARCore の姿勢 p（moved を引く前） */
-    fun add(v: ScanLathe.View, p: Pose, intr: DoubleArray): Boolean {
-        views.addLast(v); poses.addLast(p); if (views.size > KEEP) { views.removeFirst(); poses.removeFirst() }; if (views.size < KEEP) return false
-        val r = ref
-        if (r == null) { if (++tries % 3 != 1) return false
-            val s = ScanLathe.first(views.toList(), poses.toList(), intr, box, size.toDouble(), floorY.toDouble()) ?: run { seenAt = null; return false }
-            // 続けて 2 回、同じ所に見つかったときだけ基準にする
-            val l = seenAt; seenAt = s.o; if (l == null || kotlin.math.hypot(l[0] - s.o[0], l[2] - s.o[2]) > 0.05 * size) return false
-            ref = s; base = ScanLathe.match(views.toList(), poses.toList(), intr, s, DoubleArray(3)); log = "基準 $s"; return false }
-        val vs = views.toList().takeLast(USE); val ps = poses.toList().takeLast(USE); var c = DoubleArray(3) { moved[it].toDouble() }; var b = ScanLathe.match(vs, ps, intr, r, c)
-        // 大きなずれは、幅を広げた照合で粗く探してから
-        var wb = -1.0; var wc = c; for (i in -4..4) for (j in -3..3) for (k in -4..4) { val q = doubleArrayOf(moved[0] + i * 0.012, moved[1] + j * 0.012, moved[2] + k * 0.012); val s = ScanLathe.match(vs, ps, intr, r, q, 3) - 0.6 * kotlin.math.sqrt((0..2).sumOf { (q[it] - moved[it]) * (q[it] - moved[it]) }); if (s > wb) { wb = s; wc = q } }
-        val wm = ScanLathe.match(vs, ps, intr, r, wc); if (wm > b) { b = wm; c = wc }
-        for (st in doubleArrayOf(0.006, 0.003, 0.0015, 0.0008)) repeat(if (st > 0.005) 3 else 2) { val o = c; for (i in -2..2) for (j in -2..2) for (k in -2..2) { val q = doubleArrayOf(o[0] + i * st, o[1] + j * st, o[2] + k * st); val s = ScanLathe.match(vs, ps, intr, r, q); if (s > b + 1e-4) { b = s; c = q } } }
-        val d = kotlin.math.sqrt((0..2).sumOf { (c[it] - moved[it]) * (c[it] - moved[it]) }); last = b / base; if (b < 0.7 * base || d < 0.0015 || kotlin.math.sqrt(c.sumOf { it * it }) > 0.8 * size) return false
-        moved = FloatArray(3) { c[it].toFloat() }; return true
-    }
-    companion object { const val WIDTH = 480; const val KEEP = 10; const val USE = 3 }
 }
 
 /** 画素の点の凸包 */

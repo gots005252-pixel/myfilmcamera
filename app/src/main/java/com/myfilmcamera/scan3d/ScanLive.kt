@@ -23,7 +23,7 @@ internal object ScanCv {
  * 座標はすべて元の画像の画素。コマをまたぐ積み上げは ScanLiveMap（3D）。
  */
 object ScanLive {
-    const val DET_W = 960
+    const val DET_W = 720       // v0.110.0：960 → 720（直線の検出の所要が半分。撮影中の表示だけに使う）
     const val MIN_LINE_PX = 16.0       // 縮めた画像で
     const val MAX_LINES = 250       // 1 コマで積み上げに回す上限
 
