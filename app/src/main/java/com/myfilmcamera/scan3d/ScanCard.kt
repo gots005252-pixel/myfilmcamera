@@ -12,6 +12,7 @@ import kotlin.math.sqrt
  * 写真ごとに明るく一様な四角形を探し、4 隅が多くの写真で同じ 3D の点になるものだけを板とする。文字は写真から貼る
  */
 object ScanCard {
+    const val TRIS = 32   // attach が板の片面に使う三角形の数
     /** 4 隅（表から見て時計回り）、表の向き、合った写真の数、残り [画素] */
     class Card(val p: Array<DoubleArray>, val n: DoubleArray, val views: Int, val rms: Double)
     /** 1 枚の写真の四角形（8 値、画素、時計回り）と、画素→視線の内部の値 */

@@ -57,7 +57,7 @@ object ScanRelief {
     const val WORK_W = 960         // 掃引の画像の幅
 
     class Map(val plane: Int, val n: DoubleArray, val d: Double, val o: DoubleArray, val e1: DoubleArray, val e2: DoubleArray,
-              val w: Int, val h: Int, val foot: BooleanArray, val hmm: FloatArray) {
+              val w: Int, val h: Int, val foot: BooleanArray, val hmm: FloatArray, val raw: FloatArray? = null) {
         /** 世界の点の高さの地図の値 [mm]（面の外・地図の外は null） */
         fun at(x: Double, y: Double, z: Double): Float? {
             val rx = x - o[0]; val ry = y - o[1]; val rz = z - o[2]
@@ -175,6 +175,7 @@ object ScanRelief {
             val inner = (0 until w * h).count { edge[it] > EDGE_SKIP }; val meas = (0 until w * h).count { edge[it] > EDGE_SKIP && !hm[it].isNaN() }
             if (inner == 0 || meas < MIN_MEASURED * inner) {
                 log.append("relief plane $pi area %.0f cm² refs$used measured %.2f of inner: skip\n".format(area * 1e4, meas.toFloat() / max(1, inner))); continue }
+            val raw = hm.copyOf()   // 埋める前の、測れた高さだけ（ScanFront.inset が使う）
             val rev = revolve(hm, foot, edge, w, h)
             if (rev != null) log.append(rev.first)
             val known = BooleanArray(w * h) { !hm[it].isNaN() }
@@ -210,7 +211,7 @@ object ScanRelief {
             log.append("relief plane $pi area %.0f cm² n %.2f %.2f %.2f grid ${w}x$h refs$used outside-hull $outside measured %.2f relief %.2f p5 %.1f p95 %.1f mm\n".format(
                 area * 1e4, n[0], n[1], n[2], good.toFloat() / nf, deep.count { abs(it) >= FLAT_MM }.toFloat() / nf,
                 deep[(deep.size * 0.05).toInt()], deep[(deep.size * 0.95).toInt().coerceAtMost(deep.size - 1)]))
-            out += Map(pi, n, d, o, e1, e2, w, h, foot, hm)
+            out += Map(pi, n, d, o, e1, e2, w, h, foot, hm, raw)
         }
         lastLog = log.toString(); return out
     }

@@ -77,7 +77,7 @@ object ScanLibrary {
             val t = ViewTex(uv, px, bmp.width, bmp.height); bmp.recycle()
             // v0.108.0：透ける壁（2 つ目のプリミティブ）
             runCatching { val ps = json.getJSONArray("meshes").getJSONObject(0).getJSONArray("primitives"); if (ps.length() > 1) { val q = ps.getJSONObject(1); val at = q.getJSONObject("attributes"); val cp = floats(at.getInt("POSITION")); val ca = acc.getJSONObject(q.getInt("indices")); val co = binStart + views.getJSONObject(ca.getInt("bufferView")).optInt("byteOffset", 0)
-                t.clear = Mesh(cp, floats(at.getInt("NORMAL")), IntArray(cp.size / 3), FloatArray(cp.size / 3), IntArray(ca.getInt("count")) { b.getInt(co + it * 4) }) } }
+                runCatching { val c = json.getJSONArray("materials").getJSONObject(q.getInt("material")).getJSONObject("pbrMetallicRoughness").getJSONArray("baseColorFactor"); t.clearTint = FloatArray(4) { c.getDouble(it).toFloat() } }; t.clear = Mesh(cp, floats(at.getInt("NORMAL")), IntArray(cp.size / 3), FloatArray(cp.size / 3), IntArray(ca.getInt("count")) { b.getInt(co + it * 4) }) } }
             t
         }.getOrNull()
         return Mesh(pos, nrm, colors, FloatArray(nv), idx) to tex

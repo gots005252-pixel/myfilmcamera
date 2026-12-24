@@ -110,7 +110,7 @@ object ScanExport {
         cl?.let { c -> for (i in c.positions.indices) { val x = c.positions[i] - origin[i % 3]; bin.putFloat(x); cn[i % 3] = minOf(cn[i % 3], x); cx[i % 3] = maxOf(cx[i % 3], x) }; for (x in c.normals) bin.putFloat(x); for (i in c.indices) bin.putInt(i) }
         val json = """{"asset":{"version":"2.0","generator":${q(generator)}},""" +
             """"extensionsUsed":["KHR_materials_unlit"],"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],""" +
-            """"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}${if (cl == null) "" else """,{"name":"clear","pbrMetallicRoughness":{"baseColorFactor":[0.85,0.9,0.93,0.22],"metallicFactor":0,"roughnessFactor":0.1},"alphaMode":"BLEND","doubleSided":true}"""}],""" +
+            """"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}${if (cl == null) "" else """,{"name":"clear","pbrMetallicRoughness":{"baseColorFactor":[${r.clearTint.joinToString(",")}],"metallicFactor":0,"roughnessFactor":0.1},"alphaMode":"BLEND","doubleSided":true}"""}],""" +
             """"samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}],"images":[{"bufferView":5,"mimeType":"image/png"}],"textures":[{"sampler":0,"source":0}],""" +
             """"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"_COLOR":2,"TEXCOORD_0":3},"indices":4,"material":0,"mode":4}${if (cl == null) "" else """,{"attributes":{"POSITION":5,"NORMAL":6},"indices":7,"material":1,"mode":4}"""}]}],""" +
             """"buffers":[{"byteLength":${bin.capacity()}}],""" +

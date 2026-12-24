@@ -33,7 +33,7 @@ object ScanLathe {
         override fun toString() = "回転体 (%.0f, %.0f) 高さ %.0f..%.0f mm 半径 %s 一致 %.2f".format(java.util.Locale.US, o[0] * 1000, o[2] * 1000, h[0] * 1000, h.last() * 1000,
             (0..6).joinToString("/") { "%.1f".format(java.util.Locale.US, radius(h[0] + (h.last() - h[0]) * it / 6) * 1000) }, score)
     }
-    class Result(val poses: List<Pose>, val solids: List<Solid>, val bars: List<ScanForms.Bar>, val cup: Double, val mesh: Mesh, val log: String, val clear: Mesh? = null)
+    class Result(val poses: List<Pose>, val solids: List<Solid>, val bars: List<ScanForms.Bar>, val cup: Double, val mesh: Mesh, val log: String, val clear: Mesh? = null) { var patches: List<ScanBake.Patch> = emptyList() }
 
     /** 写真の輪郭：勾配（×4、±127）。w は横の画素数 */
     class View(val w: Int, val h: Int, val gx: ByteArray, val gy: ByteArray) { var mask: BooleanArray? = null }
@@ -67,7 +67,7 @@ object ScanLathe {
         for (y in 0 until h) for (x in 0 until w) o[y * w + x] = (t[max(0, y - 1) * w + x] + 2 * t[y * w + x] + t[min(h - 1, y + 1) * w + x]) / 4; return o }
 
     /** カメラ：p は回転（行優先 9）＋位置 3、f・c は View の画素 */
-    private class Cam(val p: DoubleArray, val fx: Double, val fy: Double, val cx: Double, val cy: Double) {
+    internal class Cam(val p: DoubleArray, val fx: Double, val fy: Double, val cx: Double, val cy: Double) {
         fun with(q: DoubleArray) = Cam(q, fx, fy, cx, cy)
         /** 世界の点 → 画素（out[0..1]）と奥行き（out[2]） */
         fun proj(x: Double, y: Double, z: Double, out: DoubleArray) { val a = x - p[9]; val b = y - p[10]; val c = z - p[11]; val w = p[2] * a + p[5] * b + p[8] * c
@@ -75,7 +75,7 @@ object ScanLathe {
     }
 
     /** (u, v) から法線の向きに ±rad 画素の中で、いちばん確かな輪郭（0〜1）。画面の外・見ない所は −1。soft>0 なら離れるほど弱める */
-    private fun sample(v: View, u: Double, vv: Double, nx: Double, ny: Double, rad: Int, g0: Double, soft: Double, off: DoubleArray? = null): Double {
+    internal fun sample(v: View, u: Double, vv: Double, nx: Double, ny: Double, rad: Int, g0: Double, soft: Double, off: DoubleArray? = null): Double {
         val cx = (u + 0.5).toInt(); val cy = (vv + 0.5).toInt(); if (!(u > 1.0) || !(vv > 1.0) || cx >= v.w - 1 || cy >= v.h - 1) return -1.0; v.mask?.let { if (it[cy * v.w + cx]) return -1.0 }
         var b = 0.0; var bd = 0.0
         for (d in -rad..rad) { val x = (u + d * nx + 0.5).toInt(); val y = (vv + d * ny + 0.5).toInt(); if (x < 1 || y < 1 || x >= v.w - 1 || y >= v.h - 1) continue
@@ -268,7 +268,7 @@ object ScanLathe {
         if (bars.isNotEmpty()) { val p2 = Profile(solid.h, solid.r, solid.h); val a2 = Axis(solid.o, solid.d, 0.0); val on2 = BooleanArray(solid.h.size) { true }; val r2 = c.par(n) { k -> fit(views[k], c.cams[k], { cam -> outline(cam, a2, p2, on2, parts, bars) }, false, if (trust) 0.1 else 1.5, st) }
             log.append("部品すべてでの一致 中央 %.2f 向きの直し 最大 %.1f°\n".format(java.util.Locale.US, r2.map { it.second }.sorted()[n / 2], r2.indices.maxOf { k -> Math.toDegrees(acos(((0..8).sumOf { r2[k].first.p[it] * c.cams[k].p[it] } - 1).div(2).coerceIn(-1.0, 1.0))) })); r2.forEachIndexed { k, r -> if (r.second > 0.8 * sc[k]) c.cams[k] = r.first } }
         val all = listOf(solid) + parts; log.append(all.joinToString("\n") + "\n" + bars.joinToString("") { "$it\n" } + "回転体の仕上げ ${sec()}\n")
-        return Result((0 until n).map { pose(c.cams[it].p) }, all, bars, cup, mesh(all, bars, cup, bed, see), log.toString(), see?.let { wall(solid, it) })
+        return Result((0 until n).map { pose(c.cams[it].p) }, all, bars, cup, mesh(all, bars, cup, bed, see), log.toString(), see?.let { wall(solid, it) }).also { it.patches = patches }
     }
 
     /** 全部の写真での一致の図から、確かな筋（短い区間も）を拾い、いちばん外側をつないで側面にする */
@@ -418,25 +418,36 @@ object ScanLathe {
     private fun mesh(ss0: List<Solid>, bars: List<ScanForms.Bar>, cup: Double, bed: Double, see: Solid?): Mesh {
         // 二重の容器では、本体は外壁が透ける所より上だけにし、内側の側面を別の部品として足す（外壁は wall）
         val ss = if (see == null) ss0 else { val s = ss0[0]; val t = see.h.last(); val k = s.h.indices.filter { s.h[it] > t }; listOf(Solid(s.o, s.d, doubleArrayOf(t) + k.map { s.h[it] }, doubleArrayOf(s.radius(t)) + k.map { s.r[it] }, s.score)) + ss0.drop(1) + see }
-        val p = FloatList(); val f = IntList(); var n = 0
-        fun tube(rows: List<List<DoubleArray>>) { val b = n; val m = rows[0].size; for (r in rows) for (x in r) { p.add(x[0].toFloat(), x[1].toFloat(), x[2].toFloat()); n++ }
-            for (i in 0 until rows.size - 1) for (j in 0 until m) { val a = b + i * m + j; val c = b + i * m + (j + 1) % m; f.add(a, a + m, c); f.add(c, a + m, c + m) }
-            for (e in 0..1) { val r = rows[if (e == 0) 0 else rows.size - 1]; val q = b + (if (e == 0) 0 else rows.size - 1) * m; p.add((r.sumOf { it[0] } / m).toFloat(), (r.sumOf { it[1] } / m).toFloat(), (r.sumOf { it[2] } / m).toFloat()); for (j in 0 until m) if (e == 0) f.add(n, q + j, q + (j + 1) % m) else f.add(n, q + (j + 1) % m, q + j); n++ } }
-        for ((k, s) in ss.withIndex()) { val seg = if (k == 0 || s === see) SEG else SEG / 2; var pr = simplify(s.h.indices.map { doubleArrayOf(s.h[it], s.r[it]) }, 0.0003)
-            // 長い母線は写真を貼る都合で分ける
-            pr = pr.flatMapIndexed { i, a -> if (i == pr.size - 1) listOf(a) else { val b = pr[i + 1]; val m = max(1, (hypot(b[0] - a[0], b[1] - a[1]) / (s.r.max() * 0.35)).roundToInt()); (0 until m).map { t -> doubleArrayOf(a[0] + (b[0] - a[0]) * t / m, a[1] + (b[1] - a[1]) * t / m) } } }
-            val rows = ArrayList(pr); if (k == 0 && cup > 0) { val t = s.h.last(); val low = bed; rows += doubleArrayOf(t, s.r.last() - cup); val m = 5; for (i in 1..m) { val h = t + (low - t) * i / m; rows += doubleArrayOf(h, s.radius(h) - cup) }; rows += doubleArrayOf(low, rows.last()[1] * 0.5) } else rows += doubleArrayOf(s.h.last(), s.r.last() * 0.5); rows.add(0, doubleArrayOf(s.h[0], s.r[0] * 0.5))
+        val out = ArrayList<ScanBake.Patch>(); val sup = ArrayList<List<List<DoubleArray>>>(); fun tube(rows: List<List<DoubleArray>>) { sup += rows }
+        for ((k, s) in ss.withIndex()) { val seg = if (k == 0 || s === see) SEG else SEG / 2; val step = s.r.max() * 0.12
+            val pr = ease(s.h, s.r).let { l -> l.flatMapIndexed { i, a -> if (i == l.size - 1) listOf(a) else { val b = l[i + 1]; val m = max(1, (hypot(b[0] - a[0], b[1] - a[1]) / step).roundToInt()); (0 until m).map { t -> doubleArrayOf(a[0] + (b[0] - a[0]) * t / m, a[1] + (b[1] - a[1]) * t / m) } } } }
+            val rows = ArrayList(pr); val t = s.h.last(); val rt = rows.last()[1]
+            // 平らなふた・底も、中心までの輪で（三角形の扇にしない）
+            fun disc(h: Double, r: Double) = listOf(0.8, 0.6, 0.4, 0.2, 0.002).map { doubleArrayOf(h, r * it) }
+            if (k == 0 && cup > 0) { // 縁は半円に丸め、内側の底の隅も丸める
+                val c = cup / 2; while (rows.size > 2 && rows.last()[0] > t - c) rows.removeAt(rows.size - 1); for (i in 0..6) { val g = PI * i / 6; rows += doubleArrayOf(t - c + c * sin(g), rt - c + c * cos(g)) }
+                fun wall(h: Double): Double { val i = pr.indexOfLast { it[0] <= h }.coerceIn(0, pr.size - 2); val f = (h - pr[i][0]) / (pr[i + 1][0] - pr[i][0] + 1e-12); return pr[i][1] + (pr[i + 1][1] - pr[i][1]) * f - cup }
+                val fr = 0.12 * rt; val m = max(3, ((t - c - bed - fr) / step).roundToInt()); for (i in 1..m) { val h = t - c + (bed + fr - t + c) * i / m; rows += doubleArrayOf(h, wall(h)) }
+                val rb = wall(bed + fr); for (i in 1..5) { val g = PI / 2 * i / 5; rows += doubleArrayOf(bed + fr - fr * sin(g), rb - fr + fr * cos(g)) }; rows += disc(bed, rb - fr) } else rows += disc(t, rt)
+            rows.addAll(0, disc(rows[0][0], rows[0][1]).asReversed())
             tube(rows.map { q -> (0 until seg).map { a -> val g = 2 * PI * a / seg; DoubleArray(3) { s.o[it] + q[0] * s.d[it] + q[1] * (cos(g) * s.ex[it] + sin(g) * s.ey[it]) } } }) }
-        for (b in bars) { val m = 14; tube(b.path.indices.map { i -> val t = ScanSurf.unit(sub(b.path[min(i + 1, b.path.size - 1)], b.path[max(i - 1, 0)])); val nb = ScanSurf.unit(b.n.let { q -> val k = dot(q, t); DoubleArray(3) { q[it] - k * t[it] } }); val na = ScanSurf.crossD(nb, t)
-            (0 until m).map { a -> val g = 2 * PI * a / m; DoubleArray(3) { b.path[i][it] + b.a * cos(g) * na[it] + b.b * sin(g) * nb[it] } } }) }
-        val pos = p.toArray(); val idx = f.toArray(); orient(pos, idx); val m = Mesh(pos, FloatArray(pos.size), IntArray(pos.size / 3) { 0x808080 }, FloatArray(pos.size / 3) { 1f }, idx); ScanSimplify.vertexNormals(m); return m
+        for (b in bars) { val m = 20; val rows = b.path.indices.map { i -> val t = ScanSurf.unit(sub(b.path[min(i + 1, b.path.size - 1)], b.path[max(i - 1, 0)])); val nb = ScanSurf.unit(b.n.let { q -> val k = dot(q, t); DoubleArray(3) { q[it] - k * t[it] } }); val na = ScanSurf.crossD(nb, t)
+            (0 until m).map { a -> val g = 2 * PI * a / m; DoubleArray(3) { b.path[i][it] + b.a * cos(g) * na[it] + b.b * sin(g) * nb[it] } } }
+            fun cap(r: List<DoubleArray>, c: DoubleArray) = r.map { x -> DoubleArray(3) { c[it] + (x[it] - c[it]) * 0.01 } }
+            tube(listOf(cap(rows[0], b.path[0])) + rows + listOf(cap(rows.last(), b.path.last()))) }
+        // 外向きにそろえる（格子の列の向きを逆にする）
+        for (r0 in sup) { var v = 0.0; val c = DoubleArray(3) { k -> r0.sumOf { r -> r.sumOf { it[k] } } / (r0.size * r0[0].size) }; for (i in 0 until r0.size - 1) for (j in r0[0].indices) { val a = sub(r0[i][j], c); val b = sub(r0[i + 1][j], c); val d = sub(r0[i][(j + 1) % r0[0].size], c); val e = sub(r0[i + 1][(j + 1) % r0[0].size], c); v += dot(a, ScanSurf.crossD(b, d)) + dot(d, ScanSurf.crossD(b, e)) }
+            val r = if (v < 0) r0.map { it.asReversed() } else r0; out += ScanBake.Patch(r.size, r[0].size, DoubleArray(r.size * r[0].size * 3) { r[it / 3 / r[0].size][it / 3 % r[0].size][it % 3] }, true) }
+        patches = out; val nv = out.sumOf { it.rows * it.cols }; val pos = FloatArray(nv * 3); val f = IntList(); var n = 0
+        for (g in out) { for (i in g.p.indices) pos[n * 3 + i] = g.p[i].toFloat(); for (i in 0 until g.rows - 1) for (j in 0 until g.cols) { val a = n + i * g.cols + j; val c = n + i * g.cols + (j + 1) % g.cols; f.add(a, a + g.cols, c); f.add(c, a + g.cols, c + g.cols) }; n += g.rows * g.cols }
+        val m = Mesh(pos, FloatArray(pos.size), IntArray(nv) { 0x808080 }, FloatArray(nv) { 1f }, f.toArray()); ScanSimplify.vertexNormals(m); return m
     }
-    /** つながった部品ごとに、体積が正（外向き）になるように向きをそろえる */
-    private fun orient(p: FloatArray, f: IntArray) { val par = IntArray(p.size / 3) { it }; fun find(x: Int): Int { var a = x; while (par[a] != a) { par[a] = par[par[a]]; a = par[a] }; return a }
-        for (t in 0 until f.size / 3) { par[find(f[t * 3])] = find(f[t * 3 + 1]); par[find(f[t * 3 + 1])] = find(f[t * 3 + 2]) }; val vol = HashMap<Int, Double>()
-        fun x(i: Int, k: Int) = p[i * 3 + k].toDouble()
-        for (t in 0 until f.size / 3) { val a = f[t * 3]; val b = f[t * 3 + 1]; val c = f[t * 3 + 2]; vol.merge(find(a), x(a, 0) * (x(b, 1) * x(c, 2) - x(b, 2) * x(c, 1)) - x(a, 1) * (x(b, 0) * x(c, 2) - x(b, 2) * x(c, 0)) + x(a, 2) * (x(b, 0) * x(c, 1) - x(b, 1) * x(c, 0)), Double::plus) }
-        for (t in 0 until f.size / 3) if (vol[find(f[t * 3])]!! < 0) { val q = f[t * 3 + 1]; f[t * 3 + 1] = f[t * 3 + 2]; f[t * 3 + 2] = q } }
+    private var patches: List<ScanBake.Patch> = emptyList()
+    /** 側面のでこぼこ（半画素ほどの読み取りの揺れ）を除く：直線・2 次・3 次の曲線のうち、0.7 mm 以内で合ういちばん単純なもの。どれも合わなければ折れ線 */
+    private fun ease(h: DoubleArray, r: DoubleArray): List<DoubleArray> { val n = h.size; val c = (h[0] + h[n - 1]) / 2; val w = (h[n - 1] - h[0]) / 2
+        for (deg in 1..3) { val m = deg + 1; val A = DoubleArray(m * m); val b = DoubleArray(m); fun x(i: Int): Double { return (h[i] - c) / w }; for (i in 0 until n) { val v = DoubleArray(m); v[0] = 1.0; for (k in 1 until m) v[k] = v[k - 1] * x(i); for (a in 0 until m) { b[a] += v[a] * r[i]; for (e in 0 until m) A[a * m + e] += v[a] * v[e] } }
+            val s = solve(A, b, m) ?: continue; fun f(t: Double): Double { var o = 0.0; for (k in deg downTo 0) o = o * t + s[k]; return o }; val e = (0 until n).map { abs(f(x(it)) - r[it]) }.sorted(); if (e[(n * 0.95).toInt().coerceAtMost(n - 1)] < 0.0007) { val q = if (deg == 1) 1 else 12; return (0..q).map { doubleArrayOf(h[0] + (h[n - 1] - h[0]) * it / q, f(-1 + 2.0 * it / q)) } } }
+        return simplify(h.indices.map { doubleArrayOf(h[it], r[it]) }, 0.0003) }
     private fun simplify(p: List<DoubleArray>, tol: Double): List<DoubleArray> { if (p.size < 3) return p; val a = p[0]; val b = p.last(); val l = hypot(b[0] - a[0], b[1] - a[1]) + 1e-12; var m = 0.0; var k = 0
         for (i in 1 until p.size - 1) { val e = abs((b[0] - a[0]) * (p[i][1] - a[1]) - (b[1] - a[1]) * (p[i][0] - a[0])) / l; if (e > m) { m = e; k = i } }
         return if (m < tol) listOf(a, b) else simplify(p.subList(0, k + 1), tol).dropLast(1) + simplify(p.subList(k, p.size), tol) }
@@ -487,7 +498,7 @@ object ScanLathe {
     private const val G0 = 4.0      // 輪郭とみなす勾配の強さ [階調/画素]
     private const val WIN = 10      // 始めの区間の写真の枚数
     const val MIN_WINDOW = 0.42; const val MIN_MEDIAN = 0.55; const val MIN_RING = 0.36; const val MIN_VIEW = 0.3; const val MIN_RIDGE = 0.26; const val MIN_EXTRA = 0.33; const val MIN_BAR = 0.33
-    private const val SEG = 64
+    private const val SEG = 96
 }
 
 /**

@@ -22,6 +22,9 @@ import kotlin.math.sqrt
  *     模様のない面（黒いスピーカーの側面）の穴が埋まる
  * 実験の結果：作業環境の C で 1 枚 11 秒（960×540・128 面）。アプリでは 640×360・64 面・並列で数十秒の見込み。
  */
+/** 手元の道具用：測り直す前の形を書き出す */
+internal var ScanZoomDump: ((String, Mesh, IntArray?, List<DoubleArray>?, List<ScanCard.Card>) -> Unit)? = null
+
 object ScanRefine {
     /** 写真 1 枚（縮めた灰色・色・内部パラメータ・カメラ→世界の姿勢） */
     class Img(val w: Int, val h: Int, val gray: FloatArray, val rgb: IntArray, val k: Intrinsics, val pose: Pose) {
@@ -994,12 +997,12 @@ object ScanRefine {
     }
 
     /** 部品から作った面 m に写真を貼るだけ（v0.107.0、ScanLathe）。深度は使わないので一致は 1 とする */
-    fun paint(m: Mesh, clear: Mesh?, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
+    fun paint(m: Mesh, patches: List<ScanBake.Patch>, clear: Mesh?, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
         progress("写真を貼る", 0, 1)
         // 頂点の色は点群用。写真を貼る方が主なので、メモリが足りなければ半分の写真で
         try { recolor(m, imgs, threads) } catch (e: Throwable) { if (generateSequence(e) { it.cause }.none { it is OutOfMemoryError }) throw e; System.gc(); recolor(m, imgs.filterIndexed { i, _ -> i % 3 == 0 }, 1) }
         val vox = max(0.0015f, size / 160); val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox * 4, depthMaxM = 3f), center, size)
-        val l = StringBuilder(); val tx = try { ScanTexture.run(m, imgs, hiScale, hi) } catch (e: Exception) { l.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
+        val l = StringBuilder(); val tx = try { if (patches.isEmpty()) ScanTexture.run(m, imgs, hiScale, hi) else ScanBake.run(patches, imgs, hiScale, hi, threads) } catch (e: Exception) { l.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         tx?.clear = clear
         return Result(t, m, l.toString() + (tx?.log ?: ""), 1f, tx)
     }
@@ -1014,14 +1017,23 @@ object ScanRefine {
         val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s).also { log.append(ScanBox.lastLog) }
         val mesh = bx?.mesh ?: sp?.mesh ?: s; val plane = bx?.plane ?: sp?.plane; val planes = bx?.planes ?: sp?.planes
         // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
+        var front: ScanFront.Out? = null
         val rp = if (plane == null || planes == null || texHi == null || System.getProperty("s3d.relief") == "0") null else try {
             val maps = ScanRelief.measure(mesh, plane, planes, s, imgs.map { it.pose }, bx != null) { k -> texHi(k) }
             log.append(ScanRelief.lastLog)
-            if (maps.isEmpty()) null else ScanRelief.displace(mesh, plane, maps, if (bx != null) 0.8f else ScanRelief.TOL_MM).also { log.append(ScanRelief.lastLog); lap("relief") }
+            // v0.109.0：箱の面の部品（ユニット・ホーン・奥まった板）は式で決まる形にする。見つかった面は凹凸の地図で動かさない
+            if (bx != null && System.getProperty("s3d.front") != "0") try { front = ScanFront.run(mesh, plane, planes, maps, imgs.map { it.pose }, { k -> texHi(k) }, 4, log); lap("front ${front?.handled}") } catch (e: OutOfMemoryError) { log.append("front failed: out of memory\n") }
+            val rest = maps.filter { it.plane !in (front?.handled ?: emptySet()) }
+            if (rest.isEmpty()) null else ScanRelief.displace(front?.mesh ?: mesh, front?.plane ?: plane, rest, if (bx != null) 0.8f else ScanRelief.TOL_MM).also { log.append(ScanRelief.lastLog); lap("relief") }
         } catch (e: OutOfMemoryError) { log.append("relief failed: out of memory\n"); null }
         // v0.108.0：薄い板（貼り紙・札）は形に残らないので、四隅から作って足す
         val cards = try { findCards?.invoke(log) ?: emptyList() } catch (e: OutOfMemoryError) { log.append("cards failed: out of memory\n"); emptyList() }; if (findCards != null) lap("cards ${cards.size}")
-        val m0 = rp?.first ?: mesh; val p0 = rp?.second ?: plane; val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
-        return ScanTexture.run(fm, imgs, hiScale, texPaint ?: texHi, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount) to log.toString()
+        var m0 = rp?.first ?: front?.mesh ?: mesh; var p0 = rp?.second ?: front?.plane ?: plane
+        // v0.109.0：形が信頼できない所（蛇口・札の支えなど）だけ、拡大した写真で測り直す。箱・回転体の物には使わない
+        if (bx == null && texHi != null && System.getProperty("s3d.zoom") != "0") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
+            try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
+        val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
+        val ph = texPaint ?: texHi; val signs = if (cards.isEmpty() || ph == null) emptyList() else try { ScanSign.compose(cards, fm, imgs, (imgs[0].w * hiScale + 0.5f).toInt(), ph, 4, log).also { lap("signs ${it.size}") } } catch (e: OutOfMemoryError) { log.append("signs failed: out of memory\n"); emptyList() }
+        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs).also { r -> front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
     }
 }

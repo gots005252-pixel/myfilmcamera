@@ -2,6 +2,7 @@ package com.myfilmcamera.scan3d
 import java.io.File
 /** 姿勢の調整を飛ばして形から作り直す：<Scan_dir> <Harness の出力（poses.txt・ba.bin・obs.txt・floor.txt）> <out.glb>。-Ds3d.width= で幅 */
 fun main(a: Array<String>) {
+    ScanZoomDump = { f, m, p, pl, c -> java.io.ObjectOutputStream(File(f).outputStream().buffered()).use { o -> o.writeObject(arrayOf(m.positions, m.indices, m.colors, p, pl?.toTypedArray(), c.map { arrayOf(it.p, it.n) }.toTypedArray())) } }
     val js = File(a[0], "scan.json").readText(); val b = nums(Regex("\"box\":\\s*\\{[^}]*\\}").find(js)!!.value); val L = File(a[1], "poses.txt").readLines().map { it.split(" ") }; val K = L.last().drop(1).map { it.toDouble() }; val ps = L.dropLast(1)
     val pose = ps.map { l -> Pose(FloatArray(9) { l[1 + it].toFloat() }, FloatArray(3) { l[10 + it].toFloat() }) }; val fl = File(a[1], "floor.txt").readText().trim().toFloat(); val refW = System.getProperty("s3d.width").toInt()
     fun img(i: Int, ow: Int, half: Boolean): ScanRefine.Img { val (p, w, h) = readPx(File(a[0], ps[i][0]), half); val s = w / 1280.0; return ScanRefine.undistortImg(p, w, h, K[0] * s, K[1] * s, (K[2] + .5) * s - .5, (K[3] + .5) * s - .5, K[4], K[5], ow, ow * h / w, pose[i]) }

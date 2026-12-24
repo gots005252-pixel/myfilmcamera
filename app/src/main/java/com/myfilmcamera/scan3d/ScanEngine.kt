@@ -878,7 +878,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         Matrix.setLookAtM(view, 0, c[0] + ex * d, c[1] + ey * d, c[2] + ez * d, c[0], c[1], c[2], 0f, 1f, 0f)
         Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
         gl.drawMesh(mvp, mModel, floatArrayOf(ex, ey, ez))
-        viewClear?.let { gl.drawFill(it, it.size / 6, mvp, ScanGl.CLEAR_TINT) }
+        viewClear?.let { gl.drawFill(it, it.size / 6, mvp, viewTex?.clearTint ?: ScanGl.CLEAR_TINT) }
     }
 
     private fun margin() = 2 * params.voxelFor(boxSize)

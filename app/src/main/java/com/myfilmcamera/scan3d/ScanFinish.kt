@@ -266,7 +266,7 @@ object ScanFinish {
                     ba.k1, ba.k2, w, h, posed(i)), gains, i)
             }
         }
-        val r = if (lathe != null) ScanRefine.paint(lathe.mesh, lathe.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
+        val r = if (lathe != null) ScanRefine.paint(lathe.mesh, lathe.patches, lathe.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
             ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)),
             hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress, texPaint)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()

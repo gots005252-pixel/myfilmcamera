@@ -56,9 +56,11 @@ object ScanTexture {
         fun png(): ByteArray = encodePng(atlas, size, size)
         /** アプリの中で見る形（v0.70.0）：減らした面と、貼った写真 */
         fun viewMesh() = Mesh(positions, normals, colors, FloatArray(vertexCount), indices)
-        fun viewTex() = ViewTex(uvs, atlas, size, size).also { it.clear = clear }
+        fun viewTex() = ViewTex(uvs, atlas, size, size).also { it.clear = clear; it.clearTint = clearTint }
         /** v0.108.0：透けて見える壁（透明な容器の外側）。写真は貼らず、半透明で描く */
         var clear: Mesh? = null
+        /** その色と透け具合（透明な壁は白っぽく薄く、スピーカーの網は黒っぽく） */
+        var clearTint = floatArrayOf(0.85f, 0.9f, 0.93f, 0.22f)
     }
 
     /**
@@ -66,7 +68,9 @@ object ScanTexture {
      * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
      */
     fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null,
-            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE): Result {
+            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE, signs: List<ScanSign.View> = emptyList()): Result {
+        // signs：imgs の終わりに足した仮の写真（ScanSign）。札の、その面だけに使う
+        val sign0 = imgs.size - signs.size
         // cardFrom：この番号から後の三角形は貼り紙・札（ScanCard）。白い紙は「光の反射」「色の外れ」とみなさない
         val nt = m.triangleCount; val ni = imgs.size; val p = m.positions; val F = m.indices
         // 三角形の法線と重心
@@ -127,6 +131,7 @@ object ScanTexture {
                 val l = sqrt(dx * dx + dy * dy + dz * dz); dx /= l; dy /= l; dz /= l
                 val cs = sgn * (dx * tn[t * 3] + dy * tn[t * 3 + 1] + dz * tn[t * 3 + 2])
                 if (cs < MIN_COS) continue
+                if (k >= sign0) { if (t >= cardFrom && (t - cardFrom) / ScanCard.TRIS == signs[k - sign0].key) score[t * ni + k] = 1e6f * cs; continue }
                 val vis = if (ar < 1f) 1f else min(1f, cnt[t] / ar)
                 if (vis < MIN_VISIBLE || (t < cardFrom && cnt[t] > 0 && spec[t] * 3 > cnt[t])) continue
                 score[t * ni + k] = max(ar, 0.5f) * cs * cs * (if (t >= cardFrom && cnt[t] > 0) 1.05f - spec[t].toFloat() / cnt[t] else 1f)
@@ -778,4 +783,4 @@ object ScanTexture {
 }
 
 /** アプリの中で見るテクスチャ（v0.70.0）。uvs は頂点ごとの (u, v)（glTF と同じく左上が原点）、rgb は 0xRRGGBB で上の行から */
-class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int) { var clear: Mesh? = null }
+class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int) { var clear: Mesh? = null; var clearTint = floatArrayOf(0.85f, 0.9f, 0.93f, 0.22f) }
