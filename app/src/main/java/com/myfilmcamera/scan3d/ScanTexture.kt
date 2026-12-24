@@ -56,7 +56,9 @@ object ScanTexture {
         fun png(): ByteArray = encodePng(atlas, size, size)
         /** アプリの中で見る形（v0.70.0）：減らした面と、貼った写真 */
         fun viewMesh() = Mesh(positions, normals, colors, FloatArray(vertexCount), indices)
-        fun viewTex() = ViewTex(uvs, atlas, size, size)
+        fun viewTex() = ViewTex(uvs, atlas, size, size).also { it.clear = clear }
+        /** v0.108.0：透けて見える壁（透明な容器の外側）。写真は貼らず、半透明で描く */
+        var clear: Mesh? = null
     }
 
     /**
@@ -775,4 +777,4 @@ object ScanTexture {
 }
 
 /** アプリの中で見るテクスチャ（v0.70.0）。uvs は頂点ごとの (u, v)（glTF と同じく左上が原点）、rgb は 0xRRGGBB で上の行から */
-class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int)
+class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int) { var clear: Mesh? = null }

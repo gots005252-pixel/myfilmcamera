@@ -283,8 +283,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var viewCenter = floatArrayOf(0f, 0f, 0f)
     private var viewRadius = 0.1f
 
+    @Volatile private var viewClear: FloatArray? = null   // 透ける壁の三角形（位置・色）
     private fun showModel(m: Mesh?, tex: ViewTex? = null) {
         viewMesh = m; viewTex = tex; meshChanged = true
+        viewClear = tex?.clear?.let { c -> FloatArray(c.indices.size * 6) { i -> if (i % 6 < 3) c.positions[c.indices[i / 6] * 3 + i % 6] else 1f } }
         if (m != null && m.vertexCount > 0) {
             val mn = FloatArray(3) { Float.MAX_VALUE }; val mx = FloatArray(3) { -Float.MAX_VALUE }
             for (i in 0 until m.vertexCount) for (c in 0 until 3) { val v = m.positions[i * 3 + c]; if (v < mn[c]) mn[c] = v; if (v > mx[c]) mx[c] = v }
@@ -876,6 +878,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         Matrix.setLookAtM(view, 0, c[0] + ex * d, c[1] + ey * d, c[2] + ez * d, c[0], c[1], c[2], 0f, 1f, 0f)
         Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
         gl.drawMesh(mvp, mModel, floatArrayOf(ex, ey, ez))
+        viewClear?.let { gl.drawFill(it, it.size / 6, mvp, ScanGl.CLEAR_TINT) }
     }
 
     private fun margin() = 2 * params.voxelFor(boxSize)

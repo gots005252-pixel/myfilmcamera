@@ -200,10 +200,10 @@ internal class ScanGl {
     }
 
     /** v0.101.0：半透明の塗り（頂点は draw と同じ並び、3 頂点で 1 枚）。奥行きは書かない */
-    fun drawFill(d: FloatArray, n: Int, mvp: FloatArray) {
+    fun drawFill(d: FloatArray, n: Int, mvp: FloatArray, tint: FloatArray = FACE_TINT) {
         if (n < 3) return
         GLES20.glEnable(GLES20.GL_BLEND); GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA); GLES20.glDepthMask(false)
-        draw(d, n, GLES20.GL_TRIANGLES, mvp, 1f, FACE_TINT)
+        draw(d, n, GLES20.GL_TRIANGLES, mvp, 1f, tint)
         GLES20.glDepthMask(true); GLES20.glDisable(GLES20.GL_BLEND)
     }
 
@@ -233,6 +233,8 @@ internal class ScanGl {
     }
 
     companion object {
+        /** 透明な容器の壁 */
+        val CLEAR_TINT = floatArrayOf(0.85f, 0.9f, 0.93f, 0.16f)
         private val NO_TINT = floatArrayOf(0f, 0f, 0f, 0f)
         private val FACE_TINT = floatArrayOf(0f, 0.35f, 1f, 0.25f)
         private val POINT_TINT = floatArrayOf(0.85f, 0.85f, 0.85f, 0.35f)

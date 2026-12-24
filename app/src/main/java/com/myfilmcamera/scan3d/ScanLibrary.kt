@@ -74,7 +74,11 @@ object ScanLibrary {
             val iv2 = views.getJSONObject(json.getJSONArray("images").getJSONObject(0).getInt("bufferView"))
             val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, binStart + iv2.optInt("byteOffset", 0), iv2.getInt("byteLength")) ?: return@runCatching null
             val px = IntArray(bmp.width * bmp.height); bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-            val t = ViewTex(uv, px, bmp.width, bmp.height); bmp.recycle(); t
+            val t = ViewTex(uv, px, bmp.width, bmp.height); bmp.recycle()
+            // v0.108.0：透ける壁（2 つ目のプリミティブ）
+            runCatching { val ps = json.getJSONArray("meshes").getJSONObject(0).getJSONArray("primitives"); if (ps.length() > 1) { val q = ps.getJSONObject(1); val at = q.getJSONObject("attributes"); val cp = floats(at.getInt("POSITION")); val ca = acc.getJSONObject(q.getInt("indices")); val co = binStart + views.getJSONObject(ca.getInt("bufferView")).optInt("byteOffset", 0)
+                t.clear = Mesh(cp, floats(at.getInt("NORMAL")), IntArray(cp.size / 3), FloatArray(cp.size / 3), IntArray(ca.getInt("count")) { b.getInt(co + it * 4) }) } }
+            t
         }.getOrNull()
         return Mesh(pos, nrm, colors, FloatArray(nv), idx) to tex
     }

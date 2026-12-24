@@ -95,7 +95,9 @@ object ScanExport {
         val posBytes = nv * 12; val nrmBytes = nv * 12; val colBytes = nv * 12; val uvBytes = nv * 8; val idxBytes = r.indices.size * 4
         val imgOff = posBytes + nrmBytes + colBytes + uvBytes + idxBytes
         val imgPad = (4 - png.size % 4) % 4
-        val bin = ByteBuffer.allocate(imgOff + png.size + imgPad).order(ByteOrder.LITTLE_ENDIAN)
+        // v0.108.0：透ける壁は 2 つ目のプリミティブ（半透明の材質）。先頭の並びは変えない（古い読み込みでも開ける）
+        val cl = r.clear?.takeIf { it.triangleCount > 0 }; val cOff = imgOff + png.size + imgPad; val cp = (cl?.positions?.size ?: 0) * 4; val ci = (cl?.indices?.size ?: 0) * 4
+        val bin = ByteBuffer.allocate(cOff + 2 * cp + ci).order(ByteOrder.LITTLE_ENDIAN)
         val mn = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE); val mx = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
         for (v in 0 until nv) for (c in 0 until 3) { val x = r.positions[v * 3 + c] - origin[c]; bin.putFloat(x); if (x < mn[c]) mn[c] = x; if (x > mx[c]) mx[c] = x }
         if (nv == 0) { mn.fill(0f); mx.fill(0f) }
@@ -104,11 +106,13 @@ object ScanExport {
         for (x in r.uvs) bin.putFloat(x)
         for (i in r.indices) bin.putInt(i)
         bin.put(png); repeat(imgPad) { bin.put(0) }
+        val cn = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE); val cx = floatArrayOf(-Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+        cl?.let { c -> for (i in c.positions.indices) { val x = c.positions[i] - origin[i % 3]; bin.putFloat(x); cn[i % 3] = minOf(cn[i % 3], x); cx[i % 3] = maxOf(cx[i % 3], x) }; for (x in c.normals) bin.putFloat(x); for (i in c.indices) bin.putInt(i) }
         val json = """{"asset":{"version":"2.0","generator":${q(generator)}},""" +
             """"extensionsUsed":["KHR_materials_unlit"],"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],""" +
-            """"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}],""" +
+            """"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicFactor":0,"roughnessFactor":1},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}${if (cl == null) "" else """,{"name":"clear","pbrMetallicRoughness":{"baseColorFactor":[0.85,0.9,0.93,0.22],"metallicFactor":0,"roughnessFactor":0.1},"alphaMode":"BLEND","doubleSided":true}"""}],""" +
             """"samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":33071,"wrapT":33071}],"images":[{"bufferView":5,"mimeType":"image/png"}],"textures":[{"sampler":0,"source":0}],""" +
-            """"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"_COLOR":2,"TEXCOORD_0":3},"indices":4,"material":0,"mode":4}]}],""" +
+            """"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"_COLOR":2,"TEXCOORD_0":3},"indices":4,"material":0,"mode":4}${if (cl == null) "" else """,{"attributes":{"POSITION":5,"NORMAL":6},"indices":7,"material":1,"mode":4}"""}]}],""" +
             """"buffers":[{"byteLength":${bin.capacity()}}],""" +
             """"bufferViews":[""" +
             """{"buffer":0,"byteOffset":0,"byteLength":$posBytes,"target":34962},""" +
@@ -116,13 +120,13 @@ object ScanExport {
             """{"buffer":0,"byteOffset":${posBytes + nrmBytes},"byteLength":$colBytes,"target":34962},""" +
             """{"buffer":0,"byteOffset":${posBytes + nrmBytes + colBytes},"byteLength":$uvBytes,"target":34962},""" +
             """{"buffer":0,"byteOffset":${posBytes + nrmBytes + colBytes + uvBytes},"byteLength":$idxBytes,"target":34963},""" +
-            """{"buffer":0,"byteOffset":$imgOff,"byteLength":${png.size}}],""" +
+            """{"buffer":0,"byteOffset":$imgOff,"byteLength":${png.size}}${if (cl == null) "" else """,{"buffer":0,"byteOffset":$cOff,"byteLength":$cp,"target":34962},{"buffer":0,"byteOffset":${cOff + cp},"byteLength":$cp,"target":34962},{"buffer":0,"byteOffset":${cOff + 2 * cp},"byteLength":$ci,"target":34963}"""}],""" +
             """"accessors":[""" +
             """{"bufferView":0,"componentType":5126,"count":$nv,"type":"VEC3","min":[${f(mn[0])},${f(mn[1])},${f(mn[2])}],"max":[${f(mx[0])},${f(mx[1])},${f(mx[2])}]},""" +
             """{"bufferView":1,"componentType":5126,"count":$nv,"type":"VEC3"},""" +
             """{"bufferView":2,"componentType":5126,"count":$nv,"type":"VEC3"},""" +
             """{"bufferView":3,"componentType":5126,"count":$nv,"type":"VEC2"},""" +
-            """{"bufferView":4,"componentType":5125,"count":${r.indices.size},"type":"SCALAR"}]}"""
+            """{"bufferView":4,"componentType":5125,"count":${r.indices.size},"type":"SCALAR"}${if (cl == null) "" else """,{"bufferView":6,"componentType":5126,"count":${cl.vertexCount},"type":"VEC3","min":[${f(cn[0])},${f(cn[1])},${f(cn[2])}],"max":[${f(cx[0])},${f(cx[1])},${f(cx[2])}]},{"bufferView":7,"componentType":5126,"count":${cl.vertexCount},"type":"VEC3"},{"bufferView":8,"componentType":5125,"count":${cl.indices.size},"type":"SCALAR"}"""}]}"""
         var jb = json.toByteArray(Charsets.UTF_8)
         jb = jb + ByteArray((4 - jb.size % 4) % 4) { 0x20 }
         val bb = bin.array()
