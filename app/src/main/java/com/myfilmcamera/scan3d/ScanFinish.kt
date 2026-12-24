@@ -62,6 +62,8 @@ object ScanFinish {
         val isCancel: (Throwable) -> Boolean = { false },
         /** レンズの焦点距離 [m]（ブリージングの補正、0 なら補正しない） */
         val lensFocalM: Float = 0f,
+        /** 使う写真の上限（メモリ不足でやり直すときに減らす） */
+        val maxPhotos: Int = MAX_PHOTOS,
     )
 
     class Output(
@@ -132,7 +134,7 @@ object ScanFinish {
         val t0 = System.nanoTime()
         fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
         val ck = inp.ck; val threads = inp.threads
-        val cap = System.getProperty("s3d.max")?.toIntOrNull() ?: MAX_PHOTOS
+        val cap = System.getProperty("s3d.max")?.toIntOrNull() ?: inp.maxPhotos
         val used = if (System.getProperty("s3d.select") == "index") selectPhotos(inp.photos.size, cap) else selectByView(inp.photos, inp.boxCenter, cap)
         val recs = used.map { inp.photos[it] }
         // v0.87.1：ブリージングの補正（画像ごとに基準のピントの画角へ拡大・縮小）。Source の番号は used の番号
@@ -191,6 +193,20 @@ object ScanFinish {
         ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && recs[i].stillPose != null }
         val tB = System.nanoTime()
 
+        // 3.5) 回転体（器・びん・ミルなど）なら、輪郭から軸と側面を求め、写真の位置もその物を基準に直す（v0.107.0）
+        val latheLog = StringBuilder()
+        val lathe = if (System.getProperty("s3d.lathe") == "0") null else try {
+            val doneL = AtomicInteger(0); val s2 = ScanLathe.WIDTH / ScanMatch.WORK_WIDTH.toDouble()
+            val views = parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = readPreview(i); val s = pw.toDouble() / ScanMatch.WORK_WIDTH
+                val w = min(pw, ScanLathe.WIDTH); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose)
+                progress("輪郭", doneL.incrementAndGet(), recs.size); ScanLathe.view(u.rgb, pw, ph, w) }
+            val s = views[0].w / ScanMatch.WORK_WIDTH.toDouble(); val fl0 = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY
+            if (s < s2) latheLog.append("輪郭の幅 ${views[0].w}\n")
+            ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }),
+                doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog) { i, n -> progress("回転体を探しています", i, n) }
+        } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
+        fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])
+
         // 4) 歪み取り・静止画の補正（写真ごとに独立なので並列）。形はプレビュー（調整の姿勢）、直した静止画は貼り付けだけ
         val kBa = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2)
         val fixes = arrayOfNulls<ScanStillFix.Fix>(recs.size)
@@ -207,7 +223,7 @@ object ScanFinish {
             }
             val s2 = pw.toDouble() / ScanMatch.WORK_WIDTH
             val img = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                ba.k1, ba.k2, refW, Math.round(refW.toFloat() * ph / pw), Pose(ba.rot[i], ba.pos[i]))
+                ba.k1, ba.k2, refW, Math.round(refW.toFloat() * ph / pw), posed(i))
             progress("歪み取り・静止画の補正", doneU.incrementAndGet(), recs.size)
             img to col
         }
@@ -244,19 +260,19 @@ object ScanFinish {
             src.preview(used[i], 1)?.let { (px, w, h) ->
                 val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
                 ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                    ba.k1, ba.k2, w, h, Pose(ba.rot[i], ba.pos[i])), gains, i)
+                    ba.k1, ba.k2, w, h, posed(i)), gains, i)
             }
         }
-        val r = ScanRefine.run(imgs, bc, bs, floorY,
+        val r = if (lathe != null) ScanRefine.paint(lathe.mesh, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
             ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)),
             hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress, texPaint)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
         val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
             "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
             "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
-            breathLog + ba.log + undistortLog + fixLog + ScanPhoto.log(gains) +
+            breathLog + ba.log + "# 回転体\n" + latheLog + undistortLog + fixLog + ScanPhoto.log(gains) +
             (fl?.log ?: "floor not found (ARCore %.4f)\n".format(inp.tableY)) + (shape?.log ?: "prior none\n") +
             "box size %.3f (tapped %.3f)\n".format(bs, inp.boxSize) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, MIN_KEPT)
-        return Output(r, used, ba, floorY, fl != null, recs.indices.map { poseOf(it) }, recs.indices.map { stillOk(it) }, useStill, feats.map { it.kp }, log)
+        return Output(r, used, ba, lathe?.solids?.get(0)?.let { (it.o[1] + it.h[0] * it.d[1]).toFloat() } ?: floorY, fl != null || lathe != null, recs.indices.map { if (lathe != null) posed(it) else poseOf(it) }, recs.indices.map { stillOk(it) }, useStill, feats.map { it.kp }, log)
     }
 }

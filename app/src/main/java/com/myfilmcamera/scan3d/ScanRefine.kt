@@ -897,6 +897,7 @@ object ScanRefine {
             val conf = FloatArray(raw[k].second.size) { if (fills[k][it]) 0.35f else (raw[k].second[it].toInt() and 255) / 255f }
             t.integrate(depths[k], conf, im.k, im.pose, im.rgb, im.k)
         }
+        System.getProperty("s3d.dumpfuse")?.let { f -> java.io.File(f).outputStream().use { ScanExport.writeGlb(SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT), floatArrayOf(0f, 0f, 0f), it) } }
         lap("integrate voxel ${t.voxel} voxels ${t.voxelCount} full ${t.full}")
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
@@ -961,6 +962,14 @@ object ScanRefine {
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
+    }
+
+    /** 部品から作った面 m に写真を貼るだけ（v0.107.0、ScanLathe）。深度は使わないので一致は 1 とする */
+    fun paint(m: Mesh, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
+        progress("写真を貼る", 0, 1); recolor(m, imgs, threads)
+        val vox = max(0.0015f, size / 160); val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox * 4, depthMaxM = 3f), center, size)
+        val l = StringBuilder(); val tx = try { ScanTexture.run(m, imgs, hiScale, hi) } catch (e: Exception) { l.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
+        return Result(t, m, l.toString() + (tx?.log ?: ""), 1f, tx)
     }
 
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */

@@ -349,6 +349,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
         surfDraw = null; surfText = ""; surfExec.execute { surf.reset() }
         forms.reset(); formShow = null; formRound++
+        follow = ScanFollow(center, size, tableY); followNs = 0L; followMs = 0L
         starting = true
         worker.execute {
             selector = ScanGuide.KeyframeSelector(params)
@@ -652,11 +653,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val m = 0.1f * max(c - a, d - b)
             intArrayOf((a - m).toInt(), (b - m).toInt(), (c + m).toInt(), (d + m).toInt())
         }
-        liveLastNs = frame.timestamp; liveBusy = true
+        liveLastNs = frame.timestamp; liveBusy = true; val mv = lastMoved
         val ts = frame.timestamp
         liveExec.execute {
             val t0 = System.nanoTime()
             try {
+                followFrame(ts, img.y, w, h, view, mv)
                 val want = phase == Phase.SCANNING && forms.wants(view.pose)
                 ScanLive.detect(ts, img.y, w, h, roi, want)?.let { found ->
                     val res = found.res
@@ -664,10 +666,22 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     if (want) { forms.add(ScanForms.Shot(res, view, found.edges, found.kp, found.des)); findForms(box, size) } else if (phase == Phase.SCANNING) forms.addRest(res, view)
                     if (phase == Phase.SCANNING) live = liveMap.shown(view, box, size).let { s -> formShow?.forms?.let { ScanForms.tidy(s, it) } ?: s }
                     // 時刻 ms 検出（直線 楕円）積み上げ（直線 候補 確定、楕円 候補 確定）深度なし 箱の外
-                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)}" }
+                    synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# live ${res.ts} ${res.ms} ${res.lines.size / 4} ${res.ellipses.size / 5} ${liveMap.stats(box, size)} moved ${mv.joinToString(" ") { "%.4f".format(java.util.Locale.US, it) }}" }
                 }
             } catch (t: Throwable) { diag.error(t) } finally { liveMs = (System.nanoTime() - t0) / 1_000_000; diag.live(liveMs); liveBusy = false }
         }
+    }
+
+    // v0.107.0：物の追従（ScanFollow）。0.6 s おきに輪郭を渡し、別のスレッドで測る
+    @Volatile private var follow: ScanFollow? = null
+    private val followExec = Executors.newSingleThreadExecutor { r -> Thread { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); r.run() }.apply { name = "scan3d-follow" } }
+    private val followBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var followNs = 0L; @Volatile private var followMs = 0L
+    private fun followFrame(ts: Long, y: ByteArray, w: Int, h: Int, view: ScanLiveMap.View, mv: FloatArray) {
+        val f = follow ?: return; if (phase != Phase.SCANNING || ts - followNs < 600_000_000L || !followBusy.compareAndSet(false, true)) return
+        followNs = ts; val v = ScanLathe.view(y, w, h, ScanFollow.WIDTH); val s = ScanFollow.WIDTH / view.k.width.toDouble(); val k = view.k
+        val p = Pose(view.pose.r, FloatArray(3) { view.pose.t[it] + mv[it] })   // ARCore の姿勢に戻す
+        followExec.execute { val t0 = System.nanoTime(); try { f.add(v, p, doubleArrayOf(k.fx * s, k.fy * s, k.cx * s - 0.5, k.cy * s - 0.5)) } catch (e: Throwable) { diag.error(e) } finally { followMs = max(followMs, (System.nanoTime() - t0) / 1_000_000); followBusy.set(false) } }
     }
 
     /** 積み上がった部品を 3D の位置に描く：曲面＝黄、平面＝青（細線）、直線で囲まれた平面＝半透明の青の塗り（v0.101.0）、立体の軸＝紫の一点鎖線（v0.102.0、いつも見える）、直線＝緑、円弧＝赤。物陰と裏側は点線 */
@@ -819,8 +833,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             cam.getProjectionMatrix(proj, 0, 0.05f, 20f)
             cam.getViewMatrix(view, 0)
             a.pose.toMatrix(anchorM, 0)
+            // v0.107.0：座標の基準は ARCore のアンカーでなく物。撮影中に ARCore の世界の中で物がずれた分（ScanFollow が回転体の輪郭から求める。見つからなければ 0）だけ基準を動かす
+            val mv = if (phase == Phase.SCANNING) follow?.moved ?: ZERO3 else ZERO3
+            if (mv !== lastMoved) { lastMoved = mv; lastPos = null }
+            Matrix.translateM(anchorM, 0, mv[0], mv[1], mv[2])
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
-            val rel = a.pose.inverse().compose(cam.pose) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
+            val rel = com.google.ar.core.Pose.makeTranslation(-mv[0], -mv[1], -mv[2]).compose(a.pose.inverse().compose(cam.pose)) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
             updateMotion(frame, rel)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
             gl.drawPoints(mvp, 4f) // v0.93.0：特徴点は半透明の灰色（部品の線を目立たせる）
@@ -888,6 +906,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var lastPosTs = 0L
     private var fastUntil = 0L
 
+    private val ZERO3 = FloatArray(3); private var lastMoved = ZERO3
     private fun updateMotion(frame: Frame, rel: com.google.ar.core.Pose) {
         val b = boxBottom ?: return
         val cx = rel.tx(); val cy = rel.ty() - (b[1] + boxSize / 2); val cz = rel.tz()
@@ -981,6 +1000,14 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
      * 深度の一致が ScanFinish.MIN_KEPT 未満なら使わない（ARCore の深度の面のまま）。
      */
     private fun refine(t: Tsdf): ScanRefine.Result? {
+        // v0.107.0：水道の記録（箱 0.9 m、写真 420 枚）でメモリ不足になり、仕上げが丸ごと無くなっていた。落ちたら写真と幅を減らしてやり直す
+        forms.reset()   // 代表コマの輪郭・深度を手放す（見いだした形 formShow は残る）
+        for ((k, cap) in intArrayOf(ScanFinish.MAX_PHOTOS, 60, 45).withIndex()) { val r = refine(t, cap, if (k == 0) null else if (k == 1) 448 else 400); if (r != null || !refineOom) return r; System.gc() }
+        return null
+    }
+    private var refineOom = false
+    private fun refine(t: Tsdf, cap: Int, width: Int?): ScanRefine.Result? {
+        refineOom = false
         val ck = colorK ?: return null
         return try {
             val files = jpegs.toMap()
@@ -1000,7 +1027,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
             val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(it.pose, it.segment, stills[it.index]?.pose, it.focusD, stills[it.index]?.s?.focusDiopter ?: -1f) }, source, ck,
-                t.boxCenter, t.boxSize, tableY, threads, isCancel = { it is BuildCancelled }, lensFocalM = lensFocalM())) { s, i, n ->
+                t.boxCenter, t.boxSize, tableY, threads, isCancel = { it is BuildCancelled }, lensFocalM = lensFocalM(), width = width, maxPhotos = cap)) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
             usedIdx = o.used.map { got[it].index }
@@ -1013,6 +1040,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (!o.ok) { message = "仕上げの照合が足りず、ARCore の面のままにしました（深度の一致 %.0f%%）".format(o.result.kept * 100); null } else o.result
         } catch (e: Throwable) {
             if (cancelBuild || e is BuildCancelled || e.cause is BuildCancelled) throw BuildCancelled()
+            refineOom = e is OutOfMemoryError
             diag.error(e); diag.refineLog = "failed ${e.javaClass.simpleName}: ${e.message}" + e.stackTrace.take(4).joinToString("") { " @${it.fileName}:${it.lineNumber}" }; message = null; null
         }
     }
@@ -1238,7 +1266,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (recFile.length() > 0) write(dir, "preview.mp4", "video/mp4") { out -> recFile.inputStream().use { it.copyTo(out) } }
         val rec = synchronized(recLines) { recLines.joinToString("\n", postfix = "\n") }
         if (rec.length > 1) write(dir, "rec_poses.txt", "text/plain") { it.write(rec.toByteArray(Charsets.UTF_8)) }
-        val parts = surfText + (formShow?.forms?.let { f -> "\n# 形 ${forms.times}\n閉じた輪 ${f.curves.count { it.closed }} 曲線 ${f.curves.count { !it.closed }}\n" + (f.bodies + f.bars).joinToString("") { "$it\n" } } ?: "") + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
+        val parts = (follow?.let { "# 物の追従 ${it.log} 動いた量 mm ${it.moved.joinToString(" ") { m -> "%.1f".format(java.util.Locale.US, m * 1000) }} 一致 %.2f 所要 $followMs ms\n".format(java.util.Locale.US, it.last) } ?: "") + surfText + (formShow?.forms?.let { f -> "\n# 形 ${forms.times}\n閉じた輪 ${f.curves.count { it.closed }} 曲線 ${f.curves.count { !it.closed }}\n" + (f.bodies + f.bars).joinToString("") { "$it\n" } } ?: "") + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
             "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" + (l.bends.map { "bend $it" } + surf.spines.map { "spine $it" }).joinToString("") { "$it\n" } } ?: "")
         if (parts.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(parts.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
         if (t == null) return dir

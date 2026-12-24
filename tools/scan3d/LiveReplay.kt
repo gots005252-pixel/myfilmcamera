@@ -6,12 +6,13 @@ fun main(a: Array<String>) {
     val n = s.readInt(); val b = fs(4); val bot = floatArrayOf(b[0], b[1], b[2]); val size = b[3]
     val kk = fs(6); val K = Intrinsics(kk[0], kk[1], kk[2], kk[3], kk[4].toInt(), kk[5].toInt()); val m = ScanLiveMap(); var last: ScanLiveMap.View? = null; var ns = 0L; var nf = 0; var nx = 0
     val ef = File(a[0] + ".edge").takeIf { it.exists() }?.let { DataInputStream(BufferedInputStream(FileInputStream(it))) }; val forms = ScanForms()
+    val moves = System.getProperty("s3d.moves")?.let { File(it).readLines().map { l -> nums(l).toFloatArray() } }   // LatheTool follow の出力（コマごとの moved）
     for (i in 0 until n) {
         val eg = ef?.let { d -> List(d.readInt()) { FloatArray(d.readInt()) { d.readFloat() } } }; val nk = ef?.readInt() ?: 0; val kp = FloatArray(nk * 2) { ef!!.readFloat() }; val ds = LongArray(nk * 4) { ef!!.readLong() }
-        val ts = s.readLong(); val p = Pose(fs(9), fs(3)); val nl = s.readInt(); val ne = s.readInt(); val l = fs(nl * 4); val e = FloatArray(ne * 5); val mk = IntArray(ne)
+        val ts = s.readLong(); val mv = moves?.get(i) ?: FloatArray(3); val p = Pose(fs(9), fs(3)).let { q -> Pose(q.r, FloatArray(3) { q.t[it] - mv[it] }) }; val nl = s.readInt(); val ne = s.readInt(); val l = fs(nl * 4); val e = FloatArray(ne * 5); val mk = IntArray(ne)
         for (k in 0 until ne) { fs(5).copyInto(e, k * 5); mk[k] = s.readInt() }
         val v = ScanLiveMap.View(p, K, fs(14400), 160, 90, floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f)); last = v; val res = ScanLiveMap.Result(ts, l, e, mk, 0); if (eg != null) { if (forms.wants(p)) forms.add(ScanForms.Shot(res, v, eg, kp, ds)) else forms.addRest(res, v) }; val t0 = System.nanoTime()
-        m.add(res, v, bot, size); val sn = m.shown(v, bot, size); nf += sn.faces.size; nx += sn.axes.size; ns += System.nanoTime() - t0
+        m.add(res, v, bot, size); val sn = m.shown(v, bot, size); System.getProperty("s3d.trace")?.let { println("T $i ${mv.joinToString(" ")} ; " + m.circles(bot, size).joinToString(" ; ") { c -> c.take(4).joinToString(" ") }) }; nf += sn.faces.size; nx += sn.axes.size; ns += System.nanoTime() - t0
         if (i % 10 == 9) println("$i ${m.stats(bot, size)} 面 ${m.shown(v, bot, size).faces.size}")
     }
     println("線の高さ mm " + m.segments(bot, size).map { (it[1] * 1000).toInt() to (it[4] * 1000).toInt() }.filter { Math.abs(it.first - it.second) < 8 && it.first < 80 }.groupBy { it.first / 5 * 5 }.toSortedMap().map { "${it.key}:${it.value.size}" })
