@@ -47,14 +47,16 @@ object ScanBake {
             val depth = arrayOfNulls<ShortArray>(imgs.size); par(imgs.size) { val z = zbuf(pos, idx, imgs[it]); depth[it] = ShortArray(z.size) { i -> min(65535f, z[i] * 1e4f).toInt().toShort() } }
             fun seen(k: Int, x: Float, y: Float, zz: Float, X: Float, Y: Float): Boolean { val im = imgs[k]; val i = (y + 0.5f).toInt() * im.w + (x + 0.5f).toInt(); return zz < d(depth[k]!!, i) + 0.004f + 0.004f * zz }
             // 1) 頂点ごとの、色の多数派（明るさの中央値とその近くの平均）
-            val tex = FloatArray(nv); val softs = arrayOfNulls<FloatArray>(imgs.size); val sw = max(2, imgs[0].w / 160); par(imgs.size) { softs[it] = Soft(imgs[it], sw).sharp }; val gw = imgs[0].w / sw
-            val med = FloatArray(nv * 4); par(nv) { o -> val sh = ArrayList<Float>(); val l = ArrayList<FloatArray>(); val c = FloatArray(3)
+            val tex = FloatArray(nv); val mad = FloatArray(nv); val softs = arrayOfNulls<Soft>(imgs.size); val sw = max(2, imgs[0].w / 160); par(imgs.size) { softs[it] = Soft(imgs[it], sw) }; val gw = imgs[0].w / sw
+            val med = FloatArray(nv * 4); par(nv) { o -> val sh = ArrayList<Float>(); val dv = ArrayList<Float>(); val lo = FloatArray(3); val l = ArrayList<FloatArray>(); val c = FloatArray(3)
                 for ((k, im) in imgs.withIndex()) { im.pose.toCam(pos[o * 3], pos[o * 3 + 1], pos[o * 3 + 2], c); if (c[2] < 0.05f) continue; val x = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; val y = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset; if (x < 1 || y < 1 || x >= im.w - 2 || y >= im.h - 2) continue
-                    val cs = cosine(im.pose, pos, nor, o); if (cs < MIN_COS || !seen(k, x, y, c[2], 0f, 0f)) continue; val s = sample(im, x, y); l += floatArrayOf(s[0], s[1], s[2], lum(s), cs); if (cs > 0.45f && inner(depth[k]!!, im.w, im.h, x.toInt(), y.toInt(), 2 * sw, c[2])) sh += softs[k]!![min(im.h / sw - 1, y.toInt() / sw) * gw + min(gw - 1, x.toInt() / sw)] }
+                    val cs = cosine(im.pose, pos, nor, o); if (cs < MIN_COS || !seen(k, x, y, c[2], 0f, 0f)) continue; val s = sample(im, x, y); l += floatArrayOf(s[0], s[1], s[2], lum(s), cs); if (cs > 0.45f && inner(depth[k]!!, im.w, im.h, x.toInt(), y.toInt(), 2 * sw, c[2])) { val f = softs[k]!!; sh += f.sharp[min(im.h / sw - 1, y.toInt() / sw) * gw + min(gw - 1, x.toInt() / sw)]; f.at(x, y, lo); dv += lum(s) - lum(lo) } }
                 // 細かい模様の強さの中央値：絵柄は多くの写真で強く、反射の筋は一部の写真だけで強い
-                if (sh.size > 2) { sh.sort(); tex[o] = sh[sh.size / 2] }
+                if (sh.size > 2) { sh.sort(); tex[o] = sh[sh.size / 2]; dv.sort(); val m = dv[dv.size / 2]; val e = dv.map { abs(it - m) }.sorted(); mad[o] = e[e.size / 2] }
                 if (l.isNotEmpty()) { l.sortBy { it[3] }; val m = l[l.size * 3 / 5][3]; var w = 0f; for (s in l) { val e = exp(-((s[3] - m) / SIGMA).let { it * it }) * s[4] * s[4] + 1e-6f; w += e; for (k in 0..2) med[o * 4 + k] += e * s[k] }; for (k in 0..2) med[o * 4 + k] /= w; med[o * 4 + 3] = 1f } }
-            for ((n, g) in ps.withIndex()) { spread(med, base[n], g.rows, g.nc); smooth(med, base[n], g); widen(tex, base[n], g) }
+            for ((n, g) in ps.withIndex()) { spread(med, base[n], g.rows, g.nc); smooth(med, base[n], g); 
+                // 印刷の模様はどの写真でも同じ所に同じ濃さで出る。金属の映り込みは写真ごとに変わる → ばらつき ÷ 強さ が大きい所は模様とみなさない
+                val e = tex.copyOf(); repeat(4) { box(e, base[n], g); box(mad, base[n], g) }; widen(tex, base[n], g); for (o in base[n] until base[n] + g.rows * g.nc) { val q = mad[o] / (e[o] + 0.5f); tex[o] *= ((0.6f - q) / 0.2f).coerceIn(0f, 1f) } }
             // 2) 展開図の画素ごとに重ねる
             //    ぼかした色は多くの写真の重み付き平均（継ぎ目が出ない）、細かい模様は、正面・近い・鮮明な 1 枚から
             //    （重ねるとずれでぼやける）。多くの写真で模様のある所（TEX0 以上）にだけ足す
@@ -103,6 +105,7 @@ object ScanBake {
     private fun cosine(p: Pose, x: FloatArray, n: FloatArray, o: Int): Float { val a = p.t[0] - x[o * 3]; val b = p.t[1] - x[o * 3 + 1]; val c = p.t[2] - x[o * 3 + 2]; return (a * n[o * 3] + b * n[o * 3 + 1] + c * n[o * 3 + 2]) / sqrt(a * a + b * b + c * c) }
     /** 色の基準を格子の上でならす（影の縁で、頂点ごとに明・暗どちらかに転んでぎざぎざになるのを防ぐ）。輪は左右をつなぐ */
     private fun smooth(m: FloatArray, b: Int, g: Patch) { val c = g.nc; repeat(10) { val o = m.copyOfRange(b * 4, (b + g.rows * c) * 4); for (i in 0 until g.rows) for (j in 0 until c) for (k in 0..2) { fun at(y: Int, x: Int): Float { val yy = y.coerceIn(0, g.rows - 1); val xx = if (g.wrap) (x + c - 1) % (c - 1) else x.coerceIn(0, c - 1); return o[(yy * c + xx) * 4 + k] }; m[(b + i * c + j) * 4 + k] = (4 * at(i, j) + at(i - 1, j) + at(i + 1, j) + at(i, j - 1) + at(i, j + 1)) / 8 } } }
+    private fun box(m: FloatArray, b: Int, g: Patch) { val c = g.nc; val o = m.copyOfRange(b, b + g.rows * c); for (i in 0 until g.rows) for (j in 0 until c) { var sm = 0f; for (dy in -1..1) for (dx in -1..1) sm += o[(i + dy).coerceIn(0, g.rows - 1) * c + (if (g.wrap) (j + dx + c - 1) % (c - 1) else (j + dx).coerceIn(0, c - 1))]; m[b + i * c + j] = sm / 9 } }
     /** 絵柄の縁まで含むように、模様の強さをまわりの最大へ 2 回広げてから 1 回ならす */
     private fun widen(m: FloatArray, b: Int, g: Patch) { val c = g.nc; repeat(3) { t -> val o = m.copyOfRange(b, b + g.rows * c); for (i in 0 until g.rows) for (j in 0 until c) { var mx = 0f; var sm = 0f; for (dy in -1..1) for (dx in -1..1) { val x = if (g.wrap) (j + dx + c - 1) % (c - 1) else (j + dx).coerceIn(0, c - 1); val v = o[(i + dy).coerceIn(0, g.rows - 1) * c + x]; mx = max(mx, v); sm += v }; m[b + i * c + j] = if (t < 2) mx else sm / 9 } } }
     /** ぼかした写真：B×B 画素の平均（なめらかに読むので、実質 2B の幅） */
