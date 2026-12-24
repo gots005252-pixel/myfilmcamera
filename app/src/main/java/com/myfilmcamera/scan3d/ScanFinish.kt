@@ -196,12 +196,14 @@ object ScanFinish {
         // 3.5) 回転体（器・びん・ミルなど）なら、輪郭から軸と側面を求め、写真の位置もその物を基準に直す（v0.107.0）
         val latheLog = StringBuilder()
         val lathe = if (System.getProperty("s3d.lathe") == "0") null else try {
-            val doneL = AtomicInteger(0); val s2 = ScanLathe.WIDTH / ScanMatch.WORK_WIDTH.toDouble()
+            // 輪郭の画像は 1 枚あたり 幅×高さ×2 バイト。空きが少なければ幅を落とす
+            System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
+            val doneL = AtomicInteger(0)
             val views = parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = readPreview(i); val s = pw.toDouble() / ScanMatch.WORK_WIDTH
-                val w = min(pw, ScanLathe.WIDTH); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose)
+                val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose)
                 progress("輪郭", doneL.incrementAndGet(), recs.size); ScanLathe.view(u.rgb, pw, ph, w) }
             val s = views[0].w / ScanMatch.WORK_WIDTH.toDouble(); val fl0 = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY
-            if (s < s2) latheLog.append("輪郭の幅 ${views[0].w}\n")
+            latheLog.append("輪郭の幅 ${views[0].w}\n")
             ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }),
                 doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }

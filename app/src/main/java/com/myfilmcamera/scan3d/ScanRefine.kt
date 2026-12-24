@@ -331,12 +331,38 @@ object ScanRefine {
             val id = (iz * ny + iy) * nx + ix
             if (free[id] <= 1 && seen[id] >= need && (iy + lo[1]) * voxel > floorY + 0.006f) occ[id] = 1
         }
+        lastFree = ByteArray(nv) { if (freeV[it] >= max(3, seen[it] * FREE_HULL_PCT / 100)) 1 else 0 }
         val out = keepFloorComponent(occ, nx, ny, nz, ((floorY + 0.01f) / voxel).toInt() - lo[1])
         // 2＝空けた視線が少ない（深度の取れた視線で写った回数の 1 割未満、遠い視線は数えない）。
         // 黒い面の誤った深度や「遠い」判定が突き抜けた所。物の輪郭の内側でだけ中身とみなす（mergeCarve）
         for (id in 0 until nv) if (out[id].toInt() == 0 && freeV[id] < max(3, seen[id] * FREE_HULL_PCT / 100) && seen[id] >= need && (id / nx % ny + lo[1]) * voxel > floorY + 0.006f) out[id] = 2
         return out
     }
+
+    /** v0.107.0：深度の取れた視線が十分通って「空き」と確かめた所（carve の結果。fuse が使う） */
+    private var lastFree: ByteArray? = null
+
+    /** 写真どうしの照合で測った面（積み上げた TSDF）の写し：符号つきの距離（切り捨て幅を 127）と重み（1.0 を 50） */
+    private class Measured(val dist: ByteArray, val w: ByteArray, val truncMm: Float)
+    private fun measured(t: Tsdf, lo: IntArray, n: IntArray): Measured { val d = ByteArray(n[0] * n[1] * n[2]); val w = ByteArray(d.size); var id = 0
+        for (z in 0 until n[2]) for (y in 0 until n[1]) for (x in 0 until n[0]) { val i = x + lo[0]; val j = y + lo[1]; val k = z + lo[2]; t.find(i, j, k)?.let { b -> val l = t.local(i, j, k); d[id] = (b.dist[l].coerceIn(-1f, 1f) * 127).toInt().toByte(); w[id] = min(127f, b.weight[l] * 50).toInt().toByte() }; id++ }
+        return Measured(d, w, t.trunc * 1000) }
+
+    /**
+     * v0.107.0：輪郭の交わりの場 f（mm、+ が中）を、測れた所では測った面に置き換える。輪郭だけではへこみ・平らな面・張り出しの下が丸く埋まり、
+     * 模様のある物（水道のコンクリート）ではせっかく正しく測れた面を捨てていた。模様の少ない物では割合が低いので何もしない
+     */
+    private fun fuse(f: FloatArray, m: Measured, lo: IntArray, n: IntArray, voxel: Float, floorY: Float, log: StringBuilder): Boolean {
+        val nx = n[0]; val ny = n[1]; val y0 = max(0, ceil((floorY + 0.006f) / voxel).toInt() - lo[1]); var hull = 0; var meas = 0
+        for (id in f.indices) { val y = id / nx % ny; if (y < y0) continue; if (m.w[id] >= 30 && abs(m.dist[id].toInt()) < 22) meas++; if (id % nx > 0 && (f[id] > 0) != (f[id - 1] > 0) || y > 0 && (f[id] > 0) != (f[id - nx] > 0) || id >= nx * ny && (f[id] > 0) != (f[id - nx * ny] > 0)) hull++ }
+        val share = meas / max(1f, hull.toFloat()); val ok = share > MIN_MEASURED; log.append("measured surface %.2f of hull (use if > %.2f)\n".format(share, MIN_MEASURED)); if (!ok) return false
+        val free = lastFree
+        for (id in f.indices) { if (id / nx % ny < y0) continue
+            if (free != null && free[id].toInt() == 1) f[id] = min(f[id], -m.truncMm / 2)
+            val a = min(1f, m.w[id] / 50f); if (a > 0f) f[id] = a * (-m.dist[id] / 127f * m.truncMm) + (1 - a) * f[id] }
+        return true
+    }
+    const val MIN_MEASURED = 0.3f
 
     /** 6 近傍でつながる塊のうち、y 番号 floorLayer 以下に入る一番大きなものだけ残す */
     fun keepFloorComponent(occ: ByteArray, nx: Int, ny: Int, nz: Int, floorLayer: Int): ByteArray {
@@ -901,13 +927,14 @@ object ScanRefine {
         lap("integrate voxel ${t.voxel} voxels ${t.voxelCount} full ${t.full}")
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
+        val seenSurface = measured(t, t.lo, n)
         val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
         val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         progress("面", 0, 1)
         var m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         // v0.80.0：高い解像度の輪郭で交わりを作り直し、輪郭で決まらない面を実測で削る
-        var edgeOk = false
+        var edgeOk = false; var fused = false
         val fl0 = lastField
         if (EDGE_HULL && lastHull && fl0 != null && texHi != null && m0.vertexCount > 0) {
             try {
@@ -924,6 +951,7 @@ object ScanRefine {
                     ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY)
                     writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
+                    fused = System.getProperty("s3d.fuse") != "0" && fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
                     writeField(t, fe, lo, nn); m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     System.getProperty("s3d.dumpfield")?.let { fn -> java.io.DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(fn))).use { w ->
                         w.writeFloat(t.voxel); w.writeFloat(floorY); for (q in lo) w.writeInt(q); for (q in nn) w.writeInt(q); for (x in fe) w.writeFloat(x) } }
@@ -956,7 +984,7 @@ object ScanRefine {
         // v0.67.0：三角形を減らして写真を貼る（1990 年代の CG 程度）。失敗しても細かい面は残す
         progress("写真を貼る", 0, 1)
         val tex = try {
-            val s = ScanSimplify.run(m)
+            val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS)
             lap("simplify tris ${s.triangleCount}")
             val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
