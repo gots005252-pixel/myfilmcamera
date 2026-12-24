@@ -1022,6 +1022,6 @@ object ScanRefine {
         // v0.108.0：薄い板（貼り紙・札）は形に残らないので、四隅から作って足す
         val cards = try { findCards?.invoke(log) ?: emptyList() } catch (e: OutOfMemoryError) { log.append("cards failed: out of memory\n"); emptyList() }; if (findCards != null) lap("cards ${cards.size}")
         val m0 = rp?.first ?: mesh; val p0 = rp?.second ?: plane; val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
-        return ScanTexture.run(fm, imgs, hiScale, texPaint ?: texHi, fp) to log.toString()
+        return ScanTexture.run(fm, imgs, hiScale, texPaint ?: texHi, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount) to log.toString()
     }
 }

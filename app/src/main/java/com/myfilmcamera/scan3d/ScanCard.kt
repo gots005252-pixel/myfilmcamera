@@ -95,6 +95,9 @@ object ScanCard {
      */
     fun attach(m: Mesh, plane: IntArray?, cards: List<Card>, log: StringBuilder): Pair<Mesh, IntArray?> {
         var pos = m.positions; var idx = m.indices; var pl = plane; val add = ArrayList<FloatArray>(); val f = ArrayList<Int>(); var next = pos.size / 3
+        // 三角形の向き（外向きか内向きか）は元の面に合わせる（写真を貼るとき、面全体で多い方を外とみなすため）
+        var vol = 0.0; for (t in 0 until idx.size / 3) { val a = idx[t * 3] * 3; val b = idx[t * 3 + 1] * 3; val c = idx[t * 3 + 2] * 3; vol += pos[a] * (pos[b + 1] * pos[c + 2] - pos[b + 2] * pos[c + 1]).toDouble() - pos[a + 1] * (pos[b] * pos[c + 2] - pos[b + 2] * pos[c]) + pos[a + 2] * (pos[b] * pos[c + 1] - pos[b + 1] * pos[c]) }
+        val outward = vol > 0
         for (c in cards) { val u = sub(c.p[1], c.p[0]); val v = sub(c.p[3], c.p[0]); val lu = len(u); val lv = len(v); val mg = 0.03
             fun uv(i: Int): DoubleArray { val d = DoubleArray(3) { pos[i * 3 + it] - c.p[0][it] }; return doubleArrayOf(dot(d, u) / (lu * lu), dot(d, v) / (lv * lv), dot(d, c.n)) }
             pos = if (pos === m.positions) pos.copyOf() else pos; var push = 0
@@ -102,7 +105,7 @@ object ScanCard {
             // 2 分割ずつの格子（写真を貼る三角形が大きくなりすぎないように）
             val g = 4; for (side in 0..1) { val b = next; for (y in 0..g) for (x in 0..g) { val s = x / g.toDouble(); val t = y / g.toDouble()
                 add += FloatArray(3) { k -> ((1 - t) * ((1 - s) * c.p[0][k] + s * c.p[1][k]) + t * ((1 - s) * c.p[3][k] + s * c.p[2][k]) + (if (side == 0) 0.001 else -0.001) * c.n[k]).toFloat() }; next++ }
-                val flip = (dot(ScanSurf.crossD(u, v), c.n) > 0) != (side == 0)
+                val flip = ((dot(ScanSurf.crossD(u, v), c.n) > 0) != (side == 0)) == outward
                 for (y in 0 until g) for (x in 0 until g) { val a = b + y * (g + 1) + x; val q = intArrayOf(a, a + 1, a + g + 2, a, a + g + 2, a + g + 1); if (flip) for (t in 0..1) { val z = q[t * 3 + 1]; q[t * 3 + 1] = q[t * 3 + 2]; q[t * 3 + 2] = z }; f += q.toList() } }
             log.append("板を足した（押し込んだ頂点 $push）\n") }
         val np = pos.copyOf(next * 3); add.forEachIndexed { i, a -> a.copyInto(np, m.positions.size + i * 3) }; val ni = idx + f.toIntArray(); val nv = np.size / 3
