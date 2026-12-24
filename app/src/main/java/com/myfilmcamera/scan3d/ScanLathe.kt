@@ -33,7 +33,7 @@ object ScanLathe {
         override fun toString() = "回転体 (%.0f, %.0f) 高さ %.0f..%.0f mm 半径 %s 一致 %.2f".format(java.util.Locale.US, o[0] * 1000, o[2] * 1000, h[0] * 1000, h.last() * 1000,
             (0..6).joinToString("/") { "%.1f".format(java.util.Locale.US, radius(h[0] + (h.last() - h[0]) * it / 6) * 1000) }, score)
     }
-    class Result(val poses: List<Pose>, val solids: List<Solid>, val bars: List<ScanForms.Bar>, val cup: Double, val mesh: Mesh, val log: String)
+    class Result(val poses: List<Pose>, val solids: List<Solid>, val bars: List<ScanForms.Bar>, val cup: Double, val mesh: Mesh, val log: String, val clear: Mesh? = null)
 
     /** 写真の輪郭：勾配（×4、±127）。w は横の画素数 */
     class View(val w: Int, val h: Int, val gx: ByteArray, val gy: ByteArray) { var mask: BooleanArray? = null }
@@ -104,10 +104,10 @@ object ScanLathe {
     }
 
     /** 高さ・半径の輪が、全周の輪郭として見えるか */
-    private fun ring(vs: List<View>, cs: List<Cam>, o: DoubleArray, d: DoubleArray, h: Double, r: Double, g0: Double, rad: Int = 1): Double {
+    private fun ring(vs: List<View>, cs: List<Cam>, o: DoubleArray, d: DoubleArray, h: Double, r: Double, g0: Double, rad: Int = 1, see: ((DoubleArray, DoubleArray) -> Boolean)? = null): Double {
         val ex = perp(d); val ey = ScanSurf.crossD(d, ex); var s = 0.0; var n = 0; val a = DoubleArray(3); val b = DoubleArray(3)
         for (k in vs.indices) for (q in 0 until 24) { val an = q * PI / 12; val ca = cos(an); val sa = sin(an)
-            val p = DoubleArray(3) { o[it] + h * d[it] + r * (ca * ex[it] + sa * ey[it]) }; cs[k].proj(p[0], p[1], p[2], a); if (a[2] < 0.05) continue
+            val p = DoubleArray(3) { o[it] + h * d[it] + r * (ca * ex[it] + sa * ey[it]) }; if (see != null && !see(cs[k].p, p)) continue; cs[k].proj(p[0], p[1], p[2], a); if (a[2] < 0.05) continue
             cs[k].proj(p[0] + 0.004 * (ca * ey[0] - sa * ex[0]), p[1] + 0.004 * (ca * ey[1] - sa * ex[1]), p[2] + 0.004 * (ca * ey[2] - sa * ex[2]), b); val tx = b[0] - a[0]; val ty = b[1] - a[1]; val l = hypot(tx, ty); if (l < 0.3) continue
             val e = sample(vs[k], a[0], a[1], -ty / l, tx / l, rad, g0, 0.0); if (e >= 0) { s += e; n++ } }
         return s / max(n, 24)
@@ -251,12 +251,13 @@ object ScanLathe {
         if (good.size < n * 0.7 || sc.sorted()[n / 2] < MIN_MEDIAN) { log.append("合う写真が足りない\n"); return null }
 
         // 側面の筋：外側の壁（透明な容器）を優先して、確かな筋をつなぐ
-        val vs = good.map { views[it] }; val cs = good.map { c.cams[it] }; val solid = outer(c, vs, cs, ax, u, floorY, top, log) ?: return null
+        val vs = good.map { views[it] }; val cs = good.map { c.cams[it] }; inner = null; val solid = outer(c, vs, cs, ax, u, floorY, top, log) ?: return null
         // 箱の縦の角も、写真を動かせば「側面」に見えてしまう。回転体なら、底・縁・段の輪が一周の楕円として見えるはず
         val round = solid.h.indices.filter { it % 2 == 0 || it == solid.h.size - 1 }.let { l -> c.par(l.size) { k -> ring(vs, cs, solid.o, solid.d, solid.h[l[k]], solid.r[l[k]], 2.0) } }.max()
         log.append("輪の一致 %.2f\n".format(java.util.Locale.US, round)); if (round < MIN_RING) { log.append("輪が見えない（回転体ではない）\n"); return null }
-        if (System.getProperty("s3d.latheonly") == "1") return Result((0 until n).map { pose(c.cams[it].p) }, listOf(solid), emptyList(), 0.0, mesh(listOf(solid), emptyList(), 0.0), log.toString())
-        val cup = cup(vs, cs, solid, u, log)
+        if (System.getProperty("s3d.latheonly") == "1") return Result((0 until n).map { pose(c.cams[it].p) }, listOf(solid), emptyList(), 0.0, mesh(listOf(solid), emptyList(), 0.0, 0.0, null), log.toString())
+        val cup = cup(vs, cs, solid, u, log); val bed = if (cup > 0) bed(vs, cs, solid, cup, u, log) else 0.0; val see = inner
+        see?.let { log.append("透ける壁の内側 $it\n") }
         // 残りの輪郭：本体の像を隠して、別の回転体と、それにつながる棒・取っ手を探す
         val parts = ArrayList<Solid>(); val bars = ArrayList<ScanForms.Bar>()
         hide(c, vs, cs, listOf(solid)); try {
@@ -267,7 +268,7 @@ object ScanLathe {
         if (bars.isNotEmpty()) { val p2 = Profile(solid.h, solid.r, solid.h); val a2 = Axis(solid.o, solid.d, 0.0); val on2 = BooleanArray(solid.h.size) { true }; val r2 = c.par(n) { k -> fit(views[k], c.cams[k], { cam -> outline(cam, a2, p2, on2, parts, bars) }, false, if (trust) 0.1 else 1.5, st) }
             log.append("部品すべてでの一致 中央 %.2f 向きの直し 最大 %.1f°\n".format(java.util.Locale.US, r2.map { it.second }.sorted()[n / 2], r2.indices.maxOf { k -> Math.toDegrees(acos(((0..8).sumOf { r2[k].first.p[it] * c.cams[k].p[it] } - 1).div(2).coerceIn(-1.0, 1.0))) })); r2.forEachIndexed { k, r -> if (r.second > 0.8 * sc[k]) c.cams[k] = r.first } }
         val all = listOf(solid) + parts; log.append(all.joinToString("\n") + "\n" + bars.joinToString("") { "$it\n" } + "回転体の仕上げ ${sec()}\n")
-        return Result((0 until n).map { pose(c.cams[it].p) }, all, bars, cup, mesh(all, bars, cup), log.toString())
+        return Result((0 until n).map { pose(c.cams[it].p) }, all, bars, cup, mesh(all, bars, cup, bed, see), log.toString(), see?.let { wall(solid, it) })
     }
 
     /** 全部の写真での一致の図から、確かな筋（短い区間も）を拾い、いちばん外側をつないで側面にする */
@@ -299,6 +300,11 @@ object ScanLathe {
             System.getProperty("s3d.log")?.let { println("上の部分 r %.1f 輪 %.2f 縁の輪 %.2f".format(m * 1000, rg, ring(vs, cs, a.o, a.d, hs[t], r[t], 2.0))) }
             if (m > 0.6 * r[t] || rg < 0.25) for (i in k.i) if (i > t) r[i] = -1.0 }
         i1 = (b..i1).last { r[it] > 0 }
+        // 外側の壁より 3u 以上内側に、長く続くはっきりした側面があれば、外側は透けている（二重の容器）
+        inner = long.filter { k -> k.i.size > 25 / 0.7 && q(k) / k.i.size > 0.45 && k.i.indices.count { val o = r[k.i[it]]; o > 0 && rs[k.j[it]] < o - 3 * u } > 0.75 * k.i.size }.maxByOrNull { q(it) }?.let { k ->
+            // 上の端は外側の壁に合流する所まで、下の端は輪が見える高さで切る
+            val n = k.i.indices.filter { val o = r[k.i[it]]; k.i[it] >= b && o > 0 && rs[k.j[it]] < o - 1.5 * u }; if (n.size < 20) null else { val e0 = n.take((14 / 0.7).toInt()).maxByOrNull { ring(vs, cs, a.o, a.d, hs[k.i[it]], rs[k.j[it]], 2.0) }!!; val z = n.filter { it >= e0 }
+                Solid(a.o, a.d, z.map { hs[k.i[it]] }.toDoubleArray(), smooth(z.map { rs[k.j[it]] }.toDoubleArray(), 3), q(k) / k.i.size) } }
         System.getProperty("s3d.log")?.let { for (k in long) println("筋 %.0f..%.0f mm r %.1f→%.1f 一致 %.2f".format(hs[k.i[0]] * 1000, hs[k.i.last()] * 1000, rs[k.j[0]] * 1000, rs[k.j.last()] * 1000, q(k) / k.i.size)) }
         val hh = ArrayList<Double>(); val rr = ArrayList<Double>(); var s = 0.0; var m = 0
         for (i in b..i1) if (r[i] > 0) { if (rr.isNotEmpty() && abs(rr.last() - r[i]) > 3.5 * u) { hh += hs[i] - 0.05 * u; rr += rr.last() }; hh += hs[i]; rr += r[i]; s += S[i][((r[i] - 0.003) / (0.35 * u)).roundToInt()]; m++ }
@@ -316,6 +322,23 @@ object ScanLathe {
         val lid = (0..11).maxOf { ring(v, c, s.o, s.d, h, r * (0.25 + 0.05 * it), 2.0) }; val flat = (0..11).map { ring(v, c, s.o, s.d, h, r * (0.25 + 0.05 * it), 2.0) }.average()
         val cup = rim > 0.4 && lid < 0.45 * rim && r > 0.012; log.append("縁の輪 %.2f ふたの輪 %.2f（平均 %.2f） %s\n".format(java.util.Locale.US, rim, lid, flat, if (cup) "器" else "ふた")); return if (cup) min(0.0035, 0.1 * r) else 0.0
     }
+
+    /** 器の内側の底の高さ：見下ろした写真で、内壁の輪がいちばんはっきり見える高さ。見えなければ肉厚の 1.5 倍とみなす */
+    private fun bed(vs: List<View>, cs: List<Cam>, s: Solid, cup: Double, u: Double, log: StringBuilder): Double {
+        val hi = cs.indices.filter { k -> val g = sub(cs[k].p.copyOfRange(9, 12), s.o); (dot(g, s.d) - s.h[0]) / (len(g) + 1e-9) > 0.7 }; val low = s.h[0] + 1.5 * cup; if (hi.size < 5) { log.append("内側の底：見下ろした写真が足りない\n"); return low }
+        // 口を通して見える点だけ：カメラと点を結ぶ線が、縁の高さで口の内側を通る
+        val top = s.h.last(); val mouth = s.r.last() - cup - 0.002; val open = { e: DoubleArray, p: DoubleArray -> val a = doubleArrayOf(e[9] - s.o[0], e[10] - s.o[1], e[11] - s.o[2]); val b = sub(p, s.o); val ha = dot(a, s.d); val hb = dot(b, s.d); val t = (top - hb) / (ha - hb); val x = DoubleArray(3) { b[it] + t * (a[it] - b[it]) - top * s.d[it] }; t in 0.0..1.0 && len(x) < mouth }
+        val v = hi.map { vs[it] }; val c = hi.map { cs[it] }; val hh = s.h.last() - s.h[0]; val hs = DoubleArray(60) { s.h[0] + 0.001 + it * 0.6 * hh / 60 }; var b = 0.0; var bh = low; var br = 0.0; val all = ArrayList<Double>()
+        for (h in hs) { var m = 0.0; for (j in 0..14) { val r = s.radius(h) - cup + (j - 11) * 0.0005; val q = ring(v, c, s.o, s.d, h, r, 0.7, 1, open); if (q > m) { m = q; if (q > b) { b = q; bh = h; br = r } } }; all += m }
+        val med = all.sorted()[all.size / 2]; System.getProperty("s3d.log")?.let { println("底 " + all.joinToString(" ") { "%.2f".format(it) }) }; val ok = b > 0.2 && b > 1.35 * med; log.append("内側の底の輪 高さ %.0f mm（外の底から %.1f mm） 半径 %.1f 一致 %.2f 中央 %.2f %s\n".format(java.util.Locale.US, bh * 1000, (bh - s.h[0]) * 1000, br * 1000, b, med, if (ok) "実測" else "→ 肉厚から仮定")); return if (ok) bh else low }
+
+    /** 透ける外壁の内側に見つかった側面（outer が決める） */
+    private var inner: Solid? = null
+    /** 透ける外壁：底から、内側の側面の上の端まで。両端は開いている */
+    private fun wall(s: Solid, i: Solid): Mesh { val p = FloatList(); val f = IntList(); val hs = (listOf(s.h[0]) + s.h.filter { it > s.h[0] && it < i.h.last() }.filterIndexed { k, _ -> k % 4 == 0 } + listOf(i.h.last())); val m = SEG
+        for (h in hs) for (a in 0 until m) { val g = 2 * PI * a / m; val r = s.radius(h); val x = DoubleArray(3) { s.o[it] + h * s.d[it] + r * (cos(g) * s.ex[it] + sin(g) * s.ey[it]) }; p.add(x[0].toFloat(), x[1].toFloat(), x[2].toFloat()) }
+        for (k in 0 until hs.size - 1) for (j in 0 until m) { val a = k * m + j; val c = k * m + (j + 1) % m; f.add(a, a + m, c); f.add(c, a + m, c + m) }
+        val pos = p.toArray(); val r = Mesh(pos, FloatArray(pos.size), IntArray(pos.size / 3) { 0xD9E6ED }, FloatArray(pos.size / 3) { 1f }, f.toArray()); ScanSimplify.vertexNormals(r); return r }
 
     /** 部品の像の内側（＋3 画素）を見ない所にする */
     private fun hide(c: Ctx, vs: List<View>, cs: List<Cam>, ss: List<Solid>) { c.par(vs.size) { k -> val v = vs[k]; val m = BooleanArray(v.w * v.h); val o = DoubleArray(3)
@@ -392,15 +415,17 @@ object ScanLathe {
 
     // ---------------------------------------------------------------- 面
 
-    private fun mesh(ss: List<Solid>, bars: List<ScanForms.Bar>, cup: Double): Mesh {
+    private fun mesh(ss0: List<Solid>, bars: List<ScanForms.Bar>, cup: Double, bed: Double, see: Solid?): Mesh {
+        // 二重の容器では、本体は外壁が透ける所より上だけにし、内側の側面を別の部品として足す（外壁は wall）
+        val ss = if (see == null) ss0 else { val s = ss0[0]; val t = see.h.last(); val k = s.h.indices.filter { s.h[it] > t }; listOf(Solid(s.o, s.d, doubleArrayOf(t) + k.map { s.h[it] }, doubleArrayOf(s.radius(t)) + k.map { s.r[it] }, s.score)) + ss0.drop(1) + see }
         val p = FloatList(); val f = IntList(); var n = 0
         fun tube(rows: List<List<DoubleArray>>) { val b = n; val m = rows[0].size; for (r in rows) for (x in r) { p.add(x[0].toFloat(), x[1].toFloat(), x[2].toFloat()); n++ }
             for (i in 0 until rows.size - 1) for (j in 0 until m) { val a = b + i * m + j; val c = b + i * m + (j + 1) % m; f.add(a, a + m, c); f.add(c, a + m, c + m) }
             for (e in 0..1) { val r = rows[if (e == 0) 0 else rows.size - 1]; val q = b + (if (e == 0) 0 else rows.size - 1) * m; p.add((r.sumOf { it[0] } / m).toFloat(), (r.sumOf { it[1] } / m).toFloat(), (r.sumOf { it[2] } / m).toFloat()); for (j in 0 until m) if (e == 0) f.add(n, q + j, q + (j + 1) % m) else f.add(n, q + (j + 1) % m, q + j); n++ } }
-        for ((k, s) in ss.withIndex()) { val seg = if (k == 0) SEG else SEG / 2; var pr = simplify(s.h.indices.map { doubleArrayOf(s.h[it], s.r[it]) }, 0.0003)
+        for ((k, s) in ss.withIndex()) { val seg = if (k == 0 || s === see) SEG else SEG / 2; var pr = simplify(s.h.indices.map { doubleArrayOf(s.h[it], s.r[it]) }, 0.0003)
             // 長い母線は写真を貼る都合で分ける
             pr = pr.flatMapIndexed { i, a -> if (i == pr.size - 1) listOf(a) else { val b = pr[i + 1]; val m = max(1, (hypot(b[0] - a[0], b[1] - a[1]) / (s.r.max() * 0.35)).roundToInt()); (0 until m).map { t -> doubleArrayOf(a[0] + (b[0] - a[0]) * t / m, a[1] + (b[1] - a[1]) * t / m) } } }
-            val rows = ArrayList(pr); if (k == 0 && cup > 0) { val t = s.h.last(); val low = s.h[0] + 1.5 * cup; rows += doubleArrayOf(t, s.r.last() - cup); val m = 5; for (i in 1..m) { val h = t + (low - t) * i / m; rows += doubleArrayOf(h, s.radius(h) - cup) }; rows += doubleArrayOf(low, rows.last()[1] * 0.5) } else rows += doubleArrayOf(s.h.last(), s.r.last() * 0.5); rows.add(0, doubleArrayOf(s.h[0], s.r[0] * 0.5))
+            val rows = ArrayList(pr); if (k == 0 && cup > 0) { val t = s.h.last(); val low = bed; rows += doubleArrayOf(t, s.r.last() - cup); val m = 5; for (i in 1..m) { val h = t + (low - t) * i / m; rows += doubleArrayOf(h, s.radius(h) - cup) }; rows += doubleArrayOf(low, rows.last()[1] * 0.5) } else rows += doubleArrayOf(s.h.last(), s.r.last() * 0.5); rows.add(0, doubleArrayOf(s.h[0], s.r[0] * 0.5))
             tube(rows.map { q -> (0 until seg).map { a -> val g = 2 * PI * a / seg; DoubleArray(3) { s.o[it] + q[0] * s.d[it] + q[1] * (cos(g) * s.ex[it] + sin(g) * s.ey[it]) } } }) }
         for (b in bars) { val m = 14; tube(b.path.indices.map { i -> val t = ScanSurf.unit(sub(b.path[min(i + 1, b.path.size - 1)], b.path[max(i - 1, 0)])); val nb = ScanSurf.unit(b.n.let { q -> val k = dot(q, t); DoubleArray(3) { q[it] - k * t[it] } }); val na = ScanSurf.crossD(nb, t)
             (0 until m).map { a -> val g = 2 * PI * a / m; DoubleArray(3) { b.path[i][it] + b.a * cos(g) * na[it] + b.b * sin(g) * nb[it] } } }) }

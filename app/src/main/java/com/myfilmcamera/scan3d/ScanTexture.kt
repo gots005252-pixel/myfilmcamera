@@ -56,7 +56,9 @@ object ScanTexture {
         fun png(): ByteArray = encodePng(atlas, size, size)
         /** アプリの中で見る形（v0.70.0）：減らした面と、貼った写真 */
         fun viewMesh() = Mesh(positions, normals, colors, FloatArray(vertexCount), indices)
-        fun viewTex() = ViewTex(uvs, atlas, size, size)
+        fun viewTex() = ViewTex(uvs, atlas, size, size).also { it.clear = clear }
+        /** v0.108.0：透けて見える壁（透明な容器の外側）。写真は貼らず、半透明で描く */
+        var clear: Mesh? = null
     }
 
     /**
@@ -64,7 +66,8 @@ object ScanTexture {
      * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
      */
     fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null,
-            planeSeg: IntArray? = null): Result {
+            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE): Result {
+        // cardFrom：この番号から後の三角形は貼り紙・札（ScanCard）。白い紙は「光の反射」「色の外れ」とみなさない
         val nt = m.triangleCount; val ni = imgs.size; val p = m.positions; val F = m.indices
         // 三角形の法線と重心
         val tn = FloatArray(nt * 3); val tc = FloatArray(nt * 3)
@@ -125,13 +128,13 @@ object ScanTexture {
                 val cs = sgn * (dx * tn[t * 3] + dy * tn[t * 3 + 1] + dz * tn[t * 3 + 2])
                 if (cs < MIN_COS) continue
                 val vis = if (ar < 1f) 1f else min(1f, cnt[t] / ar)
-                if (vis < MIN_VISIBLE || (cnt[t] > 0 && spec[t] * 3 > cnt[t])) continue
-                score[t * ni + k] = max(ar, 0.5f) * cs * cs
+                if (vis < MIN_VISIBLE || (t < cardFrom && cnt[t] > 0 && spec[t] * 3 > cnt[t])) continue
+                score[t * ni + k] = max(ar, 0.5f) * cs * cs * (if (t >= cardFrom && cnt[t] > 0) 1.05f - spec[t].toFloat() / cnt[t] else 1f)
             }
         }
         // v0.79.3：色の多数決。三角形を写した写真の平均色の中央値から大きく外れる写真（輪郭の外の床や、ずれた面の別の場所を写した写真）は得点を下げる
         var demoted = 0; val outlier = BooleanArray(nt * ni)
-        for (t in 0 until nt) {
+        for (t in 0 until min(nt, cardFrom)) {
             val ks = (0 until ni).filter { score[t * ni + it] > 0f }
             if (ks.size < COLOR_MIN_VIEWS) continue
             val med = FloatArray(3) { c -> ks.map { meanCol[(t * ni + it) * 3 + c] }.sorted()[ks.size / 2] }
@@ -141,7 +144,7 @@ object ScanTexture {
             for ((j, k) in ks.withIndex()) if (dist[j] > thr) { score[t * ni + k] *= COLOR_OUTLIER_SCORE; demoted++; outlier[t * ni + k] = true }
         }
         // v0.83.0：明るさの多数決。黒い光沢面は写真ごとに映り込み・露出で明るさが変わるので、中央値に近い写真を選ぶ
-        for (t in 0 until nt) {
+        for (t in 0 until min(nt, cardFrom)) {
             val ks = (0 until ni).filter { score[t * ni + it] > 0f }
             if (ks.size < COLOR_MIN_VIEWS) continue
             val lum = ks.map { k -> val o = (t * ni + k) * 3; meanCol[o] * 0.299f + meanCol[o + 1] * 0.587f + meanCol[o + 2] * 0.114f }
@@ -775,4 +778,4 @@ object ScanTexture {
 }
 
 /** アプリの中で見るテクスチャ（v0.70.0）。uvs は頂点ごとの (u, v)（glTF と同じく左上が原点）、rgb は 0xRRGGBB で上の行から */
-class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int)
+class ViewTex(val uvs: FloatArray, val rgb: IntArray, val w: Int, val h: Int) { var clear: Mesh? = null }

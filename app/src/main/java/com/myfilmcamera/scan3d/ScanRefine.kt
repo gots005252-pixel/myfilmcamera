@@ -987,24 +987,25 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, texPaint, center, size, floorY, lg) }) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
     }
 
     /** 部品から作った面 m に写真を貼るだけ（v0.107.0、ScanLathe）。深度は使わないので一致は 1 とする */
-    fun paint(m: Mesh, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
+    fun paint(m: Mesh, clear: Mesh?, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
         progress("写真を貼る", 0, 1)
         // 頂点の色は点群用。写真を貼る方が主なので、メモリが足りなければ半分の写真で
         try { recolor(m, imgs, threads) } catch (e: Throwable) { if (generateSequence(e) { it.cause }.none { it is OutOfMemoryError }) throw e; System.gc(); recolor(m, imgs.filterIndexed { i, _ -> i % 3 == 0 }, 1) }
         val vox = max(0.0015f, size / 160); val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox * 4, depthMaxM = 3f), center, size)
         val l = StringBuilder(); val tx = try { ScanTexture.run(m, imgs, hiScale, hi) } catch (e: Exception) { l.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
+        tx?.clear = clear
         return Result(t, m, l.toString() + (tx?.log ?: ""), 1f, tx)
     }
 
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
-    fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+    fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
         val log = StringBuilder()
         // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
         val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
@@ -1018,6 +1019,9 @@ object ScanRefine {
             log.append(ScanRelief.lastLog)
             if (maps.isEmpty()) null else ScanRelief.displace(mesh, plane, maps, if (bx != null) 0.8f else ScanRelief.TOL_MM).also { log.append(ScanRelief.lastLog); lap("relief") }
         } catch (e: OutOfMemoryError) { log.append("relief failed: out of memory\n"); null }
-        return ScanTexture.run(rp?.first ?: mesh, imgs, hiScale, texPaint ?: texHi, rp?.second ?: plane) to log.toString()
+        // v0.108.0：薄い板（貼り紙・札）は形に残らないので、四隅から作って足す
+        val cards = try { findCards?.invoke(log) ?: emptyList() } catch (e: OutOfMemoryError) { log.append("cards failed: out of memory\n"); emptyList() }; if (findCards != null) lap("cards ${cards.size}")
+        val m0 = rp?.first ?: mesh; val p0 = rp?.second ?: plane; val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
+        return ScanTexture.run(fm, imgs, hiScale, texPaint ?: texHi, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount) to log.toString()
     }
 }
