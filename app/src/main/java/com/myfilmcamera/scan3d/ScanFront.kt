@@ -21,22 +21,23 @@ import kotlin.math.sqrt
  */
 object ScanFront {
     /** patches：面と、その表の向き（法線の平均がこちらを向く） */
-    class Part(val hole: List<DoubleArray>, val patches: List<Pair<ScanBake.Patch, DoubleArray>>, val film: ScanBake.Patch?)
-    class Out(val mesh: Mesh, val plane: IntArray, val clear: Mesh?, val handled: Set<Int>)
+    class Part(val hole: List<DoubleArray>, val patches: List<Pair<ScanBake.Patch, DoubleArray>>, val film: ScanBake.Patch?, val rim: DoubleArray? = null)
+    /** rims：ユニットの縁の輪（中心 3・表の向き 3・半径）。網は縁の外側の斜面まで張ってある */
+    class Out(val mesh: Mesh, val plane: IntArray, val clear: Mesh?, val handled: Set<Int>, val rims: List<DoubleArray>)
     private class F(val id: Int, val n: DoubleArray, val o: DoubleArray, val ex: DoubleArray, val ey: DoubleArray, val hu: Double, val hv: Double, val vs: List<ScanLathe.View>, val cs: List<ScanLathe.Cam>) {
         fun at(u: Double, v: Double, h: Double) = DoubleArray(3) { o[it] + u * ex[it] + v * ey[it] + h * n[it] } }
     const val MIN_RING = 0.55; const val MIN_ARC = 0.55; const val MIN_LINE = 0.4; const val MIN_CORNER = 0.42
 
     fun run(m: Mesh, plane: IntArray, planes: List<DoubleArray>, maps: List<ScanRelief.Map>, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder): Out? {
-        var mesh = m; var pl = plane; val done = HashSet<Int>(); val films = ArrayList<Pair<ScanBake.Patch, DoubleArray>>(); val pool = Executors.newFixedThreadPool(max(1, threads))
+        var mesh = m; var pl = plane; val done = HashSet<Int>(); val films = ArrayList<Pair<ScanBake.Patch, DoubleArray>>(); val rims = ArrayList<DoubleArray>(); val pool = Executors.newFixedThreadPool(max(1, threads))
         try { for ((i, p) in planes.withIndex()) { val f = face(m, plane, i, p, poses, hi) ?: continue
             val parts = ArrayList<Part>(); val unit = unit(f, pool, log); unit?.let { parts += it.second }; horn(f, unit?.first, pool, log)?.let { parts += it }
             if (parts.isEmpty()) maps.firstOrNull { it.plane == i }?.let { inset(f, it, log) }?.let { parts += it }
             if (parts.isEmpty()) continue; done += i; val sg = facing(m, plane, i, f.n)
-            for (q in parts) { val r = cut(mesh, pl, i, f, q.hole); mesh = r.first; pl = r.second; val a = append(mesh, pl, q.patches, sg); mesh = a.first; pl = a.second; q.film?.let { films += it to f.n } } }
+            for (q in parts) { val r = cut(mesh, pl, i, f, q.hole); mesh = r.first; pl = r.second; val a = append(mesh, pl, q.patches, sg); mesh = a.first; pl = a.second; q.film?.let { films += it to f.n }; q.rim?.let { rims += it } } }
         } finally { pool.shutdownNow() }
         if (done.isEmpty()) return null
-        return Out(mesh, pl, if (films.isEmpty()) null else append(Mesh(FloatArray(0), FloatArray(0), IntArray(0), FloatArray(0), IntArray(0)), IntArray(0), films, 1.0).first, done)
+        return Out(mesh, pl, if (films.isEmpty()) null else append(Mesh(FloatArray(0), FloatArray(0), IntArray(0), FloatArray(0), IntArray(0)), IntArray(0), films, 1.0).first, done, rims)
     }
 
     private fun face(m: Mesh, plane: IntArray, id: Int, p: DoubleArray, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?): F? {
@@ -81,7 +82,7 @@ object ScanFront {
         fun rev(p: List<DoubleArray>) = ScanBake.Patch(p.size, SEG, DoubleArray(p.size * SEG * 3) { i -> val q = p[i / 3 / SEG]; val w = 2 * PI * (i / 3 % SEG) / SEG; f.at(c[0] + q[0] * cos(w), c[1] + q[0] * sin(w), q[1])[i % 3] }, true)
         // 枠＋縁、コーン＋キャップを別の面に（写真を 1 枚ずつ選ぶため）。網は薄い膜（ふくらみは縁から半径の 5%）
         val film = rev((0..8).map { val t = it / 8.0; doubleArrayOf(max((r1 - 0.002) * (1 - t), 0.0001), h1 - 0.0005 + 0.05 * r1 * (1 - (1 - t) * (1 - t))) })
-        return doubleArrayOf(c[0], c[1], r0) to Part((0 until SEG).map { val w = 2 * PI * it / SEG; doubleArrayOf(c[0] + (r0 + 0.001) * cos(w), c[1] + (r0 + 0.001) * sin(w)) }, listOf(rev(pr.subList(0, 7)) to f.n, rev(pr.subList(6, pr.size)) to f.n), film) }
+        return doubleArrayOf(c[0], c[1], r0) to Part((0 until SEG).map { val w = 2 * PI * it / SEG; doubleArrayOf(c[0] + (r0 + 0.001) * cos(w), c[1] + (r0 + 0.001) * sin(w)) }, listOf(rev(pr.subList(0, 7)) to f.n, rev(pr.subList(6, pr.size)) to f.n), film, f.at(c[0], c[1], h1) + f.n + doubleArrayOf((r0 + r1) / 2)) }
 
     /** ホーン：u0, v0, 半幅 W, 半高 b, 張り出し c, 弧の基準 z ＋ 喉の半幅 t・半高 y・深さ d */
     private fun horn(f: F, unit: DoubleArray?, pool: java.util.concurrent.ExecutorService, log: StringBuilder): Part? {

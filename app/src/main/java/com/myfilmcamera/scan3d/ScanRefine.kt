@@ -1033,7 +1033,7 @@ object ScanRefine {
         if (bx == null && texHi != null && System.getProperty("s3d.zoom") != "0") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
             try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
         // v0.112.0：網・枝のすき間から見える奥を、別の面に分ける（箱なら各面、ほかはまわりの 8 方向）
-        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null), imgs.map { it.pose }, { k -> (texPaint ?: texHi)!!(k) }, 4, log).also { lap("veil ${it?.layers?.size ?: 0}") } } catch (e: OutOfMemoryError) { log.append("veil failed: out of memory\n"); null }
+        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null), imgs.map { it.pose }, { k -> (texPaint ?: texHi)!!(k) }, 4, log, front?.rims ?: emptyList()).also { lap("veil ${it?.layers?.size ?: 0}") } } catch (e: OutOfMemoryError) { log.append("veil failed: out of memory\n"); null }
         veil?.let { m0 = it.mesh; p0 = it.plane }
         val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
         val ph = texPaint ?: texHi; val signs = if (cards.isEmpty() || ph == null) emptyList() else try { ScanSign.compose(cards, fm, imgs, (imgs[0].w * hiScale + 0.5f).toInt(), ph, 4, log).also { lap("signs ${it.size}") } } catch (e: OutOfMemoryError) { log.append("signs failed: out of memory\n"); emptyList() }

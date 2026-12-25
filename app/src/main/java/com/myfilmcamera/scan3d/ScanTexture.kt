@@ -203,6 +203,8 @@ object ScanTexture {
                 nReg += ids.size
             }
             fun pickRegion(ts: IntArray): Boolean {
+                // 箱の平らな面：一部の三角形だけ別の写真に替えると、三角や四角の境目が見える（220745 の前面）。外れた三角形も同じ写真で貼り、写真の方を外れの少ないものにする
+                val flat = planeSeg != null && planeSeg[ts[0]] >= 0
                 val A = ts.sumOf { ta[it].toDouble() }; regArea += A
                 if (ts.size < REGION_MIN_TRIS) return false
                 // v0.85.0：面の縁が写真の輪郭（向こうに床が見える縁）になる写真は避ける。縁の外の隣の面も写る写真なら、
@@ -223,6 +225,7 @@ object ScanTexture {
                             if (sgn * ((C[0] - tc[o * 3]) * tn[o * 3] + (C[1] - tc[o * 3 + 1]) * tn[o * 3 + 1] + (C[2] - tc[o * 3 + 2]) * tn[o * 3 + 2]) <= 0f) sil++ }
                         sc *= 1.0 - SIL_PEN * sil / be.size
                     }
+                    if (flat) { var bad = 0.0; for (t in ts) if (outlier[t * ni + k]) bad += ta[t]; sc *= exp(-8 * bad / A) }
                     if (sc > bs * 0.3) cand += k to sc
                     if (sc > bs) { bs = sc; bk = k }
                 }
@@ -231,7 +234,7 @@ object ScanTexture {
                 if (cand.size > 1) {
                     val ts0 = ts; val rc = regionChart(ts, nt); var best = -1; var bv = 0.0; val dbg = StringBuilder()
                     for ((k, sc) in cand) {
-                        val bands = silBands(m, F, nb, rc, ts0, 0, k, imgs[k], uvPx, tc, tn, sgn, score, ni) { x, y -> bilinear(imgs[k], x, y) }
+                        val bands = silBands(m, F, nb, rc, ts0, 0, k, imgs[k], uvPx, tc, tn, sgn, score, ni, planeSeg != null && planeSeg[ts[0]] >= 0) { x, y -> bilinear(imgs[k], x, y) }
                         val bw = if (bands.isEmpty()) 0f else bands.map { it[6] }.sorted()[bands.size * 3 / 4]
                         // 映り込み（白い光の帯）：面の三角形の明るさが、写っている写真の中央値からどれだけずれるか（面積の重みの平均）
                         var dev = 0.0; var aw = 0.0
@@ -253,7 +256,7 @@ object ScanTexture {
                         val inside = (0..2).all { val v = F[t * 3 + it]; val u = uvPx[off + v * 2]; val vv = uvPx[off + v * 2 + 1]; u >= 0 && vv >= 0 && u <= im.w - 1 && vv <= im.h - 1 }
                         val face = (C[0] - tc[t * 3]) * tn[t * 3] + (C[1] - tc[t * 3 + 1]) * tn[t * 3 + 1] + (C[2] - tc[t * 3 + 2]) * tn[t * 3 + 2]
                         if (inside && sgn * face > 0) score[t * ni + bk] = 1e-6f } }
-                if (bk >= 0) { for (t in ts) if (score[t * ni + bk] > 0f && !outlier[t * ni + bk]) { label[t] = bk; locked[t] = true }; regOne++; regOneArea += A }
+                if (bk >= 0) { for (t in ts) if (score[t * ni + bk] > 0f && (!outlier[t * ni + bk] || flat)) { label[t] = bk; locked[t] = true }; regOne++; regOneArea += A }
 
                 if (DBG && A > 0.002) { var bc = 0.0; for (k in 0 until ni) { var c = 0.0; for (t in ts) if (score[t * ni + k] > 0f) c += ta[t]; bc = max(bc, c / A) }
                     val n = DoubleArray(3); for (t in ts) for (j in 0..2) n[j] += tn[t * 3 + j] * ta[t]
@@ -348,9 +351,13 @@ object ScanTexture {
             merged += changed
             if (changed == 0) return@repeat
         }
+        if (DBG && planeSeg != null) for (id in planeSeg.distinct().sorted()) System.err.println("plane $id " + (0 until nt).filter { planeSeg[it] == id }.groupBy { label[it] }.map { (k, l) -> "$k:${l.size}(${l.count { t -> k >= 0 && score[t * ni + k] <= 1e-5f }}/${l.count { t -> locked[t] }})" }.take(14).joinToString(" "))
         // 3) 切れ端（同じ写真のつながり）
         val chart = IntArray(nt) { -1 }; var nc = 0; val q = IntArray(nt)
         val charts = ArrayList<IntArray>()
+        // v0.112.1：箱の平らな面で同じ写真に決めた三角形は、つながっていなくても 1 枚の切れ端。部品の穴を切り抜いたまわりは辺を共有せず、
+        //  1 枚ずつ別の切れ端になって、色の倍率・縁の塗り足し・明るさの補正がばらばらに掛かり、四角く目立っていた（220745）
+        if (planeSeg != null) for (ts in (0 until nt).filter { planeSeg[it] >= 0 && locked[it] && label[it] >= 0 }.groupBy { planeSeg[it] to label[it] }.values) { if (ts.size < REGION_MIN_TRIS) continue; for (t in ts) chart[t] = nc; charts += ts.toIntArray(); nc++ }
         for (s in 0 until nt) {
             if (chart[s] >= 0 || label[s] < 0) continue
             var head = 0; var tail = 0; q[tail++] = s; chart[s] = nc
@@ -455,14 +462,20 @@ object ScanTexture {
         val gray = if (gn == 0) 0x808080 else ((gr / gn).toInt() shl 16) or ((gg / gn).toInt() shl 8) or (gb / gn).toInt()
         for (yy in size - 4 until size) for (xx in size - 4 until size) atlas[yy * size + xx] = gray or (0xFF shl 24)
         // 頂点を（頂点, 切れ端）ごとに作り直す
+        // v0.112.1：どの写真にも写らない小さな三角形は、近く（1 cm 以内）の貼れた三角形の中央の色。灰色だと部品の縁に三日月のように目立つ
+        val near = HashMap<Int, Int>(); val ok = (0 until nt).filter { chart[it] >= 0 }
+        for (t in noTex) { var b = 1e-4f; for (o in ok) { val dx = tc[o * 3] - tc[t * 3]; if (dx * dx >= b) continue; val dy = tc[o * 3 + 1] - tc[t * 3 + 1]; val dz = tc[o * 3 + 2] - tc[t * 3 + 2]; val d = dx * dx + dy * dy + dz * dz; if (d < b) { b = d; near[t] = o } } }
         val vmap = HashMap<Long, Int>()
         val pos = ArrayList<Float>(); val uv = ArrayList<Float>(); val idx = IntArray(nt * 3)
         for (t in 0 until nt) for (j in 0..2) {
             val v = F[t * 3 + j]; val ci = chart[t]
-            val key = (v.toLong() shl 32) or (ci + 1).toLong()
+            val nr = near[t]; val key = (v.toLong() shl 32) or (if (nr != null) 0x40000000L + t else (ci + 1).toLong())
             idx[t * 3 + j] = vmap.getOrPut(key) {
                 for (a in 0..2) pos += p[v * 3 + a]
-                if (ci < 0) { uv += (size - 2f) / size; uv += (size - 2f) / size }
+                if (nr != null) { val r = rects[chart[nr]]; val off = r.k * m.vertexCount * 2; val a = (0..2).map { F[nr * 3 + it] }
+                    val du = (a.map { uvPx[off + it * 2] }.average().toFloat() - r.x0 + 0.5f) * scale; val dv = (a.map { uvPx[off + it * 2 + 1] }.average().toFloat() - r.y0 + 0.5f) * scale
+                    if (r.rot) { uv += (r.ax + dv) / size; uv += (r.ay + du) / size } else { uv += (r.ax + du) / size; uv += (r.ay + dv) / size } }
+                else if (ci < 0) { uv += (size - 2f) / size; uv += (size - 2f) / size }
                 else {
                     val r = rects[ci]; val off = r.k * m.vertexCount * 2
                     val du = (uvPx[off + v * 2] - r.x0 + 0.5f) * scale; val dv = (uvPx[off + v * 2 + 1] - r.y0 + 0.5f) * scale
@@ -473,7 +486,7 @@ object ScanTexture {
             }
         }
         val P = pos.toFloatArray(); val UV = uv.toFloatArray(); val nv = P.size / 3
-        val levelLog = runCatching { level(m, imgs, F, nt, ni, score, uvPx, chart, charts, vmap, idx, UV, nv, atlas, size) }.getOrElse { "level failed ${it.javaClass.simpleName}" }
+        val levelLog = runCatching { level(m, imgs, F, nt, ni, score, uvPx, chart, charts, vmap, idx, UV, nv, atlas, size, planeSeg) }.getOrElse { "level failed ${it.javaClass.simpleName}" }
         val mesh = Mesh(P, FloatArray(nv * 3), IntArray(nv), FloatArray(nv), idx)
         ScanSimplify.vertexNormals(mesh)
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
@@ -491,7 +504,7 @@ object ScanTexture {
      * 戻り値は 1 本につき (x0, y0, x1, y1, 内向き nx, ny, 帯の幅) [imgs の画素]
      */
     private fun silBands(m: Mesh, F: IntArray, nb: IntArray, chart: IntArray, ts: IntArray, ci: Int, k: Int, im: ScanRefine.Img, uvPx: FloatArray,
-                         tc: FloatArray, tn: FloatArray, sgn: Float, score: FloatArray, ni: Int, col: (Float, Float) -> Int): List<FloatArray> {
+                         tc: FloatArray, tn: FloatArray, sgn: Float, score: FloatArray, ni: Int, flat: Boolean, col: (Float, Float) -> Int): List<FloatArray> {
         val off = k * m.vertexCount * 2; val C = im.pose.t
         // 切れ端の色の中央値（重心）
         val cs = ts.map { t -> col((uvPx[off + F[t * 3] * 2] + uvPx[off + F[t * 3 + 1] * 2] + uvPx[off + F[t * 3 + 2] * 2]) / 3,
@@ -503,6 +516,7 @@ object ScanTexture {
         for (t in ts) for (j in 0..2) {
             val o = nb[t * 3 + j]
             if (o >= 0 && chart[o] == ci) continue
+            if (o < 0 && flat) continue   // 平らな面の中の切れ目（切り抜きで辺を共有しなくなった所）は縁ではない
             val sil = o < 0 || score[o * ni + k] <= 0f ||
                 sgn * ((C[0] - tc[o * 3]) * tn[o * 3] + (C[1] - tc[o * 3 + 1]) * tn[o * 3 + 1] + (C[2] - tc[o * 3 + 2]) * tn[o * 3 + 2]) <= 0f
             if (!sil) continue
@@ -531,7 +545,7 @@ object ScanTexture {
      */
     private fun level(m: Mesh, imgs: List<ScanRefine.Img>, F: IntArray, nt: Int, ni: Int, score: FloatArray, uvPx: FloatArray,
                       chart: IntArray, charts: List<IntArray>, vmap: HashMap<Long, Int>, idx: IntArray, UV: FloatArray, nv: Int,
-                      atlas: IntArray, size: Int): String {
+                      atlas: IntArray, size: Int, planeSeg: IntArray?): String {
         val orig = IntArray(nv); val vch = IntArray(nv)
         for ((key, i) in vmap) { orig[i] = (key shr 32).toInt(); vch[i] = (key and 0xFFFFFFFFL).toInt() - 1 }
         fun atl(x: Float, y: Float, ch: Int): Float {
@@ -580,21 +594,25 @@ object ScanTexture {
             for (j in 0..2) { val a = idx[t * 3 + j]; val b = idx[t * 3 + (j + 1) % 3]; ia += a; ib += b; wt += LEVEL_SMOOTH_W; repeat(3) { tg += 0.0 } }
         }
         val np = ia.size
+        // v0.112.1：平らな面の切れ端は、足す色を面全体で 1 つにする（rep＝代表の頂点）。大きい三角形の頂点ごとに違う色を足すと、
+        //  端の頂点が拾った背景の色が三角形いっぱいに広がる。中央値に寄せる項も、面の内側の頂点だけで
+        val rep = IntArray(nv) { it }; val rim = BooleanArray(nv)
+        if (planeSeg != null) { val seg = IntArray(m.vertexCount) { v -> vt[v].map { planeSeg[it] }.distinct().singleOrNull() ?: -1 }
+            for (ts in charts) { val id = planeSeg[ts[0]]; if (id < 0 || ts.any { planeSeg[it] != id }) continue
+                val vs = ts.flatMap { t -> (0..2).map { idx[t * 3 + it] } }.distinct(); for (v in vs) { rep[v] = vs[0]; rim[v] = seg[orig[v]] != id } } }
         val diag = DoubleArray(nv); val un = DoubleArray(nv); val ut = DoubleArray(nv * 3)
-        for (i in 0 until nv) {
-            val r = ref[orig[i]]
-            if (r != null && fn[i] > 0) { un[i] = LEVEL_ANCHOR_W; for (ch in 0..2) ut[i * 3 + ch] = r[ch] - f[i * 3 + ch] } else un[i] = 1e-3
-        }
-        for (e in 0 until np) { diag[ia[e]] += wt[e]; diag[ib[e]] += wt[e] }
-        for (i in 0 until nv) diag[i] += un[i]
+        for (i in 0 until nv) { val q = rep[i]; val r = ref[orig[i]]
+            if (r != null && fn[i] > 0 && !rim[i]) { un[q] += LEVEL_ANCHOR_W; for (ch in 0..2) ut[q * 3 + ch] += LEVEL_ANCHOR_W * (r[ch] - f[i * 3 + ch]) } else un[q] += 1e-3 }
+        for (e in 0 until np) { val x = rep[ia[e]]; val y = rep[ib[e]]; if (x != y) { diag[x] += wt[e]; diag[y] += wt[e] } }
+        for (i in 0 until nv) { diag[i] += un[i]; if (diag[i] == 0.0) diag[i] = 1.0 }
         val g = DoubleArray(nv * 3)
         fun mul(x: DoubleArray, y: DoubleArray) {
             for (i in 0 until nv) y[i] = un[i] * x[i]
-            for (e in 0 until np) { val d = wt[e] * (x[ia[e]] - x[ib[e]]); y[ia[e]] += d; y[ib[e]] -= d }
+            for (e in 0 until np) { val p = rep[ia[e]]; val q = rep[ib[e]]; val d = wt[e] * (x[p] - x[q]); y[p] += d; y[q] -= d }
         }
         for (ch in 0..2) {
-            val b = DoubleArray(nv) { un[it] * ut[it * 3 + ch] }
-            for (e in 0 until np) { val c = wt[e] * tg[e * 3 + ch]; b[ia[e]] += c; b[ib[e]] -= c }
+            val b = DoubleArray(nv) { ut[it * 3 + ch] }
+            for (e in 0 until np) { val c = wt[e] * tg[e * 3 + ch]; b[rep[ia[e]]] += c; b[rep[ib[e]]] -= c }
             val x = DoubleArray(nv); val r = b.copyOf(); val z = DoubleArray(nv) { r[it] / diag[it] }; val pp = z.copyOf(); val ap = DoubleArray(nv)
             var rz = (0 until nv).sumOf { r[it] * z[it] }
             for (it in 0 until 500) {
@@ -606,7 +624,7 @@ object ScanTexture {
                 val rz2 = (0 until nv).sumOf { r[it] * z[it] }; val be = rz2 / rz; rz = rz2
                 for (i in 0 until nv) pp[i] = z[i] + be * pp[i]
             }
-            for (i in 0 until nv) g[i * 3 + ch] = x[i]
+            for (i in 0 until nv) g[i * 3 + ch] = x[rep[i]]
         }
         var seamAfter = 0.0
         for (e in 0 until np) if (wt[e] == SEAM_W && e < seamPairs) { val a = ia[e]; val b = ib[e]; seamAfter += (0..2).sumOf { abs(f[a * 3 + it] + g[a * 3 + it] - f[b * 3 + it] - g[b * 3 + it]) } / 3 }

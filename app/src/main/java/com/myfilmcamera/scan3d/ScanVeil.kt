@@ -28,7 +28,7 @@ object ScanVeil {
 
     private const val FRONT_MIN = 0.18f; private const val BACK_MIN = 0.25f
     private const val MAX_VIEWS = 12; private const val MIN_VIEWS = 6; private const val MIN_COS = 0.62
-    private const val EDGE = 8; private const val MIN_HIT = 0.42        // 奥の証拠が範囲の 5 % 以下のときの手前の一致。10 % 以上なら 0.30 まで緩める
+    private const val EDGE = 8; private const val MIN_HIT = 0.42        // 奥の証拠が範囲の 5 % 以下のときの手前の一致。10 % 以上なら 0.30 まで緩める（部品の円が分かっているときだけ）
     private const val MIN_AREA = 100        // 奥の証拠の最小（粗い格子の升）
 
     /** 箱なら側面と天面、それ以外はまわりの 8 方向 */
@@ -42,12 +42,12 @@ object ScanVeil {
             Frame(n, DoubleArray(3) { c[0] * ex[it] + c[1] * ey[it] + z * n[it] }, ex, ey, (r[0].second - r[0].first) / 2, (r[1].second - r[1].first) / 2, if (box) 0.012 else t / 2, if (box) min(0.06, 0.6 * t) else t / 2, !box) }
     }
 
-    fun run(mesh: Mesh, plane: IntArray?, frames: List<Frame>, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder): Out? {
+    fun run(mesh: Mesh, plane: IntArray?, frames: List<Frame>, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder, rims: List<DoubleArray> = emptyList()): Out? {
         var m = mesh; var pl = plane; val out = ArrayList<Layer>()
         for ((i, f) in frames.withIndex()) {
             val pick = views(f, poses); if (pick.size < MIN_VIEWS) { log.append("透ける層 面 $i 写真不足 ${pick.size}\n"); continue }
             val px = max(0.0005, 2 * max(f.hu, f.hv) / 380); val vs = pick.mapNotNull { k -> hi(k)?.let { View(f, it, px / 2) } }
-            val g = Grid(f, px, vs, threads); if (f.sparse) { g.raise(g.made, m.positions, m.indices, m.triangleCount); g.made.copyInto(g.know); for (l in out) g.raise(g.know, l.pos, l.idx, l.back) }
+            val g = Grid(f, px, vs, threads, rims.filter { dot(doubleArrayOf(it[3], it[4], it[5]), f.n) > 0.97 }); g.raise(g.made, m.positions, m.indices, m.triangleCount); if (f.sparse) { g.made.copyInto(g.know); for (l in out) g.raise(g.know, l.pos, l.idx, l.back) }
             g.solve(log, i) ?: continue
             val (a, b) = cut(m, pl, g); m = a; pl = b; out += g.layer(log)
         }
@@ -91,7 +91,7 @@ object ScanVeil {
     }
 
     /** 粗い格子（間隔 px）での探索と、結果 */
-    private class Grid(val f: Frame, val px: Double, val vs: List<View>, val threads: Int) {
+    private class Grid(val f: Frame, val px: Double, val vs: List<View>, val threads: Int, val rims: List<DoubleArray>) {
         val w = ceil(2 * f.hu / px).toInt(); val h = ceil(2 * f.hv / px).toInt(); val n = w * h
         val front = FloatArray(n); val back = FloatArray(n); var region = BooleanArray(n); var proof = BooleanArray(n); var scale = 3; var loose = false
         /** いまの形のいちばん手前の高さ（made＝元の形だけ、know＝作った奥の面も含む） */
@@ -123,14 +123,14 @@ object ScanVeil {
                 // 塊ごとに、まわりの手前の面が実際に測れている（細かい模様の深さが面と合う升が多い）ものだけを採る
                 val hit = BooleanArray(n) { fm.second[it] > 0.1f && abs(fm.first[it] - fz[it]) < 2 * dz }; val evs = BooleanArray(n); val reg = BooleanArray(n); val cand = ArrayList<Triple<Double, IntArray, BooleanArray>>()
                 for (p in parts(open(ev, 3), bm.first, 3 * dz)) { if (p.size < MIN_AREA || p.any { it % w < EDGE || it % w >= w - EDGE || it / w < EDGE || it / w >= h - EDGE }) continue
-                    val e = BooleanArray(n); for (i in p) e[i] = true; val g = spread(e, near, coh, den, r); val c = g.count { it }; if (c < 3 * p.size / 2) continue; val k = (0 until n).count { g[it] && hit[it] } / c.toDouble()
-                    log.append("  塊 ${p.size} 升 奥 %.1f mm 範囲 %.1f cm2 手前の一致 %.3f 証拠の割合 %.2f\n".format(med(bm.first, e) * 1000, c * px * px * 1e4, k, p.size / c.toDouble())); val need = MIN_HIT - 0.12 * ((p.size / c.toDouble() - 0.05) / 0.05).coerceIn(0.0, 1.0); if (k < need || p.count { g[it] } < 0.7 * p.size) continue
+                    val e = BooleanArray(n); for (i in p) e[i] = true; val disc = disc(p); val g = disc ?: spread(e, near, coh, den, r); val c = g.count { it }; if (c < (if (disc != null) p.size else 3 * p.size / 2)) continue; val k = (0 until n).count { g[it] && hit[it] } / c.toDouble()
+                    log.append("  塊 ${p.size} 升 奥 %.1f mm 範囲 %.1f cm2 手前の一致 %.3f 証拠の割合 %.2f\n".format(med(bm.first, e) * 1000, c * px * px * 1e4, k, p.size / c.toDouble())); val need = if (disc == null) MIN_HIT else MIN_HIT - 0.12 * (((0 until n).count { ev[it] && g[it] } / c.toDouble() - 0.05) / 0.05).coerceIn(0.0, 1.0); if (k < need || p.count { g[it] } < 0.7 * p.size) continue
                     cand += Triple(k * sqrt(p.size.toDouble()) * (med(fz, e) - med(bm.first, e)), p, g) }
                 for ((_, p, g) in cand.sortedByDescending { it.first }) { val o = (0 until n).count { g[it] && reg[it] }; if (o > 0 && p.count { reg[it] } < 0.7 * p.size) continue; for (i in p) evs[i] = true; if (o == 0) for (i in 0 until n) if (g[i]) reg[i] = true }
                 ev = evs; val c = ev.count { it }
                 System.getProperty("s3d.veildbg")?.let { o -> val cm = coh.max(); val a = arrayOf(fm.second, near, FloatArray(n) { den[it] * 1.5f }, bm.second); val b = arrayOf(fm.first, fz, bm.first); java.io.File("${o}_${id}_$r.png").writeBytes(ScanTexture.encodePng(IntArray(8 * n) { q -> val x = q % (8 * w); val i = (h - 1 - q / (8 * w)) * w + x % w; val p = x / w; val g = (if (p < 4) a[p][i] * 500 else if (p < 7) (b[p - 4][i] - zs.last().toFloat()) / (zs[0] - zs.last()).toFloat() * 255 else if (ev[i]) 255f else 0f).toInt().coerceIn(0, 255); g * 0x10101 }, 8 * w, h)) }
                 if (c < MIN_AREA) { if (f.sparse) twigs(fs, fm, bm, zs, dz, r)?.let { note = it; best = 1; scale = r }; if (best > 0) break; continue }
-                best = c; region = reg; proof = ev; scale = r; fz.copyInto(front); fill(ev, bm.first, dz)
+                best = c; region = tidy(reg, evs.indices.filter { evs[it] }.let { disc(it.toIntArray()) != null }); for (i in 0 until n) if (!region[i]) ev[i] = false; proof = ev; scale = r; fz.copyInto(front); join(); fill(ev, bm.first, dz)
                 if (best > 0) note = "証拠 $c 升 範囲 %.1f cm2 手前 %.1f mm 奥 %.1f mm すき間 %.1f mm".format(reg.count { it } * px * px * 1e4, med(front, reg) * 1000, med(bm.first, ev) * 1000, 2 * r * px * 1000)
                 break // 小さいすき間で説明できるなら、それを使う
             }
@@ -249,6 +249,17 @@ object ScanVeil {
         private fun flood(ok: BooleanArray, from: List<Int>): BooleanArray { val s = BooleanArray(n); val q = IntArray(n); var a = 0; var b = 0; for (i in from) if (ok[i] && !s[i]) { s[i] = true; q[b++] = i }
             while (a < b) { val i = q[a++]; val x = i % w; for (j in intArrayOf(if (x > 0) i - 1 else -1, if (x < w - 1) i + 1 else -1, i - w, i + w)) if (j in 0 until n && ok[j] && !s[j]) { s[j] = true; q[b++] = j } }; return s }
 
+        /** 奥の証拠 p の 8 割以上を囲む部品の輪（ScanFront）があれば、その円。範囲を模様から推し量ると、面全体まで広がることがある（220745 で 146 cm2） */
+        private fun disc(p: IntArray): BooleanArray? { for (c in rims) { val d = DoubleArray(3) { c[it] - f.o[it] }; val cu = dot(d, f.ex); val cv = dot(d, f.ey); val b = BooleanArray(n) { val x = u((it % w).toDouble()) - cu; val y = v((it / w).toDouble()) - cv; x * x + y * y < c[6] * c[6] }
+                if (p.count { b[it] } > 0.8 * p.size) return b }; return null }
+        /** 範囲の形を整える：部品の円はそのまま、そうでなければ輪郭をなめらかに。升目の角ばった縁をそのまま出さない */
+        private fun tidy(a: BooleanArray, round: Boolean): BooleanArray { if (round) return a
+            val s = blur(FloatArray(n) { if (a[it]) 1f else 0f }, w, h, 8); return BooleanArray(n) { s[it] > 0.5f } }
+        /** 手前の面の縁を、まわりの元の面の高さへなめらかにつなぐ（縁が浮いて見えないように） */
+        private fun join() { val o1 = dilate(region, 5); val o0 = dilate(region, 1); val on = BooleanArray(n) { o1[it] && !o0[it] && abs(made[it] - front[it]) < 0.015f }; val a = FloatArray(n) { if (on[it]) made[it] - 0.0005f - front[it] else 0f }; val b = FloatArray(n) { if (on[it]) 1f else 0f }
+            val off = FloatArray(n); val ok = BooleanArray(n); for (r in intArrayOf(5, 15, 40)) { val sa = blur(a, w, h, r); val sb = blur(b, w, h, r); for (i in 0 until n) if (!ok[i] && sb[i] > 0.01f) { ok[i] = true; off[i] = sa[i] / sb[i] } }
+            val so = blur(off, w, h, 3); val m = blur(FloatArray(n) { if (region[it]) 1f else 0f }, w, h, 10); for (i in 0 until n) front[i] += so[i] * (2 * (1 - m[i])).coerceIn(0f, 1f) }
+
         /** 奥の面：証拠のある升は測れた深さ、ほかは範囲の縁（手前の面の少し奥）との間をなめらかにつなぐ */
         private fun fill(ev: BooleanArray, z: FloatArray, dz: Double, alone: Boolean = false) {
             val a = FloatArray(n) { if (ev[it] && region[it]) z[it] else 0f }; val b = FloatArray(n) { if (ev[it] && region[it]) 1f else 0f }; val sa = blur(a, w, h, 3); val sb = blur(b, w, h, 3)
@@ -277,7 +288,7 @@ object ScanVeil {
                 st = near.mapIndexed { k, v -> pull(v, sh[k], front) }; md = median(st, 0.5f) }
             // 細い部分とすき間を分ける。奥の証拠がある所では、奥の色に近い側がすき間、反対側が手前の物の色。ほかの所は、その色に近い側を手前の物とする
             val g = FloatArray(nt) { luma(md[it]) }; val r = 2 * scale; val up = blur(morph(g, tw, th, r, true), tw, th, r); val lo = blur(morph(g, tw, th, r, false), tw, th, r)
-            val cell = IntArray(nt) { (y0 + it / tw / 2) * w + x0 + it % tw / 2 }; val inR = BooleanArray(nt) { region[cell[it]] }
+            val cell = IntArray(nt) { (y0 + it / tw / 2) * w + x0 + it % tw / 2 }; val rm = blur(FloatArray(n) { if (region[it]) 1f else 0f }, w, h, 1); val inR = BooleanArray(nt) { lerp(rm, x0 + (it % tw - 0.5) / 2, y0 + (it / tw - 0.5) / 2) > 0.5 }
             val seen = median(vs.map { pull(it, DoubleArray(2), back) }, 0.5f).let { m -> blur(FloatArray(nt) { luma(m[it]) }, tw, th, r) }; val avg = blur(g, tw, th, r)
             var c = 0.0; var cw = 1e-6; for (i in 0 until nt) if (inR[i] && proof[cell[i]]) { val d = seen[i] - avg[i]; val k = max(0f, abs(d) - 8f).toDouble().let { it * it }; c += k * (if (d > 0) lo[i] else up[i]); cw += k }; c /= cw
             // 奥と手前の明るさに差がなく決まらないときは、場所によらず色がそろう側
@@ -294,7 +305,7 @@ object ScanVeil {
             for (i in 0 until nt) { val solid = if (solidUp[i] > 0.5f) part(i) > 0.4f else part(i) < 0.6f; fr[i] = if (inR[i] && solid && (md[i] ushr 24) != 0) (255 shl 24) or (md[i] and 0xFFFFFF) else (HOLE shl 24) or (md[i] and 0xFFFFFF) }
             // 奥：写真ごとにすき間の側の包絡をとってから重ねる（手前の細い物を消す）
             val all = vs.map { v -> val p = pull(v, DoubleArray(2), back); val a = envelope(p, tw, th, r, true); val b = envelope(p, tw, th, r, false); IntArray(nt) { if ((p[it] ushr 24) == 0) 0 else if (solidUp[it] > 0.5f) b[it] else a[it] } }
-            median(all, 0.5f).let { m -> val holes = (0 until nt).firstOrNull { (m[it] ushr 24) != 0 }?.let { m[it] } ?: 0; for (i in 0 until nt) bk[i] = (255 shl 24) or ((if ((m[i] ushr 24) != 0) m[i] else holes) and 0xFFFFFF) }
+            median(all, 0.5f).let { m -> val holes = (0 until nt).firstOrNull { (m[it] ushr 24) != 0 }?.let { m[it] } ?: 0; for (i in 0 until nt) bk[i] = ((if (lerp(rm, x0 + (i % tw - 0.5) / 2, y0 + (i / tw - 0.5) / 2) > 0.1) 255 else HOLE) shl 24) or ((if ((m[i] ushr 24) != 0) m[i] else holes) and 0xFFFFFF) }
             return build(x0, x1, y0, y1, big, fr to bk, tw, th)
         }
 
@@ -344,7 +355,7 @@ object ScanVeil {
             val l = max(dist(p[0], p[1]), max(dist(p[1], p[2]), dist(p[2], p[0]))); val k = ceil(l / 0.003).toInt().coerceIn(1, 60); var a = 0; var c = 0
             for (i in 0..k) for (j in 0..k - i) { val u = i / k.toDouble(); val v = j / k.toDouble(); c++; if (loc(DoubleArray(3) { p[0][it] * (1 - u - v) + p[1][it] * u + p[2][it] * v })) a++ }
             if (a == c) return
-            if (a == 0 || l < 0.002 || depth > 9) { if (a > c / 2) return; val q = IntArray(3) { if (id[it] >= 0) id[it] else { pos.add(p[it][0].toFloat(), p[it][1].toFloat(), p[it][2].toFloat()); src.add(s); nv++ } }; idx.add(q[0], q[1], q[2]); np.add(t); return }
+            if (a == 0 || l < 0.0012 || depth > 9) { if (a > c / 2) return; val q = IntArray(3) { if (id[it] >= 0) id[it] else { pos.add(p[it][0].toFloat(), p[it][1].toFloat(), p[it][2].toFloat()); src.add(s); nv++ } }; idx.add(q[0], q[1], q[2]); np.add(t); return }
             val e = Array(3) { i -> DoubleArray(3) { (p[i][it] + p[(i + 1) % 3][it]) / 2 } }
             go(arrayOf(p[0], e[0], e[2]), intArrayOf(id[0], -1, -1), s, t, depth + 1); go(arrayOf(e[0], p[1], e[1]), intArrayOf(-1, id[1], -1), s, t, depth + 1); go(arrayOf(e[2], e[1], p[2]), intArrayOf(-1, -1, id[2]), s, t, depth + 1); go(e, intArrayOf(-1, -1, -1), s, t, depth + 1)
         }
