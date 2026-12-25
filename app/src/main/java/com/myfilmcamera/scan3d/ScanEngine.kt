@@ -59,14 +59,14 @@ data class ScanUi(
     val camCell: Int = -1,
     /** 追跡が外れている（または戻って落ち着くのを待っている）ときの、最後の写真（戻る目印） */
     val lostThumb: android.graphics.Bitmap? = null,
-    /** 外れてから回った角度 [°]（ジャイロ） */
-    val turnDeg: Float = 0f,
     /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 COVER_NEED と比べる） */
     val coverCounts: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
     /** 戻って、落ち着くのを待っている */
     val settling: Boolean = false,
-    /** v0.89.0：写真どうしと ARCore の姿勢が食い違う（箱がずれている）ときの中央値 [px]。なければ null */
-    val driftPx: Float? = null,
+    /** v0.111.0：位置が違うおそれがある（確かめている途中） */
+    val trouble: Boolean = false,
+    /** 位置を直した直後だけ、動かした量 [mm] */
+    val movedMm: Float? = null,
     /** v0.90.0：ぼけていて写真を撮らなかった（少しの間だけ true） */
     val unsharp: Boolean = false,
 )
@@ -116,23 +116,20 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     @Volatile var omega = 0f
 
     // ------------------------------------------------------------ 追跡が外れたとき（v0.63.0）
-    // 外れている間はジャイロで回転を積分し、戻ったら ARCore の姿勢の回転と比べる。角度は座標の向きによらないので
-    // 端末とカメラの軸の対応を考えずに比べられる。合わなければ「区切り」を増やし、仕上げは一番大きな区切りだけを使う
+    // v0.111.0：外れて戻ったら、ScanTrack が地図と照合して確かめる（旧：ジャイロの回転と比べて「区切り」を分けていたが、位置は確かめられず、区切りは仕上げで使っていなかった）
     @Volatile private var lostSinceNs = 0L
     @Volatile private var resumeAtNs = 0L
-    @Volatile private var segment = 0
-    @Volatile private var turnDeg = 0f
-    private var lastGoodRel: com.google.ar.core.Pose? = null
-    private val gq = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
-    private var gyroTs = 0L
     @Volatile private var lastThumb: android.graphics.Bitmap? = null
 
-    // v0.89.0：箱のずれの見張り（写真ごと、専用のスレッド。積み上げを待たせない）
-    private val drift = ScanDrift()
-    private val driftExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-drift").apply { priority = Thread.NORM_PRIORITY - 1 } }
-    private val driftBusy = java.util.concurrent.atomic.AtomicBoolean(false)
-    @Volatile private var driftPx = 0f
-    @Volatile private var driftUntilMs = 0L
+    // v0.111.0：位置の追従と確認（ScanTrack）。写真ごと（位置が怪しい間は TRACK_MS おきのコマでも）、専用のスレッド
+    // 写真・静止画・seen の姿勢は ARCore のまま持ち、補正は使うときに掛ける（二重に掛けない）
+    @Volatile private var track: ScanTrack? = null
+    private val orb = ScanOrb()
+    private val trackExec = Executors.newSingleThreadExecutor { r -> Thread(r, "scan3d-track").apply { priority = Thread.NORM_PRIORITY - 1 } }
+    private val trackPending = AtomicInteger(0)
+    private var trackLastNs = 0L
+    private var fixNow = ScanTrack.Fix.NONE // このコマで使う補正（GL スレッド）
+    @Volatile private var movedMm = 0f; @Volatile private var movedUntilMs = 0L
 
     // v0.90.0：ピントの補助とぼけた写真の除外。実機 203355：無地の黒い側面で AF が迷い（0〜5.5 D）、像がぼけて ARCore の位置もずれた。
     // 目安は「直前の鮮明な写真の AF の位置＋物までの距離の変化 [D]」。v0.100.0：外れた回数を数えるだけ（レンズは送らない。
@@ -146,56 +143,18 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     @Volatile private var unsharpUntilMs = 0L
 
     /** ジャイロの生の値（主スレッドから） */
-    fun onGyro(x: Float, y: Float, z: Float, tsNs: Long) {
-        omega = ScanGuide.omega(x, y, z)
-        val dt = if (gyroTs == 0L) 0.0 else (tsNs - gyroTs) / 1e9
-        gyroTs = tsNs
-        // v0.80.0：間の空いた標本も捨てずに 0.1 s までで積む（捨てると回転を小さく見積もり、区切りの誤判定になっていた：実機 213327 ジャイロ 73° / 姿勢 176°）
-        if (lostSinceNs == 0L || dt <= 0.0) return
-        val dtc = min(dt, 0.1)
-        val wn = kotlin.math.sqrt((x * x + y * y + z * z).toDouble()); if (wn < 1e-9) return
-        val h = wn * dtc / 2; val sn = kotlin.math.sin(h) / wn
-        val b0 = kotlin.math.cos(h); val b1 = x * sn; val b2 = y * sn; val b3 = z * sn
-        synchronized(gq) {
-            val a0 = gq[0]; val a1 = gq[1]; val a2 = gq[2]; val a3 = gq[3]
-            gq[0] = a0 * b0 - a1 * b1 - a2 * b2 - a3 * b3
-            gq[1] = a0 * b1 + a1 * b0 + a2 * b3 - a3 * b2
-            gq[2] = a0 * b2 - a1 * b3 + a2 * b0 + a3 * b1
-            gq[3] = a0 * b3 + a1 * b2 - a2 * b1 + a3 * b0
-            turnDeg = Math.toDegrees(2 * kotlin.math.acos(abs(gq[0]).coerceAtMost(1.0))).toFloat()
-        }
-    }
+    fun onGyro(x: Float, y: Float, z: Float, tsNs: Long) { omega = ScanGuide.omega(x, y, z) }
 
-    private fun markLost() {
-        if (lostSinceNs != 0L) return
-        synchronized(gq) { gq[0] = 1.0; gq[1] = 0.0; gq[2] = 0.0; gq[3] = 0.0 }; turnDeg = 0f; lostSinceNs = System.nanoTime()
-    }
-
-    /** 走査中、追跡できているコマで呼ぶ（rel：アンカー基準の姿勢）。true なら、このコマは使ってよい */
-    private fun watchTracking(rel: com.google.ar.core.Pose): Boolean {
+    /** 走査中、追跡できているコマで呼ぶ。true なら、このコマは使ってよい */
+    private fun watchTracking(): Boolean {
         val now = System.nanoTime()
         if (lostSinceNs != 0L) {
-            val gapMs = (now - lostSinceNs) / 1_000_000
-            val lg = lastGoodRel
-            var newSeg = gapMs > ScanParams.SEG_GAP_MS
-            var poseDeg = 0f; var moveMm = 0f
-            if (lg != null) {
-                val q1 = lg.rotationQuaternion; val q2 = rel.rotationQuaternion
-                val dot = abs(q1[0] * q2[0] + q1[1] * q2[1] + q1[2] * q2[2] + q1[3] * q2[3]).coerceAtMost(1f)
-                poseDeg = Math.toDegrees(2 * kotlin.math.acos(dot.toDouble())).toFloat()
-                val dx = rel.tx() - lg.tx(); val dy = rel.ty() - lg.ty(); val dz = rel.tz() - lg.tz()
-                val move = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz); moveMm = move * 1000
-                if (abs(poseDeg - turnDeg) > ScanParams.SEG_ROT_DEG) newSeg = true
-                if (gapMs < 1500 && move > ScanParams.SEG_MOVE_M) newSeg = true
-            }
-            if (newSeg && photoCount.get() > 0) segment++
-            diag.recovered(gapMs, poseDeg, turnDeg, moveMm, newSeg)
+            val gapMs = (now - lostSinceNs) / 1_000_000; diag.recovered(gapMs)
+            if (gapMs > ScanParams.SUSPECT_MS) track?.suspect() // ごく短い途切れは、写真ごとの確認に任せる
             lostSinceNs = 0L; lastPhoto = null
             resumeAtNs = now + ScanParams.QUARANTINE_MS * 1_000_000
         }
-        if (now < resumeAtNs) return false
-        lastGoodRel = rel
-        return true
+        return now >= resumeAtNs
     }
     @Volatile var gravity: FloatArray? = null
 
@@ -343,8 +302,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         // v0.79.1：先に全部を初期化し、最後に SCANNING にする（旧：先に SCANNING にしたため、GL スレッドが古い selector・coverage や
         // 消している途中の seen を使い、diag も書き込み中に 0 に戻していた）
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
-        segment = 0; lostSinceNs = 0L; resumeAtNs = 0L; lastGoodRel = null; lastThumb = null
-        driftUntilMs = 0L; driftExec.execute { drift.reset() }
+        lostSinceNs = 0L; resumeAtNs = 0L; lastThumb = null
+        track = ScanTrack(center, size); trackLastNs = 0L; movedUntilMs = 0L
         sharpHist.clear(); focus = ScanFocus(); focusPts = null; focusDist = null; unsharpUntilMs = 0L
         newPoints = null; pointsChanged = true
         startRec()
@@ -521,7 +480,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun release() {
         anchor?.detach(); anchor = null
         worker.execute { clearJpegs() }
-        worker.shutdown(); driftExec.shutdown(); liveExec.shutdown(); surfExec.shutdown(); formExec.shutdown()
+        worker.shutdown(); trackExec.shutdown(); liveExec.shutdown(); surfExec.shutdown(); formExec.shutdown()
     }
 
     // v0.91.0：プレビューの流れを ARCore の Recording API で mp4 に記録（解析用。重いので画面の「解析用の動画」が入のときだけ）。
@@ -820,27 +779,29 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (tracking && a != null && a.trackingState == TrackingState.TRACKING) {
             cam.getProjectionMatrix(proj, 0, 0.05f, 20f)
             cam.getViewMatrix(view, 0)
-            a.pose.toMatrix(anchorM, 0)
-            // v0.110.0：座標の基準は ARCore のアンカーのまま動かさない。v0.107〜0.109 は輪郭から見いだした回転体に基準を合わせていたが、
-            //  箱を円柱と誤って、正しい ARCore の座標を最大 20 cm 動かした（220745）。ずれは知らせる（ScanDrift）だけにし、直すのは仕上げで
+            fixNow = if (phase == Phase.SCANNING) track?.fix ?: ScanTrack.Fix.NONE else ScanTrack.Fix.NONE
+            val toObj = com.google.ar.core.Pose(FloatArray(3) { fixNow.t[it].toFloat() }, floatArrayOf(0f, kotlin.math.sin(fixNow.yaw / 2).toFloat(), 0f, kotlin.math.cos(fixNow.yaw / 2).toFloat()))
+            a.pose.compose(toObj.inverse()).toMatrix(anchorM, 0)
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
-            val rel = a.pose.inverse().compose(cam.pose) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
+            val raw = a.pose.inverse().compose(cam.pose); val rel = toObj.compose(raw) // カメラの姿勢（アンカー基準。地図の補正があってもアンカーと一緒に動く）
             updateMotion(frame, rel)
             Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
             gl.drawPoints(mvp, 4f) // v0.93.0：特徴点は半透明の灰色（部品の線を目立たせる）
             boxBottom?.let {
                 val scanning = phase == Phase.SCANNING
-                gl.drawBox(mvp, it, boxSize, if (scanning) 1f else 0.3f, if (scanning) 0.3f else 0.9f, 0.3f)
+                // 箱の色：緑＝位置を確かめた、黄＝新しい向きでまだ確かめられない、赤＝位置が違うおそれ
+                val tr = if (scanning) track else null
+                gl.drawBox(mvp, it, boxSize, if (tr == null || tr.state == ScanTrack.State.OK) 0.3f else 1f, if (tr?.trouble == true) 0.2f else 0.9f, if (tr?.trouble == true) 0.2f else 0.3f)
                 if (scanning) {
-                    if (fresh) { recFrame(frame, cam, rel); liveFrame(frame, it, rel) }
+                    if (fresh) { recFrame(frame, cam, raw); liveFrame(frame, it, rel) }
                     drawLive(rel)
                     camCell = coverage.cell(floatArrayOf(rel.tx(), rel.ty(), rel.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
             }
-            if (fresh && phase == Phase.SCANNING && watchTracking(rel)) try { processFrame(frame, cam, rel) } catch (e: Throwable) { diag.error(e) }
+            if (fresh && phase == Phase.SCANNING && watchTracking()) try { processFrame(frame, cam, rel, raw) } catch (e: Throwable) { diag.error(e) }
         } else if (phase == Phase.SCANNING) {
-            markLost(); freeFocus(frame.timestamp / 1_000_000)
+            if (lostSinceNs == 0L) lostSinceNs = System.nanoTime(); freeFocus(frame.timestamp / 1_000_000)
             verdict = ScanGuide.Verdict.NOT_TRACKING
             diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
         }
@@ -910,7 +871,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         lastPos = p; lastPosTs = frame.timestamp
     }
 
-    private fun processFrame(frame: Frame, cam: Camera, rel: com.google.ar.core.Pose) {
+    private fun processFrame(frame: Frame, cam: Camera, rel: com.google.ar.core.Pose, raw: com.google.ar.core.Pose) {
         diag.tracking++
         val t = tsdf ?: return
         // 1) 映像のコマごとに、姿勢・ぶれ・重力の食い違いを覚えておく
@@ -933,50 +894,54 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         diag.motion((kotlin.math.abs(omega) + speedMps / (distM ?: 0.45f).coerceAtLeast(0.1f)) * fl[0] * 1920f / dim[0])
         val pose = toPose(rel)
         run {
-            seen.addLast(Seen(frame.timestamp, rel, pose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3), frame.androidCameraTimestamp))
+            val rawPose = toPose(raw)
+            seen.addLast(Seen(frame.timestamp, raw, rawPose, blur, gDeg, exposureS, g?.copyOf() ?: FloatArray(3), frame.androidCameraTimestamp))
             // v0.76.7：静止画は JPEG にしてから届くので数秒遅れる。60 コマ（2 秒）では前のコマが消えていた → 20 秒分持つ
             while (seen.size > 600) seen.removeFirst()
             resolveStills(frame.androidCameraTimestamp)
             watchFocus(frame, pose)
-            maybePhoto(frame, pose, exposureS, fl[0])
+            maybePhoto(frame, pose, rawPose, exposureS, fl[0])
+            // 位置が怪しい間は、写真を待たずに確かめる
+            if (track?.trouble == true && trackPending.get() == 0 && frame.timestamp - trackLastNs > TRACK_MS * 1_000_000 && blur <= ScanParams.PHOTO_BLUR_MAX_PX) grab(frame)?.let { follow(frame, it, rawPose, -1) }
         }
 
         // 2) 新しい深度が来ていれば、その深度を作ったコマの姿勢で使う
-        val raw = try { frame.acquireRawDepthImage16Bits() } catch (e: Exception) { diag.noDepth++; return }
+        val depthRaw = try { frame.acquireRawDepthImage16Bits() } catch (e: Exception) { diag.noDepth++; return }
         try {
-            if (raw.timestamp == lastDepthTs) { diag.sameDepth++; return }
-            lastDepthTs = raw.timestamp
+            if (depthRaw.timestamp == lastDepthTs) { diag.sameDepth++; return }
+            lastDepthTs = depthRaw.timestamp
             diag.depth++
-            diag.depthLag((frame.timestamp - raw.timestamp) / 1_000_000)
+            diag.depthLag((frame.timestamp - depthRaw.timestamp) / 1_000_000)
             // 深度の時刻と映像の時刻は 1 ns 単位では一致しない（v0.56.1 の実機で 247 回すべて不一致）。
             // 一番近いコマを選び、映像の間隔（約 33 ms）の半分より近ければ使う
             // v0.58.1：前後のコマの姿勢から深度の時刻の姿勢を補間する（いちばん近いコマでは最大 12 ms ずれていた）
-            val e = poseAt(raw.timestamp) ?: run { diag.noPose++; return }
-            val v = selector.judge(e.pose, true, e.blur, e.gDeg)
+            val e = poseAt(depthRaw.timestamp) ?: run { diag.noPose++; return }
+            val ePose = fixNow.apply(e.pose)
+            val v = selector.judge(ePose, true, e.blur, e.gDeg)
             verdict = v
             diag.verdict(v)
-            if (v != ScanGuide.Verdict.OK) return
+            if (v != ScanGuide.Verdict.OK || track?.trouble == true) return // 位置が怪しい間は積み上げない
             if (pending.get() >= 2) { diag.busy++; return } // 積み上げが追いつかない間は使わない
-            selector.accept(e.pose, true, e.blur, e.gDeg)
+            selector.accept(ePose, true, e.blur, e.gDeg)
 
-            val dw = raw.width; val dh = raw.height
-            val depth = depthMeters(raw)
+            val dw = depthRaw.width; val dh = depthRaw.height
+            val depth = depthMeters(depthRaw)
             val conf = try { frame.acquireRawDepthConfidenceImage().use { confidence(it, dw, dh) } } catch (x: Exception) { null }
             // 色は今のコマの画像。深度より新しいので、今のコマの姿勢で投影する（v0.58.0 までは深度の姿勢で、色がずれていた）
             val yuv = grab(frame)
             val colorPose = pose
-            val rec = FrameRecord(e.ts, e.pose, e.gravity, e.exposureS, e.blur, e.gDeg)
+            val rec = FrameRecord(e.ts, ePose, e.gravity, e.exposureS, e.blur, e.gDeg)
             // 深度は縦横比が同じ画像の内部パラメータを縮めて使う。v0.56.3 の実機では深度 160×90（16:9）に
             // CPU 画像 640×480（4:3）のものを縦横別々に縮めていて、縦が 1.33 倍に伸び、点が違う所に出ていた
             val dK = depthIntrinsics(dw, dh, texK, imgK)
             diag.depthBase = "${dw}x${dh} from " + (if (dK.second) "texture ${texK.width}x${texK.height}" else "cpu ${imgK.width}x${imgK.height}")
             pending.incrementAndGet()
             worker.execute {
-                try { integrate(t, depth, conf, dK.first, e.pose, yuv, imgK, rec, colorPose) }
+                try { integrate(t, depth, conf, dK.first, ePose, yuv, imgK, rec, colorPose) }
                 catch (x: Throwable) { diag.error(x) }
                 finally { pending.decrementAndGet() }
             }
-        } finally { raw.close() }
+        } finally { depthRaw.close() }
     }
 
     // ------------------------------------------------------------ worker
@@ -987,6 +952,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
      */
     private fun refine(t: Tsdf): ScanRefine.Result? {
         // v0.107.0：水道の記録（箱 0.9 m、写真 420 枚）でメモリ不足になり、仕上げが丸ごと無くなっていた。落ちたら写真と幅を減らしてやり直す
+        try { trackExec.submit {}.get() } catch (x: Exception) { diag.error(x) } // 最後の写真の位置の確認を待つ
         forms.reset()   // 代表コマの輪郭・深度を手放す（見いだした形 formShow は残る）
         for ((k, cap) in intArrayOf(ScanFinish.MAX_PHOTOS, 60, 45).withIndex()) { val r = refine(t, cap, if (k == 0) null else if (k == 1) 448 else 400); if (r != null || !refineOom) return r; System.gc() }
         return null
@@ -1012,7 +978,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 override fun board(i: Int) = ScanBoardDetect.detect(files[got[i].index]!!)
             }
             val threads = (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
-            val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(it.pose, it.segment, stills[it.index]?.pose, it.focusD, stills[it.index]?.s?.focusDiopter ?: -1f) }, source, ck,
+            val o = ScanFinish.run(ScanFinish.Input(got.map { ScanFinish.Photo(fixed(it.index, it.pose), 0, stills[it.index]?.let { s -> fixed(it.index, s.pose) }, it.focusD, stills[it.index]?.s?.focusDiopter ?: -1f) }, source, ck,
                 t.boxCenter, t.boxSize, tableY, threads, isCancel = { it is BuildCancelled }, lensFocalM = lensFocalM(), width = width, maxPhotos = cap)) { s, i, n ->
                 message = if (n > 1) "仕上げ：$s $i/$n" else "仕上げ：$s"; push(false); checkCancel()
             }
@@ -1060,7 +1026,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     }
 
     /** 端末がほぼ止まった瞬間（FHD でぶれ 1.5 px 以下）に、前の写真から 5 cm か 8° 離れていれば写真を撮る */
-    private fun maybePhoto(frame: Frame, pose: Pose, exposureS: Float, focalPx: Float) {
+    private fun maybePhoto(frame: Frame, pose: Pose, raw: Pose, exposureS: Float, focalPx: Float) {
         if (photos.size >= MAX_PHOTOS || photoPending.get() > 0) return
         val taker = stillTaker
         if (taker != null && stillBusy()) return
@@ -1091,8 +1057,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         lastPhoto = pose
         coverage.mark(pose.t) // v0.61.0：升目は写真の向き（仕上げに効くのは写真なので）
         val idx = photoCount.getAndIncrement()
-        val rec = PhotoRecord(idx, frame.timestamp, pose, exposureS, blur, segment, fNow)
-        watchDrift(frame, yuv, pose, idx)
+        val rec = PhotoRecord(idx, frame.timestamp, raw, exposureS, blur, focusD = fNow)
+        follow(frame, yuv, raw, idx)
         if (taker != null) {
             // 静止画の露出：物（箱の写る範囲の中央）の明るさを目標に、プレビューの露出量から決める（逆光・明暗差の対策）
             val iso = meta(frame).iso.let { if (it >= 0) it else 100 }
@@ -1170,20 +1136,27 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 追跡が外れた・撮り終えたときは AF を自由に戻す */
     private fun freeFocus(ms: Long) { if (focus.release(ms) == ScanFocus.Act.FREE) focusLock?.invoke(false, if (metaLast.afMode == 4) 4 else 3) }
 
-    /** v0.89.0：前の写真と照合して、ARCore の姿勢と食い違えば知らせる（見張りが詰まっていれば、この写真は飛ばす） */
-    private fun watchDrift(frame: Frame, yuv: YuvCopy, pose: Pose, idx: Int) {
-        if (!driftBusy.compareAndSet(false, true)) return
-        val ii = frame.camera.imageIntrinsics
+    /** 位置を地図と照合する。idx は写真の番号（確かめるだけのコマは -1） */
+    private fun follow(frame: Frame, yuv: YuvCopy, raw: Pose, idx: Int) {
+        val tr = track ?: return
+        val ii = frame.camera.imageIntrinsics; val ts = frame.timestamp
         val f = ii.focalLength; val pp = ii.principalPoint; val sx = yuv.w.toFloat() / ii.imageDimensions[0]
-        driftExec.execute {
+        trackLastNs = ts; trackPending.incrementAndGet()
+        trackExec.execute {
             try {
-                val r = drift.check(yuv.y, yuv.w, yuv.h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx) ?: return@execute
-                diag.drift(idx, r.pairs, r.medPx, r.drift, r.pairs >= ScanDrift.MIN_PAIRS)
-                if (r.drift) { driftPx = r.medPx; driftUntilMs = System.currentTimeMillis() + ScanDrift.HOLD_MS }
-                else if (r.pairs >= ScanDrift.MIN_PAIRS) driftUntilMs = 0L
-            } catch (x: Throwable) { diag.error(x) } finally { driftBusy.set(false) }
+                val t0 = System.nanoTime()
+                val (ft, fx) = orb.extract(yuv.y, yuv.w, yuv.h, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx) ?: return@execute
+                val r = tr.step(idx, ft, raw, fx); val ms = (System.nanoTime() - t0) / 1_000_000
+                diag.track(idx, r, ms)
+                if (r.moved) { movedMm = r.gapMm; movedUntilMs = System.currentTimeMillis() + 3000 }
+                val x = tr.fix
+                synchronized(recLines) { if (recLines.isNotEmpty()) recLines += "# track $ts $idx $r ms $ms fix %.5f %.5f %.5f %.5f".format(java.util.Locale.US, x.yaw, x.t[0], x.t[1], x.t[2]) }
+            } catch (x: Throwable) { diag.error(x) } finally { trackPending.decrementAndGet() }
         }
     }
+
+    /** 写真 idx の姿勢（ARCore のまま）に、その写真の補正を掛ける */
+    private fun fixed(idx: Int, p: Pose) = track?.fixes?.get(idx)?.apply(p) ?: p
 
     private fun integrate(t: Tsdf, depth: FloatArray, conf: FloatArray?, dK: Intrinsics, pose: Pose,
                           yuv: YuvCopy?, imgK: Intrinsics, rec: FrameRecord, colorPose: Pose) {
@@ -1264,7 +1237,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             write(dir, "points.ply", "application/octet-stream") { ScanExport.writePly(m, origin, it) }
         }
         val meta = ScanMeta(version, params.target, t.boxCenter, t.boxSize, t.voxel,
-            depthK ?: Intrinsics(1f, 1f, 0f, 0f, 1, 1), colorK, frames.toList(), photos.sortedBy { it.index })
+            depthK ?: Intrinsics(1f, 1f, 0f, 0f, 1, 1), colorK, frames.toList(), photos.sortedBy { it.index }.map { PhotoRecord(it.index, it.timeNs, fixed(it.index, it.pose), it.exposureS, it.blurPx, focusD = it.focusD) })
         write(dir, "scan.json", "application/json") { it.write(ScanExport.metaJson(meta).toByteArray(Charsets.UTF_8)) }
         // 名前の番号は scan.json の photos の file と同じ
         for ((i, f) in jpegs) if (f.exists())
@@ -1274,9 +1247,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (used.isNotEmpty()) {
             fun arr(a: FloatArray) = a.joinToString(", ", "[", "]") { "%.6f".format(java.util.Locale.US, it) }
             val js = StringBuilder("{\n  \"stills\": [")
-            used.forEachIndexed { n, st -> val x = st.s
+            used.forEachIndexed { n, st -> val x = st.s; val stp = fixed(x.index, st.pose)
                 js.append(if (n == 0) "\n" else ",\n").append("    {\"file\": \"stills/%04d.jpg\", \"photo\": %d, \"timeNs\": %d, \"w\": %d, \"h\": %d, \"exposureS\": %.6f, \"iso\": %d, \"focusDiopter\": %.3f, \"R\": %s, \"t\": %s}"
-                    .format(java.util.Locale.US, x.index, x.index, x.ts, x.w, x.h, x.exposureS, x.iso, x.focusDiopter, arr(st.pose.r), arr(st.pose.t)))
+                    .format(java.util.Locale.US, x.index, x.index, x.ts, x.w, x.h, x.exposureS, x.iso, x.focusDiopter, arr(stp.r), arr(stp.t)))
             }
             js.append("\n  ]\n}\n")
             write(dir, "stills.json", "application/json") { it.write(js.toString().toByteArray(Charsets.UTF_8)) }
@@ -1310,10 +1283,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
             if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photos.size, diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
-            lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null, turnDeg = turnDeg,
+            lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null,
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
             coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] },
-            driftPx = if (phase == Phase.SCANNING && now < driftUntilMs) driftPx else null,
+            trouble = phase == Phase.SCANNING && track?.trouble == true, movedMm = if (phase == Phase.SCANNING && now < movedUntilMs) movedMm else null,
             unsharp = phase == Phase.SCANNING && now < unsharpUntilMs)
         main.post { onUi(ui) }
     }
@@ -1346,6 +1319,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         /** 積み上げの色は CPU 画像を横 480 画素前後に間引いて使う（640 → 1 画素おき、1920 → 4 画素おき） */
         /** 撮影中の部品の検出の間隔の下限 [ms] */
         private const val LIVE_MS = 600L
+        /** 位置が怪しい間に確かめる間隔 [ms] */
+        private const val TRACK_MS = 400L
         fun colorStep(width: Int) = max(1, width / 480)
 
         /**

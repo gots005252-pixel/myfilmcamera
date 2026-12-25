@@ -33,11 +33,9 @@ class ScanDiag {
     fun lost(reason: String) { lostBy.merge(reason, 1, Int::plus) }
     /** 追跡が戻った記録（v0.63.0）：外れていた時間、回転（姿勢の差とジャイロ）、移動、区切ったか */
     private val recoveries = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    fun recovered(gapMs: Long, poseDeg: Float, gyroDeg: Float, moveMm: Float, newSegment: Boolean) {
-        if (recoveries.size < 30) recoveries += "gap ${gapMs}ms rot pose %.1f gyro %.1f move %.0fmm%s".format(poseDeg, gyroDeg, moveMm, if (newSegment) " NEW SEGMENT" else "")
-    }
+    fun recovered(gapMs: Long) { if (recoveries.size < 30) recoveries += "gap ${gapMs}ms" }
     /** v0.89.0：箱のずれの見張り（写真ごとの照合の数・食い違い） */
-    @Volatile var driftChecks = 0
+    @Volatile var trackN = 0; @Volatile var trackUnsure = 0
     /** v0.90.0：ぼけで撮らなかった写真、AF が目安から外れた回数（v0.100.0：数えるだけで、レンズは動かさない） */
     @Volatile var unsharp = 0
     @Volatile var focusOff = 0; @Volatile var focusN = 0; @Volatile var focusInfo = ""
@@ -48,13 +46,13 @@ class ScanDiag {
     fun gl(ms: Double) = synchronized(this) { glS.add(ms) }
     fun live(ms: Long) = synchronized(this) { liveS.add(ms.toDouble()) }
     fun surf(ms: Long) = synchronized(this) { surfS.add(ms.toDouble()) }
-    private val drifts = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    private val driftS = Stat()
-    /** counted：組が判定に足りた（ScanDrift.MIN_PAIRS 以上） */
-    fun drift(photo: Int, pairs: Int, medPx: Float, flagged: Boolean, counted: Boolean) {
-        driftChecks++
-        if (counted) synchronized(this) { driftS.add(medPx.toDouble()) }
-        if (flagged && drifts.size < 40) drifts += "photo $photo pairs $pairs med %.2fpx".format(medPx)
+    private val trackMoves = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val trackS = Stat(); private val trackGap = Stat()
+    /** v0.111.0：位置の確認 1 回（ScanTrack） */
+    fun track(idx: Int, r: ScanTrack.Report, ms: Long) {
+        trackN++; if (r.state == ScanTrack.State.UNSURE) trackUnsure++
+        synchronized(this) { trackS.add(ms.toDouble()); if (r.gapMm >= 0 && !r.moved) trackGap.add(r.gapMm.toDouble()) }
+        if (r.moved && trackMoves.size < 40) trackMoves += "photo $idx $r"
     }
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
     private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
@@ -71,8 +69,8 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); driftChecks = 0; drifts.clear(); unsharp = 0; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
-        synchronized(this) { for (st in listOf(lag, blurS, grav, matchS, expo, isoS, motionS, driftS, camGapS, glS, liveS, surfS)) st.reset() }
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); trackN = 0; trackUnsure = 0; trackMoves.clear(); unsharp = 0; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        synchronized(this) { for (st in listOf(lag, blurS, grav, matchS, expo, isoS, motionS, trackS, trackGap, camGapS, glS, liveS, surfS)) st.reset() }
     }
 
     fun verdict(v: ScanGuide.Verdict) { verdicts[v.ordinal]++ }
@@ -104,8 +102,8 @@ class ScanDiag {
         append("focus off $focusOff / $focusN frames; $focusInfo; unsharpSkipped $unsharp\n")
         append("camGapMs ${synchronized(this@ScanDiag) { camGapS.toString() }} over100ms $stalls\n")
         append("glMs ${synchronized(this@ScanDiag) { glS.toString() }}\nliveMs ${synchronized(this@ScanDiag) { liveS.toString() }}\nsurfMs ${synchronized(this@ScanDiag) { surfS.toString() }}\n")
-        append("drift checks $driftChecks medPx $driftS flagged ${drifts.size}\n")
-        if (drifts.isNotEmpty()) append("  " + drifts.joinToString("\n  ") + "\n")
+        append("track checks $trackN unsure $trackUnsure moved ${trackMoves.size} gapMm ${synchronized(this@ScanDiag) { trackGap.toString() }} ms ${synchronized(this@ScanDiag) { trackS.toString() }}\n")
+        if (trackMoves.isNotEmpty()) append("  " + trackMoves.joinToString("\n  ") + "\n")
         append("depthIntrinsics $depthBase\n")
         append("cameraChosen $cameraChosen\n")
         append("shutter $shutter\n")

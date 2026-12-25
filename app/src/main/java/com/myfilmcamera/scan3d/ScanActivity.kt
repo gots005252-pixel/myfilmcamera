@@ -336,10 +336,10 @@ class ScanActivity : ComponentActivity() {
             ScanEngine.Phase.READY -> "箱は物にぴったり（壁やカーテンを入れない）。ピンチで大きさ（${"%.2f".format(u.boxSize)} m）。ずれたらタップし直し"
             ScanEngine.Phase.SCANNING -> when (u.verdict) {
                 ScanGuide.Verdict.NOT_TRACKING -> if (u.settling) "戻りました。落ち着くまで止めてください"
-                    else (u.lost ?: "追跡が外れました") + "。半透明の写真と同じ眺めに戻してください（外れてから ${u.turnDeg.toInt()}° 回転）"
+                    else (u.lost ?: "追跡が外れました") + "。半透明の写真と同じ眺めに戻してください"
                 else -> null
             } ?: (if (u.unsharp) "ピントが合っていません（写真を撮りませんでした）。少し止まるか、模様のある所を画面に入れてください" else null)
-            ?: u.driftPx?.let { "箱がずれています（写真と位置の食い違い ${"%.1f".format(it)} px）。止まって、少し前に撮った所へゆっくり戻してください" }
+            ?: (if (u.trouble) "箱の位置を確かめています（赤い箱）。少し前に撮った所へゆっくり戻すと、自動で直します" else u.movedMm?.let { "箱の位置を ${"%.0f".format(it)} mm 直しました" })
             ?: when (u.verdict) {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"

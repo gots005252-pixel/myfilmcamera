@@ -364,4 +364,21 @@ class Scan3dTest {
         println("gain ratios %.3f %.3f".format(ratio01, ratio02))
         assertEquals(1.5f, ratio01, 0.05f); assertEquals(0.6f, ratio02, 0.03f)
     }
+
+    /** v0.111.0：追従。正しい位置では動かさず、途中で跳んだら 2 枚で直し、跳んだ後の写真の記録も直る */
+    @Test fun trackFollowsJumpAndStaysStill() {
+        val rnd = java.util.Random(3); val c = floatArrayOf(0f, 0.1f, 0f); val n = 500
+        val pts = Array(n) { FloatArray(3) { k -> c[k] + (rnd.nextFloat() - 0.5f) * 0.3f } }; val des = LongArray(4 * n) { rnd.nextLong() }
+        fun truth(i: Int): Pose { val a = Math.toRadians(4.0 * i); return Pose.lookAt(floatArrayOf((0.5 * Math.sin(a)).toFloat(), 0.3f, (0.5 * Math.cos(a)).toFloat()), c) }
+        fun feat(p: Pose): ScanTrack.Feat { val q = FloatArray(3); val xy = FloatArray(2 * n)
+            for (i in 0 until n) { p.toCam(pts[i][0], pts[i][1], pts[i][2], q); xy[2 * i] = q[0] / q[2] + rnd.nextGaussian().toFloat() * 0.0007f; xy[2 * i + 1] = q[1] / q[2] + rnd.nextGaussian().toFloat() * 0.0007f }
+            return ScanTrack.Feat(xy, des) }
+        for (jump in listOf(ScanTrack.Fix.NONE, ScanTrack.Fix(0.05, doubleArrayOf(0.05, 0.12, -0.03)))) {
+            val tr = ScanTrack(c, 0.3f); var moves = 0
+            for (i in 0 until 40) { val t = truth(i); val raw = if (i < 20) t else jump.apply(t); if (tr.step(i, feat(t), raw, 700f).moved) moves++
+                if (i >= 22) { val p = tr.fix.apply(raw); val e = Math.sqrt((0..2).sumOf { ((p.t[it] - t.t[it]) * (p.t[it] - t.t[it])).toDouble() }); assertTrue("$i $e", e < 0.01) } }
+            assertEquals(if (jump === ScanTrack.Fix.NONE) 0 else 1, moves); assertTrue(tr.unsettled().isEmpty())
+            val p = tr.fixes[20]!!.apply(jump.apply(truth(20))); assertEquals(truth(20).t[1], p.t[1], 0.01f)
+        }
+    }
 }
