@@ -69,7 +69,7 @@ class ScanTrack(private val center: FloatArray, size: Float) {
     @Synchronized fun unsettled(): Set<Int> = wait.mapNotNullTo(HashSet()) { w -> w.idx.takeIf { it >= 0 } }
 
     /** 追跡が外れて戻ったとき：確かめるまで信用しない */
-    @Synchronized fun suspect() { if (nMap > 0) { state = State.UNSURE; trouble = true; cand = null; keys.clear() } }
+    @Synchronized fun suspect() { if (nMap < MIN_MAP) { nMap = 0; keys.clear() } else { state = State.UNSURE; trouble = true; cand = null; keys.clear() } }
 
     /** 写真 1 枚（idx < 0 は、確かめるためだけのコマ）。raw は ARCore の姿勢（アンカー基準）、fx は f の作られた画像の焦点距離 [画素] */
     @Synchronized fun step(idx: Int, f: Feat, raw: Pose, fx: Float): Report {
@@ -87,7 +87,7 @@ class ScanTrack(private val center: FloatArray, size: Float) {
         }
         val e = est
         when {
-            nMap == 0 -> grow(f, cur, IntArray(0), IntArray(0))
+            nMap < MIN_MAP -> { fixes[idx] = fix; grow(f, cur, mi, fi) } // 最初の地図ができるまでは判定しない
             e != null && gap < DEAD_M -> { // 確かめられた。ARCore は跳んだ後、20 秒ほどかけて自分で戻る。
                 // 補正なしでも（緩めた範囲で）同じくらい合うなら補正なしへ寄せ、自分の誤差を積み重ねない。そうでなければ、目立つ差だけ少しずつ追う
                 val wide = LOOSE * tol; val plain = count(mi, fi, f, raw, Fix.NONE, wide, 0, 1) >= PLAIN * count(mi, fi, f, raw, e, wide, 0, 1)
@@ -108,7 +108,7 @@ class ScanTrack(private val center: FloatArray, size: Float) {
                 fixes[idx] = fix
                 if (state == State.UNSURE) { wait += Wait(idx, null); grow(f, cur, mi, fi) }
                 else if (ok >= MIN_OK) { bad = 0; grow(f, cur, mi, fi) }
-                else if (++bad >= MAX_BAD) { state = State.UNSURE; wait += Wait(idx, null) }
+                else if (++bad >= MAX_BAD) { keys.clear(); state = State.UNSURE; wait += Wait(idx, null) }
             }
         }
         return Report(state, mi.size, ok, best, if (gap < 0) -1f else (gap * 1000).toFloat(), moved)
@@ -128,9 +128,9 @@ class ScanTrack(private val center: FloatArray, size: Float) {
     }
 
     /** 記述子の照合（往復で一致・2 番目との差）。今の向きから大きく違う所で見た点は除く */
-    private fun match(f: Feat, cam: Pose): Pair<IntArray, IntArray> {
+    private fun match(f: Feat, cam: Pose, pv: Boolean = false): Pair<IntArray, IntArray> {
         val fw = cam.forward(); val sel = IntArray(nMap); var ns = 0
-        for (i in 0 until nMap) if (!prov[i] && mv[3 * i] * fw[0] + mv[3 * i + 1] * fw[1] + mv[3 * i + 2] * fw[2] > VIEW_COS) sel[ns++] = i
+        for (i in 0 until nMap) if (prov[i] == pv && mv[3 * i] * fw[0] + mv[3 * i + 1] * fw[1] + mv[3 * i + 2] * fw[2] > VIEW_COS) sel[ns++] = i
         val bd = IntArray(f.n) { 999 }; val bi = IntArray(f.n) { -1 }; val sd = IntArray(f.n) { 999 }
         val md1 = IntArray(ns) { 999 }; val mf = IntArray(ns) { -1 }
         for (a in 0 until ns) { val o = 4 * sel[a]; val d0 = md[o]; val d1 = md[o + 1]; val d2 = md[o + 2]; val d3 = md[o + 3]
@@ -238,6 +238,8 @@ class ScanTrack(private val center: FloatArray, size: Float) {
         val used = BooleanArray(f.n)
         // 地図の点と組になり、実際に合った点は使用済み。合わなかった組の特徴点は新しい点になれる
         for (k in mi.indices) if (err(mi[k], fi[k], f, p, Fix.NONE) < EPI * 3) { used[fi[k]] = true; if (hits[mi[k]] < 100) hits[mi[k]]++; sharpen(mi[k], f, fi[k], p) }
+        // 仮の地図とも照合し、同じ点を重ねて足さない
+        if (state == State.UNSURE && provFix != null) { val (pm, pf) = match(f, p, true); for (k in pm.indices) if (err(pm[k], pf[k], f, p, Fix.NONE) < EPI * 3) { used[pf[k]] = true; sharpen(pm[k], f, pf[k], p) } }
         added = 0
         for (k in keys) {
             if (k.p.forward().let { a -> val b = p.forward(); a[0] * b[0] + a[1] * b[1] + a[2] * b[2] } < 0.85f) continue
@@ -297,6 +299,7 @@ class ScanTrack(private val center: FloatArray, size: Float) {
         const val WIDTH = 960
         private const val MAX_MAP = 20000
         private const val REACH = 1.6f
+        private const val MIN_MAP = 300
         private const val MAX_ADD = 150          // 写真 1 枚で増やす点
         private const val GAIN = 0.4
         private const val KEYS = 4

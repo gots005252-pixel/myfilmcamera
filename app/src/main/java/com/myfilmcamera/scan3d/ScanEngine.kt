@@ -779,7 +779,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (tracking && a != null && a.trackingState == TrackingState.TRACKING) {
             cam.getProjectionMatrix(proj, 0, 0.05f, 20f)
             cam.getViewMatrix(view, 0)
-            fixNow = if (phase == Phase.SCANNING) track?.fix ?: ScanTrack.Fix.NONE else ScanTrack.Fix.NONE
+            fixNow = if (phase == Phase.SCANNING || phase == Phase.BUILDING) track?.fix ?: ScanTrack.Fix.NONE else ScanTrack.Fix.NONE
             val toObj = com.google.ar.core.Pose(FloatArray(3) { fixNow.t[it].toFloat() }, floatArrayOf(0f, kotlin.math.sin(fixNow.yaw / 2).toFloat(), 0f, kotlin.math.cos(fixNow.yaw / 2).toFloat()))
             a.pose.compose(toObj.inverse()).toMatrix(anchorM, 0)
             Matrix.multiplyMM(vm, 0, view, 0, anchorM, 0)
