@@ -9,7 +9,7 @@ import kotlin.math.sqrt
  * v0.113.0：直方体の面の位置と稜の丸みを、写真の輪郭から式で求める（Android に依存しない）。
  *
  * これまでは粗い面（輪郭の交わりを 9000 枚に減らした物）の引っ込みから測っていたので、床の影・ケーブルのそばの稜に
- * 実物にない丸み（225515：背面の下 14 mm）が付き、実物の丸い稜は片側だけになった。
+ * 実物にない丸み（222515：背面の下 14 mm）が付き、実物の丸い稜は片側だけになった。
  *
  * 稜の断面で、面 A・B の外向きの法線から角度 φ だけ回った向き n(φ) の支持関数（その向きにいちばん出ている距離）は
  *     h(φ) = a cosφ + b sinφ − r (cosφ + sinφ − 1)
@@ -77,6 +77,6 @@ internal object ScanRound {
         return if (sure || ok) rad else null
     }
     private const val SURE_MIN = 0.6; private const val SURE_MED = 0.75
-    private const val MIN_FIT = 0.35; private const val GAIN = 0.035; private const val R_MIN = 5.0   // 面の位置を決めた後の、丸みなしとの差。225515：丸い稜 +0.34（写真 60 枚では +0.04〜0.1）、角の稜 +0.02 以下
+    private const val MIN_FIT = 0.35; private const val GAIN = 0.035; private const val R_MIN = 5.0   // 面の位置を決めた後の、丸みなしとの差。222515：丸い稜 +0.34（写真 60 枚では +0.04〜0.1）、角の稜 +0.02 以下
     private const val R_COST = 0.02   // 「少し外の面＋小さな丸み」と「角のまま」はほとんど区別がつかないので、角を優先する
 }

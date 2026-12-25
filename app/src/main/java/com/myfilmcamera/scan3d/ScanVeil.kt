@@ -230,7 +230,7 @@ object ScanVeil {
 
         /**
          * v0.113.0：部品の輪（ScanFront.rims）があれば、網は輪に張ってあるので、手前の面はその円の中で z = c0 + c1 (1 − ρ²)（ρ＝中心からの距離÷半径）の 1 枚。
-         * 網目は繰り返し模様なので、升ごとの深さは 1 目ずれた所（225515 では 3〜4 mm 手前）にも合い、面が波打っていた。輪の高さの近くの升だけを使い、
+         * 網目は繰り返し模様なので、升ごとの深さは 1 目ずれた所（222515 では 3〜4 mm 手前）にも合い、面が波打っていた。輪の高さの近くの升だけを使い、
          * 2 つの係数を重みつき最小二乗の式で決める
          */
         private fun dome(fm: Pair<FloatArray, FloatArray>, z: FloatArray, dz: Double, log: StringBuilder) { for (c in rims) { val d = DoubleArray(3) { c[it] - f.o[it] }; val cu = dot(d, f.ex); val cv = dot(d, f.ey); val h0 = dot(d, f.n)
