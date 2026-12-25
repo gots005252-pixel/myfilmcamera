@@ -118,6 +118,7 @@ object ScanVeil {
                 peak(sc.first, zs).let { (z, m) -> align(cs, intArrayOf(0), z, m, 0.12f, 1.5) }; sc = sweep(cs, zs)
                 val (fs, bs) = sc; val fm = peak(fs, zs); val bm = peak(bs, zs)
                 val fz = surface(fm.first, fm.second, dz) ?: continue
+                dome(fm, fz, dz, log)
                 val near = near(fs, zs, fz)
                 // 奥の証拠：大きな明暗が手前の面より深い所でそろい、しかも同じ場所に手前の細かい模様もある（ただの凹んだ面なら、手前の面には何もない）
                 val lay = layerOn(cs, fz); val coh = strength(lay); val den = density(lay, coh); val deep = strength(layerOn(cs, bm.first))
@@ -226,6 +227,21 @@ object ScanVeil {
             val a1 = blur(a, w, h, 6); val b1 = blur(b, w, h, 6); val a2 = if (far) blur(a, w, h, 24) else a1; val b2 = if (far) blur(b, w, h, 24) else b1
             return FloatArray(n) { val k = 0.02f; val l = if (far) (if (b2[it] > 1e-4f) a2[it] / b2[it] else med(z, use)) else q[it]; (a1[it] + k * l) / (b1[it] + k) }
         }
+
+        /**
+         * v0.113.0：部品の輪（ScanFront.rims）があれば、網は輪に張ってあるので、手前の面はその円の中で z = c0 + c1 (1 − ρ²)（ρ＝中心からの距離÷半径）の 1 枚。
+         * 網目は繰り返し模様なので、升ごとの深さは 1 目ずれた所（225515 では 3〜4 mm 手前）にも合い、面が波打っていた。輪の高さの近くの升だけを使い、
+         * 2 つの係数を重みつき最小二乗の式で決める
+         */
+        private fun dome(fm: Pair<FloatArray, FloatArray>, z: FloatArray, dz: Double, log: StringBuilder) { for (c in rims) { val d = DoubleArray(3) { c[it] - f.o[it] }; val cu = dot(d, f.ex); val cv = dot(d, f.ey); val h0 = dot(d, f.n)
+            val t = DoubleArray(n) { val x = u((it % w).toDouble()) - cu; val y = v((it / w).toDouble()) - cv; 1 - (x * x + y * y) / (c[6] * c[6]) }; val ok = (0 until n).filter { t[it] > 0 && fm.second[it] > FRONT_MIN && fm.first[it] - h0 > -DOME_IN && fm.first[it] - h0 < DOME_OUT }
+            var c0 = 0.0; var c1 = 0.0; val lam = 0.02 * ok.size + 1
+            repeat(10) { var a = lam; var b = 0.0; var e = lam; var p = 0.0; var q = 0.0   // 係数は 0（輪の高さで平ら）へ弱く寄せる
+                for (i in ok) { val y = fm.first[i] - h0; val r = (y - c0 - c1 * t[i]) / (2 * dz); val m = fm.second[i] / ((1 + r * r) * (1 + r * r)); a += m; b += m * t[i]; e += m * t[i] * t[i]; p += m * y; q += m * y * t[i] }
+                val g = a * e - b * b; if (g > 1e-12) { c0 = (p * e - q * b) / g; c1 = (a * q - b * p) / g } }
+            c0 = c0.coerceIn(-0.002, 0.002); c1 = c1.coerceIn(-0.002, 0.006); for (i in 0 until n) if (t[i] > 0) z[i] = (h0 + c0 + c1 * t[i]).toFloat()
+            log.append("  網の面 輪の高さ %.1f mm からの差 縁 %.1f 中央 %.1f mm（升 ${ok.size}）\n".format(h0 * 1000, c0 * 1000, (c0 + c1) * 1000)) } }
+        private val DOME_IN = 0.003; private val DOME_OUT = 0.005
 
         /** ひと続き（深さもつながっている）ごとに分ける */
         private fun parts(a: BooleanArray, z: FloatArray, step: Double): List<IntArray> { val id = BooleanArray(n); val q = IntArray(n); val o = ArrayList<IntArray>()
@@ -393,7 +409,11 @@ object ScanVeil {
     /** ぼかし（箱を 2 回。標準偏差がおよそ r） */
     private fun blur(g: FloatArray, w: Int, h: Int, r: Int): FloatArray { var a = g
         fun line(src: FloatArray, dst: FloatArray, b: Int, st: Int, n: Int) { var s = 0.0; for (i in -r..r) s += src[b + i.coerceIn(0, n - 1) * st]; for (i in 0 until n) { dst[b + i * st] = (s / (2 * r + 1)).toFloat(); s += src[b + min(n - 1, i + r + 1) * st] - src[b + max(0, i - r) * st] } }
-        repeat(2) { val t = FloatArray(g.size); for (y in 0 until h) line(a, t, y * w, 1, w); val o = FloatArray(g.size); for (x in 0 until w) line(t, o, x, w, h); a = o }; return a }
+        repeat(2) { val t = FloatArray(g.size); for (y in 0 until h) line(a, t, y * w, 1, w); val o = FloatArray(g.size)
+            // 縦は列ごとの和を行の順に進める（メモリを順に読む。値は同じ）
+            val c = DoubleArray(w); for (i in -r..r) { val b = i.coerceIn(0, h - 1) * w; for (x in 0 until w) c[x] += t[b + x].toDouble() }
+            for (y in 0 until h) { val b = y * w; val p = min(h - 1, y + r + 1) * w; val q = max(0, y - r) * w; for (x in 0 until w) { o[b + x] = (c[x] / (2 * r + 1)).toFloat(); c[x] += (t[p + x] - t[q + x]).toDouble() } }
+            a = o }; return a }
     private fun gauss(A: Array<DoubleArray>): DoubleArray? { val n = A.size; for (c in 0 until n) { var p = c; for (r in c + 1 until n) if (abs(A[r][c]) > abs(A[p][c])) p = r; if (abs(A[p][c]) < 1e-12) return null; val t = A[p]; A[p] = A[c]; A[c] = t; for (r in 0 until n) if (r != c) { val k = A[r][c] / A[c][c]; for (j in c..n) A[r][j] -= k * A[c][j] } }; return DoubleArray(n) { A[it][n] / A[it][it] } }
     private fun dist(a: DoubleArray, b: DoubleArray) = sqrt((0..2).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
     private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]

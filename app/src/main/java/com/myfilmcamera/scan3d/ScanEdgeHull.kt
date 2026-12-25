@@ -207,13 +207,7 @@ object ScanEdgeHull {
         }
     }
 
-    fun gaussBlur(src: FloatArray, w: Int, h: Int, sigma: Float): FloatArray {
-        val r = max(1, (3 * sigma).roundToInt()); val k = FloatArray(2 * r + 1) { val t = (it - r) / sigma; exp(-0.5f * t * t) }; val s = k.sum(); for (i in k.indices) k[i] /= s
-        val a = FloatArray(w * h); val b = FloatArray(w * h)
-        for (y in 0 until h) for (x in 0 until w) { var v = 0f; for (j in -r..r) v += k[j + r] * src[y * w + (x + j).coerceIn(0, w - 1)]; a[y * w + x] = v }
-        for (y in 0 until h) for (x in 0 until w) { var v = 0f; for (j in -r..r) v += k[j + r] * a[(y + j).coerceIn(0, h - 1) * w + x]; b[y * w + x] = v }
-        return b
-    }
+    fun gaussBlur(src: FloatArray, w: Int, h: Int, sigma: Float): FloatArray = ScanSift.blur(src, w, h, sigma.toDouble(), max(1, (3 * sigma).roundToInt()))
 
     /** 偶奇規則の多角形の塗り（画素の中心で判定） */
     fun fillPoly(p: FloatArray, w: Int, h: Int): ByteArray {
@@ -257,11 +251,15 @@ object ScanEdgeHull {
         val B = band.size
         val v1 = FloatArray(B) { Float.MAX_VALUE }; val v2 = FloatArray(B) { Float.MAX_VALUE }; val v3 = FloatArray(B) { Float.MAX_VALUE }
         var used = 0; var confSum = 0f; val offs = ArrayList<Float>()
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads) + 1)
         try {
+            // 次の写真は、今の写真を計算している間に読んでおく（v0.113.0。持つ写真は 2 枚まで）
+            fun load(k: Int) = if (k >= views) null else pool.submit<ScanRefine.Img?> { hi(k)?.let { if (it.w > 2 * SD_MAX_W - 100) half(it) else it } }
+            var next = load(0)
             for (k in 0 until views) {
                 progress(k, views)
-                val im = hi(k)?.let { if (it.w > 2 * SD_MAX_W - 100) half(it) else it } ?: continue
+                val im = try { next!!.get() } catch (e: java.util.concurrent.ExecutionException) { throw e.cause ?: e }
+                next = load(k + 1); if (im == null) continue
                 val pm = meshMask(prior, im) ?: continue
                 val sn = snap(im, pm) ?: continue
                 used++; confSum += sn.conf; offs += sn.offMed
@@ -281,7 +279,7 @@ object ScanEdgeHull {
                     }
                 } }.forEach { it.get() }
             }
-        } finally { pool.shutdown() }
+        } finally { pool.shutdownNow() }
         if (used < ScanSil.MIN_FULL) { lastLog = "edge hull: views $used < ${ScanSil.MIN_FULL}, not used"; return null }
         val out = fl.copyOf()
         var changed = 0

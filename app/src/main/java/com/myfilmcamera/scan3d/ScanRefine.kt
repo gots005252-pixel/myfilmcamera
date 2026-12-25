@@ -95,38 +95,48 @@ object ScanRefine {
 
     /**
      * 歪みを取って縮める：src（sw×sh、0xRRGGBB）を、内部パラメータ（OpenCV の約束、src の画素）と歪み k1・k2 から、
-     * 歪みのない ow×oh の画像にする（内部パラメータは ow/sw 倍）。双線形補間。戻り値の Img の内部パラメータはアプリの約束
+     * 歪みのない ow×oh の画像にする（内部パラメータは ow/sw 倍）。戻り値の Img の内部パラメータはアプリの約束。
+     *
+     * v0.113.0：1 画素あたり「2×2 点×双線形 4 画素×3 色」の 48 回の読み出しを 1 つの式にまとめた。平均も双線形も縦横に分かれるので
+     *   ¼ΣΣ B(u±h, v±h) = Σ_i Σ_j wu_i・wv_j・P(i, j)、wu_i ＝ ½[tent(u−h−i) ＋ tent(u＋h−i)]
+     * と、縦横の重みの積で同じ値になる（h ≤ ½ なら 3×3 画素）。
+     * zoom：ピント位置による倍率（ScanBreath）。画像を先に拡大し直す代わりに、写像を合成して 1 回で読む（読み直しのぼけも減る）
      */
     fun undistortImg(src: IntArray, sw: Int, sh: Int, fx: Double, fy: Double, cx: Double, cy: Double, k1: Double, k2: Double,
-                     ow: Int, oh: Int, pose: Pose): Img {
+                     ow: Int, oh: Int, pose: Pose, zoom: ScanBreath.Zoom? = null, threads: Int = 1): Img {
         val s = ow.toDouble() / sw
         val ofx = fx * s; val ofy = fy * s; val ocx = (cx + 0.5) * s - 0.5; val ocy = (cy + 0.5) * s - 0.5
         val rgb = IntArray(ow * oh); val gray = FloatArray(ow * oh)
-        for (y in 0 until oh) for (x in 0 until ow) {
-            // 出力の画素の中心 → 正規化座標 → 歪ませる → 元の画素
-            val xn = (x - ocx) / ofx; val yn = (y - ocy) / ofy
-            val r2 = xn * xn + yn * yn; val d = 1 + k1 * r2 + k2 * r2 * r2
-            // 縮小なので元の画像では (1/s) 画素の範囲を平均する：2×2 の点を取る
-            var rr = 0.0; var gg = 0.0; var bb = 0.0; var cnt = 0
-            val h = 0.25 / s
-            for (oy in 0..1) for (ox in 0..1) {
-                val u = fx * xn * d + cx + (ox - 0.5) * 2 * h; val v = fy * yn * d + cy + (oy - 0.5) * 2 * h
-                val ui = kotlin.math.floor(u).toInt(); val vi = kotlin.math.floor(v).toInt()
-                if (ui < 0 || vi < 0 || ui >= sw - 1 || vi >= sh - 1) continue
-                val fu = u - ui; val fv = v - vi; val i0 = vi * sw + ui
-                fun ch(c: Int, sh_: Int) = ((c shr sh_) and 255).toDouble()
-                for (sh_ in intArrayOf(16, 8, 0)) {
-                    val v00 = ch(src[i0], sh_); val v01 = ch(src[i0 + 1], sh_); val v10 = ch(src[i0 + sw], sh_); val v11 = ch(src[i0 + sw + 1], sh_)
-                    val vv = (v00 * (1 - fu) + v01 * fu) * (1 - fv) + (v10 * (1 - fu) + v11 * fu) * fv
-                    when (sh_) { 16 -> rr += vv; 8 -> gg += vv; else -> bb += vv }
-                }
-                cnt++
-            }
-            if (cnt == 0) continue
-            val r = (rr / cnt).toInt(); val g = (gg / cnt).toInt(); val b = (bb / cnt).toInt()
-            rgb[y * ow + x] = (r shl 16) or (g shl 8) or b
-            gray[y * ow + x] = (0.299 * r + 0.587 * g + 0.114 * b).toFloat()
+        val iz = 1.0 / (zoom?.z ?: 1.0); val zx = (zoom?.ncx ?: 0.0) * sw - 0.5; val zy = (zoom?.ncy ?: 0.0) * sh - 0.5
+        val gx = fx * iz; val gy = fy * iz; val bx = zx + (cx - zx) * iz; val by = zy + (cy - zy) * iz; val h = 0.25 / s * iz
+        val n = floor(2 * h).toInt() + 3   // 縦横それぞれに読む画素の数（標本の幅 2h ＋ 双線形の 2 画素）
+        fun rows(y0: Int, y1: Int) {
+            val wu = FloatArray(n); val wv = FloatArray(n)
+            /** 位置 p の重み（½ずつの双線形 2 つの和）。戻り値は最初の画素 */
+            fun weights(p: Double, w: FloatArray): Int { val a = p - h; val b = p + h; val i = floor(a).toInt(); val j = floor(b).toInt(); val fa = (a - i).toFloat() / 2; val fb = (b - j).toFloat() / 2
+                java.util.Arrays.fill(w, 0f); w[0] = 0.5f - fa; w[1] = fa; w[j - i] += 0.5f - fb; w[j - i + 1] += fb; return i }
+            for (y in y0 until y1) { val yn = (y - ocy) / ofy
+                for (x in 0 until ow) { val xn = (x - ocx) / ofx; val r2 = xn * xn + yn * yn; val d = 1 + k1 * r2 + k2 * r2 * r2
+                    val u = gx * xn * d + bx; val v = gy * yn * d + by
+                    if (u + h < 0 || v + h < 0 || u - h >= sw - 1 || v - h >= sh - 1) continue
+                    val i = weights(u, wu); val j = weights(v, wv)
+                    if (n == 3 && i >= 0 && j >= 0 && i + 3 <= sw && j + 3 <= sh) {   // ふつうの場合（3×3）を展開したもの
+                        val o0 = j * sw + i; val o1 = o0 + sw; val o2 = o1 + sw; val a0 = wu[0]; val a1 = wu[1]; val a2 = wu[2]; val b0 = wv[0]; val b1 = wv[1]; val b2 = wv[2]
+                        val p0 = src[o0]; val p1 = src[o0 + 1]; val p2 = src[o0 + 2]; val q0 = src[o1]; val q1 = src[o1 + 1]; val q2 = src[o1 + 2]; val t0 = src[o2]; val t1 = src[o2 + 1]; val t2 = src[o2 + 2]
+                        val ri = (b0 * (a0 * ((p0 shr 16) and 255) + a1 * ((p1 shr 16) and 255) + a2 * ((p2 shr 16) and 255)) + b1 * (a0 * ((q0 shr 16) and 255) + a1 * ((q1 shr 16) and 255) + a2 * ((q2 shr 16) and 255)) + b2 * (a0 * ((t0 shr 16) and 255) + a1 * ((t1 shr 16) and 255) + a2 * ((t2 shr 16) and 255)) + 1e-4f).toInt()
+                        val gi = (b0 * (a0 * ((p0 shr 8) and 255) + a1 * ((p1 shr 8) and 255) + a2 * ((p2 shr 8) and 255)) + b1 * (a0 * ((q0 shr 8) and 255) + a1 * ((q1 shr 8) and 255) + a2 * ((q2 shr 8) and 255)) + b2 * (a0 * ((t0 shr 8) and 255) + a1 * ((t1 shr 8) and 255) + a2 * ((t2 shr 8) and 255)) + 1e-4f).toInt()
+                        val bi = (b0 * (a0 * (p0 and 255) + a1 * (p1 and 255) + a2 * (p2 and 255)) + b1 * (a0 * (q0 and 255) + a1 * (q1 and 255) + a2 * (q2 and 255)) + b2 * (a0 * (t0 and 255) + a1 * (t1 and 255) + a2 * (t2 and 255)) + 1e-4f).toInt()
+                        val t = y * ow + x; rgb[t] = (ri shl 16) or (gi shl 8) or bi; gray[t] = 0.299f * ri + 0.587f * gi + 0.114f * bi; continue }
+                    var r = 0f; var g = 0f; var b = 0f; var ws = 0f; val inside = i >= 0 && j >= 0 && i + n <= sw && j + n <= sh
+                    for (q in 0 until n) { val b0 = wv[q]; if (b0 == 0f) continue; val yy = j + q; if (!inside && (yy < 0 || yy >= sh)) continue; val o = yy * sw + i
+                        for (p in 0 until n) { val e = b0 * wu[p]; if (!inside && (i + p < 0 || i + p >= sw)) continue; val c = src[o + p]
+                            r += e * ((c shr 16) and 255); g += e * ((c shr 8) and 255); b += e * (c and 255); ws += e } }
+                    if (ws < 0.2f) continue; val k = (1f + 1e-6f) / ws   // 縁では入った画素だけの平均
+                    val ri = min(255, (r * k).toInt()); val gi = min(255, (g * k).toInt()); val bi = min(255, (b * k).toInt()); val t = y * ow + x
+                    rgb[t] = (ri shl 16) or (gi shl 8) or bi; gray[t] = 0.299f * ri + 0.587f * gi + 0.114f * bi
+                } }
         }
+        if (threads <= 1) rows(0, oh) else java.util.stream.IntStream.range(0, threads).parallel().forEach { rows(oh * it / threads, oh * (it + 1) / threads) }
         return Img(ow, oh, gray, rgb, Intrinsics(ofx.toFloat(), ofy.toFloat(), (ocx + 0.5).toFloat(), (ocy + 0.5).toFloat(), ow, oh), pose)
     }
 
@@ -168,6 +178,10 @@ object ScanRefine {
         val Ir = DoubleArray(sz); val Ir2 = DoubleArray(sz)
         integral(ref.gray, w, h, Ir); integral(FloatArray(n) { ref.gray[it] * ref.gray[it] }, w, h, Ir2)
         val Is = DoubleArray(sz); integral(FloatArray(n) { if (ref.spec[it]) 1f else 0f }, w, h, Is)
+        // v0.113.0：基準の写真の側の窓の和・分散は深さによらないので、1 度だけ求める
+        val refA = DoubleArray(n); val refV = DoubleArray(n) { -1.0 }
+        for (y in r until h - r) for (x in r until w - r) { if (box(Is, W1, x, y, r) >= 0.5) continue; val i = y * w + x; val sa = box(Ir, W1, x, y, r); val va = box(Ir2, W1, x, y, r) - sa * sa / A; if (va > A * 16) { refA[i] = sa; refV[i] = va } }
+        val anySpec = nbs.map { nb -> nb.spec.any { it } }
         val wspec = FloatArray(n); val I4 = DoubleArray(sz)
         val warp = FloatArray(n); val sq = FloatArray(n); val prod = FloatArray(n)
         val I1 = DoubleArray(sz); val I2 = DoubleArray(sz); val I3 = DoubleArray(sz)
@@ -210,15 +224,16 @@ object ScanRefine {
                         warp[i] = v; sq[i] = v * v; prod[i] = v * ref.gray[i]; wspec[i] = sp
                     }
                 }
-                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3); integral(wspec, w, h, I4)
+                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3); val sq4 = anySpec[q]; if (sq4) integral(wspec, w, h, I4)
                 val z = ncc[q]
                 for (y in 0 until h) for (x in 0 until w) {
                     var value = -1f
-                    if (x >= r && y >= r && x < w - r && y < h - r && box(Is, W1, x, y, r) < 0.5 && box(I4, W1, x, y, r) < 0.5) {
-                        val sa = box(Ir, W1, x, y, r); val sa2 = box(Ir2, W1, x, y, r)
+                    val va = refV[y * w + x]
+                    if (va > 0 && (!sq4 || box(I4, W1, x, y, r) < 0.5)) {
+                        val sa = refA[y * w + x]
                         val sb = box(I1, W1, x, y, r); val sb2 = box(I2, W1, x, y, r); val sab = box(I3, W1, x, y, r)
-                        val va = sa2 - sa * sa / A; val vb = sb2 - sb * sb / A
-                        if (va > A * 16 && vb > A * 4) value = ((sab - sa * sb / A) / sqrt(va * vb)).toFloat()
+                        val vb = sb2 - sb * sb / A
+                        if (vb > A * 4) value = ((sab - sa * sb / A) / sqrt(va * vb)).toFloat()
                     }
                     z[y * w + x] = value
                 }
@@ -881,7 +896,9 @@ object ScanRefine {
     fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
             texHiScale: Float = 1f, texHi: ((Int) -> Img?)? = null,
             ctrl: List<FloatArray> = emptyList(),
-            progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texPaint: ((Int) -> Img?)? = null): Result {
+            progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texPaint: ((Int) -> Img?)? = null,
+            /** 縮めた写真（960 幅前後）：texHi の半分・texPaint の半分。輪郭・凹凸・札を探す所で使う（v0.113.0） */
+            midHi: ((Int) -> Img?)? = null, midPaint: ((Int) -> Img?)? = null): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
         fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
@@ -990,7 +1007,7 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, texPaint, center, size, floorY, lg) }) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
@@ -1007,28 +1024,46 @@ object ScanRefine {
         return Result(t, m, l.toString() + (tx?.log ?: ""), 1f, tx)
     }
 
+    /** 部品の格子 ps に、表が見える写真（正面寄りの BAKE_VIEWS 枚まで）を重ねて貼り、アトラスに継ぎ足せる層にする */
+    private fun bakeParts(ps: List<ScanBake.Patch>, imgs: List<Img>, hiScale: Float, hi: (Int) -> Img?): ScanVeil.Layer {
+        val c = DoubleArray(3) { k -> ps.sumOf { q -> (0 until q.rows * q.cols).sumOf { q.p[it * 3 + k] } } / ps.sumOf { it.rows * it.cols } }
+        // 部品の表の向き：いちばん広い格子どうしの法線の和（向かい合う壁は打ち消し合い、開いた側が残る）
+        val n = DoubleArray(3); for (q in ps) for (i in 0 until q.rows - 1) for (j in 0 until q.cols - 1) { val x = ScanSurf.crossD(DoubleArray(3) { q.at(i + 1, j, it) - q.at(i, j, it) }, DoubleArray(3) { q.at(i, j + 1, it) - q.at(i, j, it) }); for (k in 0..2) n[k] += x[k] }
+        val u = ScanSurf.unit(n); val pick = imgs.indices.map { k -> val d = ScanSurf.unit(DoubleArray(3) { imgs[k].pose.t[it] - c[it] }); k to (0..2).sumOf { d[it] * u[it] } }.filter { it.second > 0.5 }.sortedByDescending { it.second }.take(BAKE_VIEWS).map { it.first }
+        val r = ScanBake.run(ps, pick.map { imgs[it] }, hiScale, { hi(pick[it]) }, 4)
+        // 層の絵は左半分だけ使う（ScanTexture.Result.plus は左右を別々に並べる）。使っていない下の行は捨てる
+        val h = min(r.size, ((0 until r.vertexCount).maxOf { r.uvs[it * 2 + 1] } * r.size).toInt() + 4); val w = r.size; val tex = IntArray(2 * w * h) { 0xFF808080.toInt() }
+        for (y in 0 until h) for (x in 0 until w) tex[y * 2 * w + x] = r.atlas[y * r.size + x] or (0xFF shl 24)
+        return ScanVeil.Layer(r.positions, FloatArray(r.uvs.size) { if (it % 2 == 0) r.uvs[it] / 2 else r.uvs[it] * r.size / h }, r.indices, tex, 2 * w, h, 0)
+    }
+    private const val BAKE_VIEWS = 24
+
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
-    fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+    fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
         val log = StringBuilder()
         // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
         val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
         sp?.let { log.append(it.log) }
         // v0.102.0：直方体とみなせるなら、軸と寸法から作り直す
-        val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s).also { log.append(ScanBox.lastLog) }
+        // v0.113.0：写真の輪郭（960 幅）は、直方体の寸法・部品の検出で同じ物を使い回す（旧：面ごとに読み直していた）
+        val mid = midHi ?: texHi; val seenMap = java.util.concurrent.ConcurrentHashMap<Int, ScanRound.Seen>()
+        fun seen(k: Int): ScanRound.Seen? = seenMap[k] ?: try { mid?.invoke(k)?.let { im -> val w = min(im.w, ScanLathe.WIDTH); val s1 = w.toDouble() / im.w; val c = im.k.centerOffset
+            ScanRound.Seen(ScanLathe.view(im.rgb, im.w, im.h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) im.pose.r[it].toDouble() else im.pose.t[it - 9].toDouble() }, im.k.fx * s1, im.k.fy * s1, (im.k.cx - c + 0.5) * s1 - 0.5, (im.k.cy - c + 0.5) * s1 - 0.5)).also { seenMap[k] = it } } } catch (e: OutOfMemoryError) { null }
+        val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else (if (mid == null) ScanBox.fit(sp.mesh, sp.plane, sp.planes, s) else if (!ScanBox.maybe(sp.mesh, sp.plane, sp.planes)) null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s, imgs.indices.let { java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> seen(k) }; it.mapNotNull { k -> seenMap[k] } })).also { log.append(ScanBox.lastLog) }
         val mesh = bx?.mesh ?: sp?.mesh ?: s; val plane = bx?.plane ?: sp?.plane; val planes = bx?.planes ?: sp?.planes
         // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
         var front: ScanFront.Out? = null
         val rp = if (plane == null || planes == null || texHi == null || System.getProperty("s3d.relief") == "0") null else try {
-            val maps = ScanRelief.measure(mesh, plane, planes, s, imgs.map { it.pose }, bx != null) { k -> texHi(k) }
+            val maps = ScanRelief.measure(mesh, plane, planes, s, imgs.map { it.pose }, bx != null) { k -> mid!!(k) }
             log.append(ScanRelief.lastLog)
             // v0.109.0：箱の面の部品（ユニット・ホーン・奥まった板）は式で決まる形にする。見つかった面は凹凸の地図で動かさない
-            if (bx != null && System.getProperty("s3d.front") != "0") try { front = ScanFront.run(mesh, plane, planes, maps, imgs.map { it.pose }, { k -> texHi(k) }, 4, log); lap("front ${front?.handled}") } catch (e: OutOfMemoryError) { log.append("front failed: out of memory\n") }
+            if (bx != null && System.getProperty("s3d.front") != "0") try { front = ScanFront.run(mesh, plane, planes, maps, imgs.map { it.pose }, { k -> seen(k) }, 4, log); lap("front ${front?.handled}") } catch (e: OutOfMemoryError) { log.append("front failed: out of memory\n") }
             val rest = maps.filter { it.plane !in (front?.handled ?: emptySet()) }
             if (rest.isEmpty()) null else ScanRelief.displace(front?.mesh ?: mesh, front?.plane ?: plane, rest, if (bx != null) 0.8f else ScanRelief.TOL_MM).also { log.append(ScanRelief.lastLog); lap("relief") }
         } catch (e: OutOfMemoryError) { log.append("relief failed: out of memory\n"); null }
         // v0.108.0：薄い板（貼り紙・札）は形に残らないので、四隅から作って足す
         val cards = try { findCards?.invoke(log) ?: emptyList() } catch (e: OutOfMemoryError) { log.append("cards failed: out of memory\n"); emptyList() }; if (findCards != null) lap("cards ${cards.size}")
-        var m0 = rp?.first ?: front?.mesh ?: mesh; var p0 = rp?.second ?: front?.plane ?: plane
+        seenMap.clear(); var m0 = rp?.first ?: front?.mesh ?: mesh; var p0 = rp?.second ?: front?.plane ?: plane
         // v0.109.0：形が信頼できない所（蛇口・札の支えなど）だけ、拡大した写真で測り直す。箱・回転体の物には使わない
         if (bx == null && texHi != null && System.getProperty("s3d.zoom") != "0") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
             try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
@@ -1037,6 +1072,8 @@ object ScanRefine {
         veil?.let { m0 = it.mesh; p0 = it.plane }
         val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
         val ph = texPaint ?: texHi; val signs = if (cards.isEmpty() || ph == null) emptyList() else try { ScanSign.compose(cards, fm, imgs, (imgs[0].w * hiScale + 0.5f).toInt(), ph, 4, log).also { lap("signs ${it.size}") } } catch (e: OutOfMemoryError) { log.append("signs failed: out of memory\n"); emptyList() }
-        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
+        // v0.113.0：式で決まる曲面（ホーン）は、三角形ごとに 1 枚の写真を選ぶと継ぎはぎになるので、正面寄りの写真を重ねて貼る
+        val baked = front?.bake?.takeIf { it.isNotEmpty() && ph != null }?.let { b -> try { bakeParts(b.map { it.second }, imgs, hiScale, ph!!).let { b.map { x -> x.first }.toSet() to it }.also { lap("bake parts ${b.size}") } } catch (e: OutOfMemoryError) { log.append("bake failed: out of memory\n"); null } }
+        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet()).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
     }
 }

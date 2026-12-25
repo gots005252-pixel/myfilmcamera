@@ -15,6 +15,7 @@ object ScanBox {
     const val AXIS_DEG = 6.0        // 平面の向きの直角からのずれ
     const val NEAR = 0.012          // 面から この距離以内なら直方体の表面とみなす [m]
     const val MIN_NEAR = 0.93       // 面積のこの割合以上が表面とみなせること
+    const val MAYBE_NEAR = 0.75     // これ以上なら、写真の輪郭で確かめて決める（seen があるとき）
     const val MIN_FACE = 0.45       // 直方体の面の面積に対して、平面として見つかっている割合
     const val MIN_FACES = 5
     const val CELL = 0.02
@@ -24,8 +25,12 @@ object ScanBox {
     class Fit(val mesh: Mesh, val plane: IntArray, val planes: List<DoubleArray>, val size: DoubleArray, val log: String)
     var lastLog = ""
 
-    fun fit(m: Mesh, plane: IntArray, planes: List<DoubleArray>, raw: Mesh = m): Fit? {
-        lastLog = ""
+    /** 直方体かもしれないか（写真の輪郭を用意する前の、粗い面だけでの判定） */
+    internal fun maybe(m: Mesh, plane: IntArray, planes: List<DoubleArray>): Boolean { probe = true; try { fit(m, plane, planes) } finally { probe = false }; return probed }
+    private var probe = false; private var probed = false
+
+    internal fun fit(m: Mesh, plane: IntArray, planes: List<DoubleArray>, raw: Mesh = m, seen: List<ScanRound.Seen> = emptyList()): Fit? {
+        lastLog = ""; probed = false
         val p = m.positions; val F = m.indices; val nt = m.triangleCount; if (nt == 0 || planes.size < 4) return null
         val area = DoubleArray(nt); val c = DoubleArray(nt * 3); val pa = DoubleArray(planes.size); var total = 0.0
         for (t in 0 until nt) {
@@ -64,7 +69,10 @@ object ScanBox {
         }
         val r = near / total
         lastLog = "box axes %s size %.1f x %.1f x %.1f mm faces $nf near %.3f".format(java.util.Locale.US, ax.joinToString(" ") { a -> "(%.3f,%.3f,%.3f)".format(java.util.Locale.US, a[0], a[1], a[2]) }, size[0] * 1000, size[1] * 1000, size[2] * 1000, r)
-        if (nf < MIN_FACES || r < MIN_NEAR) { lastLog += ": not a box\n"; return null }
+        // v0.113.0：背面のケーブル・床の影の切れ端が付くと（写真 60 枚の仕上げで表面 0.89）、直方体なのに外れて全体が崩れていた。惜しいときは写真の輪郭で確かめる
+        val sure = nf >= MIN_FACES && r >= MIN_NEAR
+        if (probe) { probed = nf >= MIN_FACES - 1 && r >= MAYBE_NEAR; if (!probed) lastLog += ": not a box\n"; return null }
+        if (!sure && (nf < MIN_FACES - 1 || r < MAYBE_NEAR || seen.isEmpty())) { lastLog += ": not a box\n"; return null }
         lastLog += ": replaced ${nt} tris\n"
         // 稜の丸み：稜の中ほど（両端 15% を除く）で、面の角（45° の向き）からの引っ込みの中央値 g → 半径 g/(√2−1)
         // raw＝平面に合わせる前の面（合わせた後の面は稜が角張っていて、丸みが消えている）
@@ -82,7 +90,11 @@ object ScanBox {
                 }
                 if (bins.size * 0.005 > 0.3 * size[k]) { val g = bins.values.sorted()[bins.size / 2]; val r0 = g / (sqrt(2.0) - 1); if (r0 > ROUND_MIN) rad[k][e] = r0.coerceAtMost(ROUND_MAX) } } }
         lastLog = lastLog.trimEnd() + " round " + (0..2).joinToString(" / ") { k -> rad[k].joinToString(",") { "%.0f".format(it * 1000) } } + " mm\n"
-        return build(ax, pos, size, rad)
+        // v0.113.0：写真があれば、面の位置と丸みは輪郭から求め直す（上の値は写真のない試験・道具用）
+        if (seen.isEmpty()) return build(ax, pos, size, rad)
+        val l = StringBuilder(); val rr = ScanRound.fit(ax, pos, seen, l, sure); if (rr == null) { lastLog += l.toString() + "not a box\n"; return null }; val sz = DoubleArray(3) { pos[it][1] - pos[it][0] }
+        lastLog += l.toString() + "box size %.1f x %.1f x %.1f round %s mm\n".format(java.util.Locale.US, sz[0] * 1000, sz[1] * 1000, sz[2] * 1000, rr.joinToString(" / ") { a -> a.joinToString(",") { "%.0f".format(it * 1000) } })
+        return build(ax, pos, sz, rr)
     }
 
     /** 稜の頂点を共有する格子の直方体。面の番号は planes の順 */

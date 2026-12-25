@@ -124,6 +124,13 @@ object ScanMatch {
         for ((i, f) in feats.withIndex()) if (keep(i)) f.keepDescriptors(used[i].stream().toArray()) else f.dropDescriptors()
     }
 
+    /** 記述子の距離の 2 乗。足し算は増える一方なので、途中で lim を超えたら打ち切る（1 番・2 番に入らないことが確定し、結果は変わらない。v0.113.0） */
+    internal fun dist2(a: FloatArray, oa: Int, b: FloatArray, ob: Int, lim: Float): Float {
+        var d = 0f; var t = 0
+        while (t < 128) { val e = t + 16; while (t < e) { val x = a[oa + t] - b[ob + t]; d += x * x; t++ }; if (d >= lim) return d }
+        return d
+    }
+
     /** 全部の組の距離から、比率と両方向の一致を満たす組（ia, ib, …） */
     fun mutual(fa: Features, fb: Features): IntArray {
         val ia = fa.desIdx; val ib = fb.desIdx
@@ -135,8 +142,7 @@ object ScanMatch {
             val oa = i * 128
             for (j in 0 until nb) {
                 val ob = j * 128
-                var d = 0f
-                for (t in 0 until 128) { val e = da[oa + t] - db[ob + t]; d += e * e }
+                val d = dist2(da, oa, db, ob, max(d2A[i], d2B[j]))
                 if (d < d1A[i]) { d2A[i] = d1A[i]; d1A[i] = d; bestA[i] = j } else if (d < d2A[i]) d2A[i] = d
                 if (d < d1B[j]) { d2B[j] = d1B[j]; d1B[j] = d; bestB[j] = i } else if (d < d2B[j]) d2B[j] = d
             }

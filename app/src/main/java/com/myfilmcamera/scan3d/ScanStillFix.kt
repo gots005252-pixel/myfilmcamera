@@ -78,21 +78,14 @@ object ScanStillFix {
 
     /** idx の点で Gauss-Newton（Huber の重み、hub px）。cam_from_world の R, t を直す */
     private fun gn(R0: DoubleArray, t0: DoubleArray, X: List<FloatArray>, uv: List<FloatArray>, idx: List<Int>, k: DoubleArray, iters: Int, hub: Double): kotlin.Pair<DoubleArray, DoubleArray>? {
-        var R = R0; var t = t0; val o = DoubleArray(2); val o2 = DoubleArray(2)
+        var R = R0; var t = t0; val o = DoubleArray(2)
         repeat(iters) {
             val H = DoubleArray(36); val g = DoubleArray(6)
             val J = DoubleArray(12)
             for (i in idx) {
-                if (!project(R, t, X[i], k, o)) continue
+                if (!ScanBA.projectJ(R, t, X[i][0].toDouble(), X[i][1].toDouble(), X[i][2].toDouble(), k, o, J)) continue
                 val rx = o[0] - uv[i][0]; val ry = o[1] - uv[i][1]
                 val e = sqrt(rx * rx + ry * ry); val w = if (e < hub) 1.0 else hub / e
-                for (p in 0 until 6) {
-                    val d = DoubleArray(6); d[p] = 1e-6
-                    val dR = ScanBA.rodrigues(d[0], d[1], d[2]); val Rn = ScanBA.mul3(dR, R)
-                    val tn = DoubleArray(3) { r -> dR[r * 3] * t[0] + dR[r * 3 + 1] * t[1] + dR[r * 3 + 2] * t[2] + d[3 + r] }
-                    if (!project(Rn, tn, X[i], k, o2)) return null
-                    J[p] = (o2[0] - o[0]) / 1e-6; J[6 + p] = (o2[1] - o[1]) / 1e-6
-                }
                 for (a in 0 until 6) { g[a] -= w * (J[a] * rx + J[6 + a] * ry); for (b in 0 until 6) H[a * 6 + b] += w * (J[a] * J[b] + J[6 + a] * J[6 + b]) }
             }
             for (a in 0 until 6) H[a * 6 + a] = H[a * 6 + a] * 1.001 + 1e-6
@@ -113,9 +106,11 @@ object ScanStillFix {
             val R0 = DoubleArray(9) { val r = it / 3; val c = it % 3; init.r[c * 3 + r].toDouble() }
             val t0 = DoubleArray(3) { r -> -(R0[r * 3] * init.t[0] + R0[r * 3 + 1] * init.t[1] + R0[r * 3 + 2] * init.t[2]) }
             run { val i0 = inliers(R0, t0, 8.0); if (i0.size > best.size) { best = i0; bestR = R0; bestT = t0 } }
-            repeat(150) {
-                val s = IntArray(4) { rnd.nextInt(n) }.distinct(); if (s.size < 3) return@repeat
-                val (R, t) = gn(R0, t0, X, uv, s, k, 8, 1e9) ?: return@repeat
+            // v0.113.0：必要な回数は確率で決まる。合う割合 w なら、4 点とも合う組を 1 度も引かない確率は (1 − w⁴)^回数。それが 1 万分の 1 を切ったら終わる
+            for (it0 in 0 until 150) { val w = best.size.toDouble() / n
+                if (it0 >= 10 && Math.pow(1 - w * w * w * w, it0.toDouble()) < 1e-4) break
+                val s = IntArray(4) { rnd.nextInt(n) }.distinct(); if (s.size < 3) continue
+                val (R, t) = gn(R0, t0, X, uv, s, k, 8, 1e9) ?: continue
                 val inl = inliers(R, t, 8.0)
                 if (inl.size > best.size) { best = inl; bestR = R; bestT = t }
             }

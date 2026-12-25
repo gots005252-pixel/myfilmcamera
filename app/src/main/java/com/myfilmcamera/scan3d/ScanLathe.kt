@@ -87,13 +87,13 @@ object ScanLathe {
     /** 高さ×半径ごとの、側面の輪郭の一致。ks：使う写真、sl：高さごとの傾き dr/dh、maxTan：見下ろしの限度（tan） */
     private fun limb(vs: List<View>, cs: List<Cam>, o: DoubleArray, d: DoubleArray, hs: DoubleArray, rs: DoubleArray, sl: DoubleArray, rad: Int, g0: Double, maxTan: Double, minN: Double): Array<DoubleArray> {
         val ex = perp(d); val ey = ScanSurf.crossD(d, ex); val S = Array(hs.size) { DoubleArray(rs.size) }; val N = Array(hs.size) { IntArray(rs.size) }; val a = DoubleArray(3); val b = DoubleArray(3)
-        for (k in vs.indices) { val c = cs[k]; val g = doubleArrayOf(c.p[9] - o[0], c.p[10] - o[1], c.p[11] - o[2]); val cd = dot(g, d); val x = dot(g, ex); val y = dot(g, ey); val cr = hypot(x, y); val a0 = atan2(y, x)
+        for (k in vs.indices) { val c = cs[k]; val g = doubleArrayOf(c.p[9] - o[0], c.p[10] - o[1], c.p[11] - o[2]); val cd = dot(g, d); val x = dot(g, ex); val y = dot(g, ey); val cr = sqrt(x * x + y * y); val c0 = x / cr; val s0 = y / cr
             for (i in hs.indices) { if (abs(cd - hs[i]) / cr > maxTan) continue
-                for (j in rs.indices) { val m = (rs[j] + sl[i] * (cd - hs[i])) / cr; if (abs(m) >= 0.98) continue; val ac = acos(m)
-                    for (s in -1..1 step 2) { val an = a0 + s * ac; val ca = cos(an); val sa = sin(an)
+                for (j in rs.indices) { val m = (rs[j] + sl[i] * (cd - hs[i])) / cr; if (abs(m) >= 0.98) continue; val sm = sqrt(1 - m * m)   // cos(a0 ± acos m) = c0·m ∓ s0·√(1−m²)（加法定理。三角関数を呼ばない）
+                    for (s in -1..1 step 2) { val ca = c0 * m - s * s0 * sm; val sa = s0 * m + s * c0 * sm
                         val ux = ca * ex[0] + sa * ey[0]; val uy = ca * ex[1] + sa * ey[1]; val uz = ca * ex[2] + sa * ey[2]; val px = o[0] + hs[i] * d[0] + rs[j] * ux; val py = o[1] + hs[i] * d[1] + rs[j] * uy; val pz = o[2] + hs[i] * d[2] + rs[j] * uz
                         c.proj(px, py, pz, a); if (a[2] < 0.05) continue; c.proj(px + 0.004 * (d[0] + sl[i] * ux), py + 0.004 * (d[1] + sl[i] * uy), pz + 0.004 * (d[2] + sl[i] * uz), b)
-                        val tx = b[0] - a[0]; val ty = b[1] - a[1]; val l = hypot(tx, ty); if (l < 0.4) continue
+                        val tx = b[0] - a[0]; val ty = b[1] - a[1]; val l = sqrt(tx * tx + ty * ty); if (l < 0.4) continue
                         val q = sample(vs[k], a[0], a[1], -ty / l, tx / l, rad, g0, 0.0); if (q >= 0) { S[i][j] += q; N[i][j]++ } } } } }
         for (i in hs.indices) for (j in rs.indices) S[i][j] /= max(N[i][j].toDouble(), minN)
         return S

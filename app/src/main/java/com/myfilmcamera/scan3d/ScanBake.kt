@@ -17,7 +17,8 @@ import kotlin.math.sqrt
  */
 object ScanBake {
     /** 格子の面：rows 行 × cols 列。wrap なら列は一周つながる（最後の列の次が最初の列） */
-    class Patch(val rows: Int, val cols: Int, val p: DoubleArray, val wrap: Boolean) {
+    /** soft：形が仮の値の面（ホーンの喉の奥など）。細かい模様は写真ごとに別の場所を指すので、平均の色だけを貼る */
+    class Patch(val rows: Int, val cols: Int, val p: DoubleArray, val wrap: Boolean, val soft: Boolean = false) {
         val nc get() = if (wrap) cols + 1 else cols
         fun at(i: Int, j: Int, k: Int) = p[(i * cols + j % cols) * 3 + k]
         private fun d(a: Int, b: Int) = sqrt((0..2).sumOf { (p[a * 3 + it] - p[b * 3 + it]).let { q -> q * q } })
@@ -79,7 +80,7 @@ object ScanBake {
             // 3) まとめ。どの写真にも写らない所は頂点の色
             val atlas = IntArray(size * size) { 0x808080 }; var empty = 0; var tot = 0
             for ((n, g) in ps.withIndex()) { val (x0, y0, w, h) = sp[n].toList(); for (r in -PAD until h + PAD) for (cx in -PAD until w + PAD) { val rr = r.coerceIn(0, h - 1); val cc = cx.coerceIn(0, w - 1); val y = y0 + r; val x = x0 + cx; if (y < 0 || x < 0 || y >= size || x >= size) continue; val t = ((y0 + rr) * size + x0 + cc) * 4
-                val col = if (acc[t + 3] > 1e-20f) FloatArray(3) { acc[t + it] / acc[t + 3] + det[t / 4 * 3 + it] } else { if (r == rr && cx == cc) empty++; val i = nearest(g.v, rr / (h - 1.0) * g.v.last()); val j = nearest(g.u, cc / (w - 1.0) * g.u.last()); val o = (base[n] + i * g.nc + j) * 4; floatArrayOf(med[o], med[o + 1], med[o + 2]) }
+                val col = if (acc[t + 3] > 1e-20f) FloatArray(3) { acc[t + it] / acc[t + 3] + (if (g.soft) 0 else det[t / 4 * 3 + it].toInt()) } else { if (r == rr && cx == cc) empty++; val i = nearest(g.v, rr / (h - 1.0) * g.v.last()); val j = nearest(g.u, cc / (w - 1.0) * g.u.last()); val o = (base[n] + i * g.nc + j) * 4; floatArrayOf(med[o], med[o + 1], med[o + 2]) }
                 if (r == rr && cx == cc) tot++; atlas[y * size + x] = (0..2).fold(0) { a, e -> (a shl 8) or (col[e] + 0.5f).toInt().coerceIn(0, 255) } } }
             val col = IntArray(nv) { o -> (0..2).fold(0) { a, e -> (a shl 8) or (med[o * 4 + e] + 0.5f).toInt().coerceIn(0, 255) } }
             return ScanTexture.Result(pos, nor, uv, col, idx, atlas, size, "bake patches ${ps.size} tris ${idx.size / 3} atlas $size px/mm %.1f empty %.3f memory-coarse $coarse\n".format(java.util.Locale.US, dens / 1000, empty / tot.toFloat()))

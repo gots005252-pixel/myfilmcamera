@@ -411,4 +411,45 @@ class Scan3dTest {
             val p = tr.fixes[20]!!.apply(jump.apply(truth(20))); assertEquals(truth(20).t[1], p.t[1], 0.01f)
         }
     }
+
+    /** v0.113.0：前の縦の稜 2 本だけ半径 10 mm の箱（120×140×190 mm）。粗い箱を 1〜2 mm ずらして渡し、写真の輪郭から面と丸みが戻るか */
+    @Test fun roundFoundFromOutlines() {
+        val hx = 0.07; val hy = 0.095; val hz = 0.06; val r = 0.010; val pts = ArrayList<FloatArray>()
+        for (y in doubleArrayOf(-hy, hy)) { for (sx in intArrayOf(-1, 1)) { pts += floatArrayOf((sx * hx).toFloat(), y.toFloat(), (-hz).toFloat())
+            for (i in 0..12) { val a = PI / 2 * i / 12; pts += floatArrayOf((sx * (hx - r + r * cos(a))).toFloat(), y.toFloat(), (hz - r + r * sin(a)).toFloat()) } } }
+        val w = 960; val h = 540; val f = 700f; val q = FloatArray(3)
+        val seen = (0 until 48).map { i -> val a = 2 * PI * i / 48 + 0.03; val el = if (i % 3 == 0) 0.25f else if (i % 3 == 1) 0.45f else 0.02f
+            val pose = Pose.lookAt(floatArrayOf((0.45 * sin(a)).toFloat(), el, (0.45 * cos(a)).toFloat()), floatArrayOf(0f, 0f, 0f))
+            val uv = pts.map { pose.toCam(it[0], it[1], it[2], q); doubleArrayOf((q[0] / q[2] * f + w / 2).toDouble(), (q[1] / q[2] * f + h / 2).toDouble()) }.sortedWith(compareBy({ it[0] }, { it[1] }))
+            // 凸包（単調な鎖）を塗る
+            fun half(l: List<DoubleArray>): List<DoubleArray> { val o = ArrayList<DoubleArray>(); for (c in l) { while (o.size > 1) { val x = o[o.size - 2]; val y = o.last(); if ((y[0] - x[0]) * (c[1] - x[1]) - (y[1] - x[1]) * (c[0] - x[0]) <= 0) o.removeAt(o.size - 1) else break }; o += c }; return o.dropLast(1) }
+            val hull = half(uv) + half(uv.reversed()); val m = ScanEdgeHull.fillPoly(FloatArray(hull.size * 2) { hull[it / 2][it % 2].toFloat() }, w, h)
+            ScanRound.Seen(ScanLathe.view(IntArray(w * h) { if (m[it].toInt() != 0) 0x202020 else 0xB0A080 }, w, h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) pose.r[it].toDouble() else pose.t[it - 9].toDouble() }, f.toDouble(), f.toDouble(), w / 2.0, h / 2.0)) }
+        val ax = arrayOf(doubleArrayOf(1.0, 0.0, 0.0), doubleArrayOf(0.0, 1.0, 0.0), doubleArrayOf(0.0, 0.0, 1.0))
+        val pos = arrayOf(doubleArrayOf(-hx - 0.0015, hx + 0.001), doubleArrayOf(-hy, hy + 0.002), doubleArrayOf(-hz + 0.0015, hz)); val log = StringBuilder()
+        val rad = ScanRound.fit(ax, pos, seen, log)!!; println(log)
+        for ((k, v) in listOf(hx, hy, hz).withIndex()) for (s in 0..1) assertEquals("$k $s $log", if (s == 0) -v else v, pos[k][s], 0.0011)
+        // 縦（y）の稜：e の下の桁が z、上の桁が x。前（z+）の 2 本だけ丸い
+        for (k in 0..2) for (e in 0..3) assertEquals("$k $e $log", if (k == 1 && e and 1 == 1) r else 0.0, rad[k][e], 0.0021)
+    }
+
+    /** v0.113.0：投影の微分の式が、数値微分と合うか */
+    @Test fun projectionDerivative() {
+        val R = ScanBA.rodrigues(0.3, -0.5, 0.2); val t = doubleArrayOf(0.05, -0.02, 0.6); val k = doubleArrayOf(930.0, 932.0, 640.0, 361.0, 0.06, -0.12); val J = DoubleArray(12); val o = DoubleArray(2); val a = DoubleArray(2); val b = DoubleArray(2); val tmp = DoubleArray(12)
+        ScanBA.projectJ(R, t, 0.1, 0.07, -0.05, k, o, J)
+        for (p in 0 until 6) { fun at(e: Double, out: DoubleArray) { val d = DoubleArray(6); d[p] = e; val dR = ScanBA.rodrigues(d[0], d[1], d[2]); val tn = DoubleArray(3) { r -> dR[r * 3] * t[0] + dR[r * 3 + 1] * t[1] + dR[r * 3 + 2] * t[2] + d[3 + r] }; ScanBA.projectJ(ScanBA.mul3(dR, R), tn, 0.1, 0.07, -0.05, k, out, tmp) }
+            at(1e-5, a); at(-1e-5, b); for (r in 0..1) assertEquals("$p $r", (a[r] - b[r]) / 2e-5, J[r * 6 + p], 0.01) }
+    }
+
+    /** v0.113.0：歪み取りの 1 回の読み出し（縦横の重みの積）が、2×2 点×双線形の平均と同じ値か */
+    @Test fun undistortSeparable() {
+        val rnd = Random(1); val w = 160; val h = 90; val px = IntArray(w * h) { rnd.nextInt(0x1000000) }; val f = 116.0; val cx = 81.3; val cy = 43.8; val k1 = 0.06; val k2 = -0.12
+        for (ow in intArrayOf(160, 80, 46)) { val oh = Math.round(ow * 9f / 16f); val s = ow.toDouble() / w
+            val im = ScanRefine.undistortImg(px, w, h, f, f, cx, cy, k1, k2, ow, oh, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), FloatArray(3)))
+            for (y in 4 until oh - 4) for (x in 4 until ow - 4) { val xn = (x - ((cx + 0.5) * s - 0.5)) / (f * s); val yn = (y - ((cy + 0.5) * s - 0.5)) / (f * s); val r2 = xn * xn + yn * yn; val d = 1 + k1 * r2 + k2 * r2 * r2; var g = 0.0
+                for (oy in 0..1) for (ox in 0..1) { val u = f * xn * d + cx + (ox - 0.5) * 0.5 / s; val v = f * yn * d + cy + (oy - 0.5) * 0.5 / s; val i = Math.floor(u).toInt(); val j = Math.floor(v).toInt(); val fu = u - i; val fv = v - j; val o = j * w + i
+                    fun c(q: Int): Double { return ((px[q] shr 8) and 255).toDouble() }
+                    g += ((c(o) * (1 - fu) + c(o + 1) * fu) * (1 - fv) + (c(o + w) * (1 - fu) + c(o + w + 1) * fu) * fv) / 4 }
+                assertEquals("$ow $x $y", g, ((im.rgb[y * ow + x] shr 8) and 255).toDouble() + 0.5, 0.52) } }
+    }
 }

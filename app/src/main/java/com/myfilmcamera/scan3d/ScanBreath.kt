@@ -15,6 +15,9 @@ import kotlin.math.floor
  * 係数は端末の値（LENS_INFO_AVAILABLE_FOCAL_LENGTHS）。Harness では -Ds3d.breath=f[m] で差し替え、0 で切る。
  */
 object ScanBreath {
+    /** 画像の拡大率 z と中心（幅・高さに対する割合、画素の端が 0）。ScanRefine.undistortImg が歪み取りと同時に掛ける（v0.113.0） */
+    class Zoom(val z: Double, val ncx: Double, val ncy: Double)
+
     /** 焦点距離の倍率（D = ピント位置） */
     fun scale(fM: Double, d: Double) = 1.0 / (1.0 - fM * d)
 

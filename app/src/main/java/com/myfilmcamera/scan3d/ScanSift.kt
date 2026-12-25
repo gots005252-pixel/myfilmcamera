@@ -29,24 +29,22 @@ object ScanSift {
 
     private class Kp(val x: Float, val y: Float, val oct: Int, val layer: Int, val sigma: Float, val resp: Float, val ox: Float, val oy: Float)
 
-    private fun blur(src: FloatArray, w: Int, h: Int, sigma: Double): FloatArray {
-        val r = max(1, ceil(3 * sigma).toInt())
-        val k = FloatArray(2 * r + 1) { exp(-((it - r) * (it - r)) / (2 * sigma * sigma)).toFloat() }
-        val s = k.sum(); for (i in k.indices) k[i] /= s
-        val tmp = FloatArray(w * h); val out = FloatArray(w * h)
+    /**
+     * ガウスぼかし（縁は端の画素の繰り返し）。v0.113.0：左右対称の重みは 2 画素ずつ足してから掛ける（掛け算が半分）、
+     * 縁の判定は縁の画素だけ、縦の向きは行ごとにまとめて足す（メモリを順に読む）。値は同じ
+     */
+    internal fun blur(src: FloatArray, w: Int, h: Int, sigma: Double, r: Int = max(1, ceil(3 * sigma).toInt())): FloatArray {
+        val k = FloatArray(r + 1) { exp(-(it * it) / (2 * sigma * sigma)).toFloat() }
+        val s = k[0] + 2 * (1..r).sumOf { k[it].toDouble() }.toFloat(); for (i in k.indices) k[i] /= s
+        val tmp = FloatArray(w * h); val out = FloatArray(w * h); val k0 = k[0]
         for (y in 0 until h) {
-            val row = y * w
-            for (x in 0 until w) {
-                var a = 0f
-                for (i in -r..r) { val xx = (x + i).coerceIn(0, w - 1); a += k[i + r] * src[row + xx] }
-                tmp[row + x] = a
-            }
+            val row = y * w; val a0 = min(r, w); val a1 = max(a0, w - r)
+            for (x in 0 until w) { if (x in a0 until a1) continue
+                var a = k0 * src[row + x]; for (i in 1..r) a += k[i] * (src[row + max(0, x - i)] + src[row + min(w - 1, x + i)]); tmp[row + x] = a }
+            for (x in a0 until a1) { val p = row + x; var a = k0 * src[p]; for (i in 1..r) a += k[i] * (src[p - i] + src[p + i]); tmp[p] = a }
         }
-        for (y in 0 until h) for (x in 0 until w) {
-            var a = 0f
-            for (i in -r..r) { val yy = (y + i).coerceIn(0, h - 1); a += k[i + r] * tmp[yy * w + x] }
-            out[y * w + x] = a
-        }
+        for (y in 0 until h) { val o = y * w; for (x in 0 until w) out[o + x] = k0 * tmp[o + x]
+            for (i in 1..r) { val a = max(0, y - i) * w; val b = min(h - 1, y + i) * w; val c = k[i]; for (x in 0 until w) out[o + x] += c * (tmp[a + x] + tmp[b + x]) } }
         return out
     }
 

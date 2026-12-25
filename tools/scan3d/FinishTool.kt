@@ -12,7 +12,7 @@ fun main(a: Array<String>) {
     fun img(i: Int, ow: Int): ScanRefine.Img { val b = javax.imageio.ImageIO.read(File(a[0], ph[i].first)); val w = b.width; val h = b.height; val px = b.getRGB(0, 0, w, h, null, 0, w); val s = w.toDouble() / ScanMatch.WORK_WIDTH
         return ScanRefine.undistortImg(px, w, h, k[0] * s, k[1] * s, (k[2] + 0.5) * s - 0.5, (k[3] + 0.5) * s - 0.5, k[4], k[5], ow, ow * h / w, ph[i].second) }
     val imgs = ph.indices.map { img(it, 576) }; ScanRefine.recolor(m, imgs, 2)
-    val r = ScanRefine.shapeAndPaint(ScanSimplify.run(m), imgs, 1920f / 576, { img(it, 1920) }, null) { }
+    val r = ScanRefine.shapeAndPaint(ScanSimplify.run(m), imgs, 1920f / 576, { img(it, 1920) }, { img(it, 1920) }, null, { img(it, 960) }) { print(it + "\n") }
     print(r.second); r.first.also { print(it.log) }
     File(a[2]).outputStream().use { ScanExport.writeTexturedGlb(r.first, floatArrayOf(0f, 0f, 0f), it) }
 }

@@ -40,9 +40,9 @@ object ScanCard {
     }
 
     /** 貼り付け用の大きな写真から：半分に縮めて探す */
-    fun search(n: Int, hi: (Int) -> ScanRefine.Img?, center: FloatArray, size: Float, floorY: Float, log: StringBuilder): List<Card> = find((0 until n).mapNotNull { i -> hi(i)?.let { im ->
+    fun search(n: Int, hi: (Int) -> ScanRefine.Img?, center: FloatArray, size: Float, floorY: Float, log: StringBuilder): List<Card> = find(java.util.stream.IntStream.range(0, n).parallel().mapToObj { i -> hi(i)?.let { im ->
         if (im.w <= WIDTH * 5 / 4) detect(im) else { val w = im.w / 2; val h = im.h / 2; val c = IntArray(w * h) { q -> val a = (q / w * 2) * im.w + q % w * 2; val p = im.rgb; var o = 0; for (s in intArrayOf(16, 8, 0)) o = o or ((((p[a] shr s) and 255) + ((p[a + 1] shr s) and 255) + ((p[a + im.w] shr s) and 255) + ((p[a + im.w + 1] shr s) and 255)) / 4 shl s); o }
-            detect(ScanRefine.Img(w, h, FloatArray(0), c, im.k.scaled(w, h), im.pose)) } } }, center, size, floorY, log)
+            detect(ScanRefine.Img(w, h, FloatArray(0), c, im.k.scaled(w, h), im.pose)) } } }.collect(java.util.stream.Collectors.toList()).filterNotNull(), center, size, floorY, log)
 
     /** 凸な多角形の辺を、のばして 1 本ずつ減らし（増える面積の少ない順）、四角形にする */
     private fun four(p0: List<DoubleArray>): List<DoubleArray>? { val p = p0.toMutableList(); if (p.size < 4) return null

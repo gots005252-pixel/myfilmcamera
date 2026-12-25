@@ -21,34 +21,35 @@ import kotlin.math.sqrt
  */
 object ScanFront {
     /** patches：面と、その表の向き（法線の平均がこちらを向く） */
-    class Part(val hole: List<DoubleArray>, val patches: List<Pair<ScanBake.Patch, DoubleArray>>, val film: ScanBake.Patch?, val rim: DoubleArray? = null)
+    class Part(val hole: List<DoubleArray>, val patches: List<Pair<ScanBake.Patch, DoubleArray>>, val film: ScanBake.Patch?, val rim: DoubleArray? = null, val bake: Boolean = false)
     /** rims：ユニットの縁の輪（中心 3・表の向き 3・半径）。網は縁の外側の斜面まで張ってある */
-    class Out(val mesh: Mesh, val plane: IntArray, val clear: Mesh?, val handled: Set<Int>, val rims: List<DoubleArray>)
+    class Out(val mesh: Mesh, val plane: IntArray, val clear: Mesh?, val handled: Set<Int>, val rims: List<DoubleArray>,
+        /** v0.113.0：多数の写真を重ねて貼る曲面（ホーン）。mesh の中の平面の番号と、表の向きにそろえた格子 */
+        val bake: List<Pair<Int, ScanBake.Patch>> = emptyList())
     private class F(val id: Int, val n: DoubleArray, val o: DoubleArray, val ex: DoubleArray, val ey: DoubleArray, val hu: Double, val hv: Double, val vs: List<ScanLathe.View>, val cs: List<ScanLathe.Cam>) {
         fun at(u: Double, v: Double, h: Double) = DoubleArray(3) { o[it] + u * ex[it] + v * ey[it] + h * n[it] } }
-    const val MIN_RING = 0.55; const val MIN_ARC = 0.55; const val MIN_LINE = 0.4; const val MIN_CORNER = 0.42
+    const val MIN_RING = 0.55; const val MIN_ARC = 0.55; const val MIN_LINE = 0.4; const val MIN_CORNER = 0.42; const val MIN_OUT = 0.004
 
-    fun run(m: Mesh, plane: IntArray, planes: List<DoubleArray>, maps: List<ScanRelief.Map>, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder): Out? {
-        var mesh = m; var pl = plane; val done = HashSet<Int>(); val films = ArrayList<Pair<ScanBake.Patch, DoubleArray>>(); val rims = ArrayList<DoubleArray>(); val pool = Executors.newFixedThreadPool(max(1, threads))
-        try { for ((i, p) in planes.withIndex()) { val f = face(m, plane, i, p, poses, hi) ?: continue
+    internal fun run(m: Mesh, plane: IntArray, planes: List<DoubleArray>, maps: List<ScanRelief.Map>, poses: List<Pose>, seen: (Int) -> ScanRound.Seen?, threads: Int, log: StringBuilder): Out? {
+        var mesh = m; var pl = plane; val done = HashSet<Int>(); val films = ArrayList<Pair<ScanBake.Patch, DoubleArray>>(); val rims = ArrayList<DoubleArray>(); val bake = ArrayList<Pair<Int, ScanBake.Patch>>(); val pool = Executors.newFixedThreadPool(max(1, threads))
+        try { for ((i, p) in planes.withIndex()) { val f = face(m, plane, i, p, poses, seen) ?: continue
             val parts = ArrayList<Part>(); val unit = unit(f, pool, log); unit?.let { parts += it.second }; horn(f, unit?.first, pool, log)?.let { parts += it }
             if (parts.isEmpty()) maps.firstOrNull { it.plane == i }?.let { inset(f, it, log) }?.let { parts += it }
             if (parts.isEmpty()) continue; done += i; val sg = facing(m, plane, i, f.n)
-            for (q in parts) { val r = cut(mesh, pl, i, f, q.hole); mesh = r.first; pl = r.second; val a = append(mesh, pl, q.patches, sg); mesh = a.first; pl = a.second; q.film?.let { films += it to f.n }; q.rim?.let { rims += it } } }
+            for (q in parts) { val r = cut(mesh, pl, i, f, q.hole); mesh = r.first; pl = r.second; if (q.bake) { val id = (pl.maxOrNull() ?: -1) + 1; for ((j, x) in q.patches.withIndex()) bake += id + j to outward(x.first, x.second) }; val a = append(mesh, pl, q.patches, sg); mesh = a.first; pl = a.second; q.film?.let { films += it to f.n }; q.rim?.let { rims += it } } }
         } finally { pool.shutdownNow() }
         if (done.isEmpty()) return null
-        return Out(mesh, pl, if (films.isEmpty()) null else append(Mesh(FloatArray(0), FloatArray(0), IntArray(0), FloatArray(0), IntArray(0)), IntArray(0), films, 1.0).first, done, rims)
+        return Out(mesh, pl, if (films.isEmpty()) null else append(Mesh(FloatArray(0), FloatArray(0), IntArray(0), FloatArray(0), IntArray(0)), IntArray(0), films, 1.0).first, done, rims, bake)
     }
 
-    private fun face(m: Mesh, plane: IntArray, id: Int, p: DoubleArray, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?): F? {
+    private fun face(m: Mesh, plane: IntArray, id: Int, p: DoubleArray, poses: List<Pose>, seen: (Int) -> ScanRound.Seen?): F? {
         val n = doubleArrayOf(p[0], p[1], p[2]); if (abs(n[1]) > 0.8) return null   // 天面・底面は対象外
         val ex = ScanSurf.unit(ScanSurf.crossD(doubleArrayOf(0.0, 1.0, 0.0), n)); val ey = ScanSurf.crossD(n, ex); var u0 = 1e9; var u1 = -1e9; var v0 = 1e9; var v1 = -1e9; val q = m.positions
         for (t in 0 until m.triangleCount) if (plane[t] == id) for (j in 0..2) { val a = m.indices[t * 3 + j] * 3; val u = q[a] * ex[0] + q[a + 1] * ex[1] + q[a + 2] * ex[2]; val v = q[a] * ey[0] + q[a + 1] * ey[1] + q[a + 2] * ey[2]; u0 = min(u0, u); u1 = max(u1, u); v0 = min(v0, v); v1 = max(v1, v) }
         if (u1 - u0 < 0.05 || v1 - v0 < 0.05) return null; val cu = (u0 + u1) / 2; val cv = (v0 + v1) / 2; val o = DoubleArray(3) { cu * ex[it] + cv * ey[it] - p[3] * n[it] }
         val el = poses.indices.map { k -> val g = DoubleArray(3) { poses[k].t[it] - o[it] }; k to dot(g, n) / len(g) }.filter { it.second > 0.45 }.sortedByDescending { it.second }; if (el.size < 8) return null
         val vs = ArrayList<ScanLathe.View>(); val cs = ArrayList<ScanLathe.Cam>()
-        for ((k, _) in (if (el.size <= 24) el else (0 until 24).map { el[it * (el.size - 1) / 23] })) { val im = hi(k) ?: continue; val w = min(im.w, ScanLathe.WIDTH); val s = w.toDouble() / im.w; vs += ScanLathe.view(im.rgb, im.w, im.h, w); val c = im.k.centerOffset + 0.5 - 0.5
-            cs += ScanLathe.Cam(DoubleArray(12) { if (it < 9) im.pose.r[it].toDouble() else im.pose.t[it - 9].toDouble() }, im.k.fx * s, im.k.fy * s, (im.k.cx - c + 0.5) * s - 0.5, (im.k.cy - c + 0.5) * s - 0.5) }
+        for ((k, _) in (if (el.size <= 24) el else (0 until 24).map { el[it * (el.size - 1) / 23] })) { val w = seen(k) ?: continue; vs += w.v; cs += w.c }
         return F(id, n, o, ex, ey, (u1 - u0) / 2, (v1 - v0) / 2, vs, cs) }
 
     /** 折れ線 x の、写真の輪郭との一致。見えない写真（画面の外）は数えない */
@@ -97,22 +98,28 @@ object ScanFront {
         val a0 = line(f, arc(p, -1), 1, 0.5); val a1 = line(f, arc(p, 1), 1, 0.5); val e0 = line(f, edge(p, -1), 1, 0.5); val e1 = line(f, edge(p, 1), 1, 0.5)
         log.append("ホーンの候補 中心 %.1f,%.1f 幅 %.1f 高さ %.1f 張り出し %.1f 弧 %.2f %.2f 縁 %.2f %.2f\n".format(p[0] * 1000, p[1] * 1000, p[2] * 2000, p[3] * 2000, (p[4] + p[5]) * 1000, a0, a1, e0, e1))
         if (min(a0, a1) < MIN_ARC || min(e0, e1) < MIN_LINE || s < 0) return null
+        // v0.113.0：平らな四角（貼った札など）でも、弧をつぶせば縁の直線に合う。面から張り出していること、平らな四角より弧の方がはっきり合うことを確かめる
+        val fl = (0..1).map { i -> line(f, (-12..12).map { f.at(p[0] + (if (i == 0) -1 else 1) * p[2], p[1] + p[3] * it / 12.0, 0.0) }, 1, 0.5) }
+        if (p[4] + p[5] < MIN_OUT || min(a0, a1) < max(fl[0], fl[1]) + 0.1) { log.append("  ホーンではない（平らな四角の一致 %.2f %.2f）\n".format(fl[0], fl[1])); return null }
         val (u0, v0, W, b, c) = p.toList(); val z = p[5]
         /** 側壁の点：g（0＝弧の縁、1＝喉）と、弧の上の位置 y（−1〜1） */
         fun wall(q: DoubleArray, su: Int, y: Double, g: Double): DoubleArray { val w = g * PI / 2; val lip = z + c * sqrt(max(0.0, 1 - y * y)); return f.at(u0 + su * (W - (W - q[0]) * sin(w)), v0 + y * (b - (b - q[1]) * (1 - cos(w))), lip - (lip + q[2]) * (1 - cos(w))) }
         fun corner(q: DoubleArray, su: Int, sv: Int) = (0..13).map { wall(q, su, sv.toDouble(), it / 13.0) }
-        fun st(q: DoubleArray, rad: Int): Double { if (q[0] < 0.002 || q[0] > 0.8 * W || q[1] < 0.003 || q[1] > 0.92 * b || q[2] < 0.001 || q[2] > 0.04) return -1.0; val l = intArrayOf(-1, 1).flatMap { i -> intArrayOf(-1, 1).map { j -> line(f, corner(q, i, j), rad, 0.4) } }; return 0.5 * l.min() + 0.125 * l.sum() }
+        fun st(q: DoubleArray, rad: Int): Double { if (q[0] < 0.002 || q[0] > 0.8 * W || q[1] < 0.003 || q[1] > 0.92 * b || q[2] < 0.001 || q[2] > 0.04) return -1.0; val l = intArrayOf(-1, 1).flatMap { i -> intArrayOf(-1, 1).map { j -> line(f, corner(q, i, j), rad, 0.4) } }; 
+            // v0.113.0：4 隅の稜だけでは喉の幅が決まらず、実行のたびに 5〜17 mm と揺れた。喉の左右の縁（面から見て縦の線）も合わせる
+            val e = intArrayOf(-1, 1).map { i -> line(f, (-6..6).map { wall(q, i, it / 7.0, 1.0) }, rad, 0.4) }
+            return 0.3 * l.min() + 0.075 * l.sum() + 0.2 * e.min() + 0.1 * e.sum() }
         val i2 = ArrayList<DoubleArray>(); for (t in doubleArrayOf(0.2, 0.35, 0.5)) for (y in doubleArrayOf(0.3, 0.55, 0.8)) for (d in doubleArrayOf(0.003, 0.01, 0.02)) i2 += doubleArrayOf(t * W, y * b, d)
         val (q, sq) = pool.invokeAll(i2.map { i -> Callable { climb(i, doubleArrayOf(0.002, 0.003, 0.004), intArrayOf(6, 4, 2, 1), ::st) } }).map { it.get() }.maxByOrNull { it.second }!!
         log.append("ホーンの喉 幅 %.1f 高さ %.1f 深さ %.1f mm 一致 %.2f\n".format(q[0] * 2000, q[1] * 2000, q[2] * 1000, sq)); if (sq < MIN_CORNER) return null
-        fun grid(r: Int, m: Int, at: (Double, Double) -> DoubleArray) = ScanBake.Patch(r + 1, m + 1, DoubleArray((r + 1) * (m + 1) * 3) { i -> at(i / 3 / (m + 1) / r.toDouble(), i / 3 % (m + 1) / m.toDouble())[i % 3] }, false)
+        fun grid(r: Int, m: Int, soft: Boolean = false, at: (Double, Double) -> DoubleArray) = ScanBake.Patch(r + 1, m + 1, DoubleArray((r + 1) * (m + 1) * 3) { i -> at(i / 3 / (m + 1) / r.toDouble(), i / 3 % (m + 1) / m.toDouble())[i % 3] }, false, soft)
         fun side(a: DoubleArray, s: Int): DoubleArray { return DoubleArray(3) { a[it] * s } }
         val ps = ArrayList<Pair<ScanBake.Patch, DoubleArray>>(); val deep = q[2] + 0.7 * W   // 喉の奥は暗くて見えないので、幅の 7 割の深さとみなす
         for (su in intArrayOf(-1, 1)) { ps += grid(14, 20) { r, m -> wall(q, su, sin((2 * m - 1) * PI / 2), r) } to f.n; ps += grid(1, 20) { r, m -> val y = sin((2 * m - 1) * PI / 2); f.at(u0 + su * (W + 0.0008), v0 + y * b, r * max(0.0, z + c * sqrt(1 - y * y))) } to side(f.ex, su)
-            ps += grid(4, 6) { r, m -> f.at(u0 + su * q[0], v0 + (2 * m - 1) * q[1], -q[2] - r * (deep - q[2])) } to side(f.ex, -su) }
-        for (sv in intArrayOf(-1, 1)) { ps += grid(14, 8) { r, m -> val a = wall(q, -1, sv.toDouble(), r); val d = wall(q, 1, sv.toDouble(), r); DoubleArray(3) { a[it] + (d[it] - a[it]) * m } } to f.n; ps += grid(4, 4) { r, m -> f.at(u0 + (2 * m - 1) * q[0], v0 + sv * q[1], -q[2] - r * (deep - q[2])) } to side(f.ey, -sv) }
-        ps += grid(6, 4) { r, m -> f.at(u0 + (2 * m - 1) * q[0], v0 + (2 * r - 1) * q[1], -deep) } to f.n
-        return Part(listOf(doubleArrayOf(u0 - W, v0 - b), doubleArrayOf(u0 + W, v0 - b), doubleArrayOf(u0 + W, v0 + b), doubleArrayOf(u0 - W, v0 + b)), ps, null) }
+            ps += grid(4, 6, true) { r, m -> f.at(u0 + su * q[0], v0 + (2 * m - 1) * q[1], -q[2] - r * (deep - q[2])) } to side(f.ex, -su) }
+        for (sv in intArrayOf(-1, 1)) { ps += grid(14, 8) { r, m -> val a = wall(q, -1, sv.toDouble(), r); val d = wall(q, 1, sv.toDouble(), r); DoubleArray(3) { a[it] + (d[it] - a[it]) * m } } to f.n; ps += grid(4, 4, true) { r, m -> f.at(u0 + (2 * m - 1) * q[0], v0 + sv * q[1], -q[2] - r * (deep - q[2])) } to side(f.ey, -sv) }
+        ps += grid(6, 4, true) { r, m -> f.at(u0 + (2 * m - 1) * q[0], v0 + (2 * r - 1) * q[1], -deep) } to f.n
+        return Part(listOf(doubleArrayOf(u0 - W, v0 - b), doubleArrayOf(u0 + W, v0 - b), doubleArrayOf(u0 + W, v0 + b), doubleArrayOf(u0 - W, v0 + b)), ps, null, bake = true) }
 
     /** 枠より奥まった板（箱の背面など）：照合で測れた高さの 6 割以上が、同じ低い値にそろう */
     private fun inset(f: F, m: ScanRelief.Map, log: StringBuilder): Part? { val raw = m.raw ?: return null; val v = raw.filter { !it.isNaN() }.sorted(); if (v.size < 0.2 * raw.size) return null
@@ -149,6 +156,11 @@ object ScanFront {
             val flip = s * sg < 0
             for (i in 0 until g.rows - 1) for (j in 0 until c) { val a = n + i * g.cols + j; val b = n + i * g.cols + (j + 1) % g.cols; if (flip) { idx.add(a, b, a + g.cols); idx.add(b, b + g.cols, a + g.cols) } else { idx.add(a, a + g.cols, b); idx.add(b, a + g.cols, b + g.cols) }; np.add(id); np.add(id) }; n += g.rows * g.cols; id++ }
         val r = Mesh(pos.toArray(), FloatArray(n * 3), m.colors.copyOf(n), m.weights.copyOf(n), idx.toArray()); ScanSimplify.vertexNormals(r); return r to np.toArray() }
+
+    /** 格子の法線（ScanBake と同じ 行×列）が dir を向くように、列の順をそろえる */
+    private fun outward(g: ScanBake.Patch, dir: DoubleArray): ScanBake.Patch { var s = 0.0
+        for (i in 0 until g.rows - 1) for (j in 0 until g.cols - 1) s += dot(ScanSurf.crossD(DoubleArray(3) { g.at(i + 1, j, it) - g.at(i, j, it) }, DoubleArray(3) { g.at(i, j + 1, it) - g.at(i, j, it) }), dir)
+        return if (s >= 0) g else ScanBake.Patch(g.rows, g.cols, DoubleArray(g.p.size) { val q = it / 3; g.p[(q / g.cols * g.cols + g.cols - 1 - q % g.cols) * 3 + it % 3] }, g.wrap, g.soft) }
 
     /** 面の三角形の向きが n と同じなら 1、逆なら −1（箱の面の作りに合わせる） */
     private fun facing(m: Mesh, plane: IntArray, id: Int, n: DoubleArray): Double { var s = 0.0; val p = m.positions; for (t in 0 until m.triangleCount) if (plane[t] == id) { val a = m.indices[t * 3] * 3; val b = m.indices[t * 3 + 1] * 3; val c = m.indices[t * 3 + 2] * 3; s += dot(ScanSurf.crossD(DoubleArray(3) { (p[b + it] - p[a + it]).toDouble() }, DoubleArray(3) { (p[c + it] - p[a + it]).toDouble() }), n) }; return if (s >= 0) 1.0 else -1.0 }

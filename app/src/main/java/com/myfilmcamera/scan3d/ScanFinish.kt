@@ -35,8 +35,6 @@ object ScanFinish {
     const val STILL_SHARE = 0.8f
     /** 静止画の補正は静止画の特徴点でヒープを使うのでスレッドを絞る */
     const val STILL_THREADS = 3
-    /** 貼り付けの静止画を全解像度で読むのに要る空き。足りなければ半分（その写真は幅が半分になる） */
-    const val HI_FREE_BYTES = 240L shl 20
 
     /** 写真 1 枚：ARCore の姿勢、追跡の区切り、静止画（あれば撮った瞬間の ARCore の姿勢） */
     /** focusD・stillFocusD：プレビュー・静止画のピント位置 [D]（-1 は不明、ブリージングの補正に使う） */
@@ -145,8 +143,13 @@ object ScanFinish {
         val zp = DoubleArray(inp.photos.size) { 1.0 }; val zs = DoubleArray(inp.photos.size) { 1.0 }
         ScanBreath.zooms(breathF, inp.photos.map { it.focusD }, dRef).copyInto(zp)
         ScanBreath.zooms(breathF, inp.photos.map { it.stillFocusD }, dRef).copyInto(zs)
+        val ncx = (ck.cx - ck.centerOffset + 0.5) / ck.width; val ncy = (ck.cy - ck.centerOffset + 0.5) / ck.height
+        // v0.113.0：歪みを取る所は元の写真（raw）から、拡大率を合成した 1 回の読み出しで作る。拡大した写真（src）は特徴点と静止画の補正だけ
+        val raw = inp.source
+        fun zoomP(k: Int) = ScanBreath.Zoom(zp[used[k]], ncx, ncy)
+        fun zoomS(k: Int) = ScanBreath.Zoom(zs[used[k]], ncx, ncy)
         val src = if (breathF > 0.0 && (zp.any { it != 1.0 } || zs.any { it != 1.0 }))
-            ScanBreath.wrap(inp.source, zp, zs, (ck.cx - ck.centerOffset + 0.5) / ck.width, (ck.cy - ck.centerOffset + 0.5) / ck.height) else inp.source
+            ScanBreath.wrap(inp.source, zp, zs, ncx, ncy) else inp.source
         val breathLog = "breath f %.2f mm dRef %.2f D zoom preview %.4f..%.4f still %.4f..%.4f\n".format(breathF * 1000, dRef,
             used.minOf { zp[it] }, used.maxOf { zp[it] }, used.minOf { zs[it] }, used.maxOf { zs[it] })
         val withStill = inp.photos.count { it.stillPose != null }
@@ -201,14 +204,15 @@ object ScanFinish {
             // 輪郭の画像は 1 枚あたり 幅×高さ×2 バイト。空きが少なければ幅を落とす
             System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
             val doneL = AtomicInteger(0)
-            val views = parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = readPreview(i); val s = pw.toDouble() / ScanMatch.WORK_WIDTH
-                val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose)
+            val views = parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = raw.preview(used[i], previewSample) ?: readPreview(i); val s = pw.toDouble() / ScanMatch.WORK_WIDTH
+                val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose, zoomP(i))
                 progress("輪郭", doneL.incrementAndGet(), recs.size); ScanLathe.view(u.rgb, pw, ph, w) }
             val s = views[0].w / ScanMatch.WORK_WIDTH.toDouble(); val fl0 = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY
             latheLog.append("輪郭の幅 ${views[0].w}\n")
             // 特徴点が写真ごとに十分あれば姿勢は確か（220745 は 1 枚 400〜500 点、残り 0.4 画素）。模様のない所（ミル 091942）では足りない
             val firm = ba.obs3d.count { it.size / 4 >= FIRM_POINTS } >= 0.8 * recs.size
-            ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }),
+            // firm なら、大きく動かして合わせる候補（ARCore）は最後に必ず却下されるので、初めから試さない（v0.113.0）
+            ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }).let { if (firm) it.take(1) else it },
                 doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog, firm) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
         val lathe = if (System.getProperty("s3d.lathe") == "0") null else findLathe()   // 輪郭の画像（約 90 MB）を抱えたままにしないよう関数に分ける
@@ -250,29 +254,24 @@ object ScanFinish {
         val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
 
         // 6) 形と貼り付け。貼り付けは元の大きさの写真（静止画は直した姿勢と色の表）
-        val hiW = recs.indices.firstOrNull { stillOk(it) }?.let { src.stillWidth(used[it]) } ?: ck.width
-        val texHi: (Int) -> ScanRefine.Img? = { i ->
-            val rt = Runtime.getRuntime(); val freeB = rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())
-            val r0 = if (stillOk(i)) src.still(used[i], if (freeB < HI_FREE_BYTES) 2 else 1) else src.preview(used[i], 1)
-            r0?.let { (px, w, h) ->
-                if (stillOk(i)) ScanStillFix.applyLut(px, fixes[i]!!.lut!!)
-                val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
-                ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                    ba.k1, ba.k2, w, h, poseOf(i)), gains, i)
-            }
+        // v0.113.0：静止画（3840 幅）は読むときに半分にする。使う側（輪郭の合わせ直し・凹凸・部品）はどれも 1920 幅以下に縮めてから使っていた
+        fun stillSample(k: Int) = if (src.stillWidth(used[k]) > 2 * ScanEdgeHull.SD_MAX_W - 100) 2 else 1
+        val hiW = recs.indices.firstOrNull { stillOk(it) }?.let { src.stillWidth(used[it]) / stillSample(it) } ?: ck.width
+        /** 写真 i を 1/sample で読み、歪みと明るさを直す */
+        fun load(i: Int, still: Boolean, sample: Int): ScanRefine.Img? = (if (still) raw.still(used[i], sample) else raw.preview(used[i], sample))?.let { (px, w, h) ->
+            if (still) ScanStillFix.applyLut(px, fixes[i]!!.lut!!)
+            val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
+            ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
+                ba.k1, ba.k2, w, h, if (still) poseOf(i) else posed(i), if (still) zoomS(i) else zoomP(i), threads), gains, i)
         }
+        val texHi: (Int) -> ScanRefine.Img? = { i -> if (stillOk(i)) load(i, true, stillSample(i)) else load(i, false, 1) }
         // v0.85.0：貼り付けはプレビューを元の大きさ（静止画と同じ 1920×1080）で、同時の調整の姿勢で。
         //  静止画は補正した姿勢・色の表がわずかにずれ、シールの裂け・ドームの筋が出た（091358）。静止画は輪郭の合わせ直しだけに使う
-        val texPaint: (Int) -> ScanRefine.Img? = { i ->
-            src.preview(used[i], 1)?.let { (px, w, h) ->
-                val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
-                ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                    ba.k1, ba.k2, w, h, posed(i)), gains, i)
-            }
-        }
+        val texPaint: (Int) -> ScanRefine.Img? = { i -> load(i, false, 1) }
         val r = if (lathe != null) ScanRefine.paint(lathe.mesh, lathe.patches, lathe.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
             ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)),
-            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress, texPaint)
+            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress, texPaint,
+            { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) })
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
         val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
             "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +

@@ -125,6 +125,21 @@ object ScanBA {
         out[0] = k[0] * a * d + k[2]; out[1] = k[1] * b * d + k[3]; return true
     }
 
+    /**
+     * 投影と、その微分（v0.113.0：1 点ずつ 6 回ずらして投影し直す数値微分をやめ、合成関数の微分の式で）。
+     * 姿勢は左からの小さな回転 w と並進 t（step と同じ）：x' = x + w × x + t。J は (u の 6 つ, v の 6 つ)
+     */
+    internal fun projectJ(R: DoubleArray, t: DoubleArray, X: Double, Y: Double, Z: Double, k: DoubleArray, out: DoubleArray, J: DoubleArray): Boolean {
+        val x = R[0] * X + R[1] * Y + R[2] * Z + t[0]; val y = R[3] * X + R[4] * Y + R[5] * Z + t[1]; val z = R[6] * X + R[7] * Y + R[8] * Z + t[2]
+        if (z <= 1e-6) return false
+        val a = x / z; val b = y / z; val r2 = a * a + b * b; val d = 1 + k[4] * r2 + k[5] * r2 * r2; val d1 = 2 * (k[4] + 2 * k[5] * r2)
+        out[0] = k[0] * a * d + k[2]; out[1] = k[1] * b * d + k[3]
+        for (r in 0..1) { val da = if (r == 0) k[0] * (d + a * a * d1) else k[1] * a * b * d1; val db = if (r == 0) k[0] * a * b * d1 else k[1] * (d + b * b * d1)
+            val tx = da / z; val ty = db / z; val tz = -(da * a + db * b) / z; val o = r * 6
+            J[o] = y * tz - z * ty; J[o + 1] = z * tx - x * tz; J[o + 2] = x * ty - y * tx; J[o + 3] = tx; J[o + 4] = ty; J[o + 5] = tz }
+        return true
+    }
+
     /** 画素 → 歪みのない正規化座標 */
     private fun undistort(u: Double, v: Double, k: DoubleArray, out: DoubleArray) {
         val xd = (u - k[2]) / k[0]; val yd = (v - k[3]) / k[1]
@@ -268,19 +283,13 @@ object ScanBA {
             var lambda = 1e-3
             var cost = camCost(i, R[i], T[i], o, k, null)
             repeat(6) {
-                val r0 = DoubleArray(m); camCost(i, R[i], T[i], o, k, r0)
-                val J = Array(6) { DoubleArray(m) }
-                for (p in 0 until 6) {
-                    val eps = if (p < 3) 1e-6 else 1e-6
-                    val (Rp, tp) = perturb(R[i], T[i], p, eps)
-                    val r1 = DoubleArray(m); camCost(i, Rp, tp, o, k, r1)
-                    for (q in 0 until m) J[p][q] = (r1[q] - r0[q]) / eps
+                val H = DoubleArray(36); val g = DoubleArray(6); val J = DoubleArray(12); val e2 = DoubleArray(2)
+                for (q in 0 until m step 2) { val ti = o[q]; val f = o[q + 1]
+                    if (!projectJ(R[i], T[i], P[ti * 3], P[ti * 3 + 1], P[ti * 3 + 2], k, e2, J)) continue
+                    val du = e2[0] - kp[i][f * 2]; val dv = e2[1] - kp[i][f * 2 + 1]; val e = sqrt(du * du + dv * dv); val w = if (e < 1.0) 1.0 else 1.0 / e
+                    for (a in 0 until 6) { val ja = w * J[a]; val jb = w * J[6 + a]; g[a] -= ja * du + jb * dv; for (b in a until 6) H[a * 6 + b] += ja * J[b] + jb * J[6 + b] }
                 }
-                val H = DoubleArray(36); val g = DoubleArray(6)
-                for (q in 0 until m step 2) {
-                    val e = sqrt(r0[q] * r0[q] + r0[q + 1] * r0[q + 1]); val w = if (e < 1.0) 1.0 else 1.0 / e
-                    for (qq in q..q + 1) for (a in 0 until 6) { g[a] -= w * J[a][qq] * r0[qq]; for (b in 0 until 6) H[a * 6 + b] += w * J[a][qq] * J[b][qq] }
-                }
+                for (a in 0 until 6) for (b in 0 until a) H[a * 6 + b] = H[b * 6 + a]
                 var improved = false
                 repeat(5) {
                     if (improved) return@repeat
@@ -304,15 +313,16 @@ object ScanBA {
         fun refineIntrinsics(o: Array<ArrayList<Int>>) {
             val m = o.sumOf { it.size }; if (m < 200) return
             var k = kArr(); var cost = allCost(k, o, null); var lambda = 1e-3
-            val eps = doubleArrayOf(1e-2, 1e-2, 1e-2, 1e-2, 1e-6, 1e-6)
             repeat(6) {
-                val r0 = DoubleArray(m); allCost(k, o, r0)
-                val J = Array(6) { p -> val kk = k.copyOf(); kk[p] += eps[p]; val r1 = DoubleArray(m); allCost(kk, o, r1); DoubleArray(m) { (r1[it] - r0[it]) / eps[p] } }
-                val H = DoubleArray(36); val g = DoubleArray(6)
-                for (q in 0 until m step 2) {
-                    val e = sqrt(r0[q] * r0[q] + r0[q + 1] * r0[q + 1]); val w = if (e < 1.0) 1.0 else 1.0 / e
-                    for (qq in q..q + 1) for (a in 0 until 6) { g[a] -= w * J[a][qq] * r0[qq]; for (b in 0 until 6) H[a * 6 + b] += w * J[a][qq] * J[b][qq] }
-                }
+                // 焦点距離・主点・歪みは投影の式に一次で入るので、微分は a·d、1、a·r²、a·r⁴ そのもの
+                val H = DoubleArray(36); val g = DoubleArray(6); val J = DoubleArray(12)
+                for (i in 0 until n) { val Rm = R[i]; val tm = T[i]; val l = o[i]; for (q in 0 until l.size step 2) { val ti = l[q]; val f = l[q + 1]; val X = P[ti * 3]; val Y = P[ti * 3 + 1]; val Z = P[ti * 3 + 2]
+                    val z = Rm[6] * X + Rm[7] * Y + Rm[8] * Z + tm[2]; if (z <= 1e-6) continue
+                    val a0 = (Rm[0] * X + Rm[1] * Y + Rm[2] * Z + tm[0]) / z; val b0 = (Rm[3] * X + Rm[4] * Y + Rm[5] * Z + tm[1]) / z; val r2 = a0 * a0 + b0 * b0; val d = 1 + k[4] * r2 + k[5] * r2 * r2
+                    J[0] = a0 * d; J[2] = 1.0; J[4] = k[0] * a0 * r2; J[5] = J[4] * r2; J[7] = b0 * d; J[9] = 1.0; J[10] = k[1] * b0 * r2; J[11] = J[10] * r2
+                    val du = k[0] * J[0] + k[2] - kp[i][f * 2]; val dv = k[1] * J[7] + k[3] - kp[i][f * 2 + 1]; val e = sqrt(du * du + dv * dv); val w = if (e < 1.0) 1.0 else 1.0 / e
+                    for (a in 0 until 6) { val ja = w * J[a]; val jb = w * J[6 + a]; g[a] -= ja * du + jb * dv; for (b in a until 6) H[a * 6 + b] += ja * J[b] + jb * J[6 + b] } } }
+                for (a in 0 until 6) for (b in 0 until a) H[a * 6 + b] = H[b * 6 + a]
                 var improved = false
                 repeat(5) {
                     if (improved) return@repeat
@@ -397,10 +407,6 @@ object ScanBA {
     }
 
     /** 姿勢の 1 成分だけ eps 動かす（0〜2：回転、3〜5：並進） */
-    private fun perturb(R: DoubleArray, t: DoubleArray, p: Int, eps: Double): kotlin.Pair<DoubleArray, DoubleArray> {
-        val d = DoubleArray(6); d[p] = eps; return step(R, t, d)
-    }
-
     /** 左から小さな回転を掛け、並進を足す */
     private fun step(R: DoubleArray, t: DoubleArray, d: DoubleArray): kotlin.Pair<DoubleArray, DoubleArray> {
         val dR = rodrigues(d[0], d[1], d[2])

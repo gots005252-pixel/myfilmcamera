@@ -153,8 +153,7 @@ object ScanJointBA {
                             val off = abs(qx * nx + qy * ny); if (off > WIDE_PX) continue
                             val along = if (len > 1e-6) (qx * lx + qy * ly) / len else 0.0
                             if (along < -WIDE_PX || along > len + WIDE_PX) continue
-                            var dist = 0f; val oa = i * 128; val o2 = j * 128
-                            for (t in 0 until 128) { val e = da[oa + t] - db[o2 + t]; dist += e * e }
+                            val dist = ScanMatch.dist2(da, i * 128, db, j * 128, second)
                             if (off <= EPI_PX && along >= -EPI_PX && along <= len + EPI_PX) {
                                 if (dist < best) { if (bi >= 0) second = min(second, best); best = dist; bi = j } else second = min(second, dist)
                             } else second = min(second, dist)

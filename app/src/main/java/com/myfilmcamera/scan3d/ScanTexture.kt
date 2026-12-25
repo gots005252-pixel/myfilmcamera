@@ -32,6 +32,7 @@ object ScanTexture {
     val SIL_PEN = System.getProperty("s3d.silpen")?.toDouble() ?: 0.8
     const val BAND_MAX_PX = 12f        // imgs（約 576 幅）の画素。約 1 cm
     const val BAND_TOL = 28
+    const val TILT_W = 4.0                // 平らな面の写真の傾き（tan）に掛ける
     const val REGION_LUM_SCALE = 8.0
     val BAND_SCALE = System.getProperty("s3d.bandscale")?.toFloat() ?: 1.5f
     const val REGION_MERGE_DEG = 30.0
@@ -84,7 +85,8 @@ object ScanTexture {
      * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
      */
     fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null,
-            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE, signs: List<ScanSign.View> = emptyList()): Result {
+            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE, signs: List<ScanSign.View> = emptyList(), hide: Set<Int> = emptySet()): Result {
+        // hide：この番号の平面は、隠れの判定だけに使い、貼り付けも出力もしない（別に貼る曲面。v0.113.0）
         // signs：imgs の終わりに足した仮の写真（ScanSign）。札の、その面だけに使う
         val sign0 = imgs.size - signs.size
         // cardFrom：この番号から後の三角形は貼り紙・札（ScanCard）。白い紙は「光の反射」「色の外れ」とみなさない
@@ -243,8 +245,11 @@ object ScanTexture {
                             val med = lum.sorted()[ks.size / 2]; val o = (t * ni + k) * 3
                             dev += abs(meanCol[o] * 0.299f + meanCol[o + 1] * 0.587f + meanCol[o + 2] * 0.114f - med) * ta[t]; aw += ta[t] }
                         val ld = if (aw > 0) dev / aw else 0.0
-                        val v = sc * exp(-bw / BAND_SCALE) * exp(-ld / REGION_LUM_SCALE)
-                        if (DBG) dbg.append(" %d:%.0f/%.1f/%.0f".format(k, sc, bw, ld))
+                        // v0.113.0：面から出っ張った部品（ホーン・枠）は、斜めの写真では「高さ × tan（傾き）」だけ横にずれて面に二重に写る。正面の写真を優先する
+                        val fr = if (flat) { var nx = 0.0; var ny = 0.0; var nz = 0.0; var gx = 0.0; var gy = 0.0; var gz = 0.0; for (t in ts0) { val q = ta[t]; nx += tn[t * 3] * q; ny += tn[t * 3 + 1] * q; nz += tn[t * 3 + 2] * q; gx += tc[t * 3] * q; gy += tc[t * 3 + 1] * q; gz += tc[t * 3 + 2] * q }
+                            val C = imgs[k].pose.t; gx = C[0] - gx / A; gy = C[1] - gy / A; gz = C[2] - gz / A; val cs = abs(nx * gx + ny * gy + nz * gz) / sqrt((nx * nx + ny * ny + nz * nz) * (gx * gx + gy * gy + gz * gz)); exp(-TILT_W * sqrt(max(0.0, 1 / (cs * cs) - 1))) } else 1.0
+                        val v = sc * exp(-bw / BAND_SCALE) * exp(-ld / REGION_LUM_SCALE) * fr
+                        if (DBG) dbg.append(" %d:%.0f/%.1f/%.0f/%.2f".format(k, sc, bw, ld, fr))
                         if (v > bv) { bv = v; best = k }
                     }
                     if (DBG) System.err.println("  band cand$dbg -> $best")
@@ -352,6 +357,7 @@ object ScanTexture {
             if (changed == 0) return@repeat
         }
         if (DBG && planeSeg != null) for (id in planeSeg.distinct().sorted()) System.err.println("plane $id " + (0 until nt).filter { planeSeg[it] == id }.groupBy { label[it] }.map { (k, l) -> "$k:${l.size}(${l.count { t -> k >= 0 && score[t * ni + k] <= 1e-5f }}/${l.count { t -> locked[t] }})" }.take(14).joinToString(" "))
+        val hid = BooleanArray(nt) { planeSeg != null && planeSeg[it] in hide }; for (t in 0 until nt) if (hid[t]) label[t] = -1
         // 3) 切れ端（同じ写真のつながり）
         val chart = IntArray(nt) { -1 }; var nc = 0; val q = IntArray(nt)
         val charts = ArrayList<IntArray>()
@@ -375,7 +381,7 @@ object ScanTexture {
             Rect(ci, k, ix0, iy0, ix1 - ix0 + 1, iy1 - iy0 + 1)
         }
         // 写真のない三角形用の 4×4（灰色の平均）
-        val noTex = (0 until nt).filter { label[it] < 0 }
+        val noTex = (0 until nt).filter { label[it] < 0 && !hid[it] }
         val totalArea = rects.sumOf { it.w.toLong() * it.h } + 16
         val want = if (hi != null) max(1f, hiScale) else 1f
         // 詰め方の効率（スカイライン＋回転で約 0.8）を見込んで大きさを決め、入らなければ大きく、最大でも入らなければ縮める
@@ -487,13 +493,14 @@ object ScanTexture {
         }
         val P = pos.toFloatArray(); val UV = uv.toFloatArray(); val nv = P.size / 3
         val levelLog = runCatching { level(m, imgs, F, nt, ni, score, uvPx, chart, charts, vmap, idx, UV, nv, atlas, size, planeSeg) }.getOrElse { "level failed ${it.javaClass.simpleName}" }
-        val mesh = Mesh(P, FloatArray(nv * 3), IntArray(nv), FloatArray(nv), idx)
+        val shown = if (hide.isEmpty()) idx else (0 until nt).filter { !hid[it] }.flatMap { t -> (0..2).map { idx[t * 3 + it] } }.toIntArray()
+        val mesh = Mesh(P, FloatArray(nv * 3), IntArray(nv), FloatArray(nv), shown)
         ScanSimplify.vertexNormals(mesh)
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
         val log = "texture tris $nt charts ${charts.size} regions $nReg single $regOne (area %.2f) grown $grown filled $filled merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(regOneArea / max(1e-9, regArea), scale) +
             "texture $levelLog\n"
-        return Result(P, mesh.normals, UV, col, idx, atlas, size, log)
+        return Result(P, mesh.normals, UV, col, shown, atlas, size, log)
     }
 
     private fun regionChart(ts: IntArray, nt: Int): IntArray = IntArray(nt) { -1 }.also { a -> for (t in ts) a[t] = 0 }
@@ -666,11 +673,15 @@ object ScanTexture {
                 }
                 for (o in add) cov[o] = true
             }
+            // v0.113.0：平らな面を暗くするときは引き算でなく比で（黒い物の側面で、暗い所が 0 に張り付いて黒い染みになった）
+            val ratio = FloatArray(3) { -1f }
+            if (planeSeg != null && planeSeg[ts[0]] >= 0 && ts.all { t -> rep[idx[t * 3]] == rep[idx[ts[0] * 3]] }) { val q = idx[ts[0] * 3]
+                for (ch in 0..2) if (g[q * 3 + ch] < 0) { var s = 0.0; var n = 0; for (yy in 0 until bh step 3) for (xx in 0 until bw step 3) if (cov[yy * bw + xx]) { s += (atlas[(yy + y0) * size + xx + x0] shr (16 - 8 * ch)) and 255; n++ }; val mu = s / max(1, n); if (mu > 1) ratio[ch] = max(0.2, (mu + g[q * 3 + ch]) / mu).toFloat() } }
             for (yy in 0 until bh) for (xx in 0 until bw) {
                 val o = yy * bw + xx; if (!cov[o]) continue
                 val ai = (yy + y0) * size + xx + x0; val c0 = atlas[ai]
                 var out = 0xFF shl 24
-                for (ch in 0..2) { val s = 16 - 8 * ch; out = out or ((((c0 shr s) and 255) + cr[o * 3 + ch] + 0.5f).toInt().coerceIn(0, 255) shl s) }
+                for (ch in 0..2) { val s = 16 - 8 * ch; val c1 = (c0 shr s) and 255; out = out or ((if (ratio[ch] > 0) c1 * ratio[ch] + 0.5f else c1 + cr[o * 3 + ch] + 0.5f).toInt().coerceIn(0, 255) shl s) }
                 atlas[ai] = out
             }
         }
