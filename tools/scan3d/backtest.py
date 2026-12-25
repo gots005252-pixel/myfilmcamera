@@ -35,7 +35,7 @@ def load_glb(path):
     if js.get('images'):
         v = js['bufferViews'][js['images'][0]['bufferView']]
         o = v.get('byteOffset', 0)
-        tex = cv2.imdecode(np.frombuffer(bin_[o:o + v['byteLength']], np.uint8), cv2.IMREAD_COLOR)
+        tex = cv2.imdecode(np.frombuffer(bin_[o:o + v['byteLength']], np.uint8), cv2.IMREAD_UNCHANGED)
     return pos, idx, uv, col, tex
 
 def rot_of(R): return np.array(R, np.float64).reshape(3, 3)
@@ -69,6 +69,12 @@ def render(pos, idx, uv, col, tex, R, t, K, W, H):
         sub = zb[y0:y1 + 1, x0:x1 + 1]
         m &= zz < sub
         if not m.any(): continue
+        # 透ける層：絵の抜けた画素は描かない
+        if uv is not None and tex is not None and tex.shape[2] == 4:
+            q = [(w / z[k]) / iz for w, k in zip((w0, w1, w2), f)]
+            pu = sum(q[k] * uv[f[k], 0] for k in range(3)); pv = sum(q[k] * uv[f[k], 1] for k in range(3))
+            m &= tex[np.clip((pv * th).astype(int), 0, th - 1), np.clip((pu * tw).astype(int), 0, tw - 1), 3] >= 128
+            if not m.any(): continue
         sub[m] = zz[m]
         cov[y0:y1 + 1, x0:x1 + 1] |= m
         if uv is not None and tex is not None:
@@ -76,7 +82,7 @@ def render(pos, idx, uv, col, tex, R, t, K, W, H):
             tu = a0 * uv[f[0], 0] + a1 * uv[f[1], 0] + a2 * uv[f[2], 0]
             tv = a0 * uv[f[0], 1] + a1 * uv[f[1], 1] + a2 * uv[f[2], 1]
             px = np.clip((tu * tw).astype(int), 0, tw - 1); py = np.clip((tv * th).astype(int), 0, th - 1)
-            c = tex[py, px].astype(np.float32)
+            c = tex[py, px, :3].astype(np.float32)
         elif col is not None:
             cc = col[f][:, :3].astype(np.float32); cc = cc * (255 if cc.max() <= 1.0 else 1)
             c = (w0[..., None] * cc[0] + w1[..., None] * cc[1] + w2[..., None] * cc[2])[..., ::-1]

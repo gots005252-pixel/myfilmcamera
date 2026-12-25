@@ -49,14 +49,30 @@ object ScanTexture {
 
     class Result(
         val positions: FloatArray, val normals: FloatArray, val uvs: FloatArray, val colors: IntArray, val indices: IntArray,
-        val atlas: IntArray, val size: Int, val log: String,
+        val atlas: IntArray, val size: Int, val log: String, val height: Int = size,
     ) {
+        /** v0.112.0：抜けた画素（ScanVeil.HOLE）があるか */
+        val holes = height > size
+        /** 透ける層の面と絵を、絵の下に継ぎ足す */
+        fun plus(ls: List<ScanVeil.Layer>): Result {
+            // 絵の左半分（手前）と右半分（奥）を別々に、左から詰めて並べる
+            class T(val l: ScanVeil.Layer, val s: Int, val x: Int, val y: Int); val ts = ArrayList<T>(); var x = 0; var y = height; var row = 0
+            for (l in ls) for (s in 0..1) { val w = l.w / 2; if (w > size) return this; if (x + w > size) { x = 0; y += row; row = 0 }; ts += T(l, s, x, y); x += w; row = max(row, l.h) }
+            val hh = y + row; val at = IntArray(size * hh); atlas.copyInto(at)
+            for (t in ts) for (r in 0 until t.l.h) t.l.tex.copyInto(at, (t.y + r) * size + t.x, r * t.l.w + t.s * t.l.w / 2, r * t.l.w + (t.s + 1) * t.l.w / 2)
+            val pos = ls.fold(positions) { a, l -> a + l.pos }; val nv = pos.size / 3; val uv = uvs.copyOf(nv * 2); for (i in 0 until vertexCount) uv[2 * i + 1] = uvs[2 * i + 1] * height / hh
+            val idx = ls.fold(indices to vertexCount) { (a, b), l -> (a + IntArray(l.idx.size) { l.idx[it] + b }) to b + l.pos.size / 3 }.first; val col = colors.copyOf(nv)
+            var o = vertexCount; for ((k, l) in ls.withIndex()) for (i in 0 until l.pos.size / 3) { val s = if (l.uv[2 * i] < 0.5f) 0 else 1; val t = ts[2 * k + s]; val u = t.x + l.uv[2 * i] * l.w - s * l.w / 2; val v = t.y + l.uv[2 * i + 1] * l.h
+                uv[2 * o] = u / size; uv[2 * o + 1] = v / hh; col[o] = at[min(hh - 1, v.toInt()) * size + min(size - 1, u.toInt())] and 0xFFFFFF; o++ }
+            val m = Mesh(pos, FloatArray(pos.size), col, FloatArray(nv), idx); ScanSimplify.vertexNormals(m); normals.copyInto(m.normals)
+            return Result(pos, m.normals, uv, col, idx, at, size, log, hh).also { it.clear = clear; it.clearTint = clearTint }
+        }
         val vertexCount get() = positions.size / 3
         val triangleCount get() = indices.size / 3
-        fun png(): ByteArray = encodePng(atlas, size, size)
+        fun png(): ByteArray = encodePng(atlas, size, height, holes)
         /** アプリの中で見る形（v0.70.0）：減らした面と、貼った写真 */
         fun viewMesh() = Mesh(positions, normals, colors, FloatArray(vertexCount), indices)
-        fun viewTex() = ViewTex(uvs, atlas, size, size).also { it.clear = clear; it.clearTint = clearTint }
+        fun viewTex() = ViewTex(uvs, atlas, size, height).also { it.clear = clear; it.clearTint = clearTint }
         /** v0.108.0：透けて見える壁（透明な容器の外側）。写真は貼らず、半透明で描く */
         var clear: Mesh? = null
         /** その色と透け具合（透明な壁は白っぽく薄く、スピーカーの網は黒っぽく） */
@@ -759,10 +775,11 @@ object ScanTexture {
     }
 
     /** RGB の PNG（Android に依らない） */
-    fun encodePng(px: IntArray, w: Int, h: Int): ByteArray {
-        val raw = ByteArray((w * 3 + 1) * h)
+    /** alpha なら、上位 8 ビットが ScanVeil.HOLE の画素を透明にする */
+    fun encodePng(px: IntArray, w: Int, h: Int, alpha: Boolean = false): ByteArray {
+        val raw = ByteArray((w * (if (alpha) 4 else 3) + 1) * h)
         var o = 0
-        for (y in 0 until h) { raw[o++] = 0; for (x in 0 until w) { val c = px[y * w + x]; raw[o++] = (c shr 16).toByte(); raw[o++] = (c shr 8).toByte(); raw[o++] = c.toByte() } }
+        for (y in 0 until h) { raw[o++] = 0; for (x in 0 until w) { val c = px[y * w + x]; raw[o++] = (c shr 16).toByte(); raw[o++] = (c shr 8).toByte(); raw[o++] = c.toByte(); if (alpha) raw[o++] = if (c ushr 24 == ScanVeil.HOLE) 0 else -1 } }
         val def = Deflater(6); def.setInput(raw); def.finish()
         val z = ByteArrayOutputStream(); val buf = ByteArray(65536)
         while (!def.finished()) { val n = def.deflate(buf); z.write(buf, 0, n) }
@@ -775,7 +792,7 @@ object ScanTexture {
             val crc = CRC32(); crc.update(t); crc.update(data)
             out.write(ByteBuffer.allocate(4).putInt(crc.value.toInt()).array())
         }
-        chunk("IHDR", ByteBuffer.allocate(13).putInt(w).putInt(h).put(8).put(2).put(0).put(0).put(0).array())
+        chunk("IHDR", ByteBuffer.allocate(13).putInt(w).putInt(h).put(8).put(if (alpha) 6 else 2).put(0).put(0).put(0).array())
         chunk("IDAT", z.toByteArray())
         chunk("IEND", ByteArray(0))
         return out.toByteArray()

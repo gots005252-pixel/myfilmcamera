@@ -366,6 +366,36 @@ class Scan3dTest {
     }
 
     /** v0.111.0：追従。正しい位置では動かさず、途中で跳んだら 2 枚で直し、跳んだ後の写真の記録も直る */
+    /** 網（面から 3 mm 奥）のすき間から 28 mm 奥の模様が見える箱の正面。grille=false は網のない普通の模様の面 */
+    private fun veil(grille: Boolean): Pair<ScanVeil.Out?, String> {
+        val rnd = Random(5); val tex = Array(24) { FloatArray(24) { 50 + 170 * rnd.nextFloat() } }; val fine = Array(120) { FloatArray(120) { 60 + 140 * rnd.nextFloat() } }
+        fun smooth(t: Array<FloatArray>, x: Double, y: Double): Double { val n = t.size; val a = ((x / 0.2 + 0.5) * n).coerceIn(0.0, n - 1.01); val b = ((y / 0.2 + 0.5) * n).coerceIn(0.0, n - 1.01); val i = a.toInt(); val j = b.toInt(); val p = a - i; val q = b - j
+            return (t[j][i] * (1 - p) + t[j][i + 1] * p) * (1 - q) + (t[j + 1][i] * (1 - p) + t[j + 1][i + 1] * p) * q }
+        val w = 640; val h = 640; val k = Intrinsics(1250f, 1250f, 320f, 320f, w, h, 0f)
+        val imgs = (0 until 10).map { q -> val az = (q % 5 - 2) * 0.17; val el = if (q < 5) 0.12 else 0.38
+            val z = doubleArrayOf(-sin(az) * cos(el), -sin(el), -cos(az) * cos(el)); val c = DoubleArray(3) { -0.45 * z[it] }; val x = ScanSurf.unit(ScanSurf.crossD(z, doubleArrayOf(0.0, 1.0, 0.0))); val y = ScanSurf.crossD(z, x)
+            val rgb = IntArray(w * h) { i -> val a = (i % w - 320) / 1250.0; val b = (i / w - 320) / 1250.0; val d = DoubleArray(3) { a * x[it] + b * y[it] + z[it] }
+                fun hit(e: Double): Pair<Double, Double> { val t = (e - c[2]) / d[2]; return (c[0] + t * d[0]) to (c[1] + t * d[1]) }
+                val (u, v) = hit(0.027); val g = if (!grille) smooth(fine, u, v) else { val m = u * u + v * v < 0.045 * 0.045; val s = 0.004; val r = 0.0006
+                    if (m && (abs((u + 1) % s - s / 2) < r || abs((v + 1) % s - s / 2) < r)) 15.0 else if (m) hit(-0.001).let { smooth(tex, it.first, it.second) } else 90.0 }
+                val o = g.toInt().coerceIn(0, 255); (255 shl 24) or (o * 0x10101) }
+            val pose = Pose(FloatArray(9) { r -> (if (r % 3 == 0) x else if (r % 3 == 1) y else z)[r / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); ScanRefine.Img(w, h, FloatArray(w * h), rgb, k, pose) }
+        val v = FloatArray(24) { val i = it / 3; if (it % 3 == 0) (if (i and 1 == 0) -0.065f else 0.065f) else if (it % 3 == 1) (if (i and 2 == 0) -0.065f else 0.065f) else if (i and 4 == 0) -0.12f else 0.03f }
+        val f = intArrayOf(0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5); val log = StringBuilder()
+        val m = Mesh(v, FloatArray(24), IntArray(8), FloatArray(8), f); return ScanVeil.run(m, null, ScanVeil.frames(m, listOf(doubleArrayOf(0.0, 0.0, 1.0, -0.03)), true), imgs.map { it.pose }, { imgs[it] }, 2, log) to log.toString()
+    }
+
+    @Test fun veilSeesThroughGrille() {
+        val (o, log) = veil(true); assertTrue(log, o != null && o.layers.size == 1); val l = o!!.layers[0]
+        // 前半の頂点が手前（網）、後半が奥
+        val z = (0 until l.pos.size / 3).map { l.pos[it * 3 + 2] to (l.pos[it * 3] * l.pos[it * 3] + l.pos[it * 3 + 1] * l.pos[it * 3 + 1] < 0.025f * 0.025f) }; val q = z.size / 2
+        val front = z.take(q).filter { it.second }.map { it.first }.sorted(); val back = z.drop(q).filter { it.second }.map { it.first }.sorted()
+        assertEquals(log, 0.027f, front[front.size / 2], 0.003f); assertEquals(log, -0.001f, back[back.size / 2], 0.004f)
+        val hole = l.tex.count { (it ushr 24) == ScanVeil.HOLE }; assertTrue("抜け $hole / ${l.tex.size}", hole in l.tex.size / 8..l.tex.size * 9 / 20)
+    }
+
+    @Test fun veilLeavesPlainSurface() { val (o, log) = veil(false); assertTrue(log, o == null) }
+
     @Test fun trackFollowsJumpAndStaysStill() {
         val rnd = java.util.Random(3); val c = floatArrayOf(0f, 0.1f, 0f); val n = 500
         val pts = Array(n) { FloatArray(3) { k -> c[k] + (rnd.nextFloat() - 0.5f) * 0.3f } }; val des = LongArray(4 * n) { rnd.nextLong() }

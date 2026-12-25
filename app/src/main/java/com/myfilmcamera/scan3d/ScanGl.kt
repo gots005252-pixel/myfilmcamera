@@ -58,7 +58,7 @@ internal class ScanGl {
         }
         if (uv != null && tex.w > 0 && tex.h > 0 && tex.rgb.size >= tex.w * tex.h) {
             val px = ByteBuffer.allocateDirect(tex.w * tex.h * 4)
-            for (c in tex.rgb) { px.put((c shr 16).toByte()); px.put((c shr 8).toByte()); px.put(c.toByte()); px.put(-1) }
+            for (c in tex.rgb) { px.put((c shr 16).toByte()); px.put((c shr 8).toByte()); px.put(c.toByte()); px.put(if (c ushr 24 == ScanVeil.HOLE) 0 else -1) }
             px.position(0)
             val t = IntArray(1); GLES20.glGenTextures(1, t, 0); meshTex = t[0]
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, meshTex)
@@ -311,7 +311,9 @@ varying vec2 vUv;
 varying vec3 vNrm;
 void main() {
   float d = abs(dot(normalize(vNrm), normalize(uLight)));
-  gl_FragColor = vec4(texture2D(uTex, vUv).rgb * (0.8 + 0.2 * d), 1.0);
+  vec4 c = texture2D(uTex, vUv);
+  if (c.a < 0.5) discard; // 透ける層のすき間
+  gl_FragColor = vec4(c.rgb * (0.8 + 0.2 * d), 1.0);
 }
 """
         private const val OV_VS = """
