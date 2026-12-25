@@ -28,7 +28,7 @@ object ScanVeil {
 
     private const val FRONT_MIN = 0.18f; private const val BACK_MIN = 0.25f
     private const val MAX_VIEWS = 12; private const val MIN_VIEWS = 6; private const val MIN_COS = 0.62
-    private const val EDGE = 8; private const val MIN_HIT = 0.42
+    private const val EDGE = 8; private const val MIN_HIT = 0.42        // 奥の証拠が範囲の 5 % 以下のときの手前の一致。10 % 以上なら 0.30 まで緩める
     private const val MIN_AREA = 100        // 奥の証拠の最小（粗い格子の升）
 
     /** 箱なら側面と天面、それ以外はまわりの 8 方向 */
@@ -124,7 +124,7 @@ object ScanVeil {
                 val hit = BooleanArray(n) { fm.second[it] > 0.1f && abs(fm.first[it] - fz[it]) < 2 * dz }; val evs = BooleanArray(n); val reg = BooleanArray(n); val cand = ArrayList<Triple<Double, IntArray, BooleanArray>>()
                 for (p in parts(open(ev, 3), bm.first, 3 * dz)) { if (p.size < MIN_AREA || p.any { it % w < EDGE || it % w >= w - EDGE || it / w < EDGE || it / w >= h - EDGE }) continue
                     val e = BooleanArray(n); for (i in p) e[i] = true; val g = spread(e, near, coh, den, r); val c = g.count { it }; if (c < 3 * p.size / 2) continue; val k = (0 until n).count { g[it] && hit[it] } / c.toDouble()
-                    log.append("  塊 ${p.size} 升 奥 %.1f mm 範囲 %.1f cm2 手前の一致 %.2f\n".format(med(bm.first, e) * 1000, c * px * px * 1e4, k)); if (k < MIN_HIT || p.count { g[it] } < 0.7 * p.size) continue
+                    log.append("  塊 ${p.size} 升 奥 %.1f mm 範囲 %.1f cm2 手前の一致 %.3f 証拠の割合 %.2f\n".format(med(bm.first, e) * 1000, c * px * px * 1e4, k, p.size / c.toDouble())); val need = MIN_HIT - 0.12 * ((p.size / c.toDouble() - 0.05) / 0.05).coerceIn(0.0, 1.0); if (k < need || p.count { g[it] } < 0.7 * p.size) continue
                     cand += Triple(k * sqrt(p.size.toDouble()) * (med(fz, e) - med(bm.first, e)), p, g) }
                 for ((_, p, g) in cand.sortedByDescending { it.first }) { val o = (0 until n).count { g[it] && reg[it] }; if (o > 0 && p.count { reg[it] } < 0.7 * p.size) continue; for (i in p) evs[i] = true; if (o == 0) for (i in 0 until n) if (g[i]) reg[i] = true }
                 ev = evs; val c = ev.count { it }
