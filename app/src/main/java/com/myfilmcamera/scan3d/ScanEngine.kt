@@ -67,6 +67,8 @@ data class ScanUi(
     val trouble: Boolean = false,
     /** 位置を直した直後だけ、動かした量 [mm] */
     val movedMm: Float? = null,
+    /** v0.116.0：いまの方位で、写真の高さの段が空いている所（いまの仰角からの差 [°]、空き [°]）。なければ null */
+    val gap: FloatArray? = null,
     /** v0.90.0：ぼけていて写真を撮らなかった（少しの間だけ true） */
     val unsharp: Boolean = false,
 )
@@ -182,8 +184,10 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val photoCount = AtomicInteger(0)
     // v0.69.0：升目（−1〜59 を 0〜60 に）ごとの、残している写真の枚数と一番大きなぶれ。写真は worker で入れ替える
     private val photoCell = HashMap<Int, Int>()
-    private val cellCount = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL + 1)
-    private val cellWorst = FloatArray(ScanParams.COVER_AZ * ScanParams.COVER_EL + 1)
+    // v0.116.0：後ろの COVER_AZ 個は、高さの段をつなぐ写真（方位ごと）。普通の升目が一杯でも撮り、入れ替えでも消さない
+    private val cellCount = IntArray(ScanParams.COVER_AZ * (ScanParams.COVER_EL + 1) + 1)
+    private val cellWorst = FloatArray(ScanParams.COVER_AZ * (ScanParams.COVER_EL + 1) + 1)
+    @Volatile private var camGap: FloatArray? = null
     @Volatile private var replaced = 0
 
     /** worker で呼ぶ。升目の写真が PHOTO_PER_CELL 枚を超えたら、一番ぶれた 1 枚を消す */
@@ -795,7 +799,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 if (scanning) {
                     if (fresh) { recFrame(frame, cam, raw); liveFrame(frame, it, rel) }
                     drawLive(rel)
-                    camCell = coverage.cell(floatArrayOf(rel.tx(), rel.ty(), rel.tz()))
+                    camCell = coverage.cell(floatArrayOf(rel.tx(), rel.ty(), rel.tz())); camGap = coverage.gap(floatArrayOf(rel.tx(), rel.ty(), rel.tz()))
                     gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
                 }
             }
@@ -1039,7 +1043,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             if (w > 0 && ScanGuide.blurPx(omega, speedMps, distM ?: 0.45f, ScanShutter.TARGET_S, focalPx * 1920f / w) > STILL_BLUR_MAX_FHD) return
         }
         // v0.69.0：同じ向き（升目）に PHOTO_PER_CELL 枚そろっていたら、一番ぶれた写真より十分鮮明なときだけ撮って入れ替える
-        val slot = coverage.cell(pose.t) + 1
+        val cell = coverage.cell(pose.t)
+        val slot = if (cell >= 0 && coverage.bridges(pose.t)) coverage.cells.size + 1 + cell % ScanParams.COVER_AZ else cell + 1
         if (cellCount[slot] >= PHOTO_PER_CELL && blur >= cellWorst[slot] * REPLACE_RATIO) return
         val lp = lastPhoto
         if (lp != null) {
@@ -1287,7 +1292,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
             coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] },
             trouble = phase == Phase.SCANNING && track?.trouble == true, movedMm = if (phase == Phase.SCANNING && now < movedUntilMs) movedMm else null,
-            unsharp = phase == Phase.SCANNING && now < unsharpUntilMs)
+            unsharp = phase == Phase.SCANNING && now < unsharpUntilMs, gap = if (phase == Phase.SCANNING) camGap else null)
         main.post { onUi(ui) }
     }
 

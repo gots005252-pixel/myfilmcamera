@@ -13,6 +13,7 @@ import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -484,6 +485,38 @@ class Scan3dTest {
         val f = ScanLattice.fit(g, on, w, h)!!; assertTrue("${f.fit}", f.fit > ScanLattice.MIN_FIT); for (p in f.period) assertEquals(14.0 / sqrt(2.0), p, 0.3)
         var ok = 0; var n = 0; for (i in g.indices) if (on[i]) { n++; if (((if (f.up) f.v[i] else 1 - f.v[i]) > f.cut) == wire[i]) ok++ }; assertTrue("${ok / n.toDouble()}", ok > 0.88 * n)
         val z = ScanLattice.fit(FloatArray(w * h) { rnd.nextGaussian().toFloat() }, on, w, h); assertTrue("${z?.fit}", z == null || z.fit < ScanLattice.MIN_FIT)
+    }
+
+    /** v0.116.0：途中の写真だけ ARCore の位置が 200 mm 跳んで戻ったとき、位置に頼らない照合だけで元に戻せるか。跳びがなければ動かさないか */
+    @Test fun netRepairsTrackingJump() {
+        val rnd = Random(11); val n = 40; val m = 500; val X = Array(m) { FloatArray(3) { k -> ((rnd.nextDouble() - 0.5) * (if (k == 1) 0.4 else 0.9)).toFloat() } }; val f = 930f; val k = doubleArrayOf(930.0, 930.0, 640.0, 360.0)
+        val pose = List(n) { i -> val a = i * 0.16; val el = if (i % 14 < 7) 0.15f else 0.32f; Pose.lookAt(floatArrayOf((0.55 * sin(a)).toFloat(), el, (0.55 * cos(a)).toFloat()), floatArrayOf(0f, 0f, 0f)) }; val q = FloatArray(3)
+        val kp = pose.map { p -> FloatArray(m * 2) { 0f }.also { u -> for (j in 0 until m) { p.toCam(X[j][0], X[j][1], X[j][2], q); u[j * 2] = if (q[2] > 0.1f) f * q[0] / q[2] + 640 + (rnd.nextGaussian() * 0.5).toFloat() else -1f; u[j * 2 + 1] = if (q[2] > 0.1f) f * q[1] / q[2] + 360 + (rnd.nextGaussian() * 0.5).toFloat() else -1f } } }
+        val pairs = ArrayList<ScanBA.Pair>(); for (a in 0 until n) for (b in a + 1..min(n - 1, a + 6)) { val id = (0 until m).filter { j -> rnd.nextInt(3) == 0 && listOf(a, b).all { kp[it][j * 2] in 0f..1280f && kp[it][j * 2 + 1] in 0f..720f } }.take(90); if (id.size > 30) pairs += ScanBA.Pair(a, b, IntArray(id.size * 2) { val j = id[it / 2]; if (it % 2 == 1 && rnd.nextInt(10) == 0) rnd.nextInt(m) else j }, true) }
+        val rot = pose.map { it.r }; val good = pose.map { p -> FloatArray(3) { p.t[it] + (rnd.nextGaussian() * 0.002).toFloat() } }; val log = StringBuilder()
+        assertNull("$log", ScanNet.fix(kp, pairs, rot, good, k, log))
+        val bad = good.mapIndexed { i, t -> if (i in 18 until 29) floatArrayOf(t[0] + 0.16f, t[1], t[2] - 0.12f) else t }; val r = ScanNet.fix(kp, pairs, rot, bad, k, log); println(log); assertNotNull("$log", r)
+        for (i in 0 until n) { val e = sqrt((0..2).sumOf { (r!!.pos[i][it] - pose[i].t[it]).toDouble().let { d -> d * d } }); assertTrue("$i $e $log", e < 0.02) }
+    }
+
+    /** v0.116.0：円柱（半径 17 mm）を軸線から見つけ、同じ太さの角柱は円柱としないか */
+    @Test fun cylinderFoundPrismRejected() {
+        val r = 0.017; val L = 0.13; val w = 960; val h = 540; val f = 700f; val q = FloatArray(3); val ln = doubleArrayOf(0.35, 0.8, 0.48)
+        fun views(n: Int) = (0 until 40).map { i -> val a = 2 * PI * i / 40; val el = doubleArrayOf(0.02, 0.18, 0.34)[i % 3]; val p = Pose.lookAt(floatArrayOf((0.42 * sin(a)).toFloat(), el.toFloat(), (0.42 * cos(a)).toFloat()), floatArrayOf(0f, 0f, 0f)); val px = IntArray(w * h) { 0xA8A090 }; val z = FloatArray(w * h) { 9f }
+            for (j in 0 until n) { val t0 = 2 * PI * j / n; val t1 = 2 * PI * (j + 1) / n; val tm = (t0 + t1) / 2; val sh = (40 + 170 * maxOf(0.0, sin(tm) * ln[0] + cos(tm) * ln[2])).toInt().coerceIn(0, 255); val c = (sh shl 16) or (sh shl 8) or sh
+                val v = listOf(t0 to -L, t1 to -L, t1 to L, t0 to L).map { (t, y) -> p.toCam((r * sin(t)).toFloat(), y.toFloat(), (r * cos(t)).toFloat(), q); floatArrayOf(q[0] / q[2] * f + w / 2, q[1] / q[2] * f + h / 2, q[2]) }
+                val mk = ScanEdgeHull.fillPoly(FloatArray(8) { v[it / 2][it % 2] }, w, h); val d = v.sumOf { it[2].toDouble() }.toFloat() / 4; for (k in mk.indices) if (mk[k].toInt() != 0 && d < z[k]) { z[k] = d; px[k] = c } }
+            ScanRound.Seen(ScanLathe.view(px, w, h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) p.r[it].toDouble() else p.t[it - 9].toDouble() }, f.toDouble(), f.toDouble(), w / 2.0, h / 2.0)) }
+        val log = StringBuilder(); val c = ScanCylinder.find(views(64), DoubleArray(3), 0.4, -0.5, 2, log).filter { it.ok }; println(log); assertEquals("$log", 1, c.size); assertEquals("$log", r, c[0].r, 0.0012); assertTrue("$log", abs(c[0].d[1]) > 0.9995)
+        for (n in intArrayOf(4, 6)) { val l2 = StringBuilder(); val e = ScanCylinder.find(views(n), DoubleArray(3), 0.4, -0.5, 2, l2).filter { it.ok }; println("$n 角柱\n$l2"); assertEquals("$n $l2", 0, e.size) }
+    }
+
+    /** v0.116.0：上の段と下の段が 24° 空いていれば知らせ、間の高さを撮れば消えるか */
+    @Test fun gapBetweenTiersIsReported() {
+        fun at(az: Double, el: Double) = floatArrayOf((0.5 * cos(Math.toRadians(el)) * sin(Math.toRadians(az))).toFloat(), (0.5 * sin(Math.toRadians(el))).toFloat(), (0.5 * cos(Math.toRadians(el)) * cos(Math.toRadians(az))).toFloat())
+        val c = ScanGuide.Coverage(FloatArray(3)); for (a in 0 until 360 step 12) { c.mark(at(a.toDouble(), -4.0)); c.mark(at(a.toDouble(), 20.0)) }
+        val g = c.gap(at(33.0, -4.0)); assertNotNull(g); assertEquals(24f, g!![1], 1f); assertEquals(12f, g[0], 1f); assertTrue(c.bridges(at(33.0, 8.0))); assertFalse(c.bridges(at(33.0, 20.0)))
+        for (a in intArrayOf(28, 38)) c.mark(at(a.toDouble(), 8.0)); assertNull(c.gap(at(33.0, -4.0)))
     }
 
     /** v0.114.0：深度の荒れた同じ面（黒い板）を続けて見ても、面が重複して残らないか */

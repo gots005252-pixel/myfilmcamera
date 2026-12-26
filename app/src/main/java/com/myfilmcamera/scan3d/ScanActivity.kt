@@ -343,9 +343,9 @@ class ScanActivity : ComponentActivity() {
             ?: when (u.verdict) {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
-                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
-                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 30° で 1 周。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
-                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 30° で 1 周。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
+                else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) gapHint(u) ?: domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
+                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
+                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
             ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"
@@ -456,6 +456,11 @@ class ScanActivity : ComponentActivity() {
      * 赤い点（写真のない向き、低い 3 段）への道案内（v0.62.0）。いまの位置が赤なら「止まる」、
      * そうでなければ一番近い赤い点へ「右へ／左へ ○°」「高く／低く」。赤がなければ null
      */
+    /** v0.116.0：高さの段の間が空いている方位にいるとき、間の高さから撮ってもらう */
+    private fun gapHint(u: ScanUi): String? { val g = u.gap ?: return null
+        val d = "%.0f".format(abs(g[0])); val how = if (abs(g[0]) < 5f) "この高さで" else if (g[0] > 0) "カメラを約 ${d}° 高くして" else "カメラを約 ${d}° 低くして"
+        return "上の段と下の段の写真がつながっていません（${"%.0f".format(g[1])}° の空き）。${how} 2〜3 枚撮ってください" }
+
     private fun domeHint(u: ScanUi): String? {
         val az = ScanParams.COVER_AZ
         val short = IntArray(u.coverCounts.size) { (ScanParams.COVER_NEED[it / az] - u.coverCounts[it]).coerceAtLeast(0) }

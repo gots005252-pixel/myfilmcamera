@@ -14,8 +14,12 @@ fun main(a: Array<String>) { val ff = File(a[1])
     fun tiers(t: String, ps: List<ScanBA.Pair>) { val m = Array(4) { IntArray(4) }; val q = Array(4) { IntArray(4) }; for (p in ps) { val x = minOf(el[p.a], el[p.b]); val y = maxOf(el[p.a], el[p.b]); m[x][y] += p.m.size / 2; q[x][y]++ }
         println("$t 段の間の組（一致の数）：" + (0..3).joinToString(" | ") { x -> (x..3).joinToString(" ") { y -> "$x-$y ${q[x][y]}(${m[x][y]})" } }) }
     println("段の枚数 " + (0..3).map { t -> el.count { it == t } }); val t0 = System.nanoTime(); fun s() = "%.1f s".format((System.nanoTime() - t0) / 1e9)
+    // 試験：途中（-Ds3d.jumpat 番目の写真）から ARCore の位置が -Ds3d.jump mm 跳んだことにする
+    System.getProperty("s3d.jump")?.toFloat()?.let { j -> val at = System.getProperty("s3d.jumpat")?.toInt() ?: (n / 2); val back = System.getProperty("s3d.jumpback")?.toInt() ?: n; for (i in at until back) { d.pos[i][0] += j / 1000 * 0.8f; d.pos[i][2] += j / 1000 * 0.6f } }
+    val fr = ScanMatch.matchFree(f, ScanBA.selectPairs(d.rot), 2)
+    if (System.getProperty("s3d.cut") != "0") { val l = StringBuilder(); val tn = System.nanoTime(); ScanNet.fix(f.map { it.kp }, fr, d.rot, d.pos, d.k, l)?.let { o -> for (i in 0 until n) { o.rot[i].copyInto(d.rot[i]); o.pos[i].copyInto(d.pos[i]) } }; print(l); println("網 %.2f s".format((System.nanoTime() - tn) / 1e9)) }
     val zr = List(n) { ScanMatch.zRange(d.rot[it], d.pos[it], c, box[3] * 1.3f) }; val sel = ScanBA.selectPairs(d.rot)
-    val g = ScanMatch.match(f, sel, d.rot, d.pos, d.k, zr, 2) { _, _ -> }; val fr = ScanMatch.matchFree(f, sel, 2); println("照合 ${s()} 組 ${sel.size}"); tiers("狙い", g); tiers("自由", fr)
+    val g = ScanMatch.match(f, sel, d.rot, d.pos, d.k, zr, 2) { _, _ -> }; println("照合 ${s()} 組 ${sel.size}"); tiers("狙い", g); tiers("自由", fr)
     val ba0 = ScanBA.run(f.map { it.kp }, g + fr, d.rot, d.pos, d.k); println("調整 ${s()}"); val ba1 = ScanJointBA.run(f, ba0, 2, fr); tiers("同時", ScanJointBA.lastPairs)
     print(ba1.log.lines().filter { it.startsWith("joint") }.joinToString("\n", postfix = "\n")); println("全部 ${s()} 比べた記述子 ${ScanJointBA.tries.get() / 1000000} M")
     val s1 = System.nanoTime()

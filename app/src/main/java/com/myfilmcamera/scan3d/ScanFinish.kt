@@ -108,6 +108,16 @@ object ScanFinish {
             val best = pool.maxByOrNull { i -> mine[c].minOfOrNull { kotlin.math.abs(it - i) } ?: Int.MAX_VALUE }!!
             l.remove(best); mine[c] += best; picked += best
         }
+        // v0.116.0：選んだ写真の高さの段が空いていて、間の高さの写真が残っていれば、いちばん重複した写真と入れ替える（段がつながらないと位置が流れる：ScanGuide.Coverage.gap）
+        val rest = (photos.indices - picked.toSet()).toMutableList()
+        fun unit(i: Int): FloatArray { val p = photos[i].pose.t; val x = p[0] - center[0]; val y = p[1] - center[1]; val z = p[2] - center[2]; val l = kotlin.math.sqrt(x * x + y * y + z * z); return floatArrayOf(x / l, y / l, z / l) }
+        val u = photos.indices.map { unit(it) }; fun cos(a: Int, b: Int) = u[a][0] * u[b][0] + u[a][1] * u[b][1] + u[a][2] * u[b][2]
+        repeat(cap / 4) {
+            val cov = ScanGuide.Coverage(center); for (i in picked) cov.mark(photos[i].pose.t)
+            val add = rest.firstOrNull { cov.bridges(photos[it].pose.t) } ?: return picked.sorted()
+            val out = picked.maxByOrNull { a -> picked.maxOf { b -> if (a == b) -1f else cos(a, b) } }!!
+            rest -= add; picked -= out; picked += add
+        }
         return picked.sorted()
     }
     const val AZ_BINS = 12
@@ -205,14 +215,16 @@ object ScanFinish {
         }
         val tF = System.nanoTime()
         // 2) 照合（ARCore の姿勢と箱の奥行きから線の近く＋姿勢に頼らない記述子の照合）
-        val rot0 = recs.map { it.pose.r }; val pos0 = recs.map { it.pose.t }
+        var rot0 = recs.map { it.pose.r }; var pos0 = recs.map { it.pose.t }
         val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
         val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
-        val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, inp.boxCenter, inp.boxSize * 1.3f) }
         featHook?.invoke(used, feats, rot0, pos0, k0)
         val sel = ScanBA.selectPairs(rot0)
-        val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
         val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> progress("照合（記述子）", i, n) }
+        // v0.116.0：撮影位置と特徴点を 1 つの網とみて、追跡の見失い（位置の跳び）を照合の前に直す。直した位置で、探す範囲も決まる
+        val netLog = StringBuilder(); if (System.getProperty("s3d.cut") != "0") ScanNet.fix(feats.map { it.kp }, free, rot0, pos0, k0, netLog)?.let { rot0 = it.rot; pos0 = it.pos }
+        val zr = recs.indices.map { ScanMatch.zRange(rot0[it], pos0[it], inp.boxCenter, inp.boxSize * 1.3f) }
+        val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
         val pairs = guided + free
         val tM = System.nanoTime()
         // 3) 調整 → 同時の調整（失敗したら ScanBA の結果）
@@ -224,7 +236,7 @@ object ScanFinish {
             ba0
         }
         if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba1, "features ${feats.sumOf { it.count } / feats.size}/img ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, System.nanoTime())} s")
-        val shapeLog = StringBuilder(); val latheLog = StringBuilder(); val tS = System.nanoTime()
+        val shapeLog = StringBuilder(netLog); val latheLog = StringBuilder(); val tS = System.nanoTime()
         fun outline(ba: ScanBA.Result): List<ScanRound.Seen>? = try {
             System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
             val doneL = AtomicInteger(0)
@@ -266,6 +278,9 @@ object ScanFinish {
                 doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, floorY, threads, latheLog, firm) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
         val lathe = if (outer != null || seen == null || System.getProperty("s3d.lathe") == "0") null else findLathe(seen!!)
+        // 3.7) 箱でも回転体でもなければ、軸線を見いだして円柱（手すり・管など）を部品にする（v0.116.0）
+        val cyls = if (outer != null || lathe != null || seen == null || System.getProperty("s3d.cyl") == "0") emptyList() else try { progress("軸線を探しています", 0, 1)
+            ScanCylinder.find(seen!!, DoubleArray(3) { inp.boxCenter[it].toDouble() }, inp.boxSize.toDouble(), floorY.toDouble(), threads, latheLog).filter { it.ok } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("軸線：メモリ不足\n"); emptyList() }
         if (outer == null) seen = null   // 輪郭の画像（約 90 MB）を抱えたままにしない
         fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])
 
@@ -321,7 +336,7 @@ object ScanFinish {
             else if (lathe != null) ScanRefine.paint(lathe.mesh, lathe.patches, lathe.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
             ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(obs3d, ba.pos)),
             hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(obs3d, ba.pos, ba.fx), progress, texPaint,
-            { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) })
+            { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) }, cyls)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
         val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
             "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +

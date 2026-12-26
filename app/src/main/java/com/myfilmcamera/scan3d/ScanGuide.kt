@@ -71,6 +71,8 @@ object ScanGuide {
      * 撮った方向の升目。方位は 12 区分（30°）、仰角は −30〜0・0〜20・20〜40・40〜60・60〜90° の 5 区分。
      * −30° より下（下からのぞき込む向き）は数えない。
      */
+    const val LINK_DEG = 18f; const val LINK_AZ = 20f; const val LINK_TOP = 55f
+
     class Coverage(val center: FloatArray) {
         val cells = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
         /** 升目ごとの写真の枚数（v0.68.0：同じ向きばかり撮って上限に達し、回り込んだ向きが撮れなかった） */
@@ -81,8 +83,25 @@ object ScanGuide {
         fun mark(camPos: FloatArray): Int {
             val i = cell(camPos)
             if (i >= 0) { cells[i] = true; counts[i]++ }
-            return i
+            dirs += dir(camPos); return i
         }
+
+        /** 撮った写真の向き（方位 [°]・仰角 [°]） */
+        private val dirs = ArrayList<FloatArray>()
+        private fun dir(p: FloatArray): FloatArray { val x = p[0] - center[0]; val y = p[1] - center[1]; val z = p[2] - center[2]
+            return floatArrayOf((atan2(x.toDouble(), z.toDouble()) * 180.0 / PI).toFloat(), (atan2(y.toDouble(), sqrt(x * x + z * z).toDouble()) * 180.0 / PI).toFloat()) }
+
+        /**
+         * v0.116.0：いまの方位（±LINK_AZ°）で、写真の高さの段がつながっていない所。仰角の空きが LINK_DEG を超えると、物の上の点を上下の写真が共有できず、
+         * 片方の段の位置がまとめて数 mm〜1 cm 流れる（222515：約 24° 空いた低い段の 12 枚が 4〜9 mm）。
+         * 戻り値：いちばん近い空きの（いまの仰角から真ん中までの差 [°、上が +]、空きの大きさ [°]）。なければ null
+         */
+        fun gap(camPos: FloatArray): FloatArray? { val c = dir(camPos)
+            val e = dirs.filter { abs(it[0] - c[0]).let { d -> minOf(d, 360 - d) } < LINK_AZ && it[1] > -30f && it[1] < LINK_TOP }.map { it[1] }.sorted()
+                .let { l -> l.filter { x -> l.count { abs(it - x) < 6f } >= 2 } }   // 1 枚だけではつながりが弱いので、段は 2 枚以上
+            return e.zipWithNext().filter { it.second - it.first > LINK_DEG }.map { floatArrayOf((it.first + it.second) / 2 - c[1], it.second - it.first) }.minByOrNull { abs(it[0]) } }
+        /** いまの位置で撮れば、段の空きを埋められるか */
+        fun bridges(camPos: FloatArray) = gap(camPos)?.let { abs(it[0]) < it[1] / 2 - 5f } == true
 
         fun cell(camPos: FloatArray): Int {
             val x = camPos[0] - center[0]; val y = camPos[1] - center[1]; val z = camPos[2] - center[2]

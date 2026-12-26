@@ -469,8 +469,11 @@ object ScanTexture {
         for (yy in size - 4 until size) for (xx in size - 4 until size) atlas[yy * size + xx] = gray or (0xFF shl 24)
         // 頂点を（頂点, 切れ端）ごとに作り直す
         // v0.112.1：どの写真にも写らない小さな三角形は、近く（1 cm 以内）の貼れた三角形の中央の色。灰色だと部品の縁に三日月のように目立つ
-        val near = HashMap<Int, Int>(); val ok = (0 until nt).filter { chart[it] >= 0 }
-        for (t in noTex) { var b = 1e-4f; for (o in ok) { val dx = tc[o * 3] - tc[t * 3]; if (dx * dx >= b) continue; val dy = tc[o * 3 + 1] - tc[t * 3 + 1]; val dz = tc[o * 3 + 2] - tc[t * 3 + 2]; val d = dx * dx + dy * dy + dz * dz; if (d < b) { b = d; near[t] = o } } }
+        // v0.116.0：1 cm の升に分けて近くだけを見る（総当たりは、三角形の多い物＝水飲み場で 15 分以上かかっていた）
+        val near = HashMap<Int, Int>(); fun cell(t: Int, a: Int) = Math.floor(tc[t * 3 + a] / 0.01).toInt()
+        fun key(x: Int, y: Int, z: Int) = (x.toLong() and 0x1FFFFF shl 42) or (y.toLong() and 0x1FFFFF shl 21) or (z.toLong() and 0x1FFFFF)
+        val okIn = HashMap<Long, ArrayList<Int>>(); if (noTex.isNotEmpty()) for (o in 0 until nt) if (chart[o] >= 0) okIn.getOrPut(key(cell(o, 0), cell(o, 1), cell(o, 2))) { ArrayList() } += o
+        for (t in noTex) { var b = 1e-4f; for (cx in -1..1) for (cy in -1..1) for (cz in -1..1) for (o in okIn[key(cell(t, 0) + cx, cell(t, 1) + cy, cell(t, 2) + cz)] ?: continue) { val dx = tc[o * 3] - tc[t * 3]; if (dx * dx >= b) continue; val dy = tc[o * 3 + 1] - tc[t * 3 + 1]; val dz = tc[o * 3 + 2] - tc[t * 3 + 2]; val d = dx * dx + dy * dy + dz * dz; if (d < b) { b = d; near[t] = o } } }
         val vmap = HashMap<Long, Int>()
         val pos = ArrayList<Float>(); val uv = ArrayList<Float>(); val idx = IntArray(nt * 3)
         for (t in 0 until nt) for (j in 0..2) {

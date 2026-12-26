@@ -893,12 +893,12 @@ object ScanRefine {
      * 全体：写真から深度 → 一致検査 → 積み上げ → 穴埋め → 面。
      * center・size は範囲の箱（アンカー基準）、floorY は机の面の高さ。progress は（段階、何枚目、全部）
      */
-    fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
+    internal fun run(imgs: List<Img>, center: FloatArray, size: Float, floorY: Float, o: Options = Options(),
             texHiScale: Float = 1f, texHi: ((Int) -> Img?)? = null,
             ctrl: List<FloatArray> = emptyList(),
             progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texPaint: ((Int) -> Img?)? = null,
             /** 縮めた写真（960 幅前後）：texHi の半分・texPaint の半分。輪郭・凹凸・札を探す所で使う（v0.113.0） */
-            midHi: ((Int) -> Img?)? = null, midPaint: ((Int) -> Img?)? = null): Result {
+            midHi: ((Int) -> Img?)? = null, midPaint: ((Int) -> Img?)? = null, /** v0.116.0：見つけた円柱（ScanCylinder） */ cyls: List<ScanCylinder.Cyl> = emptyList()): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
         fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
@@ -1007,7 +1007,7 @@ object ScanRefine {
         val tex = try {
             val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
@@ -1049,7 +1049,7 @@ object ScanRefine {
     private const val BAKE_VIEWS = 24
 
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
-    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, cyls: List<ScanCylinder.Cyl> = emptyList(), lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
         val log = StringBuilder()
         // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
         val sp = if (fixed != null || System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
@@ -1078,6 +1078,7 @@ object ScanRefine {
         // v0.109.0：形が信頼できない所（蛇口・札の支えなど）だけ、拡大した写真で測り直す。箱・回転体の物には使わない
         if (bx == null && texHi != null && System.getProperty("s3d.zoom") != "0") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
             try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
+        if (bx == null && cyls.isNotEmpty()) ScanCylinder.put(m0, p0, cyls, log).let { m0 = it.first; p0 = it.second }
         // v0.112.0：網・枝のすき間から見える奥を、別の面に分ける（箱なら各面、ほかはまわりの 8 方向）
         val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null).let { fr -> val rm = front?.rims ?: emptyList()
             // v0.114.0：網は面の上の部品（輪）に張ってあるので、輪が見つかっていればその面だけを調べる（ほかの面は毎回「証拠なし」で 8 割の時間を使っていた）
