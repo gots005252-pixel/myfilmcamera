@@ -34,7 +34,7 @@ internal object ScanCylinder {
     private const val MIN_VOTES = 5; private const val MAX_CAND = 300; private const val NEST = 1.35; private const val MAX_CELL = 60; private const val CROWD = 10; private const val MAX_HYP = 140_000
     private const val SIDE = 1.02   // 見る範囲 [rad]：sin = 0.85
     /** 判定：偶然でもこれくらい合うという値との比、陰影の読める写真の割合、いちばん急な 12 % の幅に集まる明暗の変化、向きの範囲、並ぶ軸の数 */
-    const val LIFT = 1.5; const val CLEAR = 0.4; const val CONC = 0.30; const val SPAN = 90.0; const val BESIDE = 4; const val MIN_VIEWS = 12
+    const val LIFT = 1.5; const val CLEAR = 0.55; const val CONC = 0.30; const val SPAN = 90.0; const val BESIDE = 4; const val MIN_VIEWS = 12
 
     private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun cross(a: DoubleArray, b: DoubleArray) = ScanSurf.crossD(a, b)

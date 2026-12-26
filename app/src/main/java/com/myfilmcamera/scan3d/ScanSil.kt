@@ -182,6 +182,9 @@ object ScanSil {
      * それを写真に描いた形の HULL_MIN_COVER 未満しか覆わない切り抜きを外して作り直す
      */
     const val HULL_MIN_COVER = 0.8f
+    const val HULL_MAX_GAP = 90.0; const val HULL_MAX_ODD = 0.25
+    /** 向き [°] を 1 周に並べたときの、いちばん広い空き */
+    fun widestGap(az: List<Double>): Double { if (az.isEmpty()) return 360.0; val a = az.sorted(); return a.indices.maxOf { if (it + 1 < a.size) a[it + 1] - a[it] else a[0] + 360 - a[it] } }
     const val ROBUST_VOTES = 3
     const val ROBUST_FRAC = 0.15f
     val GROW_TRIES = System.getProperty("s3d.grow")?.toIntOrNull() ?: 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
@@ -291,6 +294,10 @@ object ScanSil {
             for (i in pr.indices) if (pr[i].toInt() == 1) { a++; if (m[i].toInt() == 1) both++ }
             a == 0 || both >= HULL_MIN_COVER * a
         }
+        // v0.117.0：四方から囲めていない・互いに食い違う輪郭は使わない（水飲み場：7 枚・空き 115°・12 枚中 5 枚が食い違い → 実測の 2.7 倍に膨れた。ふつうの記録は 46〜70 枚・食い違い 0）
+        run { val c = DoubleArray(2); var m = 0; for (i in robust.indices) if (robust[i]) { c[0] += (i % nx + lo[0]).toDouble(); c[1] += (i / (nx * ny) + lo[2]).toDouble(); m++ }
+            val gap = if (m == 0) 360.0 else widestGap(good.map { k -> Math.toDegrees(Math.atan2(imgs[k].pose.t[0] - c[0] / m * voxel, imgs[k].pose.t[2] - c[1] / m * voxel)) })
+            if (gap > HULL_MAX_GAP || full.size - good.size > HULL_MAX_ODD * full.size) { lastLog = "hull: full views ${full.size} good ${good.size} gap %.0f deg, not used".format(gap); return null } }
         if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }

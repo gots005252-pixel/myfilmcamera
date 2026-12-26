@@ -223,6 +223,8 @@ object ScanFinish {
         val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> progress("照合（記述子）", i, n) }
         // v0.116.0：撮影位置と特徴点を 1 つの網とみて、追跡の見失い（位置の跳び）を照合の前に直す。直した位置で、探す範囲も決まる
         val netLog = StringBuilder(); if (System.getProperty("s3d.cut") != "0") ScanNet.fix(feats.map { it.kp }, free, rot0, pos0, k0, netLog)?.let { rot0 = it.rot; pos0 = it.pos }
+        // v0.117.0：続けて網平均（写真の角度と ARCore の移動量を、それぞれの確かさで同時に）
+        if (System.getProperty("s3d.adj") != "0") ScanNet.adjust(feats.map { it.kp }, free, recs.map { it.pose.r }, recs.map { it.pose.t }, rot0, pos0, k0, netLog)?.let { rot0 = it.rot; pos0 = it.pos }
         val zr = recs.indices.map { ScanMatch.zRange(rot0[it], pos0[it], inp.boxCenter, inp.boxSize * 1.3f) }
         val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
         val pairs = guided + free

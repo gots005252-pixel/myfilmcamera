@@ -509,6 +509,22 @@ class Scan3dTest {
         for (i in 0 until n) { val e = sqrt((0..2).sumOf { (r!!.pos[i][it] - pose[i].t[it]).toDouble().let { d -> d * d } }); assertTrue("$i $e $log", e < 0.02) }
     }
 
+    @Test fun widestGapWrapsAround() { assertEquals(115.0, ScanSil.widestGap(listOf(165.0, 56.0, 29.0, -45.0, -51.0, -80.0, 57.0)), 0.01); assertEquals(360.0, ScanSil.widestGap(listOf(10.0)), 0.01); assertEquals(30.0, ScanSil.widestGap((0 until 12).map { it * 30.0 - 180 }), 0.01) }
+
+    /** v0.117.0：近い物と遠い背景、レンズの歪み、少しずつたまるずれと跳びがあるとき、網平均でカメラどうしの距離が正しくなり、歪みも分かるか */
+    @Test fun networkAdjustmentWeighsAnglesAndMoves() {
+        val rnd = Random(5); val n = 36; val m = 700; val X = Array(m) { j -> val far = j % 3 == 0; val a = rnd.nextDouble() * 2 * PI; if (far) floatArrayOf((2.5 * sin(a)).toFloat(), (rnd.nextDouble() * 1.2 - 0.6).toFloat(), (2.5 * cos(a)).toFloat()) else FloatArray(3) { ((rnd.nextDouble() - 0.5) * 0.6).toFloat() } }
+        val k = doubleArrayOf(930.0, 930.0, 640.0, 360.0); val q = FloatArray(3)
+        val pose = List(n) { i -> val a = i * 0.17; val el = if (i % 12 < 6) 0.12f else 0.36f; Pose.lookAt(floatArrayOf((0.6 * sin(a)).toFloat(), el, (0.6 * cos(a)).toFloat()), floatArrayOf(0f, 0f, 0f)) }
+        val kp = pose.map { p -> FloatArray(m * 2) { -1f }.also { u -> for (j in 0 until m) { p.toCam(X[j][0], X[j][1], X[j][2], q); if (q[2] < 0.1f) continue; val x = q[0] / q[2]; val y = q[1] / q[2]; val r2 = x * x + y * y; val d = 1 + 0.08 * r2 - 0.13 * r2 * r2; u[j * 2] = (930 * x * d + 640 + rnd.nextGaussian() * 0.4).toFloat(); u[j * 2 + 1] = (930 * y * d + 360 + rnd.nextGaussian() * 0.4).toFloat() } } }
+        val pairs = ArrayList<ScanBA.Pair>(); for (a in 0 until n) for (b in a + 1..min(n - 1, a + 6)) { val id = (0 until m).filter { j -> rnd.nextInt(2) == 0 && listOf(a, b).all { kp[it][j * 2] in 0f..1280f && kp[it][j * 2 + 1] in 0f..720f } }.take(80); if (id.size > 12) pairs += ScanBA.Pair(a, b, id.flatMap { listOf(it, it) }.toIntArray()) }
+        val rot = pose.map { it.r }; val d = FloatArray(3); val pos = pose.mapIndexed { i, p -> for (c in 0..2) d[c] += (rnd.nextGaussian() * 0.004).toFloat(); FloatArray(3) { p.t[it] + d[it] + (if (i in 14 until 23) floatArrayOf(0.12f, 0f, -0.1f)[it] else 0f) } }; val log = StringBuilder()
+        fun l(a: FloatArray, b: FloatArray) = sqrt((0..2).sumOf { (a[it] - b[it]).toDouble().let { v -> v * v } })
+        fun err(t: List<FloatArray>): Double { return (0 until n).toList().flatMap { i -> (i + 1 until n).toList().map { j -> abs(l(t[i], t[j]) - l(pose[i].t, pose[j].t)) } }.sorted().let { it[it.size * 9 / 10] } }
+        val f = ScanNet.fix(kp, pairs, rot, pos, k, log); val g = ScanNet.adjust(kp, pairs, rot, pos, f?.rot ?: rot, f?.pos ?: pos, k, log); assertNotNull("$log", g)
+        val e0 = err(pos); val e1 = err(f?.pos ?: pos); val e2 = err(g!!.pos); println("$log カメラどうしの距離のずれ %.1f → %.1f → %.1f mm".format(e0 * 1000, e1 * 1000, e2 * 1000)); assertTrue("$e0 $e1 $e2 $log", e2 < 0.012 && e2 < 0.6 * e1)
+    }
+
     /** v0.116.0：円柱（半径 17 mm）を軸線から見つけ、同じ太さの角柱は円柱としないか */
     @Test fun cylinderFoundPrismRejected() {
         val r = 0.017; val L = 0.13; val w = 960; val h = 540; val f = 700f; val q = FloatArray(3); val ln = doubleArrayOf(0.35, 0.8, 0.48)

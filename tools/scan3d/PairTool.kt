@@ -17,7 +17,7 @@ fun main(a: Array<String>) { val ff = File(a[1])
     // 試験：途中（-Ds3d.jumpat 番目の写真）から ARCore の位置が -Ds3d.jump mm 跳んだことにする
     System.getProperty("s3d.jump")?.toFloat()?.let { j -> val at = System.getProperty("s3d.jumpat")?.toInt() ?: (n / 2); val back = System.getProperty("s3d.jumpback")?.toInt() ?: n; for (i in at until back) { d.pos[i][0] += j / 1000 * 0.8f; d.pos[i][2] += j / 1000 * 0.6f } }
     val fr = ScanMatch.matchFree(f, ScanBA.selectPairs(d.rot), 2)
-    if (System.getProperty("s3d.cut") != "0") { val l = StringBuilder(); val tn = System.nanoTime(); ScanNet.fix(f.map { it.kp }, fr, d.rot, d.pos, d.k, l)?.let { o -> for (i in 0 until n) { o.rot[i].copyInto(d.rot[i]); o.pos[i].copyInto(d.pos[i]) } }; print(l); println("網 %.2f s".format((System.nanoTime() - tn) / 1e9)) }
+    if (System.getProperty("s3d.cut") != "0") { val l = StringBuilder(); val tn = System.nanoTime(); run { val r0 = d.rot.map { it.copyOf() }; val p0 = d.pos.map { it.copyOf() }; val o = ScanNet.fix(f.map { it.kp }, fr, d.rot, d.pos, d.k, l); if (System.getProperty("s3d.adj") == "0") o else ScanNet.adjust(f.map { it.kp }, fr, r0, p0, o?.rot ?: r0, o?.pos ?: p0, d.k, l) ?: o }?.let { o -> for (i in 0 until n) { o.rot[i].copyInto(d.rot[i]); o.pos[i].copyInto(d.pos[i]) } }; print(l); println("網 %.2f s".format((System.nanoTime() - tn) / 1e9)) }
     val zr = List(n) { ScanMatch.zRange(d.rot[it], d.pos[it], c, box[3] * 1.3f) }; val sel = ScanBA.selectPairs(d.rot)
     val g = ScanMatch.match(f, sel, d.rot, d.pos, d.k, zr, 2) { _, _ -> }; println("照合 ${s()} 組 ${sel.size}"); tiers("狙い", g); tiers("自由", fr)
     val ba0 = ScanBA.run(f.map { it.kp }, g + fr, d.rot, d.pos, d.k); println("調整 ${s()}"); val ba1 = ScanJointBA.run(f, ba0, 2, fr); tiers("同時", ScanJointBA.lastPairs)
