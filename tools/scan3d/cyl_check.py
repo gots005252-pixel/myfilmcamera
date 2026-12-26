@@ -105,6 +105,32 @@ def grid(z):
         w=y['x']-z['x']; t=w@z['d']; o=np.linalg.norm(w-t*z['d']); c+=abs(y['d']@z['d'])>.99 and .7*z['r']<o<max(.06,4*z['r']) and abs(t)<(y['L']+z['L'])/2
     return c
 cands=[dict(x=z['x'],d=z['d'],L=z['L']) for z in keep]
+# ---- 陰影：軸に沿って一様な写真（ざらざらの写真は、手前の物に隠れているか一様でない面）だけで、断面の明暗の変化が狭い幅に集まるか
+SMOOTH=.45; CONC=.28
+def shade(z):
+    """(なめらかな写真の割合, いちばん急な 12 % の幅に集まる明暗の変化の割合の中央)"""
+    x0,d,r,ext=z['x0'],z['d'],z['r'],z['ext']; ss=np.linspace(-1.2,1.2,97); inn=np.abs(ss)<=.85; L0=ext[1]-ext[0]; ts=np.linspace(ext[0]+.12*L0,ext[1]-.12*L0,48); n=0; cc=[]
+    for i in z['views']:
+        w=x0-C[i]; w=w-(w@d)*d; D=np.linalg.norm(w)
+        if D<1.5*r: continue
+        w/=D; t=np.cross(d,w); sa=ss*r/D; ca=np.sqrt(1-sa*sa); Tn=ca[:,None]*w+sa[:,None]*t; X=x0-w*D+(D*ca)[:,None]*Tn
+        u,q=proj(i,(X[:,None]+ts[None,:,None]*d).reshape(-1,3)); u=u.reshape(len(ss),-1,2).astype(np.float32)
+        if np.hypot(*(u[-1]-u[0]).mean(0))/1.2<12: continue
+        v=np.log(cv2.remap(gray(i),u[...,0],u[...,1],1)+6); p=np.median(v,1); k0=v[inn]-p[inn,None]; k0=k0-np.median(k0,0); n+=1
+        if np.median(np.abs(k0))>.05 or np.ptp(p[inn])<.15: continue
+        tv=np.abs(np.diff(p[inn])); cc.append(np.convolve(tv,np.ones(int(round(.12*len(tv)))),'valid').max()/tv.sum())
+    return (len(cc)/n,float(np.median(cc))) if n>=12 and len(cc)>=6 else (0.,1.)
+# ---- 親の形に埋まっている物は円柱ではない（床板の木目、面に貼ったラベル、箱の中の偶然の一致）。面に置いた本物の円柱なら、軸は面から r だけ離れる（面に半分埋まった丸棒は見落とす）。床は floor.txt、箱は box.txt
+FLOOR=float(open(hout+'/floor.txt').read()) if os.path.exists(hout+'/floor.txt') else None
+HULL=None
+if os.path.exists(hout+'/box.txt'):
+    from scipy.spatial import ConvexHull
+    HULL=ConvexHull(np.loadtxt(hout+'/box.txt')).equations
+def buried(z):
+    X=z['x0']+np.outer(np.linspace(z['ext'][0],z['ext'][1],9),z['d'])
+    if FLOOR is not None and np.median(X[:,1])-FLOOR<.75*z['r']: return '床'
+    if HULL is not None and np.median((X@HULL[:,:3].T+HULL[:,3]).max(1))<.75*z['r']: return '箱の面か中'
+    return ''
 good=[]
 for z in keep:
     x0,d,ext=z['x0'],z['d'],z['ext']; q=compare(x0,d,z['r'],ext)
@@ -116,7 +142,9 @@ for z in good:
     if not any(same(z,y) for y in keep): keep.append(z)
 print('%-3s %-20s %-20s %6s %5s %9s %5s %5s %5s'%('番','中心[mm]','向き','半径','長さ','両側/可視','範囲°','円柱','稜')+' 偶然比')
 for n,z in enumerate(keep):
-    z['grid']=grid(z); z['ok']=z['both']>=6 and z['vis']>=12 and z['span']>90 and z['cyl']>.1 and z['t']>T_MIN and z['lift']>LIFT and z['grid']<4
-    if n<int(os.environ.get('SHOW','14')) or z['ok']: print('%-3d %-20s %-20s %6.1f %5.0f %4d/%-4d %5.0f %5.3f %5.3f %s'%(n,np.round(z['x']*1e3).astype(int),np.round(z['d'],2),z['r']*1e3,z['L']*1e3,z['both'],z['vis'],z['span'],z['cyl'],z['edge'],'%.2f 並び %d t %.1f '%(z['lift'],z['grid'],z['t'])+('★円柱' if z['ok'] else '')))
+    z['grid']=grid(z); z['smooth'],z['conc']=shade(z); base=z['both']>=6 and z['vis']>=12 and z['span']>90 and z['lift']>LIFT and z['grid']<4
+    # 陰影が読めるなら陰影で、読めない（つやも明暗もない）なら輪郭の検定で決める。陰影で角と出た物は、輪郭が合っても円柱としない
+    z['how']='陰影' if z['smooth']>SMOOTH else '輪郭'; z['in']=buried(z); z['ok']=base and not z['in'] and (z['conc']<CONC if z['how']=='陰影' else z['cyl']>.1 and z['t']>T_MIN and z['conc']>=1)
+    if n<int(os.environ.get('SHOW','14')) or z['ok']: print('%-3d %-20s %-20s %6.1f %5.0f %4d/%-4d %5.0f %5.3f %5.3f %s'%(n,np.round(z['x']*1e3).astype(int),np.round(z['d'],2),z['r']*1e3,z['L']*1e3,z['both'],z['vis'],z['span'],z['cyl'],z['edge'],'%.2f 並び %d t %.1f なめらか %.2f 集まり %.2f %s '%(z['lift'],z['grid'],z['t'],z['smooth'],z['conc'],z['in'] or z['how'])+('★円柱' if z['ok'] else '')))
 print('円柱',sum(z['ok'] for z in keep),'/ 調べた候補',len(keep))
 import pickle; pickle.dump([{k:v for k,v in z.items() if k!='o'} for z in keep],open(outd+'/cyl.pkl','wb'))
