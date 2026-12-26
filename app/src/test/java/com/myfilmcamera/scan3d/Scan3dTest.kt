@@ -509,6 +509,25 @@ class Scan3dTest {
         for (i in 0 until n) { val e = sqrt((0..2).sumOf { (r!!.pos[i][it] - pose[i].t[it]).toDouble().let { d -> d * d } }); assertTrue("$i $e $log", e < 0.02) }
     }
 
+    /** v0.119.0：模様のある地面の上の柱と、その横の棒。深度がなく全部が中身とされた升のうち、間のすき間だけが空き、柱と棒は残るか。無地の床では何も起きないか */
+    @Test fun groundSeenThroughGapClearsIt() {
+        val w = 480; val h = 270; val f = 350f; val rnd = Random(3); val tx = IntArray(200 * 200) { 60 + rnd.nextInt(140) }; val q = FloatArray(3)
+        // 柱：x −0.10〜0.10、棒：中心 x 0.17 半径 0.015 の縦の円柱。高さ 0〜0.3、奥行き ±0.1
+        fun scene(plain: Boolean) = (0 until 24).map { i -> val a = 2 * PI * i / 24; val el = doubleArrayOf(0.45, 0.8, 1.15)[i % 3]; val p = Pose.lookAt(floatArrayOf((1.0 * sin(a)).toFloat(), (0.15 + 0.9 * el).toFloat(), (1.0 * cos(a)).toFloat()), floatArrayOf(0.05f, 0.1f, 0f)); val g = FloatArray(w * h)
+            for (y in 0 until h) for (x in 0 until w) { val u = (x + 0.5f - w / 2f) / f; val v = (y + 0.5f - h / 2f) / f; val d = FloatArray(3) { p.r[it * 3] * u + p.r[it * 3 + 1] * v + p.r[it * 3 + 2] }; var k = -p.t[1] / d[1]; var c = 128f
+                if (k < 0) k = 9f else if (!plain) { val gx = ((p.t[0] + k * d[0] + 2) / 0.02f).toInt(); val gz = ((p.t[2] + k * d[2] + 2) / 0.02f).toInt(); if (gx in 0..199 && gz in 0..199) c = tx[gz * 200 + gx].toFloat() }
+                var t0 = 0f; var t1 = 9f; for ((e, b) in listOf(0 to (-0.10f to 0.10f), 1 to (0f to 0.3f), 2 to (-0.1f to 0.1f))) { val m = (b.first - p.t[e]) / d[e]; val n = (b.second - p.t[e]) / d[e]; t0 = maxOf(t0, min(m, n)); t1 = min(t1, maxOf(m, n)) }; if (t0 < t1 && t0 < k) { k = t0; c = 200f }
+                val ox = p.t[0] - 0.17f; val oz = p.t[2]; val aa = d[0] * d[0] + d[2] * d[2]; val bb = ox * d[0] + oz * d[2]; val di = bb * bb - aa * (ox * ox + oz * oz - 0.015f * 0.015f); if (di > 0) { val t = (-bb - sqrt(di)) / aa; if (t < k && p.t[1] + t * d[1] in 0f..0.3f) c = 40f }
+                g[y * w + x] = c }
+            ScanRefine.Img(w, h, g, IntArray(w * h), Intrinsics(f, f, w / 2f, h / 2f, w, h, 0.5f), p) }
+        val vx = 0.01f; val lo = intArrayOf(-12, 1, -10); val n = intArrayOf(36, 30, 21); val cy = ScanCylinder.Cyl(doubleArrayOf(0.17, 0.15, 0.0), doubleArrayOf(0.0, 1.0, 0.0), 0.015, -0.15, 0.15, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false, true)
+        for (plain in listOf(false, true)) { val im = scene(plain); val occ = ByteArray(n[0] * n[1] * n[2]) { 1 }; val log = StringBuilder(); ScanGround.clear(occ, lo, n, vx, im.size, { im[it] }, doubleArrayOf(0.0, 0.0, 0.0), FloatArray(3), listOf(cy), 2, log)
+            fun at(x: Double, y: Double) = (-3..3).count { z -> val i = Math.round(x / vx).toInt() - lo[0]; val j = Math.round(y / vx).toInt() - lo[1]; occ[((z - lo[2]) * n[1] + j) * n[0] + i].toInt() != 0 } / 7.0
+            println("$log 柱 ${at(0.0, 0.2)} 棒 ${at(0.17, 0.2)} すき間 ${at(0.13, 0.2)} ${at(0.14, 0.25)}"); val ps = (-1..1).minOf { at(it * 0.08, 0.2) }
+            assertEquals("$plain $log", 1.0, ps, 0.0); assertTrue("$log", occ[((0 - lo[2]) * n[1] + 20 - lo[1]) * n[0] + 17 - lo[0]].toInt() != 0); for (x in -8..8) for (y in 3..28) for (z in -8..8) assertTrue("柱 $plain $x $y $z", occ[((z - lo[2]) * n[1] + y - lo[1]) * n[0] + x - lo[0]].toInt() != 0)
+            if (plain) assertTrue("$log", at(0.13, 0.2) == 1.0) else assertTrue("$log", at(0.13, 0.2) < 0.3 && at(0.14, 0.25) < 0.3) }
+    }
+
     @Test fun widestGapWrapsAround() { assertEquals(115.0, ScanSil.widestGap(listOf(165.0, 56.0, 29.0, -45.0, -51.0, -80.0, 57.0)), 0.01); assertEquals(360.0, ScanSil.widestGap(listOf(10.0)), 0.01); assertEquals(30.0, ScanSil.widestGap((0 until 12).map { it * 30.0 - 180 }), 0.01) }
 
     /** v0.117.0：近い物と遠い背景、レンズの歪み、少しずつたまるずれと跳びがあるとき、網平均でカメラどうしの距離が正しくなり、歪みも分かるか */

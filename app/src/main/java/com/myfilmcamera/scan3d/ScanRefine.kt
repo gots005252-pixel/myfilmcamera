@@ -80,7 +80,7 @@ object ScanRefine {
         return max(lo * 0.97f, 0.05f) to max(hi * 1.03f, 0.1f)
     }
 
-    private fun integral(a: FloatArray, w: Int, h: Int, out: DoubleArray) {
+    internal fun integral(a: FloatArray, w: Int, h: Int, out: DoubleArray) {
         val W1 = w + 1
         for (x in 0..w) out[x] = 0.0
         for (y in 1..h) {
@@ -90,7 +90,7 @@ object ScanRefine {
         }
     }
 
-    private fun box(I: DoubleArray, W1: Int, x: Int, y: Int, r: Int): Double {
+    internal fun box(I: DoubleArray, W1: Int, x: Int, y: Int, r: Int): Double {
         val x0 = x - r; val y0 = y - r; val x1 = x + r + 1; val y1 = y + r + 1
         return I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]
     }
@@ -946,6 +946,8 @@ object ScanRefine {
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         val seenSurface = measured(t, t.lo, n)
         val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
+        if (midPaint != null && System.getProperty("s3d.ground") != "0") try { progress("地面の見える所", 0, 1)
+            ScanGround.clear(occ, t.lo, n, t.voxel, imgs.size, midPaint, ScanGround.plane(o.capPoints, center, floorY), center, cyls, o.threads, log); lap("ground") } catch (e: OutOfMemoryError) { log.append("ground failed: out of memory\n") }
         val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         progress("面", 0, 1)
@@ -1002,7 +1004,7 @@ object ScanRefine {
         progress("写真を貼る", 0, 1)
         val tex = try {
             // v0.116.0：格子の 1/3 を超えてつぶさない（多くても 3 万枚）
-            val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
+            val s = ScanSimplify.run(if (cyls.isEmpty()) m else ScanCylinder.strip(m, cyls), if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
             val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx

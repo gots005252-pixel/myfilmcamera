@@ -12,8 +12,8 @@ android {
         applicationId = "com.myfilmcamera"
         minSdk = 33          // Pixel 9a 前提。10bit出力やDynamicRangeProfilesを素直に使える
         targetSdk = 36
-        versionCode = 216
-        versionName = "0.118.0"
+        versionCode = 217
+        versionName = "0.119.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Pixel 9a（arm64）だけ。ARCore のほかの ABI のネイティブライブラリを入れない
         ndk { abiFilters += listOf("arm64-v8a") }

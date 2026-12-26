@@ -199,6 +199,20 @@ internal object ScanCylinder {
     }
 
     /**
+     * v0.119.0：円柱に置き換える所の、元のいびつな面を取り除く（三角形を減らす前に。減らした後では面が大きく、縁にまたがって残る）。
+     * 軸から STRIP の範囲で、軸と反対を向いた面（＝棒の表面）だけ。後ろの壁は軸の方を向くので残る
+     */
+    fun strip(m: Mesh, cyls: List<Cyl>): Mesh {
+        val pos = m.positions; val idx = m.indices; val f = IntArray(idx.size); var n = 0; val e = DoubleArray(9)
+        for (t in 0 until idx.size / 3) { for (k in 0..2) for (a in 0..2) e[k * 3 + a] = pos[idx[t * 3 + k] * 3 + a].toDouble()
+            val c = DoubleArray(3) { (e[it] + e[3 + it] + e[6 + it]) / 3 }; val nn = cross(DoubleArray(3) { e[3 + it] - e[it] }, DoubleArray(3) { e[6 + it] - e[it] })
+            val gone = cyls.any { z -> val w = DoubleArray(3) { c[it] - z.o[it] }; val h = dot(w, z.d); h > z.lo && h < z.hi && dot(w, w) - h * h < (z.r + STRIP) * (z.r + STRIP) && dot(nn, DoubleArray(3) { w[it] - h * z.d[it] }) > 0 }
+            if (!gone) for (k in 0..2) f[n++] = idx[t * 3 + k] }
+        return Mesh(pos, m.normals, m.colors, m.weights, f.copyOf(n))
+    }
+    const val STRIP = 0.015
+
+    /**
      * 円柱と認めた所の面を、式どおりの管に替える：軸から r＋余裕の内側にある三角形を除き、管を足す。両端は 0.3 r だけ延ばし、つながる相手の中へ差し込む。
      * 向き（外向きか内向きか）は元の面に合わせる
      */
