@@ -397,6 +397,16 @@ class Scan3dTest {
         val hole = l.tex.count { (it ushr 24) == ScanVeil.HOLE }; assertTrue("抜け $hole / ${l.tex.size}", hole in l.tex.size / 8..l.tex.size * 9 / 20)
     }
 
+    /** v0.116.0：縁の切れ端が多くて目標の枚数に届かなくても、形（高さ 40 mm の角柱）をつぶさない */
+    @Test fun simplifyKeepsShapeWhenTargetIsOutOfReach() {
+        val n = 60; val g = 0.005f; val h = { x: Int, y: Int -> if (x in 20..40 && y in 20..40) 0.04f else 0f }
+        val p = FloatArray((n + 1) * (n + 1) * 3) { val v = it / 3; val x = v % (n + 1); val y = v / (n + 1); when (it % 3) { 0 -> x * g; 1 -> h(x, y); else -> y * g } }
+        val f = (0 until n * n).flatMap { val a = it / n * (n + 1) + it % n; listOf(a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2) }.toIntArray()
+        val m = Mesh(p, FloatArray(p.size), IntArray(p.size / 3), FloatArray(p.size / 3), f)
+        fun top(r: Mesh) = (0 until r.vertexCount).maxOf { r.positions[it * 3 + 1] }
+        val r = ScanSimplify.run(m, 10, 0.002); assertTrue("${r.triangleCount} 枚 高さ ${top(r)}", r.triangleCount < m.triangleCount / 3 && top(r) in 0.036f..0.044f)
+    }
+
     @Test fun veilLeavesPlainSurface() { val (o, log) = veil(false); assertTrue(log, o == null) }
 
     @Test fun trackFollowsJumpAndStaysStill() {

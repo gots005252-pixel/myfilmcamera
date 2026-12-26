@@ -1005,7 +1005,8 @@ object ScanRefine {
         // v0.67.0：三角形を減らして写真を貼る（1990 年代の CG 程度）。失敗しても細かい面は残す
         progress("写真を貼る", 0, 1)
         val tex = try {
-            val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS)
+            // v0.116.0：格子の 1/3 を超えてつぶさない（多くても 3 万枚）
+            val s = ScanSimplify.run(m, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
             val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
@@ -1076,11 +1077,12 @@ object ScanRefine {
         val cards = try { findCards?.invoke(log) ?: emptyList() } catch (e: OutOfMemoryError) { log.append("cards failed: out of memory\n"); emptyList() }; if (findCards != null) lap("cards ${cards.size}")
         seenMap.clear(); var m0 = rp?.first ?: front?.mesh ?: mesh; var p0 = rp?.second ?: front?.plane ?: plane
         // v0.109.0：形が信頼できない所（蛇口・札の支えなど）だけ、拡大した写真で測り直す。箱・回転体の物には使わない
-        if (bx == null && texHi != null && System.getProperty("s3d.zoom") != "0") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
+        // v0.116.0：既定では使わない。三角形を減らすときに蛇口などをつぶさなくなったので、150 秒かけても写真との一致は上がらない（水飲み場 NCC 0.480 → 0.465）
+        if (bx == null && texHi != null && System.getProperty("s3d.zoom") == "1") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
             try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
         if (bx == null && cyls.isNotEmpty()) ScanCylinder.put(m0, p0, cyls, log).let { m0 = it.first; p0 = it.second }
-        // v0.112.0：網・枝のすき間から見える奥を、別の面に分ける（箱なら各面、ほかはまわりの 8 方向）
-        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null).let { fr -> val rm = front?.rims ?: emptyList()
+        // v0.112.0：網のすき間から見える奥を、別の面に分ける（箱の各面）。v0.116.0：箱でない物（枝）は合成の試験だけで、実写の水飲み場では 8 方向のうち 7 つを誤って採り形を壊したので使わない
+        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0" || bx == null && System.getProperty("s3d.veil") != "1") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null).let { fr -> val rm = front?.rims ?: emptyList()
             // v0.114.0：網は面の上の部品（輪）に張ってあるので、輪が見つかっていればその面だけを調べる（ほかの面は毎回「証拠なし」で 8 割の時間を使っていた）
             fr.filter { f -> rm.isEmpty() || rm.any { r -> (0..2).sumOf { r[3 + it] * f.n[it] } > 0.97 } } }, imgs.map { it.pose }, { k -> (texPaint ?: texHi)!!(k) }, 4, log, front?.rims ?: emptyList()).also { lap("veil ${it?.layers?.size ?: 0}") } } catch (e: OutOfMemoryError) { log.append("veil failed: out of memory\n"); null }
         veil?.let { m0 = it.mesh; p0 = it.plane }

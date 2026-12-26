@@ -12,7 +12,11 @@ import kotlin.math.sqrt
 object ScanSimplify {
     const val TARGET_TRIS = 3000
 
-    fun run(m: Mesh, target: Int = TARGET_TRIS): Mesh {
+    /**
+     * tol：面からの平均のずれ [m]。これを超える縮約はしない（v0.116.0。most 枚に減るまでは超えてもよい）。
+     * 数だけで止めると、縁の切れ端（動かせない）が多い物では目標に届かず、縮められる辺が尽きるまで形をつぶしていた（水飲み場の流し・蛇口）
+     */
+    fun run(m: Mesh, target: Int = TARGET_TRIS, tol: Double = Double.MAX_VALUE, most: Int = Int.MAX_VALUE): Mesh {
         val nv = m.vertexCount; val nt = m.triangleCount
         if (nt <= target) return m
         val P = DoubleArray(nv * 3) { m.positions[it].toDouble() }
@@ -23,6 +27,7 @@ object ScanSimplify {
         for (t in 0 until nt) for (k in 0..2) vf[F[t * 3 + k]] += t
         // 二次誤差（対称 4×4 の 10 成分）
         val Q = DoubleArray(nv * 10)
+        val area3 = DoubleArray(nv)   // 二次誤差に積んだ面積（誤差を平均の距離に直す）
         val n = DoubleArray(3)
         fun faceNormal(t: Int, out: DoubleArray): Double {
             val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
@@ -38,7 +43,7 @@ object ScanSimplify {
             val a = F[t * 3]
             val d = -(n[0] * P[a * 3] + n[1] * P[a * 3 + 1] + n[2] * P[a * 3 + 2])
             val q = doubleArrayOf(n[0] * n[0], n[0] * n[1], n[0] * n[2], n[0] * d, n[1] * n[1], n[1] * n[2], n[1] * d, n[2] * n[2], n[2] * d, d * d)
-            for (k in 0..2) { val v = F[t * 3 + k]; for (i in 0 until 10) Q[v * 10 + i] += q[i] * area }
+            for (k in 0..2) { val v = F[t * 3 + k]; area3[v] += area; for (i in 0 until 10) Q[v * 10 + i] += q[i] * area }
         }
         // 縁の辺（1 枚の面にしか属さない）の頂点は動かさない
         val edgeCount = HashMap<Long, Int>()
@@ -91,6 +96,7 @@ object ScanSimplify {
             val c = pq.poll()
             val a = c.a; val b = c.b
             if (!vAlive[a] || !vAlive[b] || stamp[a] != c.sa || stamp[b] != c.sb) continue
+            if (live <= most && c.cost > tol * tol * (area3[a] + area3[b])) continue
             // 共有する隣の頂点が 2 つでなければ（つながりが壊れる）縮めない
             gen++
             for (t in vf[a]) if (alive[t]) for (k in 0..2) mark[F[t * 3 + k]] = gen
@@ -119,6 +125,7 @@ object ScanSimplify {
             // b を a に縮める
             P[a * 3] = c.x; P[a * 3 + 1] = c.y; P[a * 3 + 2] = c.z
             for (i in 0 until 10) Q[a * 10 + i] += Q[b * 10 + i]
+            area3[a] += area3[b]
             for (t in vf[b]) {
                 if (!alive[t]) continue
                 val hasA = F[t * 3] == a || F[t * 3 + 1] == a || F[t * 3 + 2] == a
