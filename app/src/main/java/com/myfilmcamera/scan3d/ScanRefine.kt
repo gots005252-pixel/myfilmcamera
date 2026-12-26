@@ -28,7 +28,9 @@ internal var ScanZoomDump: ((String, Mesh, IntArray?, List<DoubleArray>?, List<S
 object ScanRefine {
     /** 写真 1 枚（縮めた灰色・色・内部パラメータ・カメラ→世界の姿勢） */
     class Img(val w: Int, val h: Int, val gray: FloatArray, val rgb: IntArray, val k: Intrinsics, val pose: Pose) {
-        /** 光の反射（白飛び）の画素：どれかの色が SPEC_LEVEL 以上。見る向きで動くので深度の照合に使わない（v0.62.0） */
+        /** 光の反射（白飛び）の画素：どれかの色が SPEC_LEVEL 以上。見る向きで動くので、頂点の色には使わない。
+         * v0.118.0：深度の照合では外さない。明るい模様（玉砂利・金属）まで捨てていて、流しの深度が 13 % しか残らなかった（外さないと 67 %）。
+         * 模様のない白飛びは明暗のばらつきで、向きで動く光は一致検査で落ちる（スピーカーの正しさは 93 % のまま） */
         val spec = BooleanArray(w * h) { val c = rgb[it]; max(max((c shr 16) and 255, (c shr 8) and 255), c and 255) >= SPEC_LEVEL }
     }
 
@@ -177,12 +179,9 @@ object ScanRefine {
         val r = o.radius; val A = ((2 * r + 1) * (2 * r + 1)).toDouble()
         val Ir = DoubleArray(sz); val Ir2 = DoubleArray(sz)
         integral(ref.gray, w, h, Ir); integral(FloatArray(n) { ref.gray[it] * ref.gray[it] }, w, h, Ir2)
-        val Is = DoubleArray(sz); integral(FloatArray(n) { if (ref.spec[it]) 1f else 0f }, w, h, Is)
         // v0.113.0：基準の写真の側の窓の和・分散は深さによらないので、1 度だけ求める
         val refA = DoubleArray(n); val refV = DoubleArray(n) { -1.0 }
-        for (y in r until h - r) for (x in r until w - r) { if (box(Is, W1, x, y, r) >= 0.5) continue; val i = y * w + x; val sa = box(Ir, W1, x, y, r); val va = box(Ir2, W1, x, y, r) - sa * sa / A; if (va > A * 16) { refA[i] = sa; refV[i] = va } }
-        val anySpec = nbs.map { nb -> nb.spec.any { it } }
-        val wspec = FloatArray(n); val I4 = DoubleArray(sz)
+        for (y in r until h - r) for (x in r until w - r) { val i = y * w + x; val sa = box(Ir, W1, x, y, r); val va = box(Ir2, W1, x, y, r) - sa * sa / A; if (va > A * 16) { refA[i] = sa; refV[i] = va } }
         val warp = FloatArray(n); val sq = FloatArray(n); val prod = FloatArray(n)
         val I1 = DoubleArray(sz); val I2 = DoubleArray(sz); val I3 = DoubleArray(sz)
         val ncc = Array(nbs.size) { FloatArray(n) }
@@ -210,26 +209,25 @@ object ScanRefine {
                         val X = d * (M[0] * xx + M[1] * yy + M[2]) + b[0]
                         val Y = d * (M[3] * xx + M[4] * yy + M[5]) + b[1]
                         val Z = d * (M[6] * xx + M[7] * yy + M[8]) + b[2]
-                        var v = 0f; var sp = 0f
+                        var v = 0f
                         if (Z > 1e-4f) {
                             val u = nk.fx * X / Z + nk.cx - nk.centerOffset; val vv = nk.fy * Y / Z + nk.cy - nk.centerOffset
                             val ui = floor(u).toInt(); val vi = floor(vv).toInt()
                             if (ui >= 0 && vi >= 0 && ui < nw - 1 && vi < nh - 1) {
                                 val fu = u - ui; val fv = vv - vi; val s = vi * nw + ui
                                 v = (g[s] * (1 - fu) + g[s + 1] * fu) * (1 - fv) + (g[s + nw] * (1 - fu) + g[s + nw + 1] * fu) * fv
-                                if (nb.spec[s] || nb.spec[s + 1] || nb.spec[s + nw] || nb.spec[s + nw + 1]) sp = 1f
                             }
                         }
                         val i = y * w + x
-                        warp[i] = v; sq[i] = v * v; prod[i] = v * ref.gray[i]; wspec[i] = sp
+                        warp[i] = v; sq[i] = v * v; prod[i] = v * ref.gray[i]
                     }
                 }
-                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3); val sq4 = anySpec[q]; if (sq4) integral(wspec, w, h, I4)
+                integral(warp, w, h, I1); integral(sq, w, h, I2); integral(prod, w, h, I3)
                 val z = ncc[q]
                 for (y in 0 until h) for (x in 0 until w) {
                     var value = -1f
                     val va = refV[y * w + x]
-                    if (va > 0 && (!sq4 || box(I4, W1, x, y, r) < 0.5)) {
+                    if (va > 0) {
                         val sa = refA[y * w + x]
                         val sb = box(I1, W1, x, y, r); val sb2 = box(I2, W1, x, y, r); val sab = box(I3, W1, x, y, r)
                         val vb = sb2 - sb * sb / A
@@ -705,14 +703,12 @@ object ScanRefine {
         var sa = 0.0; var sb = 0.0; var saa = 0.0; var sbb = 0.0; var sab = 0.0; var n = 0
         for (dy in -r..r) for (dx in -r..r) {
             val xx = x + dx; val yy = y + dy; val ia = yy * ref.w + xx
-            if (ref.spec[ia]) return -1f
             ref.pose.toWorld((xx + k.centerOffset - k.cx) / k.fx * z, (yy + k.centerOffset - k.cy) / k.fy * z, z, wp)
             nb.pose.toCam(wp[0], wp[1], wp[2], c); if (c[2] <= 1e-4f) return -1f
             val u = nk.fx * c[0] / c[2] + nk.cx - nk.centerOffset; val v = nk.fy * c[1] / c[2] + nk.cy - nk.centerOffset
             val ui = floor(u).toInt(); val vi = floor(v).toInt()
             if (ui < 0 || vi < 0 || ui >= nb.w - 1 || vi >= nb.h - 1) return -1f
             val fu = u - ui; val fv = v - vi; val s = vi * nb.w + ui; val g = nb.gray
-            if (nb.spec[s]) return -1f
             val b = (g[s] * (1 - fu) + g[s + 1] * fu) * (1 - fv) + (g[s + nb.w] * (1 - fu) + g[s + nb.w + 1] * fu) * fv
             val a = ref.gray[ia]
             sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; n++
