@@ -49,7 +49,7 @@ object ScanSift {
     }
 
     /** gray：0〜1 の明るさ（w×h） */
-    fun detect(gray: FloatArray, w: Int, h: Int, maxFeatures: Int = 5000, contrast: Double = 0.04): Features {
+    fun detect(gray: FloatArray, w: Int, h: Int, maxFeatures: Int = 5000, contrast: Double = 0.04, roi: FloatArray? = null, contrastIn: Double = contrast): Features {
         val nOct = max(1, (Math.log(min(w, h).toDouble() / 16) / Math.log(2.0)).toInt())
         val sig = DoubleArray(S + 3) { SIGMA0 * 2.0.pow(it.toDouble() / S) }
         val gauss = ArrayList<Array<FloatArray>>(); val sizes = ArrayList<IntArray>()
@@ -60,7 +60,9 @@ object ScanSift {
             for (i in 1 until S + 3) g[i] = blur(g[i - 1], bw, bh, sqrt(sig[i] * sig[i] - sig[i - 1] * sig[i - 1]))
             gauss += g; sizes += intArrayOf(bw, bh)
             val d = Array(S + 2) { i -> FloatArray(bw * bh) { g[i + 1][it] - g[i][it] } }
-            findExtrema(d, bw, bh, o, kps, contrast)
+            // roi の中（物の範囲）は弱い点も拾う。外は contrast 以上だけ
+            val at = kps.size; findExtrema(d, bw, bh, o, kps, if (roi == null) contrast else min(contrast, contrastIn))
+            if (roi != null) { val keep = kps.subList(at, kps.size).filter { it.resp * S >= contrast || inside(roi, it) }; while (kps.size > at) kps.removeAt(kps.size - 1); kps += keep }
             // 次のオクターブ：σ0 の 2 倍の層（g[S]）を 1 画素おきに
             val nw = bw / 2; val nh = bh / 2
             if (nw < 16 || nh < 16) break
@@ -70,7 +72,9 @@ object ScanSift {
         }
         // 方向と記述子
         val outKp = ArrayList<Float>(); val outDes = ArrayList<FloatArray>(); val outResp = ArrayList<Float>()
-        for (k in kps) {
+        // 記述子は選んだ点だけ作る（旧：全部作ってから強い順に捨てていた）。1 点に向きが複数あるので、最後にもう一度数をそろえる
+        val sel = kps.sortedByDescending { it.resp }.take(maxFeatures)
+        for (k in sel) {
             val g = gauss[k.oct][k.layer]; val ww = sizes[k.oct][0]; val hh = sizes[k.oct][1]
             for (ang in orientations(g, ww, hh, k)) {
                 val des = descriptor(g, ww, hh, k, ang) ?: continue
@@ -80,8 +84,10 @@ object ScanSift {
         val order = outResp.indices.sortedByDescending { outResp[it] }.take(maxFeatures)
         val kp = FloatArray(order.size * 2); val des = FloatArray(order.size * 128)
         for ((j, i) in order.withIndex()) { kp[j * 2] = outKp[i * 2]; kp[j * 2 + 1] = outKp[i * 2 + 1]; System.arraycopy(outDes[i], 0, des, j * 128, 128) }
-        return Features(kp, des, order.size)
+        return Features(kp, des, order.count { outResp[it] * S >= contrast })
     }
+
+    private fun inside(r: FloatArray, k: Kp) = k.ox >= r[0] && k.oy >= r[1] && k.ox <= r[2] && k.oy <= r[3]
 
     private fun findExtrema(d: Array<FloatArray>, w: Int, h: Int, oct: Int, out: ArrayList<Kp>, contrast: Double) {
         val thr = (0.5 * contrast / S).toFloat()

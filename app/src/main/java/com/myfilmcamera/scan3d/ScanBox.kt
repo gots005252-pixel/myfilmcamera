@@ -97,6 +97,9 @@ object ScanBox {
         return build(ax, pos, sz, rr)
     }
 
+    /** 先に決めた外形（ScanOuter）から */
+    internal fun of(b: ScanOuter.Box): Fit { lastLog = ""; return build(b.ax, b.pos, DoubleArray(3) { b.size(it) }, b.rad) }
+
     /** 稜の頂点を共有する格子の直方体。面の番号は planes の順 */
     private fun build(ax: Array<DoubleArray>, pos: Array<DoubleArray>, size: DoubleArray, rad: Array<DoubleArray>): Fit {
         // 目：CELL おき＋丸みの所に細かく（22.5° ずつ）

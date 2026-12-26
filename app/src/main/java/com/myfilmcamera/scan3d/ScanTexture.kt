@@ -591,7 +591,12 @@ object ScanTexture {
         val groups = HashMap<Int, ArrayList<Int>>()
         for (i in 0 until nv) if (vch[i] >= 0 && fn[i] > 0) groups.getOrPut(orig[i]) { ArrayList(2) } += i
         var seamPairs = 0; var seamBefore = 0.0
+        // v0.114.0：折れた稜（30° 以上）の両側は光の当たり方が違うので、色をそろえない（天面が側面に合わせて真っ黒になった）。なめらかにつながる面の継ぎ目だけそろえる
+        val cn = if (planeSeg == null) null else Array(charts.size) { c -> val n = DoubleArray(3); for (t in charts[c]) { val q = m.positions; val i = F[t * 3] * 3; val j = F[t * 3 + 1] * 3; val k = F[t * 3 + 2] * 3
+            val x = ScanSurf.crossD(DoubleArray(3) { (q[j + it] - q[i + it]).toDouble() }, DoubleArray(3) { (q[k + it] - q[i + it]).toDouble() }); for (d in 0..2) n[d] += x[d] }; ScanSurf.unit(n) }
+        fun crease(a: Int, b: Int) = cn != null && planeSeg!![charts[vch[a]][0]].let { p -> p >= 0 && p != planeSeg[charts[vch[b]][0]] && planeSeg[charts[vch[b]][0]] >= 0 } && (0..2).sumOf { cn[vch[a]][it] * cn[vch[b]][it] } < 0.87
         for (g in groups.values) if (g.size > 1) for (x in g.indices) for (y in x + 1 until g.size) {
+            if (crease(g[x], g[y])) continue
             val a = g[x]; val b = g[y]; ia += a; ib += b; wt += SEAM_W
             for (ch in 0..2) tg += f[b * 3 + ch] - f[a * 3 + ch]
             seamPairs++; seamBefore += (0..2).sumOf { abs(f[a * 3 + it] - f[b * 3 + it]) } / 3

@@ -264,7 +264,7 @@ class ScanSurf {
         }
         surfs.forEach { it.id = IntArray(0) }
         // 前の曲面を大きい順に確かめて引き継ぐ
-        val old = surfs.sortedByDescending { it.n * min(it.hits, 5) }; surfs.clear()
+        val old = surfs.sortedByDescending { it.n * min(it.hits, 5) }.toMutableList(); surfs.clear()
         // 直線で囲まれた平面を先に取る。面から離れた点・輪郭の中の円の内側（凹み・出っ張り）は残す
         val round = axes.filter { it.rings.isNotEmpty() }
         for (f in faces) {
@@ -281,7 +281,9 @@ class ScanSurf {
             }
             if (hit.size < MIN_POINTS) continue
             val fr = frame(f.o.copyOf(), f.n); val s = Surf(Type.PLANE, fr[0], fr[1], fr[2], fr[3], DoubleArray(6)); s.face = true
-            old.firstOrNull { it.type == Type.PLANE && abs(it.ez[0] * f.n[0] + it.ez[1] * f.n[1] + it.ez[2] * f.n[2]) > 0.95 && abs(f.dist(it.o[0], it.o[1], it.o[2])) < 0.01 }?.let { s.hits = it.hits + 1 }
+            // v0.114.0：同じ面の前の回の像は、回数だけ引き継いで消す（残していたので、1 つの面が 2〜3 枚に重複していた：222515）
+            val prev = old.filter { it.type == Type.PLANE && abs(it.ez[0] * f.n[0] + it.ez[1] * f.n[1] + it.ez[2] * f.n[2]) > 0.95 && abs(f.dist(it.o[0], it.o[1], it.o[2])) < 0.01 }
+            prev.maxOfOrNull { it.hits }?.let { s.hits = it + 1 }; old.removeAll { it in prev && f.covers(it.o[0], it.o[1], it.o[2]) }
             s.hits = max(s.hits, CONFIRM); take(s, hit.toIntArray()); surfs += s
         }
         for (s in old) {

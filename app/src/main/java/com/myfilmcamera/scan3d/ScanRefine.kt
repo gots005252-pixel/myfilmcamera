@@ -1013,6 +1013,16 @@ object ScanRefine {
         return Result(t, m, log.toString(), keptRatio, tex)
     }
 
+    /** v0.114.0：外形の直方体が先に決まっているとき。深度・積み上げ・輪郭の交わりは通らず、面の上の部品 → 貼り付けだけ */
+    internal fun runBox(b: ScanBox.Fit, seen: List<ScanRound.Seen>, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, mid: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
+        val log = StringBuilder(); var t0 = System.nanoTime(); fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
+        progress("部品を探しています", 0, 1); recolor(b.mesh, imgs, threads)
+        val vox = max(0.0015f, size / 160); val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox * 4, depthMaxM = 3f), center, size)
+        val tex = try { val (tx, l) = shapeAndPaint(b.mesh, imgs, hiScale, hi, hi, if (System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, mid, center, size, b.mesh.positions.filterIndexed { i, _ -> i % 3 == 1 }.min(), lg) }, mid, b, seen) { lap(it) }
+            log.append(l); log.append(tx.log); lap("texture"); tx } catch (e: Exception) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
+        return Result(t, b.mesh, log.toString(), 1f, tex)
+    }
+
     /** 部品から作った面 m に写真を貼るだけ（v0.107.0、ScanLathe）。深度は使わないので一致は 1 とする */
     fun paint(m: Mesh, patches: List<ScanBake.Patch>, clear: Mesh?, imgs: List<Img>, center: FloatArray, size: Float, hiScale: Float, hi: (Int) -> Img?, threads: Int, progress: (String, Int, Int) -> Unit): Result {
         progress("写真を貼る", 0, 1)
@@ -1039,17 +1049,18 @@ object ScanRefine {
     private const val BAKE_VIEWS = 24
 
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
-    fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
         val log = StringBuilder()
         // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
-        val sp = if (System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
+        val sp = if (fixed != null || System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
         sp?.let { log.append(it.log) }
         // v0.102.0：直方体とみなせるなら、軸と寸法から作り直す
         // v0.113.0：写真の輪郭（960 幅）は、直方体の寸法・部品の検出で同じ物を使い回す（旧：面ごとに読み直していた）
         val mid = midHi ?: texHi; val seenMap = java.util.concurrent.ConcurrentHashMap<Int, ScanRound.Seen>()
+        given?.forEachIndexed { k, v -> seenMap[k] = v }
         fun seen(k: Int): ScanRound.Seen? = seenMap[k] ?: try { mid?.invoke(k)?.let { im -> val w = min(im.w, ScanLathe.WIDTH); val s1 = w.toDouble() / im.w; val c = im.k.centerOffset
             ScanRound.Seen(ScanLathe.view(im.rgb, im.w, im.h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) im.pose.r[it].toDouble() else im.pose.t[it - 9].toDouble() }, im.k.fx * s1, im.k.fy * s1, (im.k.cx - c + 0.5) * s1 - 0.5, (im.k.cy - c + 0.5) * s1 - 0.5)).also { seenMap[k] = it } } } catch (e: OutOfMemoryError) { null }
-        val bx = if (sp == null || System.getProperty("s3d.box") == "0") null else (if (mid == null) ScanBox.fit(sp.mesh, sp.plane, sp.planes, s) else if (!ScanBox.maybe(sp.mesh, sp.plane, sp.planes)) null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s, imgs.indices.let { java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> seen(k) }; it.mapNotNull { k -> seenMap[k] } })).also { log.append(ScanBox.lastLog) }
+        val bx = fixed ?: if (sp == null || System.getProperty("s3d.box") == "0") null else (if (mid == null) ScanBox.fit(sp.mesh, sp.plane, sp.planes, s) else if (!ScanBox.maybe(sp.mesh, sp.plane, sp.planes)) null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s, imgs.indices.let { java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> seen(k) }; it.mapNotNull { k -> seenMap[k] } })).also { log.append(ScanBox.lastLog) }
         val mesh = bx?.mesh ?: sp?.mesh ?: s; val plane = bx?.plane ?: sp?.plane; val planes = bx?.planes ?: sp?.planes
         // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
         var front: ScanFront.Out? = null
@@ -1068,7 +1079,9 @@ object ScanRefine {
         if (bx == null && texHi != null && System.getProperty("s3d.zoom") != "0") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
             try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
         // v0.112.0：網・枝のすき間から見える奥を、別の面に分ける（箱なら各面、ほかはまわりの 8 方向）
-        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null), imgs.map { it.pose }, { k -> (texPaint ?: texHi)!!(k) }, 4, log, front?.rims ?: emptyList()).also { lap("veil ${it?.layers?.size ?: 0}") } } catch (e: OutOfMemoryError) { log.append("veil failed: out of memory\n"); null }
+        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null).let { fr -> val rm = front?.rims ?: emptyList()
+            // v0.114.0：網は面の上の部品（輪）に張ってあるので、輪が見つかっていればその面だけを調べる（ほかの面は毎回「証拠なし」で 8 割の時間を使っていた）
+            fr.filter { f -> rm.isEmpty() || rm.any { r -> (0..2).sumOf { r[3 + it] * f.n[it] } > 0.97 } } }, imgs.map { it.pose }, { k -> (texPaint ?: texHi)!!(k) }, 4, log, front?.rims ?: emptyList()).also { lap("veil ${it?.layers?.size ?: 0}") } } catch (e: OutOfMemoryError) { log.append("veil failed: out of memory\n"); null }
         veil?.let { m0 = it.mesh; p0 = it.plane }
         val (fm, fp) = if (cards.isEmpty()) Pair(m0, p0) else ScanCard.attach(m0, p0, cards, log)
         val ph = texPaint ?: texHi; val signs = if (cards.isEmpty() || ph == null) emptyList() else try { ScanSign.compose(cards, fm, imgs, (imgs[0].w * hiScale + 0.5f).toInt(), ph, 4, log).also { lap("signs ${it.size}") } } catch (e: OutOfMemoryError) { log.append("signs failed: out of memory\n"); emptyList() }

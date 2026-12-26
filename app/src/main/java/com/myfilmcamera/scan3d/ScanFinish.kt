@@ -31,6 +31,8 @@ object ScanFinish {
     const val MIN_KEPT = 0.15f
     /** 写真 1 枚にこれだけ 3D の点があれば、特徴点の姿勢を信用する */
     const val FIRM_POINTS = 100
+    /** 弱い特徴点も拾う範囲：指定された箱のこの倍 */
+    const val ROI_GROW = 1.1f
     /** 静止画を色に使うのは、写真の 8 割以上（かつ 8 枚以上）に静止画があるとき */
     const val STILL_SHARE = 0.8f
     /** 静止画の補正は静止画の特徴点でヒープを使うのでスレッドを絞る */
@@ -119,7 +121,7 @@ object ScanFinish {
     }
 
     /** 試験用（-Ds3d.baonly=1）：同時の調整の結果だけを返すための例外。アプリでは使わない */
-    class BaOnly(val used: List<Int>, val ba: ScanBA.Result) : RuntimeException()
+    class BaOnly(val used: List<Int>, val ba: ScanBA.Result, val info: String = "") : RuntimeException()
 
     /** 板の検出を作業の幅（ScanMatch.WORK_WIDTH）の座標に直す。1 枚も無ければ null（板なしの撮影） */
     fun boardObs(src: Source, used: List<Int>): List<ScanBoard.Obs?>? {
@@ -169,10 +171,14 @@ object ScanFinish {
             ?: error("写真を読めません ${used[i]}")
 
         // 1) 特徴点
+        fun roi(p: Pose): FloatArray? { val q = FloatArray(3); val r = floatArrayOf(1e9f, 1e9f, -1e9f, -1e9f); val s2 = ScanMatch.WORK_WIDTH.toFloat() / ck.width; val h = inp.boxSize * ROI_GROW / 2
+            for (m in 0..7) { p.toCam(inp.boxCenter[0] + (if (m and 1 == 0) -h else h), inp.boxCenter[1] + (if (m and 2 == 0) -h else h), inp.boxCenter[2] + (if (m and 4 == 0) -h else h), q); if (q[2] < 0.05f) return null
+                val u = (ck.fx * q[0] / q[2] + ck.cx) * s2; val v = (ck.fy * q[1] / q[2] + ck.cy) * s2; r[0] = min(r[0], u); r[1] = min(r[1], v); r[2] = max(r[2], u); r[3] = max(r[3], v) }
+            return r }
         val done = AtomicInteger(0)
         val feats = parallel(recs.size, threads) { i ->
             val (px, w, h) = readPreview(i)
-            ScanMatch.extract(px, w, h).also { progress("特徴点", done.incrementAndGet(), recs.size) }
+            ScanMatch.extract(px, w, h, roi = if (System.getProperty("s3d.roi") == "0") null else roi(recs[i].pose)).also { progress("特徴点", done.incrementAndGet(), recs.size) }
         }
         val tF = System.nanoTime()
         // 2) 照合（ARCore の姿勢と箱の奥行きから線の近く＋姿勢に頼らない記述子の照合）
@@ -193,29 +199,46 @@ object ScanFinish {
             if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
             ba0
         }
-        if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba)
+        if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba, "features ${feats.sumOf { it.count } / feats.size}/img ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, System.nanoTime())} s")
+        // 3.2) 弱い点を、決まった姿勢で足す（姿勢は動かさない）。床・外形・削りの手がかりに使う
+        val shapeLog = StringBuilder()
+        val more = if (ba === ba0) null else try { ScanJointBA.extend(feats, ba, threads, shapeLog) } catch (e: OutOfMemoryError) { System.gc(); null }
+        for (f in feats) f.weak = null
+        val xyz = if (more == null) ba.xyz else ba.xyz + more.first
+        val obs3d = if (more == null) ba.obs3d else recs.indices.map { ba.obs3d[it] + more.second[it] }
         // 記述子は照合の後に捨てる（静止画の補正に使う写真は、組になった点の分だけ残す）
         ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && recs[i].stillPose != null }
         val tB = System.nanoTime()
 
-        // 3.5) 回転体（器・びん・ミルなど）なら、輪郭から軸と側面を求め、写真の位置もその物を基準に直す（v0.107.0）
+        // 3.4) 床と、写真の輪郭（960 幅。空きが少なければ 640）。外形・部品・回転体の検出で同じ物を使い回す
+        val fl = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY)
+        val floorY = fl?.y ?: inp.tableY
         val latheLog = StringBuilder()
-        fun findLathe(): ScanLathe.Result? = try {
-            // 輪郭の画像は 1 枚あたり 幅×高さ×2 バイト。空きが少なければ幅を落とす
+        fun outline(): List<ScanRound.Seen>? = try {
             System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
             val doneL = AtomicInteger(0)
-            val views = parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = raw.preview(used[i], previewSample) ?: readPreview(i); val s = pw.toDouble() / ScanMatch.WORK_WIDTH
+            parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = raw.preview(used[i], max(1, ck.width / ScanLathe.WIDTH)) ?: raw.preview(used[i], previewSample)!!; val s = pw.toDouble() / ScanMatch.WORK_WIDTH
                 val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose, zoomP(i))
-                progress("輪郭", doneL.incrementAndGet(), recs.size); ScanLathe.view(u.rgb, pw, ph, w) }
-            val s = views[0].w / ScanMatch.WORK_WIDTH.toDouble(); val fl0 = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY
+                progress("輪郭", doneL.incrementAndGet(), recs.size); val v = ScanLathe.view(u.rgb, pw, ph, w); val s1 = w / ScanMatch.WORK_WIDTH.toDouble()
+                ScanRound.Seen(v, ScanLathe.Cam(DoubleArray(12) { if (it < 9) ba.rot[i][it].toDouble() else ba.pos[i][it - 9].toDouble() }, ba.fx * s1, ba.fy * s1, (ba.cx + 0.5) * s1 - 0.5, (ba.cy + 0.5) * s1 - 0.5)) }
+        } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("輪郭：メモリ不足\n"); null }
+        var seen = outline()
+        // 3.5) 親を先に：外形が直方体なら式で決める（v0.114.0）。深度・積み上げ・輪郭の交わりと、静止画の補正は要らなくなる
+        val outer = if (seen == null || System.getProperty("s3d.outer") == "0") null else try { ScanOuter.find(xyz, inp.boxCenter, inp.boxSize, floorY, seen, shapeLog)?.let { ScanBox.of(it) } } catch (e: OutOfMemoryError) { System.gc(); null }
+        shapeLog.append("外形まで %.1f s\n".format((System.nanoTime() - tB) / 1e9))
+
+        // 3.6) 回転体（器・びん・ミルなど）なら、輪郭から軸と側面を求め、写真の位置もその物を基準に直す（v0.107.0）
+        fun findLathe(sn: List<ScanRound.Seen>): ScanLathe.Result? = try {
+            val views = sn.map { it.v }; val s = views[0].w / ScanMatch.WORK_WIDTH.toDouble()
             latheLog.append("輪郭の幅 ${views[0].w}\n")
             // 特徴点が写真ごとに十分あれば姿勢は確か（220745 は 1 枚 400〜500 点、残り 0.4 画素）。模様のない所（ミル 091942）では足りない
             val firm = ba.obs3d.count { it.size / 4 >= FIRM_POINTS } >= 0.8 * recs.size
             // firm なら、大きく動かして合わせる候補（ARCore）は最後に必ず却下されるので、初めから試さない（v0.113.0）
             ScanLathe.run(views, listOf("特徴点" to recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, "ARCore" to recs.map { it.pose }).let { if (firm) it.take(1) else it },
-                doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, fl0, threads, latheLog, firm) { i, n -> progress("回転体を探しています", i, n) }
+                doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, floorY, threads, latheLog, firm) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
-        val lathe = if (System.getProperty("s3d.lathe") == "0") null else findLathe()   // 輪郭の画像（約 90 MB）を抱えたままにしないよう関数に分ける
+        val lathe = if (outer != null || seen == null || System.getProperty("s3d.lathe") == "0") null else findLathe(seen!!)
+        if (outer == null) seen = null   // 輪郭の画像（約 90 MB）を抱えたままにしない
         fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])
 
         // 4) 歪み取り・静止画の補正（写真ごとに独立なので並列）。形はプレビュー（調整の姿勢）、直した静止画は貼り付けだけ
@@ -224,9 +247,9 @@ object ScanFinish {
         val doneU = AtomicInteger(0)
         val pairsU = parallel(recs.size, min(threads, STILL_THREADS)) { i ->
             val rec = recs[i]
-            val (pp, pw, ph) = readPreview(i)
+            val (pp, pw, ph) = (if (outer != null) src.preview(used[i], 2 * previewSample) else null) ?: readPreview(i)
             val col = ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
-            val stP = if (useStill) rec.stillPose else null
+            val stP = if (useStill && outer == null) rec.stillPose else null   // 静止画は輪郭の合わせ直しだけに使うので、外形が決まっていれば読まない
             if (stP != null) src.still(used[i], max(1, src.stillWidth(used[i]) / 1000))?.let { (sp, sw, sh) ->
                 val baP = Pose(ba.rot[i], ba.pos[i])
                 fixes[i] = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp, sw, sh, kBa,
@@ -247,10 +270,8 @@ object ScanFinish {
         val imgs = pairsU.indices.map { ScanPhoto.apply(pairsU[it].first, gains, it) }
 
         // 5) 床（調整の点から。ARCore の平面は黒い物のまわりで数 cm 浮く）と物のおおよその形（箱を物が入る大きさに）
-        val fl = ScanFloor.estimate(ba.xyz, inp.boxCenter, inp.boxSize, inp.tableY)
-        val floorY = fl?.y ?: inp.tableY
         val (bc0, bs0) = ScanFloor.grownBox(inp.boxCenter, inp.boxSize, floorY, FLOOR_MARGIN_M)
-        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(ba.xyz, bc0, bs0, floorY)
+        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(xyz, bc0, bs0, floorY)
         val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
 
         // 6) 形と貼り付け。貼り付けは元の大きさの写真（静止画は直した姿勢と色の表）
@@ -268,15 +289,16 @@ object ScanFinish {
         // v0.85.0：貼り付けはプレビューを元の大きさ（静止画と同じ 1920×1080）で、同時の調整の姿勢で。
         //  静止画は補正した姿勢・色の表がわずかにずれ、シールの裂け・ドームの筋が出た（091358）。静止画は輪郭の合わせ直しだけに使う
         val texPaint: (Int) -> ScanRefine.Img? = { i -> load(i, false, 1) }
-        val r = if (lathe != null) ScanRefine.paint(lathe.mesh, lathe.patches, lathe.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
-            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(ba.obs3d, ba.pos)),
-            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(ba.obs3d, ba.pos, ba.fx), progress, texPaint,
+        val r = if (outer != null) ScanRefine.runBox(outer, seen!!, imgs, bc, bs, ck.width.toFloat() / refW, texPaint, { i -> load(i, false, 2) }, min(threads, 4), progress)
+            else if (lathe != null) ScanRefine.paint(lathe.mesh, lathe.patches, lathe.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
+            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(obs3d, ba.pos)),
+            hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(obs3d, ba.pos, ba.fx), progress, texPaint,
             { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) })
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
         val log = "segments $segCounts imgs ${recs.size}/${inp.photos.size} width $refW features ${feats.sumOf { it.count } / max(1, feats.size)}/img " +
             "pairs ${pairs.size} (free ${free.size}) threads $threads features ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, tB)} s total ${sec(t0, System.nanoTime())} s\n" +
             "heap after refine %d/%d MB\n".format(Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }, Runtime.getRuntime().maxMemory() shr 20) +
-            breathLog + ba.log + "# 回転体\n" + latheLog + undistortLog + fixLog + ScanPhoto.log(gains) +
+            breathLog + ba.log + "# 外形\n" + shapeLog + "# 回転体\n" + latheLog + undistortLog + fixLog + ScanPhoto.log(gains) +
             (fl?.log ?: "floor not found (ARCore %.4f)\n".format(inp.tableY)) + (shape?.log ?: "prior none\n") +
             "box size %.3f (tapped %.3f)\n".format(bs, inp.boxSize) + r.log + "kept %.2f (use if >= %.2f)\n".format(r.kept, MIN_KEPT)
         return Output(r, used, ba, lathe?.solids?.get(0)?.let { (it.o[1] + it.h[0] * it.d[1]).toFloat() } ?: floorY, fl != null || lathe != null, recs.indices.map { if (lathe != null) posed(it) else poseOf(it) }, recs.indices.map { stillOk(it) }, useStill, feats.map { it.kp }, log)

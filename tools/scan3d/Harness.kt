@@ -77,8 +77,11 @@ fun main(args: Array<String>) {
     } catch (b: ScanFinish.BaOnly) {  // -Ds3d.baonly=1：同時の調整までで止め、姿勢だけ書く（撮影中に裏で回す試験用）
         File(out, "poses.txt").printWriter().use { w -> b.used.forEachIndexed { i, k -> w.println(ph[k].first + " " + b.ba.rot[i].joinToString(" ") + " " + b.ba.pos[i].joinToString(" ")) }
             w.println("K ${b.ba.fx} ${b.ba.fy} ${b.ba.cx} ${b.ba.cy} ${b.ba.k1} ${b.ba.k2}") }
+        val ba = b.ba; File(out, "ba.bin").outputStream().use { w -> val bb = java.nio.ByteBuffer.allocate(ba.xyz.size * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN); ba.xyz.forEach { bb.putFloat(it) }; w.write(bb.array()) }
+        File(out, "obs.txt").printWriter().use { w -> ba.obs3d.forEachIndexed { i, c -> var j = 0; while (j < c.size) { w.println("$i 0 0 ${c[j + 1]} ${c[j + 2]} ${c[j + 3]}"); j += 4 } } }
+        File(out, "intr.txt").writeText("${ba.fx} ${ba.fy}"); File(out, "floor.txt").writeText("${ScanFloor.estimate(ba.xyz, floatArrayOf(box[0], box[1], box[2]), box[3], 0f)?.y ?: 0f}")
         print(b.ba.log.lines().filter { it.startsWith("joint") }.joinToString("\n", postfix = "\n"))
-        println("baonly imgs ${b.used.size}/${ph.size} ${"%.1f".format((System.nanoTime() - t0) / 1e9)} s"); return
+        println(b.info); println("baonly imgs ${b.used.size}/${ph.size} ${"%.1f".format((System.nanoTime() - t0) / 1e9)} s"); return
     }
     print(o.log)
     val ba = o.ba

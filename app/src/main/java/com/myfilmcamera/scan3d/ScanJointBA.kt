@@ -27,6 +27,9 @@ object ScanJointBA {
     const val HUBER_PX = 1.0
     const val OUTLIER_PX = 2.0
     const val ITERS = 25
+    const val STRONG_MIN = 40
+    /** 費用の減りがこの割合を切ったら止める（1 回目は外れ値を除く前なので粗く）。1e-6 では 25＋13 回、これで 6＋5 回。箱の輪郭との合いは同じ（222515） */
+    const val STOP1 = 1e-3; const val STOP2 = 1e-4
     /** 板の角の外れ（作業の幅の px）。検出の取り違え（記号の誤読）を捨てる */
     const val BOARD_OUTLIER_PX = 3.0
     /** 直前の照合の組（記述子を残す点を決めるのに使う） */
@@ -63,6 +66,33 @@ object ScanJointBA {
         val pairs = given ?: (matchAll(und, cand, init.rot, init.pos, k, threads, progress) + extra).also { lastPairs = it }
         log.append("joint: candidate pairs ${cand.size} matched ${pairs.size} (free ${extra.size}) matches ${pairs.sumOf { it.m.size / 2 }} %.1f s\n".format((System.nanoTime() - t0) / 1e9))
         // 2) 追跡（同じ写真の点が 2 つ入るものは捨てる）
+        val (trackImg, trackFeat) = tracks(n, feats, pairs)
+        log.append("joint: tracks ${trackImg.size} (len>=3 ${trackImg.count { it.size >= 3 }})\n")
+        // 3) 最小二乗
+        // v0.114.0：姿勢は 3 枚以上に写った点（強い点）だけで決め、2 枚だけの点は決まった姿勢で最後に 1 度だけ交会する（繰り返しに入れない）。
+        // 強い点が STRONG_MIN 未満の写真は、2 枚だけの点も姿勢に使う
+        val sn = IntArray(n); for (t in trackImg) if (t.size >= 3) for (i in t) sn[i]++
+        val (strong, weak) = trackImg.indices.partition { t -> trackImg[t].size >= 3 || board != null || trackImg[t].any { sn[it] < STRONG_MIN } }
+        val st = State(n, init, threads); st.fixK = fixK
+        st.setTracks(strong.map { trackImg[it] }, strong.map { trackFeat[it] }, feats)
+        st.triangulate()
+        st.prefilter(8.0)
+        if (board != null) st.setBoard(board)?.let { log.append(it) }
+        var it1 = st.lm(iters, STOP1)
+        st.removeOutliers(OUTLIER_PX)
+        st.removeBoardOutliers(BOARD_OUTLIER_PX)
+        val it2 = st.lm(iters, STOP2)
+        val rep = st.reprojMedian()
+        st.boardLog()?.let { log.append(it) }
+        log.append("joint: obs ${st.nObs} points ${st.nP} iters $it1+$it2 reproj med %.3f px fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f move med %.1f mm max %.1f mm %.1f s\n".format(
+            rep, st.K[0], st.K[1], st.K[2], st.K[3], st.K[4], st.K[5], st.moveMed() * 1000, st.moveMax() * 1000, (System.nanoTime() - t0) / 1e9))
+        val r = st.result("", rep); val w = State(n, r); w.setTracks(weak.map { trackImg[it] }, weak.map { trackFeat[it] }, feats); w.triangulate(); w.prefilter(OUTLIER_PX); val e = w.result("", rep)
+        log.append("joint: 後から交会した点 ${w.nP}/${weak.size}\n")
+        return ScanBA.Result(r.rot, r.pos, r.fx, r.fy, r.cx, r.cy, r.k1, r.k2, rep, r.points + e.points, init.log + log.toString(), r.xyz + e.xyz, List(n) { r.obs3d[it] + e.obs3d[it] })
+    }
+
+    /** 組をつないで、同じ点の観測のまとまり（写真の番号, 特徴点の番号）にする */
+    private fun tracks(n: Int, feats: List<ScanMatch.Features>, pairs: List<ScanBA.Pair>): kotlin.Pair<List<IntArray>, List<IntArray>> {
         val base = IntArray(n + 1); for (i in 0 until n) base[i + 1] = base[i] + feats[i].count
         val parent = IntArray(base[n]) { it }
         fun root(x0: Int): Int { var x = x0; while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x] }; return x }
@@ -88,22 +118,26 @@ object ScanJointBA {
             val ims = IntArray(g.size) { imgOf(g[it]) }
             trackImg += ims; trackFeat += IntArray(g.size) { g[it] - base[ims[it]] }
         }
-        log.append("joint: tracks ${trackImg.size} (len>=3 ${trackImg.count { it.size >= 3 }})\n")
-        // 3) 最小二乗
-        val st = State(n, init); st.fixK = fixK
-        st.setTracks(trackImg, trackFeat, feats)
-        st.triangulate()
-        st.prefilter(8.0)
-        if (board != null) st.setBoard(board)?.let { log.append(it) }
-        var it1 = st.lm(iters)
-        st.removeOutliers(OUTLIER_PX)
-        st.removeBoardOutliers(BOARD_OUTLIER_PX)
-        val it2 = st.lm(iters)
-        val rep = st.reprojMedian()
-        st.boardLog()?.let { log.append(it) }
-        log.append("joint: obs ${st.nObs} points ${st.nP} iters $it1+$it2 reproj med %.3f px fx %.1f fy %.1f cx %.1f cy %.1f k1 %.4f k2 %.4f move med %.1f mm max %.1f mm %.1f s\n".format(
-            rep, st.K[0], st.K[1], st.K[2], st.K[3], st.K[4], st.K[5], st.moveMed() * 1000, st.moveMax() * 1000, (System.nanoTime() - t0) / 1e9))
-        return st.result(init.log + log.toString(), rep)
+        return trackImg to trackFeat
+    }
+
+    /** extend の組：視線の角度がこの範囲で近い順に EXT_PAIRS 枚 */
+    const val EXT_MIN_DEG = 3.0; const val EXT_MAX_DEG = 40.0; const val EXT_PAIRS = 10; const val EXT_MIN_LEN = 3; const val EXT_PX = 1.5
+
+    /**
+     * v0.114.0：姿勢が決まった後で、弱い特徴点（Features.weak、物の範囲だけ）を足す。姿勢は動かさない（弱い点を姿勢に混ぜると、
+     * 箱の輪郭との合いが 0.89→0.86 に悪化した：222515）。エピポーラ線の ±EPI_PX だけで照合 → 1 点ずつ交会（線形の 3×3）→ 外れを捨てる。
+     * 誤りを防ぐため EXT_MIN_LEN 枚以上で合う点だけ。戻り値は点（x, y, z の並び）と、写真ごとの観測（番号は −1、x, y, z）
+     */
+    fun extend(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int, log: StringBuilder): kotlin.Pair<FloatArray, List<FloatArray>>? {
+        val t0 = System.nanoTime(); val n = feats.size; val wf = feats.map { it.weak ?: return null }
+        val und = wf.map { f -> ScanMatch.Features(undistort(f.kp, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2), f.des, f.width, f.height) }
+        val cand = HashSet<kotlin.Pair<Int, Int>>(); val lo = cos(Math.toRadians(EXT_MAX_DEG)); val hi = cos(Math.toRadians(EXT_MIN_DEG))
+        for (a in 0 until n) (0 until n).filter { it != a }.map { b -> val p = ba.rot[a]; val q = ba.rot[b]; b to p[2] * q[2] + p[5] * q[5] + p[8] * q[8] }.filter { it.second > lo && it.second < hi }.sortedByDescending { it.second }.take(EXT_PAIRS).forEach { (b, _) -> cand += min(a, b) to max(a, b) }
+        val pairs = matchAll(und, cand.toList(), ba.rot, ba.pos, doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy), threads) { _, _ -> }
+        val (ti, tf) = tracks(n, wf, pairs); val w = State(n, ba); w.setTracks(ti, tf, wf); w.triangulate(); w.prefilter(EXT_PX, EXT_MIN_LEN); val r = w.result("", 0.0)
+        log.append("弱い点 ${wf.sumOf { it.count } / n}/枚 組 ${pairs.size}/${cand.size} まとまり ${ti.size} → 採用 ${w.nP} 点 %.1f s\n".format((System.nanoTime() - t0) / 1e9))
+        return r.xyz to r.obs3d.map { o -> FloatArray(o.size) { if (it % 4 == 0) -1f else o[it] } }
     }
 
     const val WIDE_PX = 24.0       // 比率の 2 番目を探す帯（狭い帯の外の似た点も競争相手にする）
@@ -122,7 +156,7 @@ object ScanJointBA {
     }
 
     /** エピポーラ線（歪みを除いた座標）に沿って探す。狭い帯（EPI_PX）の一番近い点を、広い帯（WIDE_PX）の 2 番目と比べる */
-    private fun guided(fa: ScanMatch.Features, fb: ScanMatch.Features, gb: Grid, Ra: FloatArray, pa: FloatArray, Rb: FloatArray, pb: FloatArray, k: DoubleArray): IntArray {
+    private fun guided(fa: ScanMatch.Features, fb: ScanMatch.Features, gb: Grid, Ra: FloatArray, pa: FloatArray, Rb: FloatArray, pb: FloatArray, k: DoubleArray, only: BooleanArray? = null): IntArray {
         val out = IntArray(fa.count) { -1 }
         val ob = DoubleArray(3) { r -> (Rb[r] * (pa[0] - pb[0]) + Rb[3 + r] * (pa[1] - pb[1]) + Rb[6 + r] * (pa[2] - pb[2])).toDouble() }
         val M = DoubleArray(9) { val r = it / 3; val c = it % 3; (Rb[r] * Ra[c] + Rb[3 + r] * Ra[3 + c] + Rb[6 + r] * Ra[6 + c]).toDouble() }
@@ -131,6 +165,7 @@ object ScanJointBA {
         fun proj(zz: Double, o: DoubleArray): Boolean { val X = ob[0] + d[0] * zz; val Y = ob[1] + d[1] * zz; val Z = ob[2] + d[2] * zz; if (Z < 0.03) return false; o[0] = fx * X / Z + cx; o[1] = fy * Y / Z + cy; return true }
         val da = fa.des; val db = fb.des
         for (i in 0 until fa.count) {
+            if (only != null && !only[i]) continue
             val u = (fa.kp[i * 2] - cx) / fx; val v = (fa.kp[i * 2 + 1] - cy) / fy
             for (r in 0..2) d[r] = M[r * 3] * u + M[r * 3 + 1] * v + M[r * 3 + 2]
             var zn = 0.08; val zf = 4.0
@@ -172,7 +207,8 @@ object ScanJointBA {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads)); val done = java.util.concurrent.atomic.AtomicInteger(0)
         val futs = pairs.map { (a, b) -> pool.submit<ScanBA.Pair?> {
             val ab = guided(f[a], f[b], grids[b], rot[a], pos[a], rot[b], pos[b], k)
-            val ba = guided(f[b], f[a], grids[a], rot[b], pos[b], rot[a], pos[a], k)
+            val back = BooleanArray(f[b].count); for (j in ab) if (j >= 0) back[j] = true   // 逆向きは選ばれた点だけ（結果は同じ）
+            val ba = guided(f[b], f[a], grids[a], rot[b], pos[b], rot[a], pos[a], k, back)
             val o = ArrayList<Int>(); for (i in ab.indices) { val j = ab[i]; if (j >= 0 && ba[j] == i) { o += i; o += j } }
             progress(done.incrementAndGet(), pairs.size)
             if (o.size >= 2 * MIN_MATCHES) ScanBA.Pair(a, b, o.toIntArray()) else null
@@ -185,7 +221,7 @@ object ScanJointBA {
         fun addUnique(v: Int) { for (i in 0 until size) if (a[i] == v) return; if (size == a.size) a = a.copyOf(size * 2); a[size++] = v }
     }
 
-    private class State(val n: Int, init: ScanBA.Result) {
+    private class State(val n: Int, init: ScanBA.Result, val threads: Int = 1) {
         val R = Array(n) { i -> DoubleArray(9) { init.rot[i][it].toDouble() } }        // カメラ→世界
         val C = Array(n) { i -> DoubleArray(3) { init.pos[i][it].toDouble() } }
         val C0 = Array(n) { i -> DoubleArray(3) { init.pos[i][it].toDouble() } }
@@ -286,18 +322,18 @@ object ScanJointBA {
             return true
         }
 
-        fun prefilter(thr: Double) {
+        fun prefilter(thr: Double, minLen: Int = 2) {
             val e = DoubleArray(2); val keep = BooleanArray(nObs)
             for (q in 0 until nObs) keep[q] = residual(q, R, C, P, K, e) && sqrt(e[0] * e[0] + e[1] * e[1]) < thr
-            compact(keep)
+            compact(keep, minLen)
         }
         fun removeOutliers(thr: Double) = prefilter(thr)
 
-        private fun compact(keep: BooleanArray) {
+        private fun compact(keep: BooleanArray, minLen: Int) {
             val ti = ArrayList<IntArray>(); val tf = ArrayList<IntArray>(); val np = ArrayList<Double>()
             for (t in 0 until nP) {
                 val qs = (tStart[t] until tStart[t + 1]).filter { keep[it] }
-                if (qs.size < 2) continue
+                if (qs.size < minLen) continue
                 ti += IntArray(qs.size) { obsImg[qs[it]] }; tf += IntArray(qs.size) { obsFeat[qs[it]] }
                 for (r in 0..2) np += P[t * 3 + r]
                 // u, v は特徴点の位置のまま
@@ -323,7 +359,7 @@ object ScanJointBA {
             return s
         }
 
-        fun lm(iters: Int): Int {
+        fun lm(iters: Int, stop: Double): Int {
             var lam = 1e-3; var c0 = cost(R, C, P, K) + boardCost(R, C, K, Rb, tb); var used = 0
             val NB = if (hasBoard) 6 else 0
             val NN = 6 * n + 6 + NB
@@ -459,25 +495,23 @@ object ScanJointBA {
                         for (i in 0 until n) for (b in 0 until 6) { val v = Ucb[i * 36 + b * 6 + a]; S[(i * 6 + b) * NN + B0 + a] = v; S[(B0 + a) * NN + i * 6 + b] = v }
                     } }
                 // Schur：S -= W V^-1 W^T（同じ点の観測の組）、g -= W V^-1 gp
-                val WV = DoubleArray(18); val KV = DoubleArray(18)
-                for (t in 0 until nP) {
-                    val vi = Vinv; val o = t * 9
-                    // K 行
-                    for (a in 0 until 6) for (b in 0 until 3) { var s = 0.0; for (c in 0 until 3) s += Wkp[t * 18 + a * 3 + c] * vi[o + c * 3 + b]; KV[a * 3 + b] = s }
-                    for (a in 0 until 6) { var s = 0.0; for (b in 0 until 3) s += KV[a * 3 + b] * gp[t * 3 + b]; g[6 * n + a] -= s
-                        for (b in 0 until 6) { var s2 = 0.0; for (c in 0 until 3) s2 += KV[a * 3 + c] * Wkp[t * 18 + b * 3 + c]; S[(6 * n + a) * NN + 6 * n + b] -= s2 } }
-                    for (qa in tStart[t] until tStart[t + 1]) {
-                        val ia = obsImg[qa]
-                        for (a in 0 until 6) for (b in 0 until 3) { var s = 0.0; for (c in 0 until 3) s += Wq[qa * 18 + a * 3 + c] * vi[o + c * 3 + b]; WV[a * 3 + b] = s }
-                        for (a in 0 until 6) { var s = 0.0; for (b in 0 until 3) s += WV[a * 3 + b] * gp[t * 3 + b]; g[ia * 6 + a] -= s }
-                        // cam-K
-                        for (a in 0 until 6) for (b in 0 until 6) { var s = 0.0; for (c in 0 until 3) s += WV[a * 3 + c] * Wkp[t * 18 + b * 3 + c]; S[(ia * 6 + a) * NN + 6 * n + b] -= s; S[(6 * n + b) * NN + ia * 6 + a] -= s }
-                        for (qb in tStart[t] until tStart[t + 1]) {
-                            val ib = obsImg[qb]
-                            for (a in 0 until 6) for (b in 0 until 6) { var s = 0.0; for (c in 0 until 3) s += WV[a * 3 + c] * Wq[qb * 18 + b * 3 + c]; S[(ia * 6 + a) * NN + ib * 6 + b] -= s }
-                        }
-                    }
-                }
+                // v0.114.0：点ごとに独立なので、点を threads 組に分けて並列に足す。S は対称なので上三角（ib ≥ ia）だけ計算して写す
+                fun schur(t0: Int, t1: Int, S: DoubleArray, g: DoubleArray) { val WV = DoubleArray(18); val KV = DoubleArray(18); val vi = Vinv
+                    for (t in t0 until t1) { val o = t * 9
+                        for (a in 0 until 6) for (b in 0 until 3) { var s = 0.0; for (c in 0 until 3) s += Wkp[t * 18 + a * 3 + c] * vi[o + c * 3 + b]; KV[a * 3 + b] = s }
+                        for (a in 0 until 6) { var s = 0.0; for (b in 0 until 3) s += KV[a * 3 + b] * gp[t * 3 + b]; g[6 * n + a] -= s
+                            for (b in 0 until 6) { var s2 = 0.0; for (c in 0 until 3) s2 += KV[a * 3 + c] * Wkp[t * 18 + b * 3 + c]; S[(6 * n + a) * NN + 6 * n + b] -= s2 } }
+                        for (qa in tStart[t] until tStart[t + 1]) { val ia = obsImg[qa]
+                            for (a in 0 until 6) for (b in 0 until 3) { var s = 0.0; for (c in 0 until 3) s += Wq[qa * 18 + a * 3 + c] * vi[o + c * 3 + b]; WV[a * 3 + b] = s }
+                            for (a in 0 until 6) { var s = 0.0; for (b in 0 until 3) s += WV[a * 3 + b] * gp[t * 3 + b]; g[ia * 6 + a] -= s }
+                            for (a in 0 until 6) for (b in 0 until 6) { var s = 0.0; for (c in 0 until 3) s += WV[a * 3 + c] * Wkp[t * 18 + b * 3 + c]; S[(ia * 6 + a) * NN + 6 * n + b] -= s }
+                            for (qb in tStart[t] until tStart[t + 1]) { val ib = obsImg[qb]; if (ib < ia) continue; val w = qb * 18
+                                for (a in 0 until 6) { val w0 = WV[a * 3]; val w1 = WV[a * 3 + 1]; val w2 = WV[a * 3 + 2]; val r = (ia * 6 + a) * NN + ib * 6
+                                    for (b in 0 until 6) S[r + b] -= w0 * Wq[w + b * 3] + w1 * Wq[w + b * 3 + 1] + w2 * Wq[w + b * 3 + 2] } } } } }
+                val nt = min(max(1, threads), 6)
+                if (nt == 1) schur(0, nP, S, g) else java.util.stream.IntStream.range(0, nt).parallel().mapToObj { k -> val s1 = DoubleArray(NN * NN); val g1 = DoubleArray(NN); schur((nP.toLong() * k / nt).toInt(), (nP.toLong() * (k + 1) / nt).toInt(), s1, g1); s1 to g1 }
+                    .collect(java.util.stream.Collectors.toList()).forEach { (s1, g1) -> for (q in S.indices) S[q] += s1[q]; for (q in g.indices) g[q] += g1[q] }
+                for (r in 0 until 6 * n) for (c in 6 * (r / 6 + 1) until 6 * n + 6) S[c * NN + r] = S[r * NN + c]
                 for (a in 0 until NN) S[a * NN + a] += 1e-3
                 val dx = cholSolve(S, g, NN)
                 if (dx == null) { lam *= 10; continue }
@@ -500,7 +534,7 @@ object ScanJointBA {
                     for (i in 0 until n) { R[i] = R2[i]; C[i] = C2[i] }
                     System.arraycopy(P2, 0, P, 0, P.size); System.arraycopy(K2, 0, K, 0, 6)
                     val rel = (c0 - c1) / c0; c0 = c1; lam = max(lam / 3, 1e-7)
-                    if (rel < 1e-6) break
+                    if (rel < stop) break
                 } else lam *= 5
                 if (lam > 1e8) break
             }

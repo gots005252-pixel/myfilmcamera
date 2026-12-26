@@ -2,6 +2,8 @@ package com.myfilmcamera.scan3d
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -412,25 +414,63 @@ class Scan3dTest {
         }
     }
 
-    /** v0.113.0：前の縦の稜 2 本だけ半径 10 mm の箱（120×140×190 mm）。粗い箱を 1〜2 mm ずらして渡し、写真の輪郭から面と丸みが戻るか */
-    @Test fun roundFoundFromOutlines() {
-        val hx = 0.07; val hy = 0.095; val hz = 0.06; val r = 0.010; val pts = ArrayList<FloatArray>()
+    /** 前の縦の稜 2 本だけ丸い箱の輪郭（48 枚） */
+    private fun roundedBoxViews(hx: Double, hy: Double, hz: Double, r: Double): List<ScanRound.Seen> {
+        val pts = ArrayList<FloatArray>()
         for (y in doubleArrayOf(-hy, hy)) { for (sx in intArrayOf(-1, 1)) { pts += floatArrayOf((sx * hx).toFloat(), y.toFloat(), (-hz).toFloat())
             for (i in 0..12) { val a = PI / 2 * i / 12; pts += floatArrayOf((sx * (hx - r + r * cos(a))).toFloat(), y.toFloat(), (hz - r + r * sin(a)).toFloat()) } } }
+        return hullViews(pts)
+    }
+
+    private fun cylinderViews(r: Double, hy: Double) = hullViews((0 until 96).map { val a = 2 * PI * it / 48; floatArrayOf((r * cos(a)).toFloat(), (if (it < 48) hy else -hy).toFloat(), (r * sin(a)).toFloat()) })
+
+    private fun hullViews(pts: List<FloatArray>): List<ScanRound.Seen> {
         val w = 960; val h = 540; val f = 700f; val q = FloatArray(3)
-        val seen = (0 until 48).map { i -> val a = 2 * PI * i / 48 + 0.03; val el = if (i % 3 == 0) 0.25f else if (i % 3 == 1) 0.45f else 0.02f
+        return (0 until 48).map { i -> val a = 2 * PI * i / 48 + 0.03; val el = if (i % 3 == 0) 0.25f else if (i % 3 == 1) 0.45f else 0.02f
             val pose = Pose.lookAt(floatArrayOf((0.45 * sin(a)).toFloat(), el, (0.45 * cos(a)).toFloat()), floatArrayOf(0f, 0f, 0f))
             val uv = pts.map { pose.toCam(it[0], it[1], it[2], q); doubleArrayOf((q[0] / q[2] * f + w / 2).toDouble(), (q[1] / q[2] * f + h / 2).toDouble()) }.sortedWith(compareBy({ it[0] }, { it[1] }))
             // 凸包（単調な鎖）を塗る
             fun half(l: List<DoubleArray>): List<DoubleArray> { val o = ArrayList<DoubleArray>(); for (c in l) { while (o.size > 1) { val x = o[o.size - 2]; val y = o.last(); if ((y[0] - x[0]) * (c[1] - x[1]) - (y[1] - x[1]) * (c[0] - x[0]) <= 0) o.removeAt(o.size - 1) else break }; o += c }; return o.dropLast(1) }
             val hull = half(uv) + half(uv.reversed()); val m = ScanEdgeHull.fillPoly(FloatArray(hull.size * 2) { hull[it / 2][it % 2].toFloat() }, w, h)
             ScanRound.Seen(ScanLathe.view(IntArray(w * h) { if (m[it].toInt() != 0) 0x202020 else 0xB0A080 }, w, h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) pose.r[it].toDouble() else pose.t[it - 9].toDouble() }, f.toDouble(), f.toDouble(), w / 2.0, h / 2.0)) }
+    }
+
+    /** v0.113.0：前の縦の稜 2 本だけ半径 10 mm の箱（120×140×190 mm）。粗い箱を 1〜2 mm ずらして渡し、写真の輪郭から面と丸みが戻るか */
+    @Test fun roundFoundFromOutlines() {
+        val hx = 0.07; val hy = 0.095; val hz = 0.06; val r = 0.010; val seen = roundedBoxViews(hx, hy, hz, r)
         val ax = arrayOf(doubleArrayOf(1.0, 0.0, 0.0), doubleArrayOf(0.0, 1.0, 0.0), doubleArrayOf(0.0, 0.0, 1.0))
         val pos = arrayOf(doubleArrayOf(-hx - 0.0015, hx + 0.001), doubleArrayOf(-hy, hy + 0.002), doubleArrayOf(-hz + 0.0015, hz)); val log = StringBuilder()
         val rad = ScanRound.fit(ax, pos, seen, log)!!; println(log)
         for ((k, v) in listOf(hx, hy, hz).withIndex()) for (s in 0..1) assertEquals("$k $s $log", if (s == 0) -v else v, pos[k][s], 0.0011)
         // 縦（y）の稜：e の下の桁が z、上の桁が x。前（z+）の 2 本だけ丸い
         for (k in 0..2) for (e in 0..3) assertEquals("$k $e $log", if (k == 1 && e and 1 == 1) r else 0.0, rad[k][e], 0.0021)
+    }
+
+    /** v0.114.0：表面のまばらな点（3 割は外れた点）と輪郭だけから、箱の寸法と丸みが出るか。円柱は「箱」にしないか */
+    @Test fun outerBoxFromSparsePoints() {
+        val rnd = Random(3); val hx = 0.07; val hy = 0.095; val hz = 0.06; val seen = roundedBoxViews(hx, hy, hz, 0.010); val half = doubleArrayOf(hx, hy, hz); val log = StringBuilder()
+        val pts = FloatArray(600 * 3); val c = FloatArray(3)
+        for (i in 0 until 600) { val p = DoubleArray(3) { (rnd.nextDouble() * 2 - 1) * half[it] }
+            if (i % 10 < 7) { val k = if (i % 5 == 0) 1 else if (i % 2 == 0) 0 else 2; p[k] = half[k] * (if (k == 1 || rnd.nextBoolean()) 1 else -1) + rnd.nextGaussian() * 0.001 }
+            for (k in 0..2) pts[i * 3 + k] = p[k].toFloat() }
+        val b = ScanOuter.find(pts, c, 0.25f, -0.095f, seen, log); println(log)
+        assertNotNull("$log", b)
+        val d = (0..2).map { b!!.size(it) }.sorted(); for ((x, y) in d.zip(listOf(0.12, 0.14, 0.19))) assertEquals("$log", y, x, 0.0021)
+        assertEquals("$log", 2, b!!.rad.sumOf { e -> e.count { it > 0.007 } })
+        val cyl = FloatArray(600 * 3); for (i in 0 until 600) { val a = rnd.nextDouble() * 2 * PI; cyl[i * 3] = (0.06 * cos(a)).toFloat(); cyl[i * 3 + 1] = ((rnd.nextDouble() * 2 - 1) * hy).toFloat(); cyl[i * 3 + 2] = (0.06 * sin(a)).toFloat() }
+        val o = ScanOuter.find(cyl, c, 0.25f, -0.095f, cylinderViews(0.06, hy), log); println(log)
+        assertNull("$log", o)
+    }
+
+    /** v0.114.0：深度の荒れた同じ面（黒い板）を続けて見ても、面が重複して残らないか */
+    @Test fun sameFaceKeptOnce() {
+        val rnd = Random(5); val sf = ScanSurf(); val c = listOf(doubleArrayOf(-0.07, -0.09, 0.0), doubleArrayOf(0.07, -0.09, 0.0), doubleArrayOf(0.07, 0.09, 0.0), doubleArrayOf(-0.07, 0.09, 0.0))
+        for (r in 0 until 6) { val n = 1200; val p = FloatArray(n * 3); val q = FloatArray(n * 3)
+            for (i in 0 until n) { p[i * 3] = ((rnd.nextDouble() - 0.5) * 0.13).toFloat(); p[i * 3 + 1] = ((rnd.nextDouble() - 0.5) * 0.17).toFloat(); p[i * 3 + 2] = (rnd.nextGaussian() * 0.005).toFloat()
+                val v = ScanSurf.unit(doubleArrayOf(rnd.nextGaussian() * 0.5, rnd.nextGaussian() * 0.5, 1.0)); for (k in 0..2) q[i * 3 + k] = v[k].toFloat() }
+            val f = ScanFace.Face(doubleArrayOf(0.001 * (r % 2), 0.0, 0.001 * (r % 3)), doubleArrayOf(0.0, 0.0, 1.0), c.map { doubleArrayOf(it[0], it[1], 0.001 * (r % 3)) }, 0.0252, listOf(0, 1, 2, 3))
+            sf.update(Mesh(p, q, IntArray(n), FloatArray(n) { 9f }, IntArray(0)), -1f, 0.003f, listOf(f))
+            assertEquals("$r", 1, sf.surfs.count { it.face }) }
     }
 
     /** v0.113.0：投影の微分の式が、数値微分と合うか */

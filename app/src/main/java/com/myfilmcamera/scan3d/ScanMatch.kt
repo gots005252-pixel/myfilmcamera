@@ -23,6 +23,8 @@ object ScanMatch {
     const val DETECT_WIDTH = 1280
     const val CONTRAST = 0.02
     const val EPI_PX = 16.0
+    /** 弱い点の下限（物の範囲だけ）。姿勢には使わず、決まった姿勢で後から足す（ScanJointBA.extend） */
+    val CONTRAST_IN = System.getProperty("s3d.cin")?.toDouble() ?: 0.005
     private const val CELL = 16
 
     class Features(val kp: FloatArray, des: FloatArray, val width: Int, val height: Int) {
@@ -30,6 +32,8 @@ object ScanMatch {
         var des: FloatArray = des
             private set
         val count get() = kp.size / 2
+        /** 物の範囲で拾った弱い点（姿勢には使わない）。使い終わったら null に */
+        var weak: Features? = null
         /** 記述子を残している特徴点の番号（null＝全部）。[keepDescriptors] の後は des がこの順に詰まっている */
         var desIdx: IntArray? = null
             private set
@@ -43,7 +47,7 @@ object ScanMatch {
     }
 
     /** ARGB の画素（w×h）を横 WORK_WIDTH の灰色（0〜1）に面積平均で縮めて特徴点を取る */
-    fun extract(px: IntArray, w: Int, h: Int, detW: Int = DETECT_WIDTH, contrast: Double = CONTRAST): Features {
+    fun extract(px: IntArray, w: Int, h: Int, detW: Int = DETECT_WIDTH, contrast: Double = CONTRAST, roi: FloatArray? = null): Features {
         val ow = min(detW, w); val oh = Math.round(ow.toDouble() * h / w).toInt()
         val g = FloatArray(ow * oh)
         val sx = w.toDouble() / ow; val sy = h.toDouble() / oh
@@ -59,10 +63,13 @@ object ScanMatch {
                 g[oy * ow + ox] = s / (255f * n)
             }
         }
-        val f = ScanSift.detect(g, ow, oh, FEATURES, contrast)
+        val f = ScanSift.detect(g, ow, oh, FEATURES, contrast, roi?.let { r -> FloatArray(4) { r[it] * ow / WORK_WIDTH } }, CONTRAST_IN)
         val s = WORK_WIDTH.toFloat() / ow
         for (i in f.kp.indices) f.kp[i] = (f.kp[i] + 0.5f) * s - 0.5f
-        return Features(f.kp, f.des, WORK_WIDTH, Math.round(WORK_WIDTH.toDouble() * h / w).toInt())
+        // 強い順に並んでいる：先頭 f.count 点が姿勢に使う強い点、残りは弱い点（weak）
+        val wh = Math.round(WORK_WIDTH.toDouble() * h / w).toInt(); val n = f.count
+        if (n * 2 == f.kp.size) return Features(f.kp, f.des, WORK_WIDTH, wh)
+        return Features(f.kp.copyOf(n * 2), f.des.copyOf(n * 128), WORK_WIDTH, wh).also { it.weak = Features(f.kp.copyOfRange(n * 2, f.kp.size), f.des.copyOfRange(n * 128, f.des.size), WORK_WIDTH, wh) }
     }
 
     /**
@@ -78,7 +85,9 @@ object ScanMatch {
         val futs = pairs.map { (a, b) ->
             pool.submit<ScanBA.Pair?> {
                 val ab = guided(f[a], f[b], grids[b], a, b, rot, pos, k, zr[a], epiPx)
-                val ba = guided(f[b], f[a], grids[a], b, a, rot, pos, k, zr[b], epiPx)
+                // 逆向きは、相手に選ばれた点だけ確かめればよい（結果は同じで、計算はほぼ半分。v0.114.0）
+                val back = BooleanArray(f[b].count); for (j in ab) if (j >= 0) back[j] = true
+                val ba = guided(f[b], f[a], grids[a], b, a, rot, pos, k, zr[b], epiPx, back)
                 // 両方向で一致したものだけ
                 val out = ArrayList<Int>()
                 for (i in ab.indices) { val j = ab[i]; if (j >= 0 && ba[j] == i) { out += i; out += j } }
@@ -240,7 +249,7 @@ object ScanMatch {
 
     /** a の各点に b の点の番号（なければ −1） */
     private fun guided(fa: Features, fb: Features, gb: Grid, a: Int, b: Int, rot: List<FloatArray>, pos: List<FloatArray>,
-                       k: DoubleArray, z: FloatArray, epi: Double = EPI_PX): IntArray {
+                       k: DoubleArray, z: FloatArray, epi: Double = EPI_PX, only: BooleanArray? = null): IntArray {
         val out = IntArray(fa.count) { -1 }
         val Ra = rot[a]; val Rb = rot[b]; val pa = pos[a]; val pb = pos[b]
         // b のカメラでの a の中心と、a の向きを b に直す回転
@@ -256,6 +265,7 @@ object ScanMatch {
         }
         val d = DoubleArray(3)
         for (i in 0 until fa.count) {
+            if (only != null && !only[i]) continue
             val u = (fa.kp[i * 2] - cx) / fx; val v = (fa.kp[i * 2 + 1] - cy) / fy
             for (r in 0..2) d[r] = M[r * 3] * u + M[r * 3 + 1] * v + M[r * 3 + 2]
             var zn = z[0].toDouble(); val zf = z[1].toDouble()
@@ -284,9 +294,7 @@ object ScanMatch {
                             if (abs(qx * nx + qy * ny) > epi) continue
                             val along = if (len > 1e-6) (qx * lx + qy * ly) / len else 0.0
                             if (along < -epi || along > len + epi) continue
-                            var dist = 0f
-                            val oa = i * 128; val obb = j * 128
-                            for (t in 0 until 128) { val e = fa.des[oa + t] - fb.des[obb + t]; dist += e * e }
+                            val dist = dist2(fa.des, i * 128, fb.des, j * 128, second)
                             if (dist < best) { second = best; best = dist; bi = j } else if (dist < second) second = dist
                         }
                     }

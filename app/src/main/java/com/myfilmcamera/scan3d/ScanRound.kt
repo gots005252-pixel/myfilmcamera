@@ -19,6 +19,8 @@ import kotlin.math.sqrt
  * 2) (a, b, r) の組ごとの一致は、表を h(φ) で引いて足すだけ
  */
 internal object ScanRound {
+    /** 直前の fit の、12 本の稜の一致の中央 */
+    @Volatile var lastMed = 0.0
     class Seen(val v: ScanLathe.View, val c: ScanLathe.Cam)
     /** 稜ごとの結果：面のずれ a・b [mm、外が +]、半径 r [mm]、一致 s（丸みなしの一致 s0）、写真の数 */
     class Edge(val a: Double, val b: Double, val r: Double, val s: Double, val s0: Double, val views: Int)
@@ -71,6 +73,7 @@ internal object ScanRound {
         shiftFaces(); if (!sure) { es = all(SHIFT); shiftFaces() }
         es = all(0.5)   // 面の位置を決めた後は、丸みだけを（面のずれと半径は一部の写真だけでは見分けにくい）
         val q = es.flatten().map { it?.s ?: 0.0 }.sorted(); val ok = q[2] >= SURE_MIN && q[6] >= SURE_MED
+        lastMed = q[6]
         if (!sure) log.append("写真の輪郭で直方体か確かめる：一致 最小 %.2f 3 番目 %.2f 中央 %.2f → %s\n".format(q[0], q[2], q[6], if (ok) "直方体" else "ちがう"))
         val rad = Array(3) { k -> DoubleArray(4) { e -> es[k][e]?.let { if (it.r >= R_MIN && it.s > MIN_FIT && it.s > it.s0 + GAIN) it.r / 1000 else 0.0 } ?: 0.0 } }
         log.append("輪郭から 面のずれ ${moved.joinToString(" / ") { m -> m.joinToString(",") { "%.1f".format(it) } }} mm 半径（一致/角のまま/枚数） ${es.joinToString(" | ") { l -> l.joinToString(" ") { it?.let { "%.1f(%.2f/%.2f/%d)".format(it.r, it.s, it.s0, it.views) } ?: "-" } }}\n")
