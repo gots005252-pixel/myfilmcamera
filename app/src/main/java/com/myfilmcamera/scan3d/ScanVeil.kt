@@ -297,7 +297,7 @@ object ScanVeil {
             val big = dilate(region, 3); var x0 = w; var x1 = 0; var y0 = h; var y1 = 0; for (i in 0 until n) if (big[i]) { x0 = min(x0, i % w); x1 = max(x1, i % w); y0 = min(y0, i / w); y1 = max(y1, i / w) }
             val tw = (x1 - x0 + 1) * 2; val th = (y1 - y0 + 1) * 2; val nt = tw * th; val fr = IntArray(nt); val bk = IntArray(nt)
             // 手前：正面に近い 8 枚を手前の面で重ねる。写真ごとの小さなずれは、細かい成分が中央の絵に合うようにずらして消す
-            val near = vs.sortedBy { (it.cu * it.cu + it.cv * it.cv) / (it.ch * it.ch) }.take(8); val sh = Array(near.size) { DoubleArray(2) }
+            val near = vs.sortedBy { (it.cu * it.cu + it.cv * it.cv) / (it.ch * it.ch) }.take(12); val sh = Array(near.size) { DoubleArray(2) }
             fun pull(v: View, s: DoubleArray, z: FloatArray) = IntArray(nt) { i -> val x = x0 + (i % tw - 0.5) / 2; val y = y0 + (i / tw - 0.5) / 2; v.at(u(x) + s[0], v(y) + s[1], lerp(z, x, y)) }
             if (loose) return build(x0, x1, y0, y1, big, twig(near, x0, y0, tw, th), tw, th)
             var st = near.mapIndexed { k, v -> pull(v, sh[k], front) }; var md = median(st, 0.5f)
@@ -322,11 +322,33 @@ object ScanVeil {
             val mid = ids(inR).map { avg[it] }.sorted().let { if (it.isEmpty()) 0f else it[it.size / 2] }
             val odd = blur(FloatArray(nt) { if (if (solidUp0) seen[it] > 1.6f * mid + 10 else seen[it] < mid / 1.6f - 10) 1f else 0f }, tw, th, scale); val solidUp = FloatArray(nt) { if (solidUp0 == (odd[it] < 0.5f)) 1f else 0f }
             log.append("  孤立した暗い穴 $dark 明るい穴 $light → 手前の物は${if (solidUp0) "明るい" else "暗い"}側\n")
+            // v0.115.0：規則正しい網なら、1 目の型を並べたものを網とする（奥の明暗が網に焼き付かない）
+            val lat = ScanLattice.fit(lcn(FloatArray(nt) { i -> g[i] - avg[i] }, tw, th, r), inR, tw, th)?.also { log.append("  網の繰り返し 周期 %.2f・%.2f mm 型で説明できる割合 %.2f 線の面積 %.2f\n".format(it.period[0] * px * 500, it.period[1] * px * 500, it.fit, it.area)) }
+            if (lat != null && lat.fit > ScanLattice.MIN_FIT) { woven(lat, near, sh, md, inR, odd, x0, y0, tw, th, r, fr, bk); return build(x0, x1, y0, y1, big, fr to bk, tw, th) }
             for (i in 0 until nt) { val solid = if (solidUp[i] > 0.5f) part(i) > 0.4f else part(i) < 0.6f; fr[i] = if (inR[i] && solid && (md[i] ushr 24) != 0) (255 shl 24) or (md[i] and 0xFFFFFF) else (HOLE shl 24) or (md[i] and 0xFFFFFF) }
             // 奥：写真ごとにすき間の側の包絡をとってから重ねる（手前の細い物を消す）
             val all = vs.map { v -> val p = pull(v, DoubleArray(2), back); val a = envelope(p, tw, th, r, true); val b = envelope(p, tw, th, r, false); IntArray(nt) { if ((p[it] ushr 24) == 0) 0 else if (solidUp[it] > 0.5f) b[it] else a[it] } }
             median(all, 0.5f).let { m -> val holes = (0 until nt).firstOrNull { (m[it] ushr 24) != 0 }?.let { m[it] } ?: 0; for (i in 0 until nt) bk[i] = ((if (lerp(rm, x0 + (i % tw - 0.5) / 2, y0 + (i / tw - 0.5) / 2) > 0.5) 255 else HOLE) shl 24) or ((if ((m[i] ushr 24) != 0) m[i] else holes) and 0xFFFFFF) }
             return build(x0, x1, y0, y1, big, fr to bk, tw, th)
+        }
+
+        /**
+         * 網の型 l から 2 枚の絵を作る。手前：型の線の側（色は、その場所のまわりの線の色）。奥：写真ごとに、視線が網の穴の中ほどを通った画素だけの中央値
+         * （網を消すための包絡＝ぼかしが要らないので、奥の細部が残る）
+         */
+        private fun woven(l: ScanLattice.Fit, near: List<View>, sh: Array<DoubleArray>, md: IntArray, inR: BooleanArray, odd: FloatArray, x0: Int, y0: Int, tw: Int, th: Int, r: Int, fr: IntArray, bk: IntArray) { val nt = tw * th
+            val solid = FloatArray(nt) { (if (l.up) l.v[it] else 1 - l.v[it]) - l.cut }; val far = max(tw, th) / 12
+            // 線の色：奥が光る所（odd）を除いた、線の中ほどの画素を広くならす
+            val wt = FloatArray(nt) { if (inR[it] && solid[it] > 0.12f && odd[it] < 0.1f && (md[it] ushr 24) != 0) 1f else 0f }; val wb = blur(wt, tw, th, far); val col = IntArray(nt)
+            for (sf in intArrayOf(16, 8, 0)) { val a = blur(FloatArray(nt) { wt[it] * ((md[it] shr sf) and 255) }, tw, th, far); for (i in 0 until nt) col[i] = col[i] or ((a[i] / max(1e-4f, wb[i])).toInt().coerceIn(0, 255) shl sf) }
+            for (i in 0 until nt) fr[i] = ((if (inR[i] && solid[i] > 0f) 255 else HOLE) shl 24) or col[i]
+            // 奥
+            fun back(tight: Float) = near.indices.map { k -> val v = near[k]; IntArray(nt) { i -> val x = x0 + (i % tw - 0.5) / 2; val y = y0 + (i / tw - 0.5) / 2; val zb = lerp(back, x, y); val a = u(x); val b = v(y)
+                val q = (v.ch - lerp(front, x, y)) / (v.ch - zb); val p = v.cu + (a - v.cu) * q; val e = v.cv + (b - v.cv) * q   // 視線が手前の面を通る所
+                val i1 = (((p + f.hu) / px - 0.5 - x0) * 2 + 1).toInt(); val j1 = (((e + f.hv) / px - 0.5 - y0) * 2 + 1).toInt()
+                if (i1 in 0 until tw && j1 in 0 until th && inR[j1 * tw + i1] && solid[j1 * tw + i1] > tight) 0 else v.at(a + sh[k][0], b + sh[k][1], zb) } }
+            val m = median(back(-0.2f), 0.5f); val m2 = median(back(0f), 0.5f); val any = m2.firstOrNull { (it ushr 24) != 0 } ?: 0
+            for (i in 0 until nt) { val q = if ((m[i] ushr 24) != 0) m[i] else if ((m2[i] ushr 24) != 0) m2[i] else any; bk[i] = ((if (inR[i]) 255 else HOLE) shl 24) or (q and 0xFFFFFF) }
         }
 
         private fun build(x0: Int, x1: Int, y0: Int, y1: Int, big: BooleanArray, t: Pair<IntArray, IntArray>, tw: Int, th: Int): Layer { val nt = tw * th; val (fr, bk) = t

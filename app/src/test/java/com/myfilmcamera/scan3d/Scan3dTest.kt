@@ -462,6 +462,30 @@ class Scan3dTest {
         assertNull("$log", o)
     }
 
+    /** v0.115.0：位置が 8 mm、向きが 0.5° 流れた写真 1 枚を、箱の輪郭だけで元に戻せるか。合っている写真は動かさないか */
+    @Test fun alignBringsDriftedPhotoBack() {
+        val hx = 0.07; val hy = 0.095; val hz = 0.06; val r = 0.010; val seen = roundedBoxViews(hx, hy, hz, r)
+        val ax = arrayOf(doubleArrayOf(1.0, 0.0, 0.0), doubleArrayOf(0.0, 1.0, 0.0), doubleArrayOf(0.0, 0.0, 1.0)); val rad = Array(3) { k -> DoubleArray(4) { e -> if (k == 1 && e and 1 == 1) r else 0.0 } }
+        val b = ScanOuter.Box(ax, arrayOf(doubleArrayOf(-hx, hx), doubleArrayOf(-hy, hy), doubleArrayOf(-hz, hz)), rad, 1.0)
+        for (i in intArrayOf(1, 6, 13, 27)) { val c = seen[i].c; val R = ScanBA.rodrigues(0.004, -0.006, 0.005); val q = DoubleArray(12) { if (it < 9) (0..2).sumOf { m -> R[it / 3 * 3 + m] * c.p[m * 3 + it % 3] } else c.p[it] }
+            q[9] += 0.0066 * c.p[0] + 0.0045 * c.p[1]; q[10] += 0.0066 * c.p[3] + 0.0045 * c.p[4]; q[11] += 0.0066 * c.p[6] + 0.0045 * c.p[7]
+            val m = ScanOuter.align(b, ScanRound.Seen(seen[i].v, c.with(q)))!!; val z = ScanOuter.align(b, seen[i])!!
+            // 箱の角の写る位置で比べる（画素。1 画素 ≒ 0.7 mm）
+            val o = DoubleArray(3); val t = DoubleArray(3); for (x in doubleArrayOf(-hx, hx)) for (y in doubleArrayOf(-hy, hy)) { c.proj(x, y, -hz, t); c.with(m.p).proj(x, y, -hz, o); assertEquals("$i ${m.move} ${m.before} ${m.after}", 0.0, sqrt((o[0] - t[0]) * (o[0] - t[0]) + (o[1] - t[1]) * (o[1] - t[1])), 2.0) }
+            assertTrue("$i ${m.before} ${m.after}", m.after > m.before + 0.1); assertTrue("$i 動きすぎ ${z.move}", z.move < 0.002 || z.after < z.before + 0.1) }
+    }
+
+    /** v0.115.0：奥の光る丸（明暗が逆になる）と雑音があっても、網の線と穴を分けられるか。繰り返しのない模様は網としないか */
+    @Test fun latticeFoundThroughBrightSpot() {
+        val rnd = Random(7); val w = 400; val h = 380; val on = BooleanArray(w * h) { val x = it % w - 200.0; val y = it / w - 190.0; x * x + y * y < 180.0 * 180.0 }; val wire = BooleanArray(w * h); val g = FloatArray(w * h)
+        for (i in g.indices) { val x = i % w + 2.5 * sin(i / w / 90.0); val y = i / w + 2.0 * cos(i % w / 110.0); fun d(p: Double): Double { val f = p - Math.floor(p); return minOf(f, 1 - f) }
+            val a = (x + y) / 14.0; val b = (x - y) / 14.0; wire[i] = minOf(d(a), d(b)) < 0.14; val dx = i % w - 220.0; val dy = i / w - 170.0; val spot = dx * dx + dy * dy < 45.0 * 45.0
+            g[i] = ((if (wire[i]) 0.0 else if (spot) 1.5 else -1.0) + 0.5 + rnd.nextGaussian() * 0.5).toFloat() }
+        val f = ScanLattice.fit(g, on, w, h)!!; assertTrue("${f.fit}", f.fit > ScanLattice.MIN_FIT); for (p in f.period) assertEquals(14.0 / sqrt(2.0), p, 0.3)
+        var ok = 0; var n = 0; for (i in g.indices) if (on[i]) { n++; if (((if (f.up) f.v[i] else 1 - f.v[i]) > f.cut) == wire[i]) ok++ }; assertTrue("${ok / n.toDouble()}", ok > 0.88 * n)
+        val z = ScanLattice.fit(FloatArray(w * h) { rnd.nextGaussian().toFloat() }, on, w, h); assertTrue("${z?.fit}", z == null || z.fit < ScanLattice.MIN_FIT)
+    }
+
     /** v0.114.0：深度の荒れた同じ面（黒い板）を続けて見ても、面が重複して残らないか */
     @Test fun sameFaceKeptOnce() {
         val rnd = Random(5); val sf = ScanSurf(); val c = listOf(doubleArrayOf(-0.07, -0.09, 0.0), doubleArrayOf(0.07, -0.09, 0.0), doubleArrayOf(0.07, 0.09, 0.0), doubleArrayOf(-0.07, 0.09, 0.0))

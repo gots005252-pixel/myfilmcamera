@@ -79,18 +79,50 @@ internal object ScanOuter {
         return b
     }
 
-    private fun observe(b: Box, view: Int, w: ScanRound.Seen): List<Ob> { val out = ArrayList<Ob>(); val p = DoubleArray(3); val q = DoubleArray(3); val e = DoubleArray(3)
+    /**
+     * v0.115.0：写真 1 枚を、決まった箱に合わせ直す（逆計算）。特徴点の姿勢は、物の点を他の写真と共有していないと遠い背景だけで決まり、
+     * 残差が小さいまま 4〜9 mm 流れることがある（222515 の低い位置の 10 枚）。箱の輪郭は、その 1 枚だけで位置が決まる。
+     * 1) 輪郭の一致を稜ごとに 1 度だけ表にし、カメラの面内の平行移動（2 変数）を ±MOVE_MAX で引く  2) 6 変数の最小二乗を 3 回
+     * 戻り値：直した姿勢（回転 9＋位置 3）、箱の中心の動き [m]。測れなければ null
+     */
+    class Moved(val p: DoubleArray, val move: Double, val before: Double, val after: Double)
+    private const val MOVE_MAX = 14      // [mm]
+    fun align(b: Box, w0: ScanRound.Seen): Moved? {
+        val mid = DoubleArray(3) { i -> (0..2).sumOf { k -> (b.pos[k][0] + b.pos[k][1]) / 2 * b.ax[k][i] } }; var c = w0.c
+        val tabs = ArrayList<Pair<DoubleArray, DoubleArray>>(); val half = 4 * (MOVE_MAX + 6); observe(b, 0, w0, half, tabs); if (tabs.size < 6) return null
+        val ex = doubleArrayOf(c.p[0], c.p[3], c.p[6]); val ey = doubleArrayOf(c.p[1], c.p[4], c.p[7])
+        val nx = DoubleArray(tabs.size) { dot(tabs[it].first, ex) }; val ny = DoubleArray(tabs.size) { dot(tabs[it].first, ey) }
+        fun score(x: Double, y: Double): Double { var s = 0.0; for (i in tabs.indices) { val o = (nx[i] * x + ny[i] * y) * 4 + half; val j = o.toInt(); if (o < 0 || j >= 2 * half) continue; val f = o - j; s += tabs[i].second[j] * (1 - f) + tabs[i].second[j + 1] * f }; return s / tabs.size }
+        val s0 = score(0.0, 0.0); var bx = 0.0; var by = 0.0; var best = -1.0
+        var x = -MOVE_MAX.toDouble(); while (x <= MOVE_MAX) { var y = -MOVE_MAX.toDouble(); while (y <= MOVE_MAX) { val s = score(x, y) - 0.0005 * sqrt(x * x + y * y) * 4; if (s > best) { best = s; bx = x; by = y }; y += 0.5 }; x += 0.5 }
+        val s1 = score(bx, by); if (s1 < 0.5) return null
+        fun shifted(q: DoubleArray, R: DoubleArray, t: DoubleArray): DoubleArray { val o = DoubleArray(12); val d = DoubleArray(3) { q[9 + it] - mid[it] - t[it] }   // 箱が動いて見えた分を、カメラの逆の動きに直す
+            for (i in 0..2) { for (j in 0..2) o[i * 3 + j] = (0..2).sumOf { R[it * 3 + i] * q[it * 3 + j] }; o[9 + i] = mid[i] + (0..2).sumOf { R[it * 3 + i] * d[it] } }; return o }
+        c = c.with(shifted(c.p, ScanBA.rodrigues(0.0, 0.0, 0.0), DoubleArray(3) { (bx * ex[it] + by * ey[it]) / 1000 }))
+        repeat(3) { val l = observe(b, 0, ScanRound.Seen(w0.v, c)); if (l.size < 4) return@repeat; val H = DoubleArray(36); val g = DoubleArray(6)
+            for (z in l) { val m = ScanSurf.crossD(z.x, z.n); val J = DoubleArray(6) { if (it < 3) m[it] else z.n[it - 3] }; val q = z.o / 0.0015; val u = z.w / ((1 + q * q) * (1 + q * q)); for (i in 0..5) { g[i] += u * J[i] * z.o; for (j in 0..5) H[i * 6 + j] += u * J[i] * J[j] } }
+            for (i in 0..2) { H[i * 7] += 0.0005 * 0.0005 / (0.01 * 0.01) * l.size; H[(i + 3) * 7] += 0.0005 * 0.0005 / (0.01 * 0.01) * l.size }   // 測り切れない向き（視線方向など）は動かさない：測定 0.5 mm に対し 10 mrad・10 mm
+            val d = ScanBA.solve(H, g, 6) ?: return@repeat; c = c.with(shifted(c.p, ScanBA.rodrigues(d[0], d[1], d[2]), DoubleArray(3) { d[3 + it] })) }
+        // 箱の中心の見かけの動き（カメラの座標で）
+        fun cam(q: DoubleArray) = DoubleArray(3) { j -> (0..2).sumOf { q[it * 3 + j] * (mid[it] - q[9 + it]) } }
+        val a0 = cam(w0.c.p); val a1 = cam(c.p)
+        return Moved(c.p, sqrt((0..2).sumOf { (a0[it] - a1[it]) * (a0[it] - a1[it]) }), s0, s1)
+    }
+    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    private fun observe(b: Box, view: Int, w: ScanRound.Seen, half: Int = 20, tabs: ArrayList<Pair<DoubleArray, DoubleArray>>? = null): List<Ob> { val nb0 = 2 * half + 1; val out = ArrayList<Ob>(); val p = DoubleArray(3); val q = DoubleArray(3); val e = DoubleArray(3)
         val mid = DoubleArray(3) { i -> (0..2).sumOf { k -> (b.pos[k][0] + b.pos[k][1]) / 2 * b.ax[k][i] } }; val c = w.c.p
         for (k in 0..2) for (ed in 0..3) { val ia = (k + 1) % 3; val ib = (k + 2) % 3; val sa = ed and 1; val sb = ed shr 1; val r = b.rad[k][ed]; val len = b.size(k)
             val na = DoubleArray(3) { (if (sa == 0) -1 else 1) * b.ax[ia][it] }; val nb = DoubleArray(3) { (if (sb == 0) -1 else 1) * b.ax[ib][it] }
             fun at(t: Double) = DoubleArray(3) { (b.pos[k][0] + t * len) * b.ax[k][it] + b.pos[ia][sa] * b.ax[ia][it] + b.pos[ib][sb] * b.ax[ib][it] }
             for (bl in 0..3) { val x0 = at(0.14 + 0.24 * bl); val va = (0..2).sumOf { (c[9 + it] - x0[it]) * na[it] }; val vb = (0..2).sumOf { (c[9 + it] - x0[it]) * nb[it] }; if (va * vb >= 0) continue
                 val l = sqrt(va * va + vb * vb); val cp = abs(vb) / l; val sp = abs(va) / l; val n = DoubleArray(3) { cp * na[it] + sp * nb[it] }; val dr = -r * (cp + sp - 1)
-                val sum = DoubleArray(41); val cnt = IntArray(41); var mmS = 0.0; var m = 0
+                val sum = DoubleArray(nb0); val cnt = IntArray(nb0); var mmS = 0.0; var m = 0
                 for (i in 0..7) { val x = at(0.14 + 0.24 * bl + (i - 3.5) * 0.028); for (z in 0..2) x[z] += dr * n[z]; w.c.proj(x[0], x[1], x[2], p); if (p[2] < 0.05) continue
                     w.c.proj(x[0] + 0.001 * n[0], x[1] + 0.001 * n[1], x[2] + 0.001 * n[2], q); w.c.proj(x[0] + 0.005 * b.ax[k][0], x[1] + 0.005 * b.ax[k][1], x[2] + 0.005 * b.ax[k][2], e)
                     val tx = e[0] - p[0]; val ty = e[1] - p[1]; val tl = sqrt(tx * tx + ty * ty); if (tl < 1.0) continue; val nx = -ty / tl; val ny = tx / tl; val mm = (q[0] - p[0]) * nx + (q[1] - p[1]) * ny; if (abs(mm) < 0.5) continue; mmS += abs(mm); m++
-                    for (j in 0..40) { val o = (j - 20) * 0.25 * mm; val g = ScanLathe.sample(w.v, p[0] + o * nx, p[1] + o * ny, nx, ny, 0, 0.8, 0.0); if (g >= 0) { sum[j] += g; cnt[j]++ } } }
+                    for (j in 0 until nb0) { val o = (j - half) * 0.25 * mm; val g = ScanLathe.sample(w.v, p[0] + o * nx, p[1] + o * ny, nx, ny, 0, 0.8, 0.0); if (g >= 0) { sum[j] += g; cnt[j]++ } } }
+                if (tabs != null) { if (m >= 6 && cnt[half] >= 4) tabs += n to DoubleArray(nb0) { if (cnt[it] >= 4) sum[it] / cnt[it] else 0.0 }; continue }
                 if (m < 6 || cnt.any { it < 6 }) continue
                 val s = DoubleArray(41) { sum[it] / cnt[it] }; val j = (1..39).maxByOrNull { s[it] - 0.01 * abs(it - 20) }!!; if (s[j] < 0.5 || s[j] < s[j - 1] || s[j] < s[j + 1]) continue
                 val d2 = s[j - 1] - 2 * s[j] + s[j + 1]; val f = if (d2 < -1e-9) (0.5 * (s[j - 1] - s[j + 1]) / d2).coerceIn(-0.5, 0.5) else 0.0

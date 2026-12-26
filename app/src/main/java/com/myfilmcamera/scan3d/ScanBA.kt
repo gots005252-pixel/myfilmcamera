@@ -45,7 +45,10 @@ object ScanBA {
     val COARSE = doubleArrayOf(200.0, 120.0, 80.0, 50.0, 30.0, 20.0)
     val ROUNDS = doubleArrayOf(16.0, 10.0, 6.0, 4.0, 3.0, 2.5, 2.2, 2.0, 2.0, 2.0)
 
-    /** 照合する組：写真ごとに視線の角度 2〜40° で 12° に近い順に 8 枚 */
+    /**
+     * 照合する組：写真ごとに視線の角度 2〜40° で 12° に近い順に 8 枚。
+     * v0.115.0 で比べた（222515、箱の輪郭から 3 mm 以上ずれた写真の数）：この方式 0、左右上下の 4 方向から均等 1、撮影順の隣 5、1 つ飛ばし 16、2 つ飛ばし 10
+     */
     fun selectPairs(rot: List<FloatArray>): List<kotlin.Pair<Int, Int>> {
         val n = rot.size; val out = LinkedHashSet<kotlin.Pair<Int, Int>>()
         val f = rot.map { floatArrayOf(it[2], it[5], it[8]) }

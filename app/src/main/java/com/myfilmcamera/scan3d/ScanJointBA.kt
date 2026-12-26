@@ -48,7 +48,7 @@ object ScanJointBA {
     }
 
     fun run(feats: List<ScanMatch.Features>, init: ScanBA.Result, threads: Int, extra: List<ScanBA.Pair> = emptyList(),
-            board: List<ScanBoard.Obs?>? = null, given: List<ScanBA.Pair>? = null, iters: Int = ITERS, fixK: Boolean = false, progress: (Int, Int) -> Unit = { _, _ -> }): ScanBA.Result {
+            board: List<ScanBoard.Obs?>? = null, given: List<ScanBA.Pair>? = null, iters: Int = ITERS, fixK: Boolean = false, tight: Set<Int> = emptySet(), progress: (Int, Int) -> Unit = { _, _ -> }): ScanBA.Result {
         val n = feats.size; val log = StringBuilder()
         val t0 = System.nanoTime()
         // 1) 歪みを除いた特徴点で、全部の組を狭い帯で照合
@@ -60,10 +60,10 @@ object ScanJointBA {
             val c = ra[2] * rb[2] + ra[5] * rb[5] + ra[8] * rb[8]
             if (c > cosMax) cand += a to b
         }
-        val zr = List(n) { floatArrayOf(0.08f, 4f) }
+        val zr = depths(und, init, false)
         val k = doubleArrayOf(init.fx, init.fy, init.cx, init.cy)
         // 姿勢に頼らない組（記述子＋基礎行列、ScanMatch.matchFree）も足す：追跡が戻ったあと区切りごと姿勢がずれていてもつながる
-        val pairs = given ?: (matchAll(und, cand, init.rot, init.pos, k, threads, progress) + extra).also { lastPairs = it }
+        val pairs = given ?: (matchAll(und, cand, init.rot, init.pos, k, zr, threads, progress) + extra).also { lastPairs = it }
         log.append("joint: candidate pairs ${cand.size} matched ${pairs.size} (free ${extra.size}) matches ${pairs.sumOf { it.m.size / 2 }} %.1f s\n".format((System.nanoTime() - t0) / 1e9))
         // 2) 追跡（同じ写真の点が 2 つ入るものは捨てる）
         val (trackImg, trackFeat) = tracks(n, feats, pairs)
@@ -78,7 +78,8 @@ object ScanJointBA {
         st.triangulate()
         st.prefilter(8.0)
         if (board != null) st.setBoard(board)?.let { log.append(it) }
-        var it1 = st.lm(iters, STOP1)
+        // 箱の輪郭で直した写真（tight）は、まず動かさずに解いて合わない点を捨て、そのあと全部を自由にする（はじめから自由にすると、誤った点に引き戻される）
+        st.frozen = tight; var it1 = st.lm(iters, STOP1); st.frozen = emptySet()
         st.removeOutliers(OUTLIER_PX)
         st.removeBoardOutliers(BOARD_OUTLIER_PX)
         val it2 = st.lm(iters, STOP2)
@@ -134,7 +135,7 @@ object ScanJointBA {
         val und = wf.map { f -> ScanMatch.Features(undistort(f.kp, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2), f.des, f.width, f.height) }
         val cand = HashSet<kotlin.Pair<Int, Int>>(); val lo = cos(Math.toRadians(EXT_MAX_DEG)); val hi = cos(Math.toRadians(EXT_MIN_DEG))
         for (a in 0 until n) (0 until n).filter { it != a }.map { b -> val p = ba.rot[a]; val q = ba.rot[b]; b to p[2] * q[2] + p[5] * q[5] + p[8] * q[8] }.filter { it.second > lo && it.second < hi }.sortedByDescending { it.second }.take(EXT_PAIRS).forEach { (b, _) -> cand += min(a, b) to max(a, b) }
-        val pairs = matchAll(und, cand.toList(), ba.rot, ba.pos, doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy), threads) { _, _ -> }
+        val pairs = matchAll(und, cand.toList(), ba.rot, ba.pos, doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy), depths(und, ba, true), threads) { _, _ -> }
         val (ti, tf) = tracks(n, wf, pairs); val w = State(n, ba); w.setTracks(ti, tf, wf); w.triangulate(); w.prefilter(EXT_PX, EXT_MIN_LEN); val r = w.result("", 0.0)
         log.append("弱い点 ${wf.sumOf { it.count } / n}/枚 組 ${pairs.size}/${cand.size} まとまり ${ti.size} → 採用 ${w.nP} 点 %.1f s\n".format((System.nanoTime() - t0) / 1e9))
         return r.xyz to r.obs3d.map { o -> FloatArray(o.size) { if (it % 4 == 0) -1f else o[it] } }
@@ -156,19 +157,19 @@ object ScanJointBA {
     }
 
     /** エピポーラ線（歪みを除いた座標）に沿って探す。狭い帯（EPI_PX）の一番近い点を、広い帯（WIDE_PX）の 2 番目と比べる */
-    private fun guided(fa: ScanMatch.Features, fb: ScanMatch.Features, gb: Grid, Ra: FloatArray, pa: FloatArray, Rb: FloatArray, pb: FloatArray, k: DoubleArray, only: BooleanArray? = null): IntArray {
+    private fun guided(fa: ScanMatch.Features, fb: ScanMatch.Features, gb: Grid, Ra: FloatArray, pa: FloatArray, Rb: FloatArray, pb: FloatArray, k: DoubleArray, z: FloatArray, only: BooleanArray? = null): IntArray {
         val out = IntArray(fa.count) { -1 }
         val ob = DoubleArray(3) { r -> (Rb[r] * (pa[0] - pb[0]) + Rb[3 + r] * (pa[1] - pb[1]) + Rb[6 + r] * (pa[2] - pb[2])).toDouble() }
         val M = DoubleArray(9) { val r = it / 3; val c = it % 3; (Rb[r] * Ra[c] + Rb[3 + r] * Ra[3 + c] + Rb[6 + r] * Ra[6 + c]).toDouble() }
         val fx = k[0]; val fy = k[1]; val cx = k[2]; val cy = k[3]
         val seen = IntArray(fb.count) { -1 }; val d = DoubleArray(3); val p0 = DoubleArray(2); val p1 = DoubleArray(2)
         fun proj(zz: Double, o: DoubleArray): Boolean { val X = ob[0] + d[0] * zz; val Y = ob[1] + d[1] * zz; val Z = ob[2] + d[2] * zz; if (Z < 0.03) return false; o[0] = fx * X / Z + cx; o[1] = fy * Y / Z + cy; return true }
-        val da = fa.des; val db = fb.des
+        val da = fa.des; val db = fb.des; var tried = 0L
         for (i in 0 until fa.count) {
             if (only != null && !only[i]) continue
             val u = (fa.kp[i * 2] - cx) / fx; val v = (fa.kp[i * 2 + 1] - cy) / fy
             for (r in 0..2) d[r] = M[r * 3] * u + M[r * 3 + 1] * v + M[r * 3 + 2]
-            var zn = 0.08; val zf = 4.0
+            var zn = z[i * 2].toDouble(); val zf = z[i * 2 + 1].toDouble()
             if (!proj(zn, p0)) { var t = zn; while (t < zf && !proj(t, p0)) t += 0.05; zn = t; if (!proj(zn, p0)) continue }
             if (!proj(zf, p1)) continue
             val lx = p1[0] - p0[0]; val ly = p1[1] - p0[1]; val len = sqrt(lx * lx + ly * ly)
@@ -188,7 +189,7 @@ object ScanJointBA {
                             val off = abs(qx * nx + qy * ny); if (off > WIDE_PX) continue
                             val along = if (len > 1e-6) (qx * lx + qy * ly) / len else 0.0
                             if (along < -WIDE_PX || along > len + WIDE_PX) continue
-                            val dist = ScanMatch.dist2(da, i * 128, db, j * 128, second)
+                            val dist = ScanMatch.dist2(da, i * 128, db, j * 128, second); tried++
                             if (off <= EPI_PX && along >= -EPI_PX && along <= len + EPI_PX) {
                                 if (dist < best) { if (bi >= 0) second = min(second, best); best = dist; bi = j } else second = min(second, dist)
                             } else second = min(second, dist)
@@ -198,17 +199,37 @@ object ScanJointBA {
             }
             if (bi >= 0 && best < RATIO * RATIO * second) out[i] = bi
         }
-        return out
+        tries.addAndGet(tried); return out
     }
 
-    private fun matchAll(f: List<ScanMatch.Features>, pairs: List<kotlin.Pair<Int, Int>>, rot: List<FloatArray>, pos: List<FloatArray>, k: DoubleArray,
+    /** 比べた記述子の数（試験用） */
+    val tries = java.util.concurrent.atomic.AtomicLong()
+    private const val DEPTH_CELL = 80; private const val DEPTH_MIN = 6; private const val DEPTH_PAD = 1.35f; private const val DEPTH_PAD_ALL = 1.6f
+    /**
+     * v0.115.0：特徴点ごとの、視線の上で探す範囲（近, 遠）。これまでは全部の点を 0.08〜4 m で探していた。
+     * 決まっている 3D の点（写真に写る位置と奥行き）を 80 画素の升に入れ、まわり 3×3 升の最小÷PAD〜最大×PAD。点が少ない所は、その写真全体の範囲（端の 2 % を除く）に余裕をつける
+     */
+    fun depths(f: List<ScanMatch.Features>, b: ScanBA.Result, each: Boolean): List<FloatArray> = f.indices.map { i -> val o = b.obs3d.getOrNull(i) ?: FloatArray(0); val kp = f[i].kp; val r = b.rot[i]; val p = b.pos[i]
+        val m = o.size / 4; val mode = System.getProperty("s3d.depth") ?: "2"; if (mode == "0" || m < 30) return@map FloatArray(kp.size) { if (it % 2 == 0) 0.08f else 4f }
+        val z = FloatArray(m) { q -> r[2] * (o[q * 4 + 1] - p[0]) + r[5] * (o[q * 4 + 2] - p[1]) + r[8] * (o[q * 4 + 3] - p[2]) }; val s = z.sortedArray(); val lo = max(0.08f, s[m / 50] / DEPTH_PAD_ALL); val hi = min(6f, s[m - 1 - m / 50] * DEPTH_PAD_ALL)
+        val gw = f[i].width / DEPTH_CELL + 1; val gh = f[i].height / DEPTH_CELL + 1; val a = FloatArray(gw * gh) { 9f }; val e = FloatArray(gw * gh); val c = IntArray(gw * gh)
+        fun cell(k: Int) = (kp[k * 2 + 1] / DEPTH_CELL).toInt().coerceIn(0, gh - 1) * gw + (kp[k * 2] / DEPTH_CELL).toInt().coerceIn(0, gw - 1)
+        // 点の写る位置は投影で求める（特徴点の番号がない点もあるため）
+        for (q in 0 until m) { val x = o[q * 4 + 1] - p[0]; val y = o[q * 4 + 2] - p[1]; val w = o[q * 4 + 3] - p[2]; val u = ((r[0] * x + r[3] * y + r[6] * w) / z[q] * b.fx + b.cx) / DEPTH_CELL; val v = ((r[1] * x + r[4] * y + r[7] * w) / z[q] * b.fy + b.cy) / DEPTH_CELL
+            if (u < 0 || v < 0 || u >= gw || v >= gh) continue; val k = v.toInt() * gw + u.toInt(); a[k] = min(a[k], z[q]); e[k] = max(e[k], z[q]); c[k]++ }
+        val out = FloatArray(kp.size)
+        for (k in 0 until kp.size / 2) { val g = cell(k); var n = 0; var x = 9f; var y = 0f; for (dy in -1..1) for (dx in -1..1) { val cx = g % gw + dx; val cy = g / gw + dy; if (cx < 0 || cy < 0 || cx >= gw || cy >= gh) continue; val j = cy * gw + cx; n += c[j]; x = min(x, a[j]); y = max(y, e[j]) }
+            if ((each || mode == "1") && n >= DEPTH_MIN) { out[k * 2] = max(0.08f, x / DEPTH_PAD); out[k * 2 + 1] = y * DEPTH_PAD } else { out[k * 2] = lo; out[k * 2 + 1] = hi } }
+        out }
+
+    private fun matchAll(f: List<ScanMatch.Features>, pairs: List<kotlin.Pair<Int, Int>>, rot: List<FloatArray>, pos: List<FloatArray>, k: DoubleArray, z: List<FloatArray>,
                          threads: Int, progress: (Int, Int) -> Unit): List<ScanBA.Pair> {
         val grids = f.map { Grid(it) }
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads)); val done = java.util.concurrent.atomic.AtomicInteger(0)
         val futs = pairs.map { (a, b) -> pool.submit<ScanBA.Pair?> {
-            val ab = guided(f[a], f[b], grids[b], rot[a], pos[a], rot[b], pos[b], k)
+            val ab = guided(f[a], f[b], grids[b], rot[a], pos[a], rot[b], pos[b], k, z[a])
             val back = BooleanArray(f[b].count); for (j in ab) if (j >= 0) back[j] = true   // 逆向きは選ばれた点だけ（結果は同じ）
-            val ba = guided(f[b], f[a], grids[a], rot[b], pos[b], rot[a], pos[a], k, back)
+            val ba = guided(f[b], f[a], grids[a], rot[b], pos[b], rot[a], pos[a], k, z[b], back)
             val o = ArrayList<Int>(); for (i in ab.indices) { val j = ab[i]; if (j >= 0 && ba[j] == i) { o += i; o += j } }
             progress(done.incrementAndGet(), pairs.size)
             if (o.size >= 2 * MIN_MATCHES) ScanBA.Pair(a, b, o.toIntArray()) else null
@@ -224,6 +245,8 @@ object ScanJointBA {
     private class State(val n: Int, init: ScanBA.Result, val threads: Int = 1) {
         val R = Array(n) { i -> DoubleArray(9) { init.rot[i][it].toDouble() } }        // カメラ→世界
         val C = Array(n) { i -> DoubleArray(3) { init.pos[i][it].toDouble() } }
+        /** 動かさない写真（lm の間） */
+        var frozen: Set<Int> = emptySet()
         val C0 = Array(n) { i -> DoubleArray(3) { init.pos[i][it].toDouble() } }
         val K = doubleArrayOf(init.fx, init.fy, init.cx, init.cy, init.k1, init.k2)
         // 観測（追跡ごとに連続）
@@ -470,8 +493,8 @@ object ScanJointBA {
                     }
                 }
                 // 事前分布（カメラの位置）
-                val ip = 1 / (PRIOR_M * PRIOR_M)
-                for (i in 0 until n) for (a in 0..2) { U[i * 36 + (3 + a) * 6 + 3 + a] += ip; gc[i * 6 + 3 + a] += (C[i][a] - C0[i][a]) * ip }
+                for (i in 0 until n) for (a in 0..2) { val ip = 1 / (PRIOR_M * PRIOR_M); U[i * 36 + (3 + a) * 6 + 3 + a] += ip; gc[i * 6 + 3 + a] += (C[i][a] - C0[i][a]) * ip }
+                for (i in frozen) for (a in 0..5) U[i * 36 + a * 7] += 1e15
                 // 減衰と V の逆
                 val Vinv = DoubleArray(nP * 9)
                 for (t in 0 until nP) {

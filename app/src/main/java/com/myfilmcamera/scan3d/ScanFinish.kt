@@ -120,8 +120,31 @@ object ScanFinish {
         return wFit.coerceIn(WIDTH_MIN, WIDTH_MAX)
     }
 
+    /** 試験用：特徴点と ARCore の姿勢を受け取る（tools/scan3d/PairTool）。アプリでは使わない */
+    var featHook: ((List<Int>, List<ScanMatch.Features>, List<FloatArray>, List<FloatArray>, DoubleArray) -> Unit)? = null
     /** 試験用（-Ds3d.baonly=1）：同時の調整の結果だけを返すための例外。アプリでは使わない */
     class BaOnly(val used: List<Int>, val ba: ScanBA.Result, val info: String = "") : RuntimeException()
+
+    private fun camOf(b: ScanBA.Result, i: Int) = DoubleArray(12) { if (it < 9) b.rot[i][it].toDouble() else b.pos[i][it - 9].toDouble() }
+    /** 箱とのずれがこれより大きく、輪郭の一致が GAIN より上がる写真だけを直す */
+    const val FIX_MOVE_M = 0.002; const val FIX_GAIN = 0.1; const val FIX_MAX = 0.4
+
+    /**
+     * v0.115.0：物の点を他の写真と共有していない写真は、残差が小さいまま位置が流れる（222515：正面の低い位置の 12 枚が 4〜9 mm、網・ホーンの絵がずれる原因）。
+     * 多数の写真で決めた箱に、ずれた写真を輪郭だけで合わせ、その位置を固定して照合・外れの除去 → 全部を自由にして仕上げる。
+     * 最後にまだずれている写真は、輪郭で合わせた姿勢をそのまま使い、その写真の観測は捨てる。直す写真がなければ null
+     */
+    private fun relocate(inp: Input, feats: List<ScanMatch.Features>, b1: ScanBA.Result, free: List<ScanBA.Pair>, board: List<ScanBoard.Obs?>?, seen: List<ScanRound.Seen>, threads: Int, log: StringBuilder): ScanBA.Result? {
+        fun box(b: ScanBA.Result, sn: List<ScanRound.Seen>) = ScanOuter.find(b.xyz, inp.boxCenter, inp.boxSize, ScanFloor.estimate(b.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY, sn, log)
+        fun off(o: ScanOuter.Box, sn: List<ScanRound.Seen>): Map<Int, ScanOuter.Moved> { val r = HashMap<Int, ScanOuter.Moved>(); for ((i, q) in sn.withIndex()) ScanOuter.align(o, q)?.let { if (it.move > FIX_MOVE_M && it.after > it.before + FIX_GAIN) r[i] = it }
+            log.append("箱への合わせ：ずれた写真 ${r.size}/${sn.size} " + r.entries.sortedBy { it.key }.joinToString(" ") { "${it.key}:%.1f".format(it.value.move * 1000) } + " mm\n"); return r }
+        fun put(b: ScanBA.Result, m: Map<Int, ScanOuter.Moved>, drop: Boolean) = ScanBA.Result(b.rot.mapIndexed { i, v -> m[i]?.let { q -> FloatArray(9) { q.p[it].toFloat() } } ?: v }, b.pos.mapIndexed { i, v -> m[i]?.let { q -> FloatArray(3) { q.p[9 + it].toFloat() } } ?: v },
+            b.fx, b.fy, b.cx, b.cy, b.k1, b.k2, b.reproj, b.points, b.log, b.xyz, if (drop) b.obs3d.mapIndexed { i, o -> if (i in m) FloatArray(0) else o } else b.obs3d)
+        val o1 = box(b1, seen) ?: return null; val m1 = off(o1, seen); if (m1.isEmpty() || m1.size > FIX_MAX * seen.size) return null
+        val b2 = ScanJointBA.run(feats, put(b1, m1, false), threads, free.filter { it.a !in m1 && it.b !in m1 }, board, tight = m1.keys)
+        val s2 = seen.mapIndexed { i, q -> ScanRound.Seen(q.v, q.c.with(camOf(b2, i))) }; val m2 = off(box(b2, s2) ?: return b2, s2)
+        return if (m2.isEmpty()) b2 else put(b2, m2, true)
+    }
 
     /** 板の検出を作業の幅（ScanMatch.WORK_WIDTH）の座標に直す。1 枚も無ければ null（板なしの撮影） */
     fun boardObs(src: Source, used: List<Int>): List<ScanBoard.Obs?>? {
@@ -186,6 +209,7 @@ object ScanFinish {
         val sc = ScanMatch.WORK_WIDTH.toDouble() / ck.width
         val k0 = doubleArrayOf(ck.fx * sc, ck.fy * sc, (ck.cx - ck.centerOffset + 0.5) * sc - 0.5, (ck.cy - ck.centerOffset + 0.5) * sc - 0.5)
         val zr = recs.map { ScanMatch.zRange(it.pose.r, it.pose.t, inp.boxCenter, inp.boxSize * 1.3f) }
+        featHook?.invoke(used, feats, rot0, pos0, k0)
         val sel = ScanBA.selectPairs(rot0)
         val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
         val free = ScanMatch.matchFree(feats, sel, threads) { i, n -> progress("照合（記述子）", i, n) }
@@ -193,15 +217,29 @@ object ScanFinish {
         val tM = System.nanoTime()
         // 3) 調整 → 同時の調整（失敗したら ScanBA の結果）
         val ba0 = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> progress("姿勢の調整", i, n) }
-        val ba = if (System.getProperty("s3d.joint") == "0") ba0 else try {
+        val ba1 = if (System.getProperty("s3d.joint") == "0") ba0 else try {
             ScanJointBA.run(feats, ba0, threads, free, boardObs(src, used)) { i, n -> progress("同時の調整（照合）", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); ba0 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
             if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
             ba0
         }
-        if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba, "features ${feats.sumOf { it.count } / feats.size}/img ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, System.nanoTime())} s")
+        if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba1, "features ${feats.sumOf { it.count } / feats.size}/img ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, System.nanoTime())} s")
+        val shapeLog = StringBuilder(); val latheLog = StringBuilder(); val tS = System.nanoTime()
+        fun outline(ba: ScanBA.Result): List<ScanRound.Seen>? = try {
+            System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
+            val doneL = AtomicInteger(0)
+            parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = raw.preview(used[i], max(1, ck.width / ScanLathe.WIDTH)) ?: raw.preview(used[i], previewSample)!!; val s = pw.toDouble() / ScanMatch.WORK_WIDTH
+                val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose, zoomP(i))
+                progress("輪郭", doneL.incrementAndGet(), recs.size); val v = ScanLathe.view(u.rgb, pw, ph, w); val s1 = w / ScanMatch.WORK_WIDTH.toDouble()
+                ScanRound.Seen(v, ScanLathe.Cam(DoubleArray(12) { if (it < 9) ba.rot[i][it].toDouble() else ba.pos[i][it - 9].toDouble() }, ba.fx * s1, ba.fy * s1, (ba.cx + 0.5) * s1 - 0.5, (ba.cy + 0.5) * s1 - 0.5)) }
+        } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("輪郭：メモリ不足\n"); null }
+        var seen = outline(ba1)
+        // 3.1) 逆計算による位置の補正（v0.115.0）：先に箱を当てはめ、箱の輪郭と合わない写真だけを直して照合し直す（[relocate]）
+        val ba = if (seen == null || ba1 === ba0 || System.getProperty("s3d.fix") == "0") ba1 else try {
+            relocate(inp, feats, ba1, free, boardObs(src, used), seen, threads, shapeLog)?.also { b -> seen = seen!!.mapIndexed { i, q -> ScanRound.Seen(q.v, q.c.with(camOf(b, i))) } } ?: ba1
+        } catch (e: OutOfMemoryError) { System.gc(); ba1 }
+        shapeLog.append("位置の補正まで %.1f s\n".format((System.nanoTime() - tS) / 1e9))
         // 3.2) 弱い点を、決まった姿勢で足す（姿勢は動かさない）。床・外形・削りの手がかりに使う
-        val shapeLog = StringBuilder()
         val more = if (ba === ba0) null else try { ScanJointBA.extend(feats, ba, threads, shapeLog) } catch (e: OutOfMemoryError) { System.gc(); null }
         for (f in feats) f.weak = null
         val xyz = if (more == null) ba.xyz else ba.xyz + more.first
@@ -213,16 +251,6 @@ object ScanFinish {
         // 3.4) 床と、写真の輪郭（960 幅。空きが少なければ 640）。外形・部品・回転体の検出で同じ物を使い回す
         val fl = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY)
         val floorY = fl?.y ?: inp.tableY
-        val latheLog = StringBuilder()
-        fun outline(): List<ScanRound.Seen>? = try {
-            System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
-            val doneL = AtomicInteger(0)
-            parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = raw.preview(used[i], max(1, ck.width / ScanLathe.WIDTH)) ?: raw.preview(used[i], previewSample)!!; val s = pw.toDouble() / ScanMatch.WORK_WIDTH
-                val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose, zoomP(i))
-                progress("輪郭", doneL.incrementAndGet(), recs.size); val v = ScanLathe.view(u.rgb, pw, ph, w); val s1 = w / ScanMatch.WORK_WIDTH.toDouble()
-                ScanRound.Seen(v, ScanLathe.Cam(DoubleArray(12) { if (it < 9) ba.rot[i][it].toDouble() else ba.pos[i][it - 9].toDouble() }, ba.fx * s1, ba.fy * s1, (ba.cx + 0.5) * s1 - 0.5, (ba.cy + 0.5) * s1 - 0.5)) }
-        } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("輪郭：メモリ不足\n"); null }
-        var seen = outline()
         // 3.5) 親を先に：外形が直方体なら式で決める（v0.114.0）。深度・積み上げ・輪郭の交わりと、静止画の補正は要らなくなる
         val outer = if (seen == null || System.getProperty("s3d.outer") == "0") null else try { ScanOuter.find(xyz, inp.boxCenter, inp.boxSize, floorY, seen, shapeLog)?.let { ScanBox.of(it) } } catch (e: OutOfMemoryError) { System.gc(); null }
         shapeLog.append("外形まで %.1f s\n".format((System.nanoTime() - tB) / 1e9))
