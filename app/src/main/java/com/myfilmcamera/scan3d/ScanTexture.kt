@@ -88,7 +88,7 @@ object ScanTexture {
      * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
      */
     fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null,
-            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE, signs: List<ScanSign.View> = emptyList(), hide: Set<Int> = emptySet()): Result {
+            planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE, signs: List<ScanSign.View> = emptyList(), hide: Set<Int> = emptySet(), /** 貼り付けず、隠れの判定だけに使う面 */ others: Mesh? = null): Result {
         // hide：この番号の平面は、隠れの判定だけに使い、貼り付けも出力もしない（別に貼る曲面。v0.113.0）
         // signs：imgs の終わりに足した仮の写真（ScanSign）。札の、その面だけに使う
         val sign0 = imgs.size - signs.size
@@ -126,6 +126,10 @@ object ScanTexture {
                 uvPx[off + v * 2 + 1] = if (c3[2] > 0.05f) im.k.fy * c3[1] / c3[2] + im.k.cy - im.k.centerOffset else -1e6f
             }
             val id = IntArray(w * h) { -1 }; val zb = FloatArray(w * h) { Float.MAX_VALUE }
+            if (others != null) { val q = others.positions; val nq = others.vertexCount; val ou = FloatArray(nq * 2); val oz = FloatArray(nq)
+                for (v in 0 until nq) { im.pose.toCam(q[v * 3], q[v * 3 + 1], q[v * 3 + 2], c3); oz[v] = c3[2]; if (c3[2] > 0.05f) { ou[v * 2] = im.k.fx * c3[0] / c3[2] + im.k.cx - im.k.centerOffset; ou[v * 2 + 1] = im.k.fy * c3[1] / c3[2] + im.k.cy - im.k.centerOffset } }
+                val G = others.indices; for (t in 0 until others.triangleCount) { val a = G[t * 3]; val b = G[t * 3 + 1]; val c = G[t * 3 + 2]; if (oz[a] <= 0.05f || oz[b] <= 0.05f || oz[c] <= 0.05f) continue
+                    raster(ou, 0, a, b, c, w, h) { x, y, l0, l1, l2 -> val zz = l0 * oz[a] + l1 * oz[b] + l2 * oz[c]; val i = y * w + x; if (zz < zb[i]) zb[i] = zz } } }
             val cnt = IntArray(nt); val spec = IntArray(nt); val area = FloatArray(nt)
             for (t in 0 until nt) {
                 val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]

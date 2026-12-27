@@ -15,8 +15,15 @@ internal object ScanObject {
     /** 床のでこぼこの高さ [m]：床の近くの点の散らばりから。平らな机なら 6 mm */
     fun rough(pts: FloatArray?, floorY: Float): Float { val d = ArrayList<Float>(); if (pts != null) for (i in 0 until pts.size / 3) { val e = abs(pts[i * 3 + 1] - floorY); if (e < 0.04f) d += e }; if (d.size < 50) return 0.006f; d.sort(); return (3.7f * d[d.size / 2]).coerceIn(0.006f, 0.03f) }
 
-    /** surf：面を残す升、body：中身になりうる升（物の真上から見た範囲の、物の上端より下）。どちらも t の範囲 lo・n の並び */
-    class Keep(val surf: BooleanArray, val body: BooleanArray)
+    /** other：まわりの物の升、surf：面を残す升、body：中身になりうる升（物の真上から見た範囲の、物の上端より下）。どちらも t の範囲 lo・n の並び */
+    class Keep(val surf: BooleanArray, val body: BooleanArray, val other: BooleanArray) {
+        /** まわりの物の面。貼る写真を選ぶとき、物の手前にあって隠している所を除くのに使う。無ければ null */
+        fun others(t: Tsdf, lo: IntArray, n: IntArray): Mesh? { val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT); val p = m.positions; val v = t.voxel
+            val hit = BooleanArray(m.vertexCount) { q -> var r = false; val x = Math.round(p[q * 3] / v) - lo[0]; val y = Math.round(p[q * 3 + 1] / v) - lo[1]; val z = Math.round(p[q * 3 + 2] / v) - lo[2]
+                for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) { val a = x + dx; val b = y + dy; val c = z + dz; if (a >= 0 && b >= 0 && c >= 0 && a < n[0] && b < n[1] && c < n[2] && other[(c * n[1] + b) * n[0] + a]) r = true }; r }
+            val f = ArrayList<Int>(); for (q in 0 until m.triangleCount) if ((0..2).all { hit[m.indices[q * 3 + it]] }) for (k in 0..2) f += m.indices[q * 3 + k]; if (f.size < 30) return null
+            return ScanSimplify.run(Mesh(p, m.normals, m.colors, m.weights, f.toIntArray()), 4000) }
+    }
     /** 物が見つからなければ null */
     fun mask(t: Tsdf, lo: IntArray, n: IntArray, focus: FloatArray, size: Float, floorY: Float, rough: Float, log: StringBuilder): Keep? {
         val nx = n[0]; val ny = n[1]; val nz = n[2]; val v = t.voxel; val y0 = Math.ceil(((floorY + rough) / v).toDouble()).toInt() - lo[1]; val on = BooleanArray(nx * ny * nz)
@@ -42,7 +49,7 @@ internal object ScanObject {
         for ((st, len) in listOf(1 to nx, nx to ny, nx * ny to nz)) { val o = BooleanArray(g.size); for (i in g.indices) { if (!g[i]) continue; val p = i / st % len; for (d in max(-b, -p)..min(b, len - 1 - p)) o[i + d * st] = true }; g = o }
         val body = BooleanArray(on.size) { i -> val y = i / nx % ny; val c = i / (nx * ny) * nx + i % nx; y <= up[c] + SKIRT && up[c] >= 0 && (y >= y0 || low[c]) }
         for (i in g.indices) if (i / nx % ny < y0) g[i] = low[i / (nx * ny) * nx + i % nx]
-        return Keep(g, body)
+        return Keep(g, body, BooleanArray(on.size) { lab[it] != 0 && !mine[lab[it]] })
     }
     private const val FOOT = 6
 }
