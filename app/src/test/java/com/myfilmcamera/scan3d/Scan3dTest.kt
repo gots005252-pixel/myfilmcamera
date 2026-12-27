@@ -635,4 +635,25 @@ class Scan3dTest {
         val g = FloatArray(900) { i -> val a = (i / 3) * 0.7; when (i % 3) { 0 -> (0.5 * Math.cos(a)).toFloat(); 1 -> -0.105f; else -> (0.5 * Math.sin(a)).toFloat() } }
         assertEquals(-0.105f, ScanFloor.estimate(g, floatArrayOf(0f, 0.1f, 0f), 0.3f, 0f)!!.y, 0.002f)
     }
+
+    /** v0.123.0：三角網は、外接円の中に点がなく、点の範囲を隙間なく覆い、隣が互いを指す */
+    @Test fun triangulation() {
+        val r = java.util.Random(1); val n = 300; val p = FloatArray(n * 2) { if (it % 2 == 0) r.nextFloat() * 1280 else r.nextFloat() * 720 }; val t = ScanTri(p, 1280, 720); val m = t.tri.size / 3; assertTrue(m > 550)
+        for (q in 0 until m) { val a = t.tri[q * 3]; val b = t.tri[q * 3 + 1]; val c = t.tri[q * 3 + 2]; val ax = p[a * 2].toDouble(); val ay = p[a * 2 + 1].toDouble(); val bx = p[b * 2] - ax; val by = p[b * 2 + 1] - ay; val cx = p[c * 2] - ax; val cy = p[c * 2 + 1] - ay; val d = 2 * (bx * cy - by * cx); assertTrue(d > 0)
+            val ux = (cy * (bx * bx + by * by) - by * (cx * cx + cy * cy)) / d; val uy = (bx * (cx * cx + cy * cy) - cx * (bx * bx + by * by)) / d; val rr = ux * ux + uy * uy
+            assertTrue((0 until n).none { i -> val dx = p[i * 2] - ax - ux; val dy = p[i * 2 + 1] - ay - uy; dx * dx + dy * dy < rr * (1 - 1e-6) - 1e-2 })
+            for (k in 0..2) { val o = t.nbr[q * 3 + k]; if (o >= 0) assertTrue((0..2).any { t.nbr[o * 3 + it] == q }) }
+            val x = (p[a * 2] + p[b * 2] + p[c * 2]) / 3; val y = (p[a * 2 + 1] + p[b * 2 + 1] + p[c * 2 + 1]) / 3; if (d > 20) assertEquals(q, t.find(x, y)) }
+        assertEquals(-1, t.find(-5f, 10f)); assertEquals(0, ScanTri(FloatArray(4), 100, 100).tri.size)
+    }
+
+    /** v0.123.0：種の三角網で広げる照合。種にならない点もつながり、記述子の似た遠くの点に取り違えない。関係のない写真はつながない */
+    @Test fun matchByTriangles() {
+        val r = java.util.Random(3); val n = 1500; val X = List(n) { doubleArrayOf(r.nextDouble() * 1.6 - 0.8, r.nextDouble() - 0.5, 1.5 + 0.3 * Math.sin(it * 0.01) + 0.1 * r.nextDouble()) }
+        val base = FloatArray(n * 128) { r.nextFloat() }; for (i in 0 until n) { var l = 0f; for (k in 0 until 128) l += base[i * 128 + k] * base[i * 128 + k]; l = sqrt(l); for (k in 0 until 128) base[i * 128 + k] /= l }
+        fun shot(yaw: Double, tx: Double, own: FloatArray?) = ScanMatch.Features(FloatArray(n * 2) { val q = X[it / 2]; val x = Math.cos(yaw) * (q[0] - tx) - Math.sin(yaw) * q[2]; val z = Math.sin(yaw) * (q[0] - tx) + Math.cos(yaw) * q[2]; (if (it % 2 == 0) 900 * x / z + 640 else 900 * q[1] / z + 360).toFloat() }, own ?: FloatArray(n * 128) { base[it] + 0.012f * r.nextGaussian().toFloat() }, 1280, 720)
+        val a = shot(0.0, 0.0, null); val b = shot(0.2, 0.3, null); val c = shot(0.0, 0.0, FloatArray(n * 128) { r.nextFloat() * 0.1f })
+        val m = ScanMatch.matchFree(listOf(a, b, c), listOf(0 to 1, 0 to 2), 2); assertEquals(1, m.size); val ok = (0 until m[0].m.size / 2).count { m[0].m[it * 2] == m[0].m[it * 2 + 1] }; println("三角網の照合 ${m[0].m.size / 2} 組 正しい $ok")
+        assertTrue(m[0].m.size / 2 > 1200); assertTrue(ok > 0.99 * m[0].m.size / 2)
+    }
 }

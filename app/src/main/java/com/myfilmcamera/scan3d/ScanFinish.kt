@@ -227,7 +227,9 @@ object ScanFinish {
         // v0.117.0：続けて網平均（写真の角度と ARCore の移動量を、それぞれの確かさで同時に）
         if (System.getProperty("s3d.adj") != "0") ScanNet.adjust(feats.map { it.kp }, free, recs.map { it.pose.r }, recs.map { it.pose.t }, rot0, pos0, k0, netLog)?.let { rot0 = it.rot; pos0 = it.pos }
         val zr = recs.indices.map { ScanMatch.zRange(rot0[it], pos0[it], inp.boxCenter, inp.boxSize * 1.3f) }
-        val guided = ScanMatch.match(feats, sel, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
+        // v0.123.0：記述子だけでつながった組は、もう線の近くまで探し終えているので省く
+        val linked = free.map { it.a to it.b }.toSet()
+        val guided = ScanMatch.match(feats, sel.filter { it !in linked }, rot0, pos0, k0, zr, threads) { i, n -> progress("照合", i, n) }
         val pairs = guided + free
         val tM = System.nanoTime()
         // 3) 調整 → 同時の調整（失敗したら ScanBA の結果）

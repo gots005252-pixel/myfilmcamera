@@ -107,24 +107,49 @@ object ScanMatch {
     const val FREE_MIN = 40
 
     /**
-     * 記述子だけで照合し（比率と両方向の一致）、基礎行列の RANSAC で残す。ARCore の姿勢がずれた写真どうし
-     * （追跡が戻ったあとの飛び、知らないうちのずれ）もつなげるため。戻り値の組は free = true
+     * 記述子だけで照合し、基礎行列の RANSAC で残す。ARCore の姿勢がずれた写真どうし（追跡が戻ったあとの飛び、知らないうちのずれ）もつなげるため。
+     * v0.123.0：全部の点どうし（1 枚 4000 点で 1 組 1600 万回）をやめ、三角網の範囲で探す。
+     * 1) 写真 a の全体から均等に選んだ SEED 点だけを b の全部の点と比べ、基礎行列に合う組を種とする
+     * 2) 種の三角網を作り、残りの点は「入る三角形」から写る位置を、「隣の三角形」との食い違いから探す広さを決めて、その中のエピポーラ線の近くだけを比べる
+     * 3) 種の足りない所（三角網の外、食い違いが TRI_MAX を超える所）は、エピポーラ線の全体に広げる
+     * 特徴点からの計算（照合〜同時の調整）は 岩 90 枚 618 → 126、水飲み場 260 → 70 s。戻り値の組は free = true
      */
     fun matchFree(f: List<Features>, pairs: List<kotlin.Pair<Int, Int>>, threads: Int, progress: (Int, Int) -> Unit = { _, _ -> }): List<ScanBA.Pair> {
-        val pool = Executors.newFixedThreadPool(max(1, threads))
-        val done = AtomicInteger(0)
-        val futs = pairs.map { (a, b) ->
-            pool.submit<ScanBA.Pair?> {
-                val m = mutual(f[a], f[b])
-                val keep = if (m.size / 2 >= FREE_MIN) ransacF(f[a].kp, f[b].kp, m, a * 7919L + b) else IntArray(0)
-                progress(done.incrementAndGet(), pairs.size)
-                if (keep.size / 2 >= FREE_MIN) ScanBA.Pair(a, b, keep, free = true) else null
-            }
-        }
-        val res = futs.mapNotNull { it.get() }
-        pool.shutdown()
-        return res
+        val grids = f.map { Grid(it) }; val seeds = f.map { spread(it, SEED) }; val pool = Executors.newFixedThreadPool(max(1, threads)); val done = AtomicInteger(0)
+        try { return pairs.map { (a, b) -> pool.submit<ScanBA.Pair?> {
+            val F = DoubleArray(9); val m = seedMatch(f[a], f[b], seeds[a]); val s = if (m.size / 2 < SEED_MIN) m else ransacF(f[a].kp, f[b].kp, m, a * 7919L + b, outF = F)
+            val r = if (s.size / 2 < SEED_MIN || s.size < SEED_SHARE * m.size) IntArray(0) else grow(f[a], f[b], grids[b], s, F)
+            progress(done.incrementAndGet(), pairs.size); if (r.size / 2 >= FREE_MIN) ScanBA.Pair(a, b, r, free = true) else null } }.mapNotNull { it.get() } } finally { pool.shutdownNow() }
     }
+    private const val SEED = 600; private const val SEED_MIN = 15; private const val SEED_SHARE = 0.4   // 種の数、基礎行列に合うべき種の数と割合
+    private const val LINE_PX = 3f; private const val TRI_PAD = 8f; private const val TRI_MAX = 60f; private const val WIDE_PX = 24f   // 線からの距離、探す半径の下限と上限、2 番目を探す帯
+
+    /** 写真を升に分け、升ごとに強い順で 1 点ずつ取る（f は強い順） */
+    private fun spread(f: Features, n: Int): IntArray { val c = 160; val g = LinkedHashMap<Int, ArrayList<Int>>(); for (i in 0 until f.count) g.getOrPut((f.kp[i * 2 + 1] / c).toInt() * 100 + (f.kp[i * 2] / c).toInt()) { ArrayList() } += i
+        val o = ArrayList<Int>(); var r = 0; while (o.size < min(n, f.count)) { for (l in g.values) if (r < l.size && o.size < n) o += l[r]; r++ }; return o.toIntArray() }
+    /** 種の点から b の全部の点へ（比率。同じ相手を選んだら近い方） */
+    private fun seedMatch(fa: Features, fb: Features, seed: IntArray): IntArray { val to = HashMap<Int, Int>(); val dd = FloatArray(seed.size)
+        for ((h, i) in seed.withIndex()) { var b0 = Float.MAX_VALUE; var b1 = Float.MAX_VALUE; var bi = -1; for (j in 0 until fb.count) { val d = dist2(fa.des, i * 128, fb.des, j * 128, b1); if (d < b0) { b1 = b0; b0 = d; bi = j } else if (d < b1) b1 = d }
+            if (bi < 0 || b0 >= FREE_RATIO * FREE_RATIO * b1) continue; dd[h] = b0; val o = to[bi]; if (o == null || dd[o] > b0) to[bi] = h }
+        val out = IntArray(to.size * 2); var k = 0; for ((j, h) in to) { out[k++] = seed[h]; out[k++] = j }; return out }
+
+    /** 種の組 s の三角網で、残りの点の相手を探す */
+    private fun grow(fa: Features, fb: Features, gb: Grid, s: IntArray, F: DoubleArray): IntArray {
+        val n = s.size / 2; val T = ScanTri(FloatArray(n * 2) { fa.kp[s[it / 2 * 2] * 2 + it % 2] }, fa.width, fa.height); val q = FloatArray(n * 2) { fb.kp[s[it / 2 * 2 + 1] * 2 + it % 2] }; val w = FloatArray(3)
+        val to = IntArray(fb.count) { -1 }; val dd = FloatArray(fb.count) { Float.MAX_VALUE }; val fixed = BooleanArray(fa.count); for (i in 0 until n) { fixed[s[i * 2]] = true; to[s[i * 2 + 1]] = s[i * 2]; dd[s[i * 2 + 1]] = -1f }
+        for (i in 0 until fa.count) { if (fixed[i]) continue; val x = fa.kp[i * 2]; val y = fa.kp[i * 2 + 1]
+            var la = (F[0] * x + F[1] * y + F[2]).toFloat(); var lb = (F[3] * x + F[4] * y + F[5]).toFloat(); var lc = (F[6] * x + F[7] * y + F[8]).toFloat(); val l = sqrt(la * la + lb * lb) + 1e-20f; la /= l; lb /= l; lc /= l
+            var px = 0f; var py = 0f; var rad = 1e9f; val t = T.find(x, y)
+            if (t >= 0) { T.bary(t, x, y, w); for (k in 0..2) { val v = T.tri[t * 3 + k]; px += w[k] * q[v * 2]; py += w[k] * q[v * 2 + 1] }; var df = 0f
+                for (e in 0..2) { val o = T.nbr[t * 3 + e]; if (o < 0) continue; T.bary(o, x, y, w); var ux = 0f; var uy = 0f; for (k in 0..2) { val v = T.tri[o * 3 + k]; ux += w[k] * q[v * 2]; uy += w[k] * q[v * 2 + 1] }; df = max(df, sqrt((ux - px) * (ux - px) + (uy - py) * (uy - py))) }
+                rad = TRI_PAD + df; if (rad > TRI_MAX) rad = 1e9f }
+            var b0 = Float.MAX_VALUE; var b1 = Float.MAX_VALUE; var bi = -1
+            fun test(j: Int) { val u = fb.kp[j * 2]; val v = fb.kp[j * 2 + 1]; val off = kotlin.math.abs(la * u + lb * v + lc); if (off > WIDE_PX) return; val far = (u - px) * (u - px) + (v - py) * (v - py); val R2 = max(2 * rad, 40f); if (rad < 1e8f && far > R2 * R2) return
+                val d = dist2(fa.des, i * 128, fb.des, j * 128, b1); if (off <= LINE_PX && far <= rad * rad) { if (d < b0) { b1 = min(b1, b0); b0 = d; bi = j } else if (d < b1) b1 = d } else if (d < b1) b1 = d }
+            if (rad < 1e8f) { val R2 = max(2 * rad, 40f); for (gy in max(0, ((py - R2) / CELL).toInt())..min(gb.gh - 1, ((py + R2) / CELL).toInt())) for (gx in max(0, ((px - R2) / CELL).toInt())..min(gb.gw - 1, ((px + R2) / CELL).toInt())) for (e in gb.start[gy * gb.gw + gx] until gb.start[gy * gb.gw + gx + 1]) test(gb.idx[e]) }
+            else for (j in 0 until fb.count) test(j)
+            if (bi >= 0 && b0 < FREE_RATIO * FREE_RATIO * b1 && b0 < dd[bi]) { dd[bi] = b0; to[bi] = i } }
+        val out = ArrayList<Int>(); for (j in to.indices) if (to[j] >= 0) { out += to[j]; out += j }; return out.toIntArray() }
 
     /** v0.78.2：照合が済んだ後、keep(i) の写真は組になった点の記述子だけ残し、ほかは捨てる（ヒープ節約。静止画の補正で使う） */
     fun keepMatched(feats: List<Features>, pairs: List<ScanBA.Pair>, keep: (Int) -> Boolean) {
@@ -165,8 +190,8 @@ object ScanMatch {
         return out.toIntArray()
     }
 
-    /** 8 点法の基礎行列の RANSAC（Hartley の正規化）。Sampson 距離が FREE_RANSAC_PX 未満の組だけ返す */
-    fun ransacF(ka: FloatArray, kb: FloatArray, m: IntArray, seed: Long, iters: Int = 400): IntArray {
+    /** 8 点法の基礎行列の RANSAC（Hartley の正規化）。Sampson 距離が FREE_RANSAC_PX 未満の組だけ返す。outF には画素の座標での行列（xbᵀ F xa = 0） */
+    fun ransacF(ka: FloatArray, kb: FloatArray, m: IntArray, seed: Long, iters: Int = 400, outF: DoubleArray? = null): IntArray {
         val n = m.size / 2
         fun norm(k: FloatArray, off: Int): DoubleArray {
             var mx = 0.0; var my = 0.0
@@ -215,6 +240,8 @@ object ScanMatch {
         val F = fit((0 until n).filter { b0[it] }.toIntArray()) ?: return IntArray(0)
         val out = ArrayList<Int>()
         for (q in 0 until n) if (sampson(F, q) < thr2) { out += m[q * 2]; out += m[q * 2 + 1] }
+        if (outF != null) { val A = doubleArrayOf(Ta[0], 0.0, Ta[1], 0.0, Ta[0], Ta[2], 0.0, 0.0, 1.0); val B = doubleArrayOf(Tb[0], 0.0, Tb[1], 0.0, Tb[0], Tb[2], 0.0, 0.0, 1.0)
+            for (r in 0..2) for (c in 0..2) { var s = 0.0; for (i in 0..2) for (j in 0..2) s += B[i * 3 + r] * F[i * 3 + j] * A[j * 3 + c]; outF[r * 3 + c] = s } }
         return out.toIntArray()
     }
 
