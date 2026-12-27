@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      bad:
+        description: 前に配った版も検証にかけて、検証が働くか確かめる
+        required: false
 
 permissions:
   contents: write   # 「最新デバッグ版」リリースを作り直すため
@@ -71,6 +75,34 @@ jobs:
           name: tc-test
           path: app/build/tc-test/
           if-no-files-found: ignore
+
+      # R8 が崩れた命令を作っていないか（実機だけ VerifyError で落ちるのを、配る前に止める）
+      - name: Check dex registers
+        run: |
+          pip install -q androguard
+          python3 tools/dexcheck.py app/build/outputs/apk/release/app-release.apk | tee dexcheck.log
+          test "${PIPESTATUS[0]}" = 0 || { echo "::error::$(head -5 dexcheck.log | tr '\n' ' ')"; exit 1; }
+
+      # 本物の Android（エミュレーター）の検証に通す。拒まれるクラスが 1 つでもあれば失敗
+      - name: Verify with ART
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          export PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH
+          yes | sdkmanager "emulator" "platform-tools" "system-images;android-35;google_apis;x86_64" > /dev/null
+          echo no | avdmanager create avd -n v -k "system-images;android-35;google_apis;x86_64" --force > /dev/null
+          emulator -avd v -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emu.log 2>&1 &
+          timeout 400 adb wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done'
+          adb root; sleep 5; adb wait-for-device
+          art() { adb push "$1" /data/local/tmp/a.apk > /dev/null; adb logcat -c; adb shell 'cd /data/local/tmp && rm -f a.odex a.vdex; $(ls /apex/com.android.art/bin/dex2oat64 /apex/com.android.art/bin/dex2oat 2>/dev/null | head -1) --dex-file=a.apk --oat-file=a.odex --compiler-filter=verify --instruction-set=x86_64; echo "dex2oat 終了 $?"; ls -l a.odex a.vdex'; adb logcat -d | grep -iE "Verification error|failed to verify|Verifier rejected" | grep -v "Soft" | cut -c1-400; }
+          art app/build/outputs/apk/release/app-release.apk | tee art.log
+          echo "::notice::$(head -c 600 art.log | tr '\n' ' ')"
+          grep -q "dex2oat 終了 0" art.log || { echo "::error::検証を実行できなかった"; exit 1; }
+          if grep -iE "Verification error|failed to verify|Verifier rejected" art.log | grep -q "com.myfilmcamera\|s3\." ; then exit 1; fi
+          # 検証が働いているかの確認：壊れていた版（1 回だけ）
+          if [ -n "${{ github.event.inputs.bad }}" ]; then gh release download debug-latest -p '*.apk' -O bad.apk; art bad.apk | tee bad.log; echo "::notice::壊れた版: $(head -c 900 bad.log | tr '\n' ' ')"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
