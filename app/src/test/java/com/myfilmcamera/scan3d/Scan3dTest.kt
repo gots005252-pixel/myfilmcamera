@@ -12,6 +12,7 @@ import java.nio.ByteOrder
 import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
@@ -521,7 +522,12 @@ class Scan3dTest {
                 g[y * w + x] = c }
             ScanRefine.Img(w, h, g, IntArray(w * h), Intrinsics(f, f, w / 2f, h / 2f, w, h, 0.5f), p) }
         val vx = 0.01f; val lo = intArrayOf(-12, 1, -10); val n = intArrayOf(36, 30, 21); val cy = ScanCylinder.Cyl(doubleArrayOf(0.17, 0.15, 0.0), doubleArrayOf(0.0, 1.0, 0.0), 0.015, -0.15, 0.15, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false, true)
-        for (plain in listOf(false, true)) { val im = scene(plain); val occ = ByteArray(n[0] * n[1] * n[2]) { 1 }; val log = StringBuilder(); ScanGround.clear(occ, lo, n, vx, im.size, { im[it] }, doubleArrayOf(0.0, 0.0, 0.0), FloatArray(3), listOf(cy), 2, log)
+        for (plain in listOf(false, true)) { val im = scene(plain); val occ = ByteArray(n[0] * n[1] * n[2]) { 1 }; val log = StringBuilder(); val gs = ScanGround.Seen.of(im.size, { im[it] }, doubleArrayOf(0.0, 0.0, 0.0), FloatArray(3), 2)
+            // v0.120.0：同じ証拠での部品の検査：本物の中は地面が見えず、何もない所は見える。棒を知らなければ「説明できない塊」が残り、知っていれば残らない
+            if (!plain) { val pts = { x: Double -> (5..25 step 5).map { doubleArrayOf(x, it / 100.0, 0.0) } }; val post = { p: DoubleArray -> abs(p[0]) < 0.122 && abs(p[2]) < 0.122 && p[1] < 0.322 }; val rod = { p: DoubleArray -> hypot(p[0] - 0.17, p[2]) < 0.037 && p[1] < 0.322 }
+                val a0 = gs.against(pts(0.0)); val a1 = gs.against(pts(0.17)); val a2 = gs.against(pts(-0.17)); val c = floatArrayOf(0.03f, 0.15f, 0f); val l0 = gs.leftover(c, 0.45f, 0f) { post(it) }; val l1 = gs.leftover(c, 0.45f, 0f) { post(it) || rod(it) }
+                println("検査 柱 $a0 棒 $a1 空 $a2 残り 棒を知らない $l0 知っている $l1"); assertTrue("$a0 $a1 $a2", a0 < 0.02 && a1 < 0.1 && a2 > 0.3); assertTrue("$l0 $l1", l0 > 30 && l1 < 1.0) }
+            gs.clear(occ, lo, n, vx, listOf(cy), null, log)
             fun at(x: Double, y: Double) = (-3..3).count { z -> val i = Math.round(x / vx).toInt() - lo[0]; val j = Math.round(y / vx).toInt() - lo[1]; occ[((z - lo[2]) * n[1] + j) * n[0] + i].toInt() != 0 } / 7.0
             println("$log 柱 ${at(0.0, 0.2)} 棒 ${at(0.17, 0.2)} すき間 ${at(0.13, 0.2)} ${at(0.14, 0.25)}"); val ps = (-1..1).minOf { at(it * 0.08, 0.2) }
             assertEquals("$plain $log", 1.0, ps, 0.0); assertTrue("$log", occ[((0 - lo[2]) * n[1] + 20 - lo[1]) * n[0] + 17 - lo[0]].toInt() != 0); for (x in -8..8) for (y in 3..28) for (z in -8..8) assertTrue("柱 $plain $x $y $z", occ[((z - lo[2]) * n[1] + y - lo[1]) * n[0] + x - lo[0]].toInt() != 0)

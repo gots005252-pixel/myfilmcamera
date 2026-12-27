@@ -33,7 +33,7 @@ object ScanLathe {
         override fun toString() = "回転体 (%.0f, %.0f) 高さ %.0f..%.0f mm 半径 %s 一致 %.2f".format(java.util.Locale.US, o[0] * 1000, o[2] * 1000, h[0] * 1000, h.last() * 1000,
             (0..6).joinToString("/") { "%.1f".format(java.util.Locale.US, radius(h[0] + (h.last() - h[0]) * it / 6) * 1000) }, score)
     }
-    class Result(val poses: List<Pose>, val solids: List<Solid>, val bars: List<ScanForms.Bar>, val cup: Double, val mesh: Mesh, val log: String, val clear: Mesh? = null) { var patches: List<ScanBake.Patch> = emptyList() }
+    class Result(val poses: List<Pose>, val solids: List<Solid>, val bars: List<ScanForms.Bar>, val cup: Double, val mesh: Mesh, val log: String, val clear: Mesh? = null, val bed: Double = 0.0) { var patches: List<ScanBake.Patch> = emptyList() }
 
     /** 写真の輪郭：勾配（×4、±127）。w は横の画素数 */
     class View(val w: Int, val h: Int, val gx: ByteArray, val gy: ByteArray) { var mask: BooleanArray? = null }
@@ -261,13 +261,13 @@ object ScanLathe {
         val parts = ArrayList<Solid>(); val bars = ArrayList<ScanForms.Bar>()
         hide(c, vs, cs, listOf(solid)); try {
             extra(c, vs, cs, solid, box, size, u, floorY, top, log)?.let { e -> hide(c, vs, cs, listOf(solid, e)); val b = link(c, vs, cs, solid, e, u, log); if (b != null) { parts += e; bars += b } }
-            if (bars.isEmpty()) { hide(c, vs, cs, listOf(solid)); handle(c, vs, cs, solid, u, log)?.let { bars += it } }
+            if (bars.isEmpty()) { hide(c, vs, cs, listOf(solid)); (if (System.getProperty("s3d.nohandle") == "1") null else handle(c, vs, cs, solid, u, log))?.let { bars += it } }
         } finally { views.forEach { it.mask = null } }
         // 見いだした部品すべての輪郭で、写真をもう一度合わせる（取っ手・腕があると、軸のまわりの向きも決まる）
         if (bars.isNotEmpty()) { val p2 = Profile(solid.h, solid.r, solid.h); val a2 = Axis(solid.o, solid.d, 0.0); val on2 = BooleanArray(solid.h.size) { true }; val r2 = c.par(n) { k -> fit(views[k], c.cams[k], { cam -> outline(cam, a2, p2, on2, parts, bars) }, false, if (trust) 0.1 else 1.5, st) }
             log.append("部品すべてでの一致 中央 %.2f 向きの直し 最大 %.1f°\n".format(java.util.Locale.US, r2.map { it.second }.sorted()[n / 2], r2.indices.maxOf { k -> Math.toDegrees(acos(((0..8).sumOf { r2[k].first.p[it] * c.cams[k].p[it] } - 1).div(2).coerceIn(-1.0, 1.0))) })); r2.forEachIndexed { k, r -> if (r.second > 0.8 * sc[k]) c.cams[k] = r.first } }
         val all = listOf(solid) + parts; log.append(all.joinToString("\n") + "\n" + bars.joinToString("") { "$it\n" } + "回転体の仕上げ ${sec()}\n")
-        return Result((0 until n).map { pose(c.cams[it].p) }, all, bars, cup, mesh(all, bars, cup, bed, see), log.toString(), see?.let { wall(solid, it) }).also { it.patches = patches }
+        return Result((0 until n).map { pose(c.cams[it].p) }, all, bars, cup, mesh(all, bars, cup, bed, see), log.toString(), see?.let { wall(solid, it) }, bed).also { it.patches = patches }
     }
 
     /** 全部の写真での一致の図から、確かな筋（短い区間も）を拾い、いちばん外側をつないで側面にする */
@@ -411,6 +411,26 @@ object ScanLathe {
         val first = c.par(ini.size) { fitBar(v2, c2, make(ini[it], 12), 9) }; val top = ini.indices.sortedByDescending { first[it] }.take(8); val r = c.par(top.size) { climb(ini[top[it]], st, lo, hi, v2, c2, ::make) }.maxByOrNull { it.second }!!
         log.append("取っ手 一致 %.2f 向き %.0f° 太さ %.1f×%.1f mm\n".format(java.util.Locale.US, r.second, Math.toDegrees(r.first[0]), r.first[7] * 2000, r.first[8] * 2000)); return if (r.second < MIN_BAR || r.first[2] - r.first[1] < 0.25) null else make(r.first, 24).let { ScanForms.Bar(it.path, it.n, it.a, it.b, r.second) }
     }
+
+    // ---------------------------------------------------------------- ほかの処理との突き合わせ（v0.120.0）
+
+    /** 部品の面から外への距離 [m]（中は負） */
+    fun gap(p: DoubleArray, s: Solid): Double { val w = sub(p, s.o); val h = dot(w, s.d); val r = sqrt(max(0.0, dot(w, w) - h * h)); return max(r - s.radius(h), max(s.h[0] - h, h - s.h.last())) }
+    fun gap(p: DoubleArray, b: ScanForms.Bar) = sqrt(b.path.minOf { val w = sub(p, it); dot(w, w) }) - max(b.a, b.b)
+    fun Result.gap(p: DoubleArray) = min(solids.minOf { gap(p, it) }, bars.minOfOrNull { gap(p, it) } ?: 1e9)
+    /** 部品の中の点（地面が見えてはいけない所） */
+    fun core(s: Solid) = (1..9).flatMap { i -> val h = s.h[0] + (s.h.last() - s.h[0]) * i / 10; (0 until 16).map { a -> val g = PI * a / 8; val r = 0.8 * s.radius(h); DoubleArray(3) { s.o[it] + h * s.d[it] + r * (cos(g) * s.ex[it] + sin(g) * s.ey[it]) } } }
+    fun core(b: ScanForms.Bar) = b.path.subList(b.path.size / 6, b.path.size - b.path.size / 6)
+    /** 部品を減らして面を作り直す */
+    fun only(r: Result, bars: List<ScanForms.Bar>) = Result(r.poses, r.solids, bars, r.cup, mesh(r.solids, bars, r.cup, r.bed, null), r.log, null, r.bed).also { it.patches = patches }
+
+    /** 回転体の面に置き換える所の、元の面を取り除く：中と、外へ SKIN までで外を向く面・上下の縁の張り出し。横へ出る部品（注ぎ口など）の壁は残す */
+    fun strip(m: Mesh, res: Result): Mesh { val pos = m.positions; val idx = m.indices; val f = IntList()
+        for (t in 0 until idx.size / 3) { val e = Array(3) { k -> DoubleArray(3) { pos[idx[t * 3 + k] * 3 + it].toDouble() } }; val c = DoubleArray(3) { (e[0][it] + e[1][it] + e[2][it]) / 3 }; val nn = ScanSurf.unit(ScanSurf.crossD(sub(e[1], e[0]), sub(e[2], e[0])))
+            val gone = res.bars.any { gap(c, it) < SKIN * 0.6 } || res.solids.any { s -> val g = gap(c, s); g < 0.001 || g < SKIN && run { val w = sub(c, s.o); val h = dot(w, s.d); val q = ScanSurf.unit(DoubleArray(3) { w[it] - h * s.d[it] }); dot(nn, q) > 0.4 || (h < s.h[0] + SKIN || h > s.h.last() - SKIN) && abs(dot(nn, s.d)) > 0.4 } }
+            if (!gone) f.add(idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]) }
+        return Mesh(pos, m.normals, m.colors, m.weights, f.toArray()) }
+    const val SKIN = 0.008
 
     // ---------------------------------------------------------------- 面
 

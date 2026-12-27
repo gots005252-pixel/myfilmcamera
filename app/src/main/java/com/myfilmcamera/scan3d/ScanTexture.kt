@@ -56,9 +56,12 @@ object ScanTexture {
         val holes = height > size
         /** 透ける層の面と絵を、絵の下に継ぎ足す */
         fun plus(ls: List<ScanVeil.Layer>): Result {
+            // v0.120.0：絵の幅が足す層より狭ければ、先に広げる（以前は黙って層を捨てていた）
+            val need = ls.maxOfOrNull { it.w / 2 } ?: 0; if (need > size) { val a = IntArray(need * height); for (y in 0 until height) atlas.copyInto(a, y * need, y * size, (y + 1) * size)
+                return Result(positions, normals, FloatArray(uvs.size) { if (it % 2 == 0) uvs[it] * size / need else uvs[it] }, colors, indices, a, need, log, height).also { it.clear = clear; it.clearTint = clearTint }.plus(ls) }
             // 絵の左半分（手前）と右半分（奥）を別々に、左から詰めて並べる
             class T(val l: ScanVeil.Layer, val s: Int, val x: Int, val y: Int); val ts = ArrayList<T>(); var x = 0; var y = height; var row = 0
-            for (l in ls) for (s in 0..1) { val w = l.w / 2; if (w > size) return this; if (x + w > size) { x = 0; y += row; row = 0 }; ts += T(l, s, x, y); x += w; row = max(row, l.h) }
+            for (l in ls) for (s in 0..1) { val w = l.w / 2; if (x + w > size) { x = 0; y += row; row = 0 }; ts += T(l, s, x, y); x += w; row = max(row, l.h) }
             val hh = y + row; val at = IntArray(size * hh); atlas.copyInto(at)
             for (t in ts) for (r in 0 until t.l.h) t.l.tex.copyInto(at, (t.y + r) * size + t.x, r * t.l.w + t.s * t.l.w / 2, r * t.l.w + (t.s + 1) * t.l.w / 2)
             val pos = ls.fold(positions) { a, l -> a + l.pos }; val nv = pos.size / 3; val uv = uvs.copyOf(nv * 2); for (i in 0 until vertexCount) uv[2 * i + 1] = uvs[2 * i + 1] * height / hh

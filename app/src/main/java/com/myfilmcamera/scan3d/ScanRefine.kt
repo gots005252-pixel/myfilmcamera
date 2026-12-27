@@ -894,7 +894,7 @@ object ScanRefine {
             ctrl: List<FloatArray> = emptyList(),
             progress: (String, Int, Int) -> Unit = { _, _, _ -> }, texPaint: ((Int) -> Img?)? = null,
             /** 縮めた写真（960 幅前後）：texHi の半分・texPaint の半分。輪郭・凹凸・札を探す所で使う（v0.113.0） */
-            midHi: ((Int) -> Img?)? = null, midPaint: ((Int) -> Img?)? = null, /** v0.116.0：見つけた円柱（ScanCylinder） */ cyls: List<ScanCylinder.Cyl> = emptyList()): Result {
+            midHi: ((Int) -> Img?)? = null, midPaint: ((Int) -> Img?)? = null, /** v0.116.0：見つけた円柱（ScanCylinder） */ cyls: List<ScanCylinder.Cyl> = emptyList(), /** v0.120.0：地面の証拠と、見いだした回転体 */ ground: ScanGround.Seen? = null, lathe: ScanLathe.Result? = null): Result {
         val log = StringBuilder()
         var t0 = System.nanoTime()
         fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
@@ -946,10 +946,14 @@ object ScanRefine {
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         val seenSurface = measured(t, t.lo, n)
         val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
-        if (midPaint != null && System.getProperty("s3d.ground") != "0") try { progress("地面の見える所", 0, 1)
-            ScanGround.clear(occ, t.lo, n, t.voxel, imgs.size, midPaint, ScanGround.plane(o.capPoints, center, floorY), center, cyls, o.threads, log); lap("ground") } catch (e: OutOfMemoryError) { log.append("ground failed: out of memory\n") }
+        val keep: ((DoubleArray) -> Boolean)? = lathe?.let { l -> { p -> with(ScanLathe) { l.gap(p) < 0 } } }
+        ground?.let { it.clear(occ, t.lo, n, t.voxel, cyls, keep, log); lap("ground") }
         val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
+        // v0.120.0：輪郭の交わりで作った形にも、空いている所を反映する（深度の「中身」だけを削っても、輪郭の側が取っ手の穴や縁のまわりを埋め直していた）
+        val open = if (ground == null || !lastHull) null else lastField?.let { f -> ground.clear(ByteArray(f.size) { if (f[it] > 0f) 1 else 0 }, lastFieldLo, lastFieldN, t.voxel, cyls, keep, log) }
+        fun clearField(f: FloatArray) { open?.forEach { f[it] = min(f[it], -0.7f * t.voxel * 1000f) } }
+        if (open != null && open.isNotEmpty()) { clearField(lastField!!); writeField(t, lastField!!, lastFieldLo, lastFieldN); lap("ground hull ${open.size}") }
         progress("面", 0, 1)
         var m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         // v0.80.0：高い解像度の輪郭で交わりを作り直し、輪郭で決まらない面を実測で削る
@@ -971,7 +975,7 @@ object ScanRefine {
                     writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
                     fused = System.getProperty("s3d.fuse") != "0" && fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
-                    writeField(t, fe, lo, nn); m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
+                    clearField(fe); writeField(t, fe, lo, nn); m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     System.getProperty("s3d.dumpfield")?.let { fn -> java.io.DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(fn))).use { w ->
                         w.writeFloat(t.voxel); w.writeFloat(floorY); for (q in lo) w.writeInt(q); for (q in nn) w.writeInt(q); for (x in fe) w.writeFloat(x) } }
                     lastField = fe
@@ -1004,9 +1008,9 @@ object ScanRefine {
         progress("写真を貼る", 0, 1)
         val tex = try {
             // v0.116.0：格子の 1/3 を超えてつぶさない（多くても 3 万枚）
-            val s = ScanSimplify.run(if (cyls.isEmpty()) m else ScanCylinder.strip(m, cyls), if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
+            val s = ScanSimplify.run((if (cyls.isEmpty()) m else ScanCylinder.strip(m, cyls)).let { q -> if (lathe == null) q else ScanLathe.strip(q, lathe) }, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls, lathe = lathe) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
@@ -1039,7 +1043,9 @@ object ScanRefine {
         // 部品の表の向き：いちばん広い格子どうしの法線の和（向かい合う壁は打ち消し合い、開いた側が残る）
         val n = DoubleArray(3); for (q in ps) for (i in 0 until q.rows - 1) for (j in 0 until q.cols - 1) { val x = ScanSurf.crossD(DoubleArray(3) { q.at(i + 1, j, it) - q.at(i, j, it) }, DoubleArray(3) { q.at(i, j + 1, it) - q.at(i, j, it) }); for (k in 0..2) n[k] += x[k] }
         val u = ScanSurf.unit(n); val pick = imgs.indices.map { k -> val d = ScanSurf.unit(DoubleArray(3) { imgs[k].pose.t[it] - c[it] }); k to (0..2).sumOf { d[it] * u[it] } }.filter { it.second > 0.5 }.sortedByDescending { it.second }.take(BAKE_VIEWS).map { it.first }
-        val r = ScanBake.run(ps, pick.map { imgs[it] }, hiScale, { hi(pick[it]) }, 4)
+        return layer(ScanBake.run(ps, pick.map { imgs[it] }, hiScale, { hi(pick[it]) }, 4))
+    }
+    private fun layer(r: ScanTexture.Result): ScanVeil.Layer {
         // 層の絵は左半分だけ使う（ScanTexture.Result.plus は左右を別々に並べる）。使っていない下の行は捨てる
         val h = min(r.size, ((0 until r.vertexCount).maxOf { r.uvs[it * 2 + 1] } * r.size).toInt() + 4); val w = r.size; val tex = IntArray(2 * w * h) { 0xFF808080.toInt() }
         for (y in 0 until h) for (x in 0 until w) tex[y * 2 * w + x] = r.atlas[y * r.size + x] or (0xFF shl 24)
@@ -1048,7 +1054,7 @@ object ScanRefine {
     private const val BAKE_VIEWS = 24
 
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
-    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, cyls: List<ScanCylinder.Cyl> = emptyList(), lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, cyls: List<ScanCylinder.Cyl> = emptyList(), lathe: ScanLathe.Result? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
         val log = StringBuilder()
         // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
         val sp = if (fixed != null || System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
@@ -1059,7 +1065,7 @@ object ScanRefine {
         given?.forEachIndexed { k, v -> seenMap[k] = v }
         fun seen(k: Int): ScanRound.Seen? = seenMap[k] ?: try { mid?.invoke(k)?.let { im -> val w = min(im.w, ScanLathe.WIDTH); val s1 = w.toDouble() / im.w; val c = im.k.centerOffset
             ScanRound.Seen(ScanLathe.view(im.rgb, im.w, im.h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) im.pose.r[it].toDouble() else im.pose.t[it - 9].toDouble() }, im.k.fx * s1, im.k.fy * s1, (im.k.cx - c + 0.5) * s1 - 0.5, (im.k.cy - c + 0.5) * s1 - 0.5)).also { seenMap[k] = it } } } catch (e: OutOfMemoryError) { null }
-        val bx = fixed ?: if (sp == null || System.getProperty("s3d.box") == "0") null else (if (mid == null) ScanBox.fit(sp.mesh, sp.plane, sp.planes, s) else if (!ScanBox.maybe(sp.mesh, sp.plane, sp.planes)) null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s, imgs.indices.let { java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> seen(k) }; it.mapNotNull { k -> seenMap[k] } })).also { log.append(ScanBox.lastLog) }
+        val bx = fixed ?: if (sp == null || lathe != null || System.getProperty("s3d.box") == "0") null else (if (mid == null) ScanBox.fit(sp.mesh, sp.plane, sp.planes, s) else if (!ScanBox.maybe(sp.mesh, sp.plane, sp.planes)) null else ScanBox.fit(sp.mesh, sp.plane, sp.planes, s, imgs.indices.let { java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> seen(k) }; it.mapNotNull { k -> seenMap[k] } })).also { log.append(ScanBox.lastLog) }
         val mesh = bx?.mesh ?: sp?.mesh ?: s; val plane = bx?.plane ?: sp?.plane; val planes = bx?.planes ?: sp?.planes
         // v0.86.0：大きな平面の凹凸を写真の平面掃引で測り、平面の三角形を凹凸のある所だけ細かくして法線の向きに動かす
         var front: ScanFront.Out? = null
@@ -1088,6 +1094,8 @@ object ScanRefine {
         val ph = texPaint ?: texHi; val signs = if (cards.isEmpty() || ph == null) emptyList() else try { ScanSign.compose(cards, fm, imgs, (imgs[0].w * hiScale + 0.5f).toInt(), ph, 4, log).also { lap("signs ${it.size}") } } catch (e: OutOfMemoryError) { log.append("signs failed: out of memory\n"); emptyList() }
         // v0.113.0：式で決まる曲面（ホーン）は、三角形ごとに 1 枚の写真を選ぶと継ぎはぎになるので、正面寄りの写真を重ねて貼る
         val baked = front?.bake?.takeIf { it.isNotEmpty() && ph != null }?.let { b -> try { bakeParts(b.map { it.second }, imgs, hiScale, ph!!).let { b.map { x -> x.first }.toSet() to it }.also { lap("bake parts ${b.size}") } } catch (e: OutOfMemoryError) { log.append("bake failed: out of memory\n"); null } }
-        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet()).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
+        // v0.120.0：回転体は、式の形のまま写真を重ねて貼った絵を継ぎ足す
+        val round = lathe?.patches?.takeIf { it.isNotEmpty() && ph != null }?.let { ps -> try { layer(ScanBake.run(ps, imgs, hiScale, ph!!, 4)).also { lap("lathe ${ps.size}") } } catch (e: OutOfMemoryError) { log.append("lathe bake failed: out of memory\n"); null } }
+        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet()).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.let { r -> round?.let { r.plus(listOf(it)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
     }
 }
