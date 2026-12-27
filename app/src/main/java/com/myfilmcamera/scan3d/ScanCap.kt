@@ -93,7 +93,7 @@ object ScanCap {
     }
 
     /** 写真ごとの奥行きの描画（三角形の z を補間、近い方） */
-    private fun zbuffer(m: Mesh, im: ScanRefine.Img): FloatArray? {
+    internal fun zbuffer(m: Mesh, im: ScanRefine.Img): FloatArray? {
         val w = im.w; val h = im.h; val p = m.positions; val nv = m.vertexCount; val c = FloatArray(3)
         val u = FloatArray(nv); val vv = FloatArray(nv); val z = FloatArray(nv)
         for (v in 0 until nv) { im.pose.toCam(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], c); if (c[2] < 0.05f) return null

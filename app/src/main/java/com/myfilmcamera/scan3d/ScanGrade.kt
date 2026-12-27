@@ -22,6 +22,9 @@ object ScanGrade {
     fun upper(xyz: FloatArray, sigma: FloatArray, size: Float): FloatArray { if (sigma.size * 3 != xyz.size) return xyz; val lim = max(G2_M, BIG * size)
         val id = sigma.indices.filter { sigma[it] <= lim }; return FloatArray(id.size * 3) { xyz[id[it / 3] * 3 + it % 3] } }
 
+    /** 1 級の点だけ */
+    fun sure(xyz: FloatArray, sigma: FloatArray): FloatArray { val id = sigma.indices.filter { sigma[it] <= G1_M }; return FloatArray(id.size * 3) { xyz[id[it / 3] * 3 + it % 3] } }
+
     /** 視線の正規行列 A＝Σ(I−ddᵀ)/z² から、1 画素の誤差で点がいちばん悪い向きに動く量 [m] */
     fun spread(A: DoubleArray, f: Double): Double { val I = ScanJointBA.inv3(A) ?: return 9.9; var v = doubleArrayOf(0.5, 0.6, 0.62); var l = 0.0
         repeat(30) { val w = DoubleArray(3) { r -> (0..2).sumOf { I[r * 3 + it] * v[it] } }; l = sqrt(w.sumOf { it * it }); if (l <= 0) return 9.9; for (i in 0..2) v[i] = w[i] / l }

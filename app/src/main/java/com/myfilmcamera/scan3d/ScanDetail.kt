@@ -1,0 +1,87 @@
+package com.myfilmcamera.scan3d
+
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * v0.122.0：岩などの細かい凹凸。できた面の頂点を法線の向きに少しずつ動かし、写真どうしがいちばんよく合う高さを選ぶ。
+ * 1) 頂点ごとに、よく見える写真（正面に近い REF と、そこから MIN_DEG〜MAX_DEG 離れた写真）へ、面に沿った小片（N×N 点）を写し、正規化相関を高さごとに求める
+ * 2) 山がはっきりした頂点だけを測定値とし、隣との差を小さく保つ重みつきの最小二乗で面全体の動きを決める
+ * 写真は 1 画素 1 バイトの明るさだけを持つ（960 幅 90 枚で約 47 MB）
+ */
+object ScanDetail {
+    const val WIDTH = 960
+    const val N = 9; const val VIEWS = 7; const val MIN_COS = 0.4f; const val MIN_DEG = 6.0; const val MAX_DEG = 45.0
+    const val MIN_SCORE = 0.6f; const val MIN_GAP = 0.04f; const val MIN_TEX = 4f
+    /** 1 回ごとの（探す幅 [格子], 小片の幅 [格子], 隣との硬さ）。最後の回の前に三角形を 4 つに分ける。
+     *  岩（12-26 の記録 101404、1 級の点 1109）の 15 mm 幅の起伏の再現：なし 0.15、2 回 0.48、3 回・分割 0.6 以上 */
+    var ROUNDS = listOf(doubleArrayOf(2.4, 3.0, 0.8), doubleArrayOf(1.2, 2.0, 0.4), doubleArrayOf(0.6, 1.4, 0.4))
+    const val MAX_TRIS = 80000   // これより多ければ分けない（スマホのメモリと時間）
+
+    class View(val g: ByteArray, val w: Int, val h: Int, val k: Intrinsics, val pose: Pose)
+    fun view(im: ScanRefine.Img) = View(ByteArray(im.gray.size) { im.gray[it].coerceIn(0f, 255f).toInt().toByte() }, im.w, im.h, im.k, im.pose)
+
+    private fun at(v: View, x: Float, y: Float): Float { val i = x.toInt(); val j = y.toInt(); val a = x - i; val b = y - j; val o = j * v.w + i; val g = v.g
+        return ((g[o].toInt() and 255) * (1 - a) + (g[o + 1].toInt() and 255) * a) * (1 - b) + ((g[o + v.w].toInt() and 255) * (1 - a) + (g[o + v.w + 1].toInt() and 255) * a) * b }
+
+    /** 三角形を 4 つに分ける（辺の中点を足す） */
+    private fun split(m: Mesh): Mesh { val e = HashMap<Long, Int>(); val nv = m.vertexCount; val F = m.indices; val add = ArrayList<Long>()
+        fun mid(a: Int, b: Int) = (min(a, b).toLong() shl 32 or max(a, b).toLong()).let { k -> e.getOrPut(k) { add += k; nv + add.size - 1 } }
+        val f = IntArray(F.size * 4); for (t in 0 until F.size / 3) { val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]; val x = mid(a, b); val y = mid(b, c); val z = mid(c, a); intArrayOf(a, x, z, x, b, y, z, y, c, x, y, z).copyInto(f, t * 12) }
+        val n = nv + add.size; val p = m.positions.copyOf(n * 3); for ((i, k) in add.withIndex()) { val a = (k shr 32).toInt(); val b = (k and 0xFFFFFFFFL).toInt(); for (c in 0..2) p[(nv + i) * 3 + c] = (p[a * 3 + c] + p[b * 3 + c]) / 2 }
+        return Mesh(p, FloatArray(n * 3), IntArray(n) { if (it < nv) m.colors[it] else m.colors[(add[it - nv] shr 32).toInt()] }, FloatArray(n) { if (it < nv) m.weights[it] else m.weights[(add[it - nv] shr 32).toInt()] }, f) }
+
+    /** m の頂点を動かした面を返す（m 自身も動く）。step は格子の大きさ [m]、low は隠れの判定に使う小さな写真（views と同じ順） */
+    fun run(m0: Mesh, views: List<View>, low: List<ScanRefine.Img>, step: Float, threads: Int, log: StringBuilder, progress: (Int, Int) -> Unit = { _, _ -> }): Mesh {
+        if (m0.vertexCount == 0 || views.size < 3) return m0; var m = m0
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        try { for ((ri, rd) in ROUNDS.withIndex()) {
+            if (ri == ROUNDS.size - 1 && m.triangleCount <= MAX_TRIS) m = split(m); val nv = m.vertexCount; val p = m.positions; val F = m.indices
+            val nb = run { val adj = Array(nv) { LinkedHashSet<Int>(8) }; for (t in 0 until F.size / 3) for (e in 0..2) { val a = F[t * 3 + e]; val b = F[t * 3 + (e + 1) % 3]; adj[a] += b; adj[b] += a }; Array(nv) { adj[it].toIntArray() } }
+            ScanSimplify.vertexNormals(m); var nr = m.normals.copyOf()   // 小片の向きは、2 つ隣までならした法線
+            repeat(3) { val q = nr.copyOf(); for (v in 0 until nv) { for (o in nb[v]) for (c in 0..2) q[v * 3 + c] += nr[o * 3 + c]; var l = 0f; for (c in 0..2) l += q[v * 3 + c] * q[v * 3 + c]; l = sqrt(l) + 1e-9f; for (c in 0..2) q[v * 3 + c] /= l }; nr = q }
+            val cs = Array(views.size) { FloatArray(0) }
+            views.indices.map { j -> pool.submit { val zb = ScanCap.zbuffer(m, low[j]); val o = FloatArray(nv); cs[j] = o; if (zb == null) return@submit; val c = FloatArray(3); val im = low[j]; val vw = views[j]; val t = im.pose.t; val mg = 14f
+                for (v in 0 until nv) { val dx = t[0] - p[v * 3]; val dy = t[1] - p[v * 3 + 1]; val dz = t[2] - p[v * 3 + 2]; val l = sqrt(dx * dx + dy * dy + dz * dz); val co = (dx * nr[v * 3] + dy * nr[v * 3 + 1] + dz * nr[v * 3 + 2]) / l; if (co < MIN_COS) continue
+                    im.pose.toCam(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], c); if (c[2] < 0.05f) continue
+                    val u = vw.k.fx * c[0] / c[2] + vw.k.cx - vw.k.centerOffset; val w = vw.k.fy * c[1] / c[2] + vw.k.cy - vw.k.centerOffset; if (u < mg || w < mg || u > vw.w - 1 - mg || w > vw.h - 1 - mg) continue
+                    val x = (u * im.w / vw.w).toInt().coerceIn(0, im.w - 1); val y = (w * im.h / vw.h).toInt().coerceIn(0, im.h - 1); if (c[2] > zb[y * im.w + x] + 2.5f * step) continue
+                    o[v] = co / max(0.3f, c[2]) } } }.forEach { it.get() }   // 正面に近く、近い写真ほど細かい
+            val half = (rd[0] * step).toFloat(); val nO = 25; val ds = 2 * half / (nO - 1); val sp = (rd[1] * step / (N - 1)).toFloat()
+            val meas = FloatArray(nv); val wt = FloatArray(nv); val done = java.util.concurrent.atomic.AtomicInteger(0); val cMin = Math.cos(Math.toRadians(MIN_DEG)); val cMax = Math.cos(Math.toRadians(MAX_DEG)); val ch = 512
+            (0..(nv - 1) / ch).map { ci -> pool.submit { val pat = Array(VIEWS) { FloatArray(nO * N * N) }; val ok = Array(VIEWS) { BooleanArray(nO) }; val c = FloatArray(3); val dir = Array(VIEWS) { FloatArray(3) }; val sc = FloatArray(nO); val col = FloatArray(VIEWS)
+                for (v in ci * ch until min(nv, (ci + 1) * ch)) {
+                    val pick = IntArray(VIEWS); var np = 0
+                    for (j in views.indices.filter { cs[it][v] > 0f }.sortedByDescending { cs[it][v] }) { if (np == VIEWS) break; val t = views[j].pose.t; val d = dir[np]; var l = 0f; for (k in 0..2) { d[k] = t[k] - p[v * 3 + k]; l += d[k] * d[k] }; l = sqrt(l); for (k in 0..2) d[k] /= l
+                        if (np > 0) { val a = d[0] * dir[0][0] + d[1] * dir[0][1] + d[2] * dir[0][2]; if (a > cMin || a < cMax) continue }
+                        pick[np++] = j }
+                    if (np < 3) continue
+                    val nx = nr[v * 3]; val ny = nr[v * 3 + 1]; val nz = nr[v * 3 + 2]; var ax = if (abs(ny) < 0.9f) -nz else 0f; var ay = if (abs(ny) < 0.9f) 0f else nz; var az = if (abs(ny) < 0.9f) nx else -ny
+                    val l = sqrt(ax * ax + ay * ay + az * az); ax /= l; ay /= l; az /= l; val bx = ny * az - nz * ay; val by = nz * ax - nx * az; val bz = nx * ay - ny * ax; var tex = 0f
+                    for (q in 0 until np) { val vw = views[pick[q]]; val o = pat[q]
+                        for (h in 0 until nO) { val off = -half + h * ds; var i = h * N * N; var mean = 0f; var good = true
+                            loop@ for (r in 0 until N) for (s in 0 until N) { val a = (r - (N - 1) / 2f) * sp; val b = (s - (N - 1) / 2f) * sp
+                                vw.pose.toCam(p[v * 3] + off * nx + a * ax + b * bx, p[v * 3 + 1] + off * ny + a * ay + b * by, p[v * 3 + 2] + off * nz + a * az + b * bz, c)
+                                val u = vw.k.fx * c[0] / c[2] + vw.k.cx - vw.k.centerOffset; val w = vw.k.fy * c[1] / c[2] + vw.k.cy - vw.k.centerOffset; if (c[2] < 0.05f || !(u >= 0f && w >= 0f && u < vw.w - 1.01f && w < vw.h - 1.01f)) { good = false; break@loop }
+                                val g = at(vw, u, w); o[i++] = g; mean += g }
+                            ok[q][h] = good; if (!good) continue; mean /= N * N; var sd = 0f; for (i2 in h * N * N until (h + 1) * N * N) { o[i2] -= mean; sd += o[i2] * o[i2] }; sd = sqrt(sd / (N * N)); if (q == 0) tex += sd / nO; sd += 1e-3f; for (i2 in h * N * N until (h + 1) * N * N) o[i2] /= sd } }
+                    if (tex < MIN_TEX) continue
+                    for (h in 0 until nO) { var n = 0; if (ok[0][h]) for (q in 1 until np) if (ok[q][h]) { var s = 0f; val a = pat[0]; val b = pat[q]; for (i in h * N * N until (h + 1) * N * N) s += a[i] * b[i]; col[n++] = s / (N * N) }
+                        if (n < 2) { sc[h] = -1f; continue }; java.util.Arrays.sort(col, 0, n); val k = max(2, (n + 1) / 2 + 1).coerceAtMost(n); var s = 0f; for (i in n - k until n) s += col[i]; sc[h] = s / k }   // 隠れた写真を除くため、よく合う方の半分強の平均
+                    var b = 0; for (h in 1 until nO) if (sc[h] > sc[b]) b = h; if (b == 0 || b == nO - 1 || sc[b] < MIN_SCORE) continue
+                    var lo = b; while (lo > 0 && sc[lo - 1] <= sc[lo]) lo--; var hi = b; while (hi < nO - 1 && sc[hi + 1] <= sc[hi]) hi++; var sec = -1f; for (h in 0 until nO) if (h < lo || h > hi) sec = max(sec, sc[h]); if (sc[b] - sec < MIN_GAP) continue
+                    val den = sc[b - 1] - 2 * sc[b] + sc[b + 1]; meas[v] = -half + (b + if (den < -1e-6f) (0.5f * (sc[b - 1] - sc[b + 1]) / den).coerceIn(-0.5f, 0.5f) else 0f) * ds
+                    wt[v] = (sc[b] - 0.5f) * 2 }
+                progress(ri * 100 + min(99, done.addAndGet(ch) * 100 / nv), ROUNDS.size * 100) } }.forEach { it.get() }
+            // まわりの測定値の中央から大きく外れた値を捨てる
+            val w2 = wt.copyOf(); for (v in 0 until nv) { if (wt[v] <= 0f) continue; val o = nb[v].filter { wt[it] > 0f }.map { meas[it] }.sorted(); if (o.size < 3 || abs(meas[v] - o[o.size / 2]) > 0.35f * half) w2[v] = 0f }
+            val d = FloatArray(nv); val lam = rd[2].toFloat()
+            repeat(200) { for (v in 0 until nv) { var s = 0f; for (o in nb[v]) s += d[o]; val n = nb[v].size; if (n > 0) d[v] = (w2[v] * meas[v] + lam * s / n) / (w2[v] + lam + 0.002f) } }
+            for (v in 0 until nv) for (k in 0..2) p[v * 3 + k] += d[v] * nr[v * 3 + k]
+            log.append("細部 %d 回目：測れた頂点 %.0f%% 採用 %.0f%% 動き 平均 %.2f mm 最大 %.1f mm\n".format(ri + 1, 100.0 * wt.count { it > 0 } / nv, 100.0 * w2.count { it > 0 } / nv, d.sumOf { abs(it).toDouble() } / nv * 1000, d.maxOf { abs(it) } * 1000))
+        } } finally { pool.shutdownNow() }
+        ScanSimplify.vertexNormals(m); return m
+    }
+}

@@ -44,6 +44,8 @@ object ScanRefine {
         val prior: ScanPrior.Shape? = null,
         /** v0.80.0：調整の 3D 点（2 枚以上・交会角 5° 以上、x, y, z）。ScanCap.pointCap に使う */
         val capPoints: FloatArray? = null,
+        /** v0.122.0：1 級の点（[ScanGrade]）。平面に合わせてよいかの検査に使う */
+        val surePoints: FloatArray = FloatArray(0),
         val planes: Int = 64,
         val radius: Int = 3,
         val neighbors: Int = 4,
@@ -985,10 +987,13 @@ object ScanRefine {
             } catch (e: OutOfMemoryError) { log.append("edge hull failed: out of memory\n") }
         }
         // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
-        val m = ScanFloor.cut(m0, floorY + if (lastHull) -0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
+        var m = ScanFloor.cut(m0, floorY + if (lastHull) -0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
         if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)
+        // v0.122.0：深度の刻みと格子では 3 cm より細かい起伏が半分しか残らないので、写真で高さを測り直す
+        if (midPaint != null && System.getProperty("s3d.detail") != "0") try { val vs = ArrayList<ScanDetail.View>(); val low = ArrayList<Img>(); for (k in imgs.indices) midPaint(k)?.let { vs += ScanDetail.view(it); low += imgs[k] }
+            m = ScanDetail.run(m, vs, low, t.voxel, o.threads, log) { i, n2 -> progress("細部を測っています", i, n2) }; lap("detail") } catch (e: Throwable) { if (generateSequence(e) { it.cause }.none { it is OutOfMemoryError }) throw e; System.gc(); log.append("detail failed: out of memory\n") }   // 並列の仕事の中の不足は包まれて届く
         // v0.80.0：実測で削った後はクリギング・天面の切り揃えは使わない（二重に直さない）
         if (ctrl.isNotEmpty() && lastHull && !edgeOk) log.append(ScanKrig.apply(m, ctrl, floorY, rimLookup()))
         // v0.79.3：輪郭の交わりは真上に近い写真が足りないと天面が屋根形に尖る（実機 233852：天面 206 mm、実寸 189 mm）。
@@ -1010,7 +1015,7 @@ object ScanRefine {
             // v0.116.0：格子の 1/3 を超えてつぶさない（多くても 3 万枚）
             val s = ScanSimplify.run((if (cyls.isEmpty()) m else ScanCylinder.strip(m, cyls)).let { q -> if (lathe == null) q else ScanLathe.strip(q, lathe) }, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls, lathe = lathe) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls, lathe = lathe, sure = o.surePoints) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
@@ -1054,10 +1059,10 @@ object ScanRefine {
     private const val BAKE_VIEWS = 24
 
     /** 減らした面 s から：平面に合わせる → 直方体なら置き換える → 凹凸 → 写真を貼る。戻り値は結果と記録（手元の FinishTool と共有） */
-    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, cyls: List<ScanCylinder.Cyl> = emptyList(), lathe: ScanLathe.Result? = null, lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
+    internal fun shapeAndPaint(s: Mesh, imgs: List<Img>, hiScale: Float, texHi: ((Int) -> Img?)?, texPaint: ((Int) -> Img?)?, findCards: ((StringBuilder) -> List<ScanCard.Card>)? = null, midHi: ((Int) -> Img?)? = null, fixed: ScanBox.Fit? = null, given: List<ScanRound.Seen>? = null, cyls: List<ScanCylinder.Cyl> = emptyList(), lathe: ScanLathe.Result? = null, sure: FloatArray = FloatArray(0), lap: (String) -> Unit): Pair<ScanTexture.Result, String> {
         val log = StringBuilder()
         // v0.85.0：平らな所を平面に合わせ、平面ごとに 1 枚の写真で貼る
-        val sp = if (fixed != null || System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s)
+        val sp = if (fixed != null || System.getProperty("s3d.planes") == "0") null else ScanPlanes.run(s, sure)
         sp?.let { log.append(it.log) }
         // v0.102.0：直方体とみなせるなら、軸と寸法から作り直す
         // v0.113.0：写真の輪郭（960 幅）は、直方体の寸法・部品の検出で同じ物を使い回す（旧：面ごとに読み直していた）

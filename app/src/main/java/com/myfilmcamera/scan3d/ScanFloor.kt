@@ -14,7 +14,7 @@ import kotlin.math.round
 object ScanFloor {
     const val BIN_M = 0.002f        // 高さのヒストグラムの幅
     const val BAND_M = 0.004f       // 床とみなす厚み（±）
-    const val SEARCH_BELOW_M = 0.08f // ARCore の平面よりこれだけ下まで探す
+    const val SEARCH_BELOW_M = 0.20f // ARCore の平面よりこれだけ下まで探す（v0.122.0：0.08 では、砂利が 105 mm 下の記録で範囲の端の点を床とし、岩の下が 3 cm 切れた）
     const val SEARCH_ABOVE_M = 0.08f // 上はこれだけ
     const val MIN_POINTS = 40
 
@@ -41,7 +41,7 @@ object ScanFloor {
         // ±BAND の窓の合計が最大の位置
         val w = max(1, round(BAND_M / BIN_M).toInt())
         var best = -1; var bestN = 0
-        for (b in 0 until nb) { var s = 0; for (d in -w..w) { val q = b + d; if (q in 0 until nb) s += hist[q] }; if (s > bestN) { bestN = s; best = b } }
+        for (b in 0 until nb) { var s = 0; for (d in -w..w) { val q = b + d; if (q in 0 until nb) s += hist[q] }; if (s > bestN || s == bestN && best >= 0 && hist[b] > hist[best]) { bestN = s; best = b } }   // 同数なら真ん中に点の多い帯（点の高さがそろうと、帯の端に寄って中が空になった）
         if (best < 0 || bestN < MIN_POINTS) return null
         val yc = lo + (best + 0.5f) * BIN_M
         // 帯は全部の点の数で選び（確かな点だけでは、点の少ない床を外す）、帯の中の高さは等級の重みをつけた中央値（v0.121.0：箱の底との差 0.20→0.13 mm）

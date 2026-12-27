@@ -37,7 +37,8 @@ object ScanPlanes {
     /** planes：平面ごとの (nx, ny, nz, d)（plane の番号の順） */
     class Result(val mesh: Mesh, val plane: IntArray, val log: String, val planes: List<DoubleArray> = emptyList())
 
-    fun run(m: Mesh): Result {
+    /** points：確かな特徴点（1 級、[ScanGrade]）。平面にすると点から離れる所は、平面とみなさない（v0.122.0） */
+    fun run(m: Mesh, points: FloatArray = FloatArray(0)): Result {
         val p = m.positions; val F = m.indices; val nt = m.triangleCount; val nv = m.vertexCount
         val tn = DoubleArray(nt * 3); val ta = DoubleArray(nt); val tc = DoubleArray(nt * 3)
         for (t in 0 until nt) {
@@ -182,6 +183,9 @@ object ScanPlanes {
                 islands++
             }
         }
+        // 2c) 点との照合（v0.122.0）：岩のような物では、10〜15 mm の段まで平面に入れて起伏を消していた（点とのずれ 1.2 → 2.8 mm）
+        val bumpy = check(p, F, seg, planes, ta, points)
+        if (bumpy.isNotEmpty()) { val map = IntArray(planes.size) { -1 }; var n = 0; val alive = planes.indices.filter { it !in bumpy }; for (i in alive) map[i] = n++; val keepP = alive.map { planes[it] }; planes.clear(); planes.addAll(keepP); for (t in 0 until nt) if (seg[t] >= 0) seg[t] = map[seg[t]] }
         // 3) 頂点を動かす
         val vp = Array(nv) { LinkedHashSet<Int>(2) }
         for (t in 0 until nt) if (seg[t] >= 0) for (j in 0..2) vp[F[t * 3 + j]] += seg[t]
@@ -323,8 +327,38 @@ object ScanPlanes {
         val inPlane = (0 until nt).filter { seg[it] >= 0 }.sumOf { ta[it] } / maxOf(1e-12, ta.sum())
         val log = "planes %d area %.2f absorbed %d merged $mergedPl flattened $flattened islands $islands snapped %d move avg %.1f max %.1f mm reverted %d clipped $clipped dents $dents dropped $dropped\n".format(
             planes.size, inPlane, absorbed, moved, if (moved > 0) sumMove / moved * 1000 else 0.0, maxMove * 1000, reverted)
-        return Result(out, seg2, log, planes.map { it.copyOf() })
+        return Result(out, seg2, (if (points.isEmpty()) "" else lastCheck) + log, planes.map { it.copyOf() })
     }
+
+    const val CHECK_MIN = 8; const val CHECK_M = 0.001; const val CHECK_NEAR = 0.012
+    /**
+     * 平面ごとに、近くの点から「平面」までと「元の面」までの距離の中央値を比べ、平面の方が CHECK_M 以上遠いものを返す。
+     * 点が CHECK_MIN 未満の平面は、調べられた平面の過半（面積）に従う
+     */
+    private fun check(p: FloatArray, F: IntArray, seg: IntArray, planes: List<DoubleArray>, ta: DoubleArray, pts: FloatArray): Set<Int> {
+        if (pts.isEmpty() || planes.isEmpty()) return emptySet(); val nt = seg.size; val lo = FloatArray(3) { 1e9f }; val hi = FloatArray(3) { -1e9f }; for (i in p.indices) { lo[i % 3] = minOf(lo[i % 3], p[i]); hi[i % 3] = maxOf(hi[i % 3], p[i]) }
+         val dp = Array(planes.size) { ArrayList<Double>() }; val dm = Array(planes.size) { ArrayList<Double>() }
+        for (i in 0 until pts.size / 3) { val x = DoubleArray(3) { pts[i * 3 + it].toDouble() }; var best = CHECK_NEAR * CHECK_NEAR; var bt = -1; var near = true; for (k in 0..2) if (x[k] < lo[k] - CHECK_NEAR || x[k] > hi[k] + CHECK_NEAR) near = false; if (!near) continue
+            for (t in 0 until nt) { val a = F[t * 3] * 3; val b = F[t * 3 + 1] * 3; val c = F[t * 3 + 2] * 3; var far = false
+                for (k in 0..2) if (minOf(p[a + k], p[b + k], p[c + k]) > x[k] + CHECK_NEAR || maxOf(p[a + k], p[b + k], p[c + k]) < x[k] - CHECK_NEAR) { far = true; break }; if (far) continue
+                val d = triDist2(x, p, a, b, c); if (d < best) { best = d; bt = t } }
+            if (bt < 0 || seg[bt] < 0) continue; val s = seg[bt]; val pl = planes[s]; dp[s] += abs(pl[0] * x[0] + pl[1] * x[1] + pl[2] * x[2] + pl[3]); dm[s] += sqrt(best) }
+        val area = DoubleArray(planes.size); for (t in 0 until nt) if (seg[t] >= 0) area[seg[t]] += ta[t]
+        val known = planes.indices.filter { dp[it].size >= CHECK_MIN }; val bad = known.filter { dp[it].sorted()[dp[it].size / 2] > dm[it].sorted()[dm[it].size / 2] + CHECK_M }.toHashSet()
+        lastCheck = "平面と点の照合：調べた ${known.size}/${planes.size} 起伏あり ${bad.size}\n"
+        if (bad.isNotEmpty() && bad.sumOf { area[it] } > 0.5 * known.sumOf { area[it] }) bad += planes.indices.filter { it !in known }
+        return bad
+    }
+    private var lastCheck = ""
+    /** 点 x と三角形（頂点の位置の番号 a, b, c）の距離の 2 乗 */
+    internal fun triDist2(x: DoubleArray, p: FloatArray, a: Int, b: Int, c: Int): Double {
+        fun v(i: Int) = DoubleArray(3) { p[i + it].toDouble() }
+        fun dot(s: DoubleArray, t: DoubleArray) = s[0] * t[0] + s[1] * t[1] + s[2] * t[2]
+        fun sub(s: DoubleArray, t: DoubleArray) = DoubleArray(3) { s[it] - t[it] }
+        val A = v(a); val B = v(b); val C = v(c); val ab = sub(B, A); val ac = sub(C, A); val ap = sub(x, A); val n = ScanSurf.crossD(ab, ac); val nn = dot(n, n)
+        if (nn > 1e-20) { val g = dot(ScanSurf.crossD(ab, ap), n) / nn; val h = dot(ScanSurf.crossD(ap, ac), n) / nn; if (g >= 0 && h >= 0 && g + h <= 1) return dot(ap, n).let { it * it / nn } }
+        fun seg(s: DoubleArray, t: DoubleArray): Double { val d = sub(t, s); val w = (dot(sub(x, s), d) / (dot(d, d) + 1e-18)).coerceIn(0.0, 1.0); return (0..2).sumOf { (s[it] + w * d[it] - x[it]).let { q -> q * q } } }
+        return minOf(seg(A, B), seg(B, C), seg(C, A)) }
 
     /** 面積の重みの主成分で平面（三角形の頂点と重心） */
     private fun fit(ts: IntArray, F: IntArray, p: FloatArray, ta: DoubleArray): DoubleArray? {

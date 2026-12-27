@@ -619,4 +619,20 @@ class Scan3dTest {
         assertEquals(0f, ScanFloor.estimate(f.toFloatArray(), floatArrayOf(0f, 0.1f, 0f), 0.3f, 0f, sg.toFloatArray())!!.y, 1e-4f)
         assertEquals(0.003f, ScanFloor.estimate(f.toFloatArray(), floatArrayOf(0f, 0.1f, 0f), 0.3f, 0f)!!.y, 1e-4f)
     }
+
+    /** v0.122.0：確かな点が波打つ面の上にあれば平面にせず、平らな面の上（面の方が波打つ）なら平面にする */
+    @Test fun planesFollowPoints() {
+        val n = 41; val bump = { x: Float, z: Float -> 0.003f * sin(x * 60f) * cos(z * 60f) }
+        val pos = FloatArray(n * n * 3); for (i in 0 until n) for (j in 0 until n) { val x = i * 0.005f; val z = j * 0.005f; pos[(i * n + j) * 3] = x; pos[(i * n + j) * 3 + 1] = bump(x, z); pos[(i * n + j) * 3 + 2] = z }
+        val f = ArrayList<Int>(); for (i in 0 until n - 1) for (j in 0 until n - 1) { val a = i * n + j; f += listOf(a, a + 1, a + n, a + 1, a + n + 1, a + n) }
+        fun mesh() = Mesh(pos.copyOf(), FloatArray(n * n * 3), IntArray(n * n), FloatArray(n * n) { 1f }, f.toIntArray()).also { ScanSimplify.vertexNormals(it) }
+        fun pts(h: (Float, Float) -> Float) = FloatArray(200 * 3).also { for (i in 0 until 200) { val x = 0.01f + 0.18f * ((i * 37) % 200) / 200f; val z = 0.01f + 0.18f * ((i * 91) % 200) / 200f; it[i * 3] = x; it[i * 3 + 1] = h(x, z); it[i * 3 + 2] = z } }
+        fun rough(m: Mesh) = (0 until m.vertexCount).maxOf { abs(m.positions[it * 3 + 1]) }
+        val none = ScanPlanes.run(mesh()); val flat = ScanPlanes.run(mesh(), pts { _, _ -> 0f }); val rock = ScanPlanes.run(mesh(), pts(bump)); println(none.log + flat.log + rock.log)
+        assertTrue(rough(none.mesh) < 0.0015f); assertTrue(rough(flat.mesh) < 0.0015f); assertTrue(rough(rock.mesh) > 0.0025f)
+        assertEquals(0.0004, ScanPlanes.triDist2(doubleArrayOf(0.1, 0.02, 0.1), floatArrayOf(0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f), 0, 3, 6), 1e-9)
+        // 床が ARCore の平面より 105 mm 下でも見つける
+        val g = FloatArray(900) { i -> val a = (i / 3) * 0.7; when (i % 3) { 0 -> (0.5 * Math.cos(a)).toFloat(); 1 -> -0.105f; else -> (0.5 * Math.sin(a)).toFloat() } }
+        assertEquals(-0.105f, ScanFloor.estimate(g, floatArrayOf(0f, 0.1f, 0f), 0.3f, 0f)!!.y, 0.002f)
+    }
 }
