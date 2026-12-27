@@ -21,6 +21,8 @@ internal object ScanGround {
     const val CELL = 0.004f; const val HALF = 2f; const val MIN_NCC = 0.6; const val R = 3; const val VOTES = 2
     private const val SAMPLES = 30; private const val MIN_SAMPLES = 4; private const val MIN_SLOPE = 0.3f; private const val MIN_VAR = 9.0; private const val CYL_REACH = 0.045; private const val MIN_SEE = 8
 
+    /** 判定できた写真のうち、地面が見えた写真の割合の下限 */
+    val SHARE = System.getProperty("s3d.share")?.toDouble() ?: 0.2
     /** 地面 y = a·x + b·z + c。pts：調整の 3D 点（x, y, z の並び）。近くの点が少なければ水平 */
     fun plane(pts: FloatArray?, center: FloatArray, floorY: Float): DoubleArray {
         val flat = doubleArrayOf(0.0, 0.0, floorY.toDouble()); if (pts == null) return flat
@@ -30,6 +32,25 @@ internal object ScanGround {
             p = ScanBA.solve(H, g, 3) ?: return flat }
         return if (abs(p[0]) < 0.1 && abs(p[1]) < 0.1) p else flat
     }
+
+    /** 直す傾きの下限 [°]、平らな面とみなす厚み [m] と割合 */
+    const val LEVEL_MIN_DEG = 0.5; private const val LEVEL_BAND = 0.003; private const val LEVEL_SHARE = 0.6
+    /**
+     * v0.124.0：机の面が ARCore の水平から傾いていれば、水平にする回転（行優先 3×3）と回転の中心を返す。床・底・輪郭の処理はどれも床を水平とみなすため
+     * （リンゴ 12-27 の記録：3.0° の傾きで床を 7 mm 低く見て、底が欠けた）。砂利や屋外の地面のように厚みのある面は、本当の傾きかもしれないので直さない
+     */
+    fun level(pts: FloatArray, center: FloatArray, size: Float, floorY: Float, log: StringBuilder): Pair<FloatArray, FloatArray>? {
+        val r2 = 4 * size * size; val id = (0 until pts.size / 3).filter { val x = pts[it * 3] - center[0]; val z = pts[it * 3 + 2] - center[2]; x * x + z * z < r2 }; val near = FloatArray(id.size * 3) { pts[id[it / 3] * 3 + it % 3] }
+        val p = plane(near, center, floorY); var a = 0; var b = 0; for (i in 0 until near.size / 3) { val e = abs(near[i * 3 + 1] - p[0] * near[i * 3] - p[1] * near[i * 3 + 2] - p[2]); if (e < LEVEL_BAND) a++; if (e < 0.03) b++ }
+        val deg = Math.toDegrees(Math.atan(Math.hypot(p[0], p[1]))); val ok = deg >= LEVEL_MIN_DEG && a > LEVEL_SHARE * b
+        log.append("床の傾き %.2f° 厚み ±3 mm に入る点 %.0f%% → %s\n".format(deg, 100.0 * a / max(1, b), if (ok) "水平に直す" else "そのまま")); if (!ok) return null
+        // 法線 n を真上へ回す：軸 n×y、角度 deg
+        val n = ScanSurf.unit(doubleArrayOf(-p[0], 1.0, -p[1])); val s = sqrt(n[0] * n[0] + n[2] * n[2]); val g = Math.atan2(s, n[1]); val R = ScanBA.rodrigues(-n[2] / s * g, 0.0, n[0] / s * g)
+        return FloatArray(9) { R[it].toFloat() } to floatArrayOf(center[0], (p[0] * center[0] + p[1] * center[2] + p[2]).toFloat(), center[2])
+    }
+    /** 点 x（x, y, z の並び、from から step おき）を、中心 c のまわりに回す */
+    fun turn(R: FloatArray, c: FloatArray, x: FloatArray, from: Int = 0, step: Int = 3) = x.copyOf().also { o -> var i = from; while (i + 2 < x.size) { for (r in 0..2) o[i + r] = c[r] + (0..2).sumOf { (R[r * 3 + it] * (x[i + it] - c[it])).toDouble() }.toFloat(); i += step } }
+    fun turn(R: FloatArray, c: FloatArray, p: Pose) = Pose(FloatArray(9) { val r = it / 3; val k = it % 3; R[r * 3] * p.r[k] + R[r * 3 + 1] * p.r[3 + k] + R[r * 3 + 2] * p.r[6 + k] }, turn(R, c, p.t))
 
     /** 写真 1 枚の判定：near＝地面、sure＝まわり 8 画素も地面、tex＝その先の地面に模様があり判定できる */
     private const val BLOCK = 0.025f; private val NB = (2 * HALF / BLOCK).toInt(); private const val MIN_AGREE = 0.4
@@ -73,12 +94,12 @@ internal object ScanGround {
             // 升と部品：1＝円柱のまわり、2＝部品の中
             val zone = ByteArray(ids.size); if (cyls.isNotEmpty() || keep != null) for (q in ids.indices) { val p = at(ids[q], nx, ny, lo, voxel); if (keep != null && keep(p)) { zone[q] = 2; continue }
                 for (cy in cyls) { val w = DoubleArray(3) { p[it] - cy.o[it] }; val t = (0..2).sumOf { w[it] * cy.d[it] }; if (t < cy.lo || t > cy.hi) continue; val r = sqrt(max(0.0, w.sumOf { it * it } - t * t)); if (r < cy.r + 0.3 * voxel) zone[q] = 2 else if (r < cy.r + CYL_REACH && zone[q].toInt() == 0) zone[q] = 1 } }
-            val votes = ByteArray(ids.size)
-            par(looks.filterNotNull()) { l -> val im = l as Look; val c = FloatArray(3); val hit = IntArrayList(); val ex = cover(im, cyls)
+            val votes = ByteArray(ids.size); val seen = ByteArray(ids.size)   // 地面が見えた写真と、地面かどうか判定できた写真の数
+            par(looks.filterNotNull()) { l -> val im = l as Look; val c = FloatArray(3); val hit = IntArrayList(); val can = IntArrayList(); val ex = cover(im, cyls)
                 for (q in ids.indices) { val id = ids[q]; if (zone[q].toInt() == 2) continue; val i = im.px((id % nx + lo[0]) * voxel, (id / nx % ny + lo[1]) * voxel, (id / (nx * ny) + lo[2]) * voxel, c); if (i < 0 || ex != null && ex[i]) continue
-                    if (if (zone[q].toInt() == 1) im.near[i] else im.sure[i]) hit.add(q) }
-                synchronized(votes) { for (k in 0 until hit.size) if (votes[hit[k]] < 100) votes[hit[k]]++ } }
-            val cut = IntArrayList(); var near = 0; for (q in ids.indices) if (votes[q] >= VOTES) { occ[ids[q]] = 0; cut.add(ids[q]); if (zone[q].toInt() == 1) near++ }
+                    if (im.tex[i]) can.add(q); if (if (zone[q].toInt() == 1) im.near[i] else im.sure[i]) hit.add(q) }
+                synchronized(votes) { for (k in 0 until can.size) if (seen[can[k]] < 100) seen[can[k]]++; for (k in 0 until hit.size) if (votes[hit[k]] < 100) votes[hit[k]]++ } }
+            val cut = IntArrayList(); var near = 0; for (q in ids.indices) if (votes[q] >= VOTES && votes[q] >= SHARE * seen[q]) { occ[ids[q]] = 0; cut.add(ids[q]); if (zone[q].toInt() == 1) near++ }
             out.append("空けた升 ${cut.size}（円柱のまわり $near）/ ${ids.size}\n"); IntArray(cut.size) { cut[it] } }
 
         /** 部品の中の点を通る視線のうち、地面が見えているものの割合。本物なら 0 に近い */

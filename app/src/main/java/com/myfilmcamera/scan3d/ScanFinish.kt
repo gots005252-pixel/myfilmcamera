@@ -81,7 +81,10 @@ object ScanFinish {
         /** 写真ごとの特徴点（作業の幅、評価用） */
         val kp: List<FloatArray>,
         val log: String,
-    ) { val ok get() = result.kept >= MIN_KEPT }
+    ) {
+        /** v0.124.0：深度の一致が少なくても、撮影位置が写真とよく合っていれば使う（つやのある机と模様の少ないリンゴでは 0.13 で、できた形を捨てていた） */
+        val ok get() = result.kept >= MIN_KEPT || result.kept >= MIN_KEPT_FIRM && ba.points >= FIRM_TOTAL && ba.reproj < FIRM_PX }
+    const val MIN_KEPT_FIRM = 0.05f; const val FIRM_TOTAL = 3000; const val FIRM_PX = 0.8
 
     fun selectPhotos(n: Int, cap: Int = MAX_PHOTOS): List<Int> =
         if (n <= cap) List(n) { it } else List(cap) { Math.round(it * (n - 1).toDouble() / (cap - 1)).toInt() }
@@ -172,7 +175,7 @@ object ScanFinish {
         val ck = inp.ck; val threads = inp.threads
         val cap = System.getProperty("s3d.max")?.toIntOrNull() ?: inp.maxPhotos
         val used = if (System.getProperty("s3d.select") == "index") selectPhotos(inp.photos.size, cap) else selectByView(inp.photos, inp.boxCenter, cap)
-        val recs = used.map { inp.photos[it] }
+        var recs = used.map { inp.photos[it] }
         // v0.87.1：ブリージングの補正（画像ごとに基準のピントの画角へ拡大・縮小）。Source の番号は used の番号
         val breathF = System.getProperty("s3d.breath")?.toDoubleOrNull() ?: inp.lensFocalM.toDouble()
         val dRef = ScanBreath.reference(recs.map { it.focusD })
@@ -234,7 +237,7 @@ object ScanFinish {
         val tM = System.nanoTime()
         // 3) 調整 → 同時の調整（失敗したら ScanBA の結果）
         val ba0 = ScanBA.run(feats.map { it.kp }, pairs, rot0, pos0, k0) { i, n -> progress("姿勢の調整", i, n) }
-        val ba1 = if (System.getProperty("s3d.joint") == "0") ba0 else try {
+        var ba1 = if (System.getProperty("s3d.joint") == "0") ba0 else try {
             ScanJointBA.run(feats, ba0, threads, free, boardObs(src, used)) { i, n -> progress("同時の調整（照合）", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); ba0 } catch (e: InterruptedException) { throw e } catch (e: Exception) {
             if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
@@ -242,6 +245,12 @@ object ScanFinish {
         }
         if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba1, "features ${feats.sumOf { it.count } / feats.size}/img ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, System.nanoTime())} s")
         val shapeLog = StringBuilder(netLog); val latheLog = StringBuilder(); val tS = System.nanoTime()
+        // v0.124.0：机の面が傾いていれば、撮影位置と点をまとめて回し、水平にする
+        if (ba1 !== ba0 && System.getProperty("s3d.level") != "0") ba1.let { b -> val p = ScanGrade.upper(b.xyz, b.sigma, inp.boxSize)
+            ScanGround.level(p, inp.boxCenter, inp.boxSize, ScanFloor.estimate(b.xyz, inp.boxCenter, inp.boxSize, inp.tableY, b.sigma)?.y ?: inp.tableY, shapeLog)?.let { (R, c) ->
+                val q = b.rot.indices.map { ScanGround.turn(R, c, Pose(b.rot[it], b.pos[it])) }
+                ba1 = ScanBA.Result(q.map { it.r }, q.map { it.t }, b.fx, b.fy, b.cx, b.cy, b.k1, b.k2, b.reproj, b.points, b.log, ScanGround.turn(R, c, b.xyz), b.obs3d.map { ScanGround.turn(R, c, it, 1, 4) }, b.sigma)
+                recs = recs.map { Photo(ScanGround.turn(R, c, it.pose), it.segment, it.stillPose?.let { s -> ScanGround.turn(R, c, s) }, it.focusD, it.stillFocusD) } } }
         fun outline(ba: ScanBA.Result): List<ScanRound.Seen>? = try {
             System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
             val doneL = AtomicInteger(0)
@@ -303,7 +312,9 @@ object ScanFinish {
             mixed = l0.clear == null && left > max(MIN_LEFT_CM3, MIN_LEFT * vol); if (mixed) latheLog.append("回転体とほかの形を合わせる\n") }
         // 3.7) 箱でも回転体でもなければ、軸線を見いだして円柱（手すり・管など）を部品にする（v0.116.0）
         val cyls = if (outer != null || lathe != null || seen == null || System.getProperty("s3d.cyl") == "0") emptyList() else try { progress("軸線を探しています", 0, 1)
-            ScanCylinder.find(seen!!, DoubleArray(3) { inp.boxCenter[it].toDouble() }, inp.boxSize.toDouble(), floorY.toDouble(), threads, latheLog).filter { it.ok } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("軸線：メモリ不足\n"); emptyList() }
+            ScanCylinder.find(seen!!, DoubleArray(3) { inp.boxCenter[it].toDouble() }, inp.boxSize.toDouble(), floorY.toDouble(), threads, latheLog).filter { it.ok }
+                // v0.124.0：机の木目を棒と見誤ったもの：中を通して地面が見える
+                .filter { c -> val a = ground?.against((1..19).map { c.at(c.lo + (c.hi - c.lo) * it / 20) }) ?: 0.0; latheLog.append("円柱の検査：地面の見える割合 %.3f%s\n".format(a, if (a > MAX_AGAINST) " → 除く" else "")); a <= MAX_AGAINST } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("軸線：メモリ不足\n"); emptyList() }
         if (outer == null) seen = null   // 輪郭の画像（約 90 MB）を抱えたままにしない
 
         // 4) 歪み取り・静止画の補正（写真ごとに独立なので並列）。形はプレビュー（調整の姿勢）、直した静止画は貼り付けだけ
