@@ -21,8 +21,11 @@ internal object ScanGround {
     const val CELL = 0.004f; const val HALF = 2f; const val MIN_NCC = 0.6; const val R = 3; const val VOTES = 2
     private const val SAMPLES = 30; private const val MIN_SAMPLES = 4; private const val MIN_SLOPE = 0.3f; private const val MIN_VAR = 9.0; private const val CYL_REACH = 0.045; private const val MIN_SEE = 8
 
-    /** 判定できた写真のうち、地面が見えた写真の割合の下限 */
-    val SHARE = System.getProperty("s3d.share")?.toDouble() ?: 0.2
+    /**
+     * v0.124.0：判定できた写真のうち、地面が見えた写真の割合の下限（円柱のまわり以外）。2 枚だけで空けると、机の色に似たリンゴの底や縁を 4.7 万升も削った。
+     * 円柱のまわりの狭いすき間は、見通せる写真がもともと少ないので枚数だけで決める（割合にすると水飲み場の手すりのすき間が埋まった）
+     */
+    val SHARE = System.getProperty("s3d.share")?.toDouble() ?: 0.1
     /** 地面 y = a·x + b·z + c。pts：調整の 3D 点（x, y, z の並び）。近くの点が少なければ水平 */
     fun plane(pts: FloatArray?, center: FloatArray, floorY: Float): DoubleArray {
         val flat = doubleArrayOf(0.0, 0.0, floorY.toDouble()); if (pts == null) return flat
@@ -99,7 +102,7 @@ internal object ScanGround {
                 for (q in ids.indices) { val id = ids[q]; if (zone[q].toInt() == 2) continue; val i = im.px((id % nx + lo[0]) * voxel, (id / nx % ny + lo[1]) * voxel, (id / (nx * ny) + lo[2]) * voxel, c); if (i < 0 || ex != null && ex[i]) continue
                     if (im.tex[i]) can.add(q); if (if (zone[q].toInt() == 1) im.near[i] else im.sure[i]) hit.add(q) }
                 synchronized(votes) { for (k in 0 until can.size) if (seen[can[k]] < 100) seen[can[k]]++; for (k in 0 until hit.size) if (votes[hit[k]] < 100) votes[hit[k]]++ } }
-            val cut = IntArrayList(); var near = 0; for (q in ids.indices) if (votes[q] >= VOTES && votes[q] >= SHARE * seen[q]) { occ[ids[q]] = 0; cut.add(ids[q]); if (zone[q].toInt() == 1) near++ }
+            val cut = IntArrayList(); var near = 0; for (q in ids.indices) if (votes[q] >= VOTES && (zone[q].toInt() == 1 || votes[q] >= SHARE * seen[q])) { occ[ids[q]] = 0; cut.add(ids[q]); if (zone[q].toInt() == 1) near++ }
             out.append("空けた升 ${cut.size}（円柱のまわり $near）/ ${ids.size}\n"); IntArray(cut.size) { cut[it] } }
 
         /** 部品の中の点を通る視線のうち、地面が見えているものの割合。本物なら 0 に近い */

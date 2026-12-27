@@ -6,10 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       bad:
-        description: 前に配った版も検証にかけて、検証が働くか確かめる
+        description: 壊れていた版の実行番号。同じ検証にかけて、検証が働くか確かめる
         required: false
 
 permissions:
+  actions: read     # 前の版の APK を取り出すため
   contents: write   # 「最新デバッグ版」リリースを作り直すため
 
 concurrency:
@@ -104,7 +105,7 @@ jobs:
           grep -q "dex2oat 終了 0" art.log || { echo "::error::検証を実行できなかった"; exit 1; }
           if grep -iE "Verification error|failed to verify|Verifier rejected" art.log | grep -q "com.myfilmcamera\|s3\." ; then exit 1; fi
           # 検証が働いているかの確認：壊れていた版（1 回だけ）
-          if [ -n "${{ github.event.inputs.bad }}" ]; then gh release download debug-latest -p '*.apk' -O bad.apk; art bad.apk | tee bad.log; echo "::notice::壊れた版: $(head -c 900 bad.log | tr '\n' ' ')"; fi
+          if [ -n "${{ github.event.inputs.bad }}" ]; then gh run download ${{ github.event.inputs.bad }} -n myfilmcamera -D bad -R ${{ github.repository }}; mv bad/*.apk bad.apk; art bad.apk | tee bad.log; echo "::notice::壊れた版: $(head -c 900 bad.log | tr '\n' ' ')"; fi
         env:
           GH_TOKEN: ${{ github.token }}
 
