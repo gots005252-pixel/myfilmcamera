@@ -89,7 +89,7 @@ object ScanJointBA {
             rep, st.K[0], st.K[1], st.K[2], st.K[3], st.K[4], st.K[5], st.moveMed() * 1000, st.moveMax() * 1000, (System.nanoTime() - t0) / 1e9))
         val r = st.result("", rep); val w = State(n, r); w.setTracks(weak.map { trackImg[it] }, weak.map { trackFeat[it] }, feats); w.triangulate(); w.prefilter(OUTLIER_PX); val e = w.result("", rep)
         log.append("joint: 後から交会した点 ${w.nP}/${weak.size}\n")
-        return ScanBA.Result(r.rot, r.pos, r.fx, r.fy, r.cx, r.cy, r.k1, r.k2, rep, r.points + e.points, init.log + log.toString(), r.xyz + e.xyz, List(n) { r.obs3d[it] + e.obs3d[it] })
+        return ScanBA.Result(r.rot, r.pos, r.fx, r.fy, r.cx, r.cy, r.k1, r.k2, rep, r.points + e.points, init.log + log.toString(), r.xyz + e.xyz, List(n) { r.obs3d[it] + e.obs3d[it] }, r.sigma + e.sigma)
     }
 
     /** 組をつないで、同じ点の観測のまとまり（写真の番号, 特徴点の番号）にする */
@@ -130,7 +130,7 @@ object ScanJointBA {
      * 箱の輪郭との合いが 0.89→0.86 に悪化した：222515）。エピポーラ線の ±EPI_PX だけで照合 → 1 点ずつ交会（線形の 3×3）→ 外れを捨てる。
      * 誤りを防ぐため EXT_MIN_LEN 枚以上で合う点だけ。戻り値は点（x, y, z の並び）と、写真ごとの観測（番号は −1、x, y, z）
      */
-    fun extend(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int, log: StringBuilder): kotlin.Pair<FloatArray, List<FloatArray>>? {
+    fun extend(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int, log: StringBuilder): Triple<FloatArray, List<FloatArray>, FloatArray>? {
         val t0 = System.nanoTime(); val n = feats.size; val wf = feats.map { it.weak ?: return null }
         val und = wf.map { f -> ScanMatch.Features(undistort(f.kp, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2), f.des, f.width, f.height) }
         val cand = HashSet<kotlin.Pair<Int, Int>>(); val lo = cos(Math.toRadians(EXT_MAX_DEG)); val hi = cos(Math.toRadians(EXT_MIN_DEG))
@@ -138,7 +138,7 @@ object ScanJointBA {
         val pairs = matchAll(und, cand.toList(), ba.rot, ba.pos, doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy), depths(und, ba, true), threads) { _, _ -> }
         val (ti, tf) = tracks(n, wf, pairs); val w = State(n, ba); w.setTracks(ti, tf, wf); w.triangulate(); w.prefilter(EXT_PX, EXT_MIN_LEN); val r = w.result("", 0.0)
         log.append("弱い点 ${wf.sumOf { it.count } / n}/枚 組 ${pairs.size}/${cand.size} まとまり ${ti.size} → 採用 ${w.nP} 点 %.1f s\n".format((System.nanoTime() - t0) / 1e9))
-        return r.xyz to r.obs3d.map { o -> FloatArray(o.size) { if (it % 4 == 0) -1f else o[it] } }
+        return Triple(r.xyz, r.obs3d.map { o -> FloatArray(o.size) { if (it % 4 == 0) -1f else o[it] } }, r.sigma)
     }
 
     const val WIDE_PX = 24.0       // 比率の 2 番目を探す帯（狭い帯の外の似た点も競争相手にする）
@@ -578,8 +578,15 @@ object ScanJointBA {
             val xyz = FloatArray(nP * 3) { P[it].toFloat() }
             val per = Array(n) { ArrayList<Float>() }
             for (q in 0 until nObs) { val i = obsImg[q]; val t = obsT[q]; per[i] += obsFeat[q].toFloat(); for (c in 0..2) per[i] += P[t * 3 + c].toFloat() }
-            return ScanBA.Result(rot, pos, K[0], K[1], K[2], K[3], K[4], K[5], rep, nP, log, xyz, per.map { it.toFloatArray() })
+            return ScanBA.Result(rot, pos, K[0], K[1], K[2], K[3], K[4], K[5], rep, nP, log, xyz, per.map { it.toFloatArray() }, FloatArray(nP) { sigma(it) })
         }
+
+        /** 点 t の予測誤差 [m]（[ScanGrade]） */
+        private fun sigma(t: Int): Float { val A = DoubleArray(9); val d = DoubleArray(3); val e = DoubleArray(2); var s = 0.0
+            for (q in tStart[t] until tStart[t + 1]) { val i = obsImg[q]; for (r in 0..2) d[r] = P[t * 3 + r] - C[i][r]; val z2 = d.sumOf { it * it }
+                for (r in 0..2) for (c in 0..2) A[r * 3 + c] += ((if (r == c) 1.0 else 0.0) - d[r] * d[c] / z2) / z2
+                if (residual(q, R, C, P, K, e)) s += e[0] * e[0] + e[1] * e[1] }
+            return (ScanGrade.spread(A, K[0]) * max(ScanGrade.PX_MIN, sqrt(s / max(1, 2 * (tStart[t + 1] - tStart[t]) - 3)))).toFloat() }
     }
 
     fun inv3(m: DoubleArray): DoubleArray? {

@@ -24,10 +24,10 @@ object ScanFloor {
      * xyz：点（x, y, z の並び）、center・size：範囲の箱、prior：ARCore の平面の高さ。
      * 箱の中心から水平に size×2 以内の点の高さのうち、一番多い帯を床とする。見つからなければ null
      */
-    fun estimate(xyz: FloatArray, center: FloatArray, size: Float, prior: Float): Result? {
+    fun estimate(xyz: FloatArray, center: FloatArray, size: Float, prior: Float, sigma: FloatArray? = null): Result? {
         val lo = prior - SEARCH_BELOW_M; val hi = prior + SEARCH_ABOVE_M
         val nb = ((hi - lo) / BIN_M).toInt() + 1
-        val hist = IntArray(nb); val ys = ArrayList<Float>()
+        val hist = IntArray(nb); val ys = ArrayList<Float>(); val ws = ArrayList<Float>(); val graded = sigma != null && sigma.size * 3 == xyz.size
         val r2 = (size * 2) * (size * 2)
         val rIn2 = (size * 0.5f) * (size * 0.5f)
         var i = 0
@@ -36,7 +36,7 @@ object ScanFloor {
             val d2 = dx * dx + dz * dz
             // 物の真下・天面（箱の中心から size×0.5 以内）は床の候補にしない（机の上の物の天面を床と取り違えない）
             if (d2 > r2 || d2 < rIn2 || y < lo || y > hi) continue
-            hist[((y - lo) / BIN_M).toInt().coerceIn(0, nb - 1)]++; ys += y
+            hist[((y - lo) / BIN_M).toInt().coerceIn(0, nb - 1)]++; ys += y; ws += if (graded) ScanGrade.weight(sigma!![i / 3 - 1]) else 1f
         }
         // ±BAND の窓の合計が最大の位置
         val w = max(1, round(BAND_M / BIN_M).toInt())
@@ -44,8 +44,9 @@ object ScanFloor {
         for (b in 0 until nb) { var s = 0; for (d in -w..w) { val q = b + d; if (q in 0 until nb) s += hist[q] }; if (s > bestN) { bestN = s; best = b } }
         if (best < 0 || bestN < MIN_POINTS) return null
         val yc = lo + (best + 0.5f) * BIN_M
-        val near = ys.filter { abs(it - yc) <= BAND_M }.sorted()
-        val y = near[near.size / 2]
+        // 帯は全部の点の数で選び（確かな点だけでは、点の少ない床を外す）、帯の中の高さは等級の重みをつけた中央値（v0.121.0：箱の底との差 0.20→0.13 mm）
+        val near = ys.indices.filter { abs(ys[it] - yc) <= BAND_M }.sortedBy { ys[it] }
+        val half = near.sumOf { ws[it].toDouble() } / 2; var acc = 0.0; val y = ys[near.first { acc += ws[it]; acc > half }]
         return Result(y, near.size, "floor y %.4f (ARCore %.4f, %+.1f mm) points %d of %d\n".format(y, prior, (y - prior) * 1000, near.size, ys.size))
     }
 

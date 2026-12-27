@@ -146,11 +146,11 @@ object ScanFinish {
      * 最後にまだずれている写真は、輪郭で合わせた姿勢をそのまま使い、その写真の観測は捨てる。直す写真がなければ null
      */
     private fun relocate(inp: Input, feats: List<ScanMatch.Features>, b1: ScanBA.Result, free: List<ScanBA.Pair>, board: List<ScanBoard.Obs?>?, seen: List<ScanRound.Seen>, threads: Int, log: StringBuilder): ScanBA.Result? {
-        fun box(b: ScanBA.Result, sn: List<ScanRound.Seen>) = ScanOuter.find(b.xyz, inp.boxCenter, inp.boxSize, ScanFloor.estimate(b.xyz, inp.boxCenter, inp.boxSize, inp.tableY)?.y ?: inp.tableY, sn, log)
+        fun box(b: ScanBA.Result, sn: List<ScanRound.Seen>) = ScanOuter.find(b.xyz, inp.boxCenter, inp.boxSize, ScanFloor.estimate(b.xyz, inp.boxCenter, inp.boxSize, inp.tableY, b.sigma)?.y ?: inp.tableY, sn, log)
         fun off(o: ScanOuter.Box, sn: List<ScanRound.Seen>): Map<Int, ScanOuter.Moved> { val r = HashMap<Int, ScanOuter.Moved>(); for ((i, q) in sn.withIndex()) ScanOuter.align(o, q)?.let { if (it.move > FIX_MOVE_M && it.after > it.before + FIX_GAIN) r[i] = it }
             log.append("箱への合わせ：ずれた写真 ${r.size}/${sn.size} " + r.entries.sortedBy { it.key }.joinToString(" ") { "${it.key}:%.1f".format(it.value.move * 1000) } + " mm\n"); return r }
         fun put(b: ScanBA.Result, m: Map<Int, ScanOuter.Moved>, drop: Boolean) = ScanBA.Result(b.rot.mapIndexed { i, v -> m[i]?.let { q -> FloatArray(9) { q.p[it].toFloat() } } ?: v }, b.pos.mapIndexed { i, v -> m[i]?.let { q -> FloatArray(3) { q.p[9 + it].toFloat() } } ?: v },
-            b.fx, b.fy, b.cx, b.cy, b.k1, b.k2, b.reproj, b.points, b.log, b.xyz, if (drop) b.obs3d.mapIndexed { i, o -> if (i in m) FloatArray(0) else o } else b.obs3d)
+            b.fx, b.fy, b.cx, b.cy, b.k1, b.k2, b.reproj, b.points, b.log, b.xyz, if (drop) b.obs3d.mapIndexed { i, o -> if (i in m) FloatArray(0) else o } else b.obs3d, b.sigma)
         val o1 = box(b1, seen) ?: return null; val m1 = off(o1, seen); if (m1.isEmpty() || m1.size > FIX_MAX * seen.size) return null
         val b2 = ScanJointBA.run(feats, put(b1, m1, false), threads, free.filter { it.a !in m1 && it.b !in m1 }, board, tight = m1.keys)
         val s2 = seen.mapIndexed { i, q -> ScanRound.Seen(q.v, q.c.with(camOf(b2, i))) }; val m2 = off(box(b2, s2) ?: return b2, s2)
@@ -257,15 +257,16 @@ object ScanFinish {
         // 3.2) 弱い点を、決まった姿勢で足す（姿勢は動かさない）。床・外形・削りの手がかりに使う
         val more = if (ba === ba0) null else try { ScanJointBA.extend(feats, ba, threads, shapeLog) } catch (e: OutOfMemoryError) { System.gc(); null }
         for (f in feats) f.weak = null
-        val xyz = if (more == null) ba.xyz else ba.xyz + more.first
-        val obs3d = if (more == null) ba.obs3d else recs.indices.map { ba.obs3d[it] + more.second[it] }
+        var xyz = if (more == null) ba.xyz else ba.xyz + more.first; val sigma = if (more == null) ba.sigma else ba.sigma + more.third
+        var obs3d = if (more == null) ba.obs3d else recs.indices.map { ba.obs3d[it] + more.second[it] }
         // 記述子は照合の後に捨てる（静止画の補正に使う写真は、組になった点の分だけ残す）
         ScanMatch.keepMatched(feats, pairs + (if (ba !== ba0) ScanJointBA.lastPairs else emptyList())) { i -> useStill && recs[i].stillPose != null }
         val tB = System.nanoTime()
 
         // 3.4) 床と、写真の輪郭（960 幅。空きが少なければ 640）。外形・部品・回転体の検出で同じ物を使い回す
-        val fl = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY)
-        val floorY = fl?.y ?: inp.tableY
+        val fl = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY, sigma)
+        var floorY = fl?.y ?: inp.tableY
+        shapeLog.append("点の等級：1 級 ${sigma.count { it <= ScanGrade.G1_M }} 2 級 ${sigma.count { it > ScanGrade.G1_M && it <= ScanGrade.G2_M }} 3 級 ${sigma.count { it > ScanGrade.G2_M }}\n")
         // 3.5) 親を先に：外形が直方体なら式で決める（v0.114.0）。深度・積み上げ・輪郭の交わりと、静止画の補正は要らなくなる
         val outer = if (seen == null || System.getProperty("s3d.outer") == "0") null else try { ScanOuter.find(xyz, inp.boxCenter, inp.boxSize, floorY, seen, shapeLog)?.let { ScanBox.of(it) } } catch (e: OutOfMemoryError) { System.gc(); null }
         shapeLog.append("外形まで %.1f s\n".format((System.nanoTime() - tB) / 1e9))
@@ -281,17 +282,21 @@ object ScanFinish {
                 doubleArrayOf(ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5), inp.boxCenter, inp.boxSize, floorY, threads, latheLog, firm) { i, n -> progress("回転体を探しています", i, n) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("回転体：メモリ不足\n"); null }
         var lathe = if (outer != null || seen == null || System.getProperty("s3d.lathe") == "0") null else findLathe(seen!!)
+        // 回転体で撮影位置を直したら、点を交会し直し、床も求め直す（v0.121.0：前は直す前の点のままだった）
+        val asIs = Triple(xyz, obs3d, floorY)
+        lathe?.let { l -> val f0 = floorY; ScanGrade.move(xyz, obs3d, recs.indices.map { Pose(ba.rot[it], ba.pos[it]) }, l.poses).let { xyz = it.first; obs3d = it.second }
+            floorY = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY, sigma)?.y ?: f0; latheLog.append("点の交会し直し：床 %+.1f mm\n".format((floorY - f0) * 1000)) }
         fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])
         // v0.120.0：地面の証拠を 1 回だけ作り、回転体の検査とすき間の処理の両方に使う（別々に決めると、片方が空けた所をもう片方が埋める）
         var ground = if (outer != null || System.getProperty("s3d.ground") == "0") null else try { progress("地面の見える所", 0, 1)
             ScanGround.Seen.of(recs.size, { i -> raw.preview(used[i], 2)?.let { (px, w, h) -> val s2 = w.toDouble() / ScanMatch.WORK_WIDTH; ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5, ba.k1, ba.k2, w, h, posed(i), zoomP(i), 1) } },
-                ScanGround.plane(ScanCap.baPoints(ba.obs3d, ba.pos), inp.boxCenter, floorY), inp.boxCenter, min(threads, 4)).also { latheLog.append(it.log) } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("地面：メモリ不足\n"); null }
+                ScanGround.plane(ScanGrade.upper(xyz, sigma, inp.boxSize), inp.boxCenter, floorY), inp.boxCenter, min(threads, 4)).also { latheLog.append(it.log) } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("地面：メモリ不足\n"); null }
         // 回転体の検査：1) 中を通る視線に地面が見える部品は誤り 2) 回転体で説明できない物が残っていれば、ふつうの仕上げと合わせる（mixed）
         var mixed = false
         lathe?.let { l0 -> val g = ground ?: return@let; val body = l0.solids.maxOf { g.against(ScanLathe.core(it)) }; val bars = l0.bars.map { g.against(ScanLathe.core(it)) }
             val left = with(ScanLathe) { val l = l0; g.leftover(inp.boxCenter, inp.boxSize, floorY) { l.gap(it) < SKIN } }; val vol = l0.solids.sumOf { s -> (1 until s.h.size).sumOf { Math.PI * s.r[it] * s.r[it] * (s.h[it] - s.h[it - 1]) } } * 1e6
             latheLog.append("回転体の検査：地面の見える割合 本体 %.3f 棒 %s　説明できない塊 %.1f cm3（本体 %.0f cm3）\n".format(java.util.Locale.US, body, bars.joinToString { "%.3f".format(java.util.Locale.US, it) }, left, vol))
-            if (body > MAX_AGAINST) { latheLog.append("回転体と認めない：中を通して地面が見える\n"); lathe = null; return@let }
+            if (body > MAX_AGAINST) { latheLog.append("回転体と認めない：中を通して地面が見える\n"); lathe = null; xyz = asIs.first; obs3d = asIs.second; floorY = asIs.third; return@let }
             if (bars.any { it > MAX_AGAINST } && l0.clear == null) lathe = ScanLathe.only(l0, l0.bars.filterIndexed { i, _ -> bars[i] <= MAX_AGAINST })
             mixed = l0.clear == null && left > max(MIN_LEFT_CM3, MIN_LEFT * vol); if (mixed) latheLog.append("回転体とほかの形を合わせる\n") }
         // 3.7) 箱でも回転体でもなければ、軸線を見いだして円柱（手すり・管など）を部品にする（v0.116.0）
@@ -329,7 +334,7 @@ object ScanFinish {
 
         // 5) 床（調整の点から。ARCore の平面は黒い物のまわりで数 cm 浮く）と物のおおよその形（箱を物が入る大きさに）
         val (bc0, bs0) = ScanFloor.grownBox(inp.boxCenter, inp.boxSize, floorY, FLOOR_MARGIN_M)
-        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(xyz, bc0, bs0, floorY)
+        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(xyz, bc0, bs0, floorY)   // 物かもしれない範囲なので、3 級の点も使う（絞るとマグの取っ手が削れた：0.86→0.81）
         val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
 
         // 6) 形と貼り付け。貼り付けは元の大きさの写真（静止画は直した姿勢と色の表）
@@ -349,7 +354,7 @@ object ScanFinish {
         val texPaint: (Int) -> ScanRefine.Img? = { i -> load(i, false, 1) }
         val r = if (outer != null) ScanRefine.runBox(outer, seen!!, imgs, bc, bs, ck.width.toFloat() / refW, texPaint, { i -> load(i, false, 2) }, min(threads, 4), progress)
             else if (lathe != null && !mixed) ScanRefine.paint(lathe!!.mesh, lathe!!.patches, lathe!!.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
-            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanCap.baPoints(obs3d, ba.pos)),
+            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanGrade.upper(xyz, sigma, inp.boxSize)),
             hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(obs3d, ba.pos, ba.fx), progress, texPaint,
             { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) }, cyls, ground, lathe)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()

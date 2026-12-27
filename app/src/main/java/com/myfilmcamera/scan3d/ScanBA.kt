@@ -36,6 +36,8 @@ object ScanBA {
         val xyz: FloatArray = FloatArray(0),
         /** v0.77.0：写真ごとの、3D 点のある特徴点（特徴点の番号, x, y, z の並び、ARCore の世界）。静止画の姿勢の補正に使う */
         val obs3d: List<FloatArray> = emptyList(),
+        /** v0.121.0：xyz の点ごとの予測誤差 [m]（[ScanGrade]）。無ければ空 */
+        val sigma: FloatArray = FloatArray(0),
     )
 
     /** 視線の交わる角度の下限（v0.62.0 のクリーニング）。1° 未満は 0.46 m 先で奥行きが数 cm ぶれる */

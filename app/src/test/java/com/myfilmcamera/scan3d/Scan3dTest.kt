@@ -600,4 +600,23 @@ class Scan3dTest {
                     g += ((c(o) * (1 - fu) + c(o + 1) * fu) * (1 - fv) + (c(o + w) * (1 - fu) + c(o + w + 1) * fu) * fv) / 4 }
                 assertEquals("$ow $x $y", g, ((im.rgb[y * ow + x] shr 8) and 255).toDouble() + 0.5, 0.52) } }
     }
+
+    /** v0.121.0：等級は交わり方と残差で決まる。撮影位置を直したら、点も同じ視線で付いてくる */
+    @Test fun gradeAndMove() {
+        fun look(x: Float, y: Float, z: Float): Pose { val l = sqrt(x * x + y * y + z * z); val f = floatArrayOf(-x / l, -y / l, -z / l); val h = sqrt(f[0] * f[0] + f[2] * f[2]); val r = floatArrayOf(-f[2] / h, 0f, f[0] / h)
+            val d = floatArrayOf(f[1] * r[2] - f[2] * r[1], f[2] * r[0] - f[0] * r[2], f[0] * r[1] - f[1] * r[0]); return Pose(floatArrayOf(r[0], d[0], f[0], r[1], d[1], f[1], r[2], d[2], f[2]), floatArrayOf(x, y, z)) }
+        fun spread(deg: Double): Double { val a = DoubleArray(9); for (s in listOf(-0.5, 0.5)) { val d = doubleArrayOf(Math.sin(Math.toRadians(deg * s)), 0.0, Math.cos(Math.toRadians(deg * s))); for (r in 0..2) for (c in 0..2) a[r * 3 + c] += ((if (r == c) 1.0 else 0.0) - d[r] * d[c]) / 0.25 }; return ScanGrade.spread(a, 500.0) }
+        // 0.5 m・500 px：1 画素は 1 mm。2 本の視線の奥行きの誤差は 1 mm/(√2·sin(角度/2))
+        assertEquals(0.001 / (Math.sqrt(2.0) * Math.sin(Math.toRadians(2.0))), spread(4.0), 1e-4); assertTrue(spread(40.0) < 0.0025)
+        val from = (0 until 8).map { val t = it * 0.4; look((0.5 * Math.sin(t)).toFloat(), 0.3f, (0.5 * Math.cos(t)).toFloat()) }
+        val pts = FloatArray(30) { ((it * 37 % 17) - 8) * 0.01f }; val obs = from.map { FloatArray(40) { j -> if (j % 4 == 0) (j / 4).toFloat() else pts[j / 4 * 3 + j % 4 - 1] } }
+        val to = from.map { Pose(it.r, floatArrayOf(it.t[0] + 0.004f, it.t[1] - 0.003f, it.t[2])) }
+        val (x, o) = ScanGrade.move(pts, obs, from, to)
+        for (t in 0 until 10) { assertEquals(pts[t * 3] + 0.004f, x[t * 3], 2e-5f); assertEquals(pts[t * 3 + 1] - 0.003f, x[t * 3 + 1], 2e-5f); assertEquals(x[t * 3], o[3][t * 4 + 1], 0f) }
+        assertEquals(1, ScanGrade.upper(floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f), floatArrayOf(0.002f, 0.02f), 0.3f).size / 3)
+        // 床：確かな点が 0 mm、不確かな点が 3 mm にあれば、確かな方に寄る。帯の選び方は数で決まる
+        val f = ArrayList<Float>(); val sg = ArrayList<Float>(); for (i in 0 until 300) { val a = i * 0.7; f += (0.25 * Math.cos(a)).toFloat(); f += if (i % 3 == 0) 0f else 0.003f; f += (0.25 * Math.sin(a)).toFloat(); sg += if (i % 3 == 0) 0.0005f else 0.01f }
+        assertEquals(0f, ScanFloor.estimate(f.toFloatArray(), floatArrayOf(0f, 0.1f, 0f), 0.3f, 0f, sg.toFloatArray())!!.y, 1e-4f)
+        assertEquals(0.003f, ScanFloor.estimate(f.toFloatArray(), floatArrayOf(0f, 0.1f, 0f), 0.3f, 0f)!!.y, 1e-4f)
+    }
 }
