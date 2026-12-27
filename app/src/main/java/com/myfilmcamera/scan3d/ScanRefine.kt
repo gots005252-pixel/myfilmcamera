@@ -46,6 +46,10 @@ object ScanRefine {
         val capPoints: FloatArray? = null,
         /** v0.122.0：1 級の点（[ScanGrade]）。平面に合わせてよいかの検査に使う */
         val surePoints: FloatArray = FloatArray(0),
+        /** v0.125.0：写真ごとの、見えている特徴点（x, y, z の並び）。奥行きを探す範囲に使う（[ScanDepth]） */
+        val viewPoints: List<FloatArray>? = null,
+        /** v0.125.0：利用者が囲った箱の中心と一辺。この真ん中の物だけを残す（[ScanObject]） */
+        val focus: FloatArray? = null, val focusSize: Float = 0f,
         val planes: Int = 64,
         val radius: Int = 3,
         val neighbors: Int = 4,
@@ -554,7 +558,7 @@ object ScanRefine {
         return writeField(t, FloatArray(solid.size) { if (solid[it]) h else -h }, lo, n, 1.5f)
     }
 
-    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float, threads: Int = 2, shape: ScanPrior.Shape? = null): Int {
+    fun mergeCarve(t: Tsdf, occ: ByteArray, lo: IntArray, n: IntArray, imgs: List<Img>, depths: List<FloatArray>, floorY: Float, threads: Int = 2, shape: ScanPrior.Shape? = null, /** depths と同じ大きさの写真 */ dimg: List<Img> = imgs, /** 物でありうる升（[ScanObject]） */ body: BooleanArray? = null): Int {
         val nx = n[0]; val ny = n[1]; val nz = n[2]
         // 輪郭（凸包）は先に作る：中身は「1」か、輪郭の内側の「2」
         val seeds0 = BooleanArray(occ.size)
@@ -577,7 +581,7 @@ object ScanRefine {
             // v0.79.0：調整の点の足跡×高さも「物かもしれない範囲」に入れる（深度が 1 面しか出ない黒い物）
             val extra = shape?.let { sh -> BooleanArray(occ.size) { id ->
                 val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny)
-                y >= yMin && (y + lo[1]) * t.voxel <= sh.top && sh.inside((x + lo[0]) * t.voxel, (z + lo[2]) * t.voxel)
+                y >= yMin && (body == null || body[id]) && (y + lo[1]) * t.voxel <= sh.top && sh.inside((x + lo[0]) * t.voxel, (z + lo[2]) * t.voxel)
             } }
             ScanSil.hull(init, nx, ny, nz, lo, t.voxel, imgs, yMin, threads, extra)?.let { vh ->
                 lastHull = true
@@ -659,7 +663,7 @@ object ScanRefine {
             if (blk.color[l] == 0) {
                 // 遮られていない写真（その画素の深度が無いか、この点より奥）から色を平均（最大 3 枚）
                 var r = 0; var g = 0; var b = 0; var cnt = 0
-                for ((k, im) in imgs.withIndex()) {
+                for ((k, im) in dimg.withIndex()) {
                     im.pose.toCam(i * t.voxel, j * t.voxel, kk * t.voxel, c)
                     if (c[2] <= 0.05f) continue
                     val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
@@ -908,14 +912,20 @@ object ScanRefine {
         val log = StringBuilder()
         var t0 = System.nanoTime()
         fun lap(s: String) { val t1 = System.nanoTime(); log.append(s).append(" %.1f s\n".format((t1 - t0) / 1e9)); t0 = t1 }
-        val nbrs = neighbors(imgs, o.neighbors)
         val pool = Executors.newFixedThreadPool(max(1, o.threads))
+        // v0.125.0：深度は、物の上の 1 画素の大きさをそろえて切り抜いた写真 dimg で求める（ScanDepth）。元の写真が無ければ従来どおり imgs で
+        val fine = texPaint != null && System.getProperty("s3d.fine") != "0"
+        val dimg = if (!fine) imgs else { val two = Executors.newFixedThreadPool(min(2, max(1, o.threads))); val cut = java.util.concurrent.atomic.AtomicInteger(0)   // 元の大きさの写真を開くので同時に 2 枚まで
+            try { imgs.indices.map { k -> two.submit<Img> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() } } finally { two.shutdownNow() } }
+        if (fine) lap("crop %.1f 万画素/枚".format(dimg.sumOf { it.w * it.h } / 1e4 / dimg.size))
+        val nbrs = if (fine) ScanDepth.neighbors(dimg, center) else neighbors(imgs, o.neighbors)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
         // 確からしさは 0〜1 を 1 バイトに（メモリを減らす）
         val futs: List<Future<Pair<FloatArray, ByteArray>>> = imgs.indices.map { k ->
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
-                val res = if (nb.size < 2) FloatArray(imgs[k].w * imgs[k].h) to FloatArray(imgs[k].w * imgs[k].h)
+                val res = if (nb.size < 2) FloatArray(dimg[k].w * dimg[k].h) to FloatArray(dimg[k].w * dimg[k].h)
+                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf) }
                 else { val (zl, zh) = depthRange(imgs[k], center, size); depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o, center, size) }
                 progress("深度", done.incrementAndGet(), imgs.size)
                 res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }
@@ -923,9 +933,9 @@ object ScanRefine {
         }
         // v0.79.1：中止・例外のとき残りの仕事を捨てる（旧：shutdown のみで、深度 90 枚が走り切るまで中止が効かなかった）
         val raw = try { futs.map { it.get() } } finally { pool.shutdownNow() }
-        lap("depth ${imgs.size} imgs ${imgs[0].w}x${imgs[0].h} planes ${o.planes}")
+        lap("depth ${imgs.size} imgs" + if (fine) "" else " ${imgs[0].w}x${imgs[0].h} planes ${o.planes}")
         progress("一致検査", 0, 1)
-        val (depths, keptRatio) = consistency(imgs, raw.map { it.first }, nbrs, o)
+        val (depths, keptRatio) = consistency(dimg, raw.map { it.first }, nbrs, o)
         lap("consistency kept %.2f".format(keptRatio))
         // 掃除と補完（並列）
         progress("掃除と補完", 0, 1)
@@ -933,19 +943,19 @@ object ScanRefine {
         val removed = java.util.concurrent.atomic.AtomicLong(0)
         val fills = imgs.indices.map { k ->
             pool2.submit<BooleanArray> {
-                removed.addAndGet(cleanDepth(depths[k], imgs[k].w, imgs[k].h).toLong())
-                val f = fillDepth(imgs[k], nbrs[k].map { imgs[it] }, depths[k], raw[k].first)
+                removed.addAndGet(cleanDepth(depths[k], dimg[k].w, dimg[k].h).toLong())
+                val f = fillDepth(dimg[k], nbrs[k].map { dimg[it] }, depths[k], raw[k].first)
                 progress("掃除と補完", done.incrementAndGet() - imgs.size, imgs.size); f
             }
         }.let { fs -> try { fs.map { it.get() } } finally { pool2.shutdownNow() } }
-        val tot = imgs.sumOf { it.w * it.h }.toFloat()
+        val tot = dimg.sumOf { it.w * it.h }.toFloat()
         val validRatio = depths.sumOf { d -> d.count { it > 0f } } / tot
         lap("clean removed %.3f filled %.3f valid %.2f".format(removed.get() / tot, fills.sumOf { f -> f.count { it } } / tot, validRatio))
 
         val p = ScanParams.OBJECT.copy(voxelMinM = max(o.voxelMinM, size / o.gridDiv), voxelMaxM = max(o.voxelMinM, size / o.gridDiv) * 4,
             depthMaxM = 3f, maxVoxels = 8_000_000)
         val t = Tsdf(p, center, size)
-        for ((k, im) in imgs.withIndex()) {
+        for ((k, im) in dimg.withIndex()) {
             progress("積み上げ", k + 1, imgs.size)
             val conf = FloatArray(raw[k].second.size) { if (fills[k][it]) 0.35f else (raw[k].second[it].toInt() and 255) / 255f }
             t.integrate(depths[k], conf, im.k, im.pose, im.rgb, im.k)
@@ -954,11 +964,14 @@ object ScanRefine {
         lap("integrate voxel ${t.voxel} voxels ${t.voxelCount} full ${t.full}")
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
+        // v0.125.0：囲った箱の真ん中の物だけを残す。まわりの砂利・看板は、ここで面・中身・「物かもしれない範囲」から外す
+        val only = if (o.focus == null || System.getProperty("s3d.object") == "0") null else ScanObject.mask(t, t.lo, n, o.focus, o.focusSize, floorY, ScanObject.rough(o.capPoints, floorY), log)
+        only?.let { k -> for (i in k.surf.indices) if (!k.surf[i]) { val x = i % n[0] + t.lo[0]; val y = i / n[0] % n[1] + t.lo[1]; val z = i / (n[0] * n[1]) + t.lo[2]; t.find(x, y, z)?.let { b -> b.weight[t.local(x, y, z)] = 0f } } }
         val seenSurface = measured(t, t.lo, n)
-        val occ = carve(imgs, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY)
+        val occ = carve(dimg, depths, raw.map { it.first }, t.voxel, t.lo, n, floorY).also { c -> only?.let { k -> for (i in c.indices) if (!k.body[i]) c[i] = 0 } }
         val keep: ((DoubleArray) -> Boolean)? = lathe?.let { l -> { p -> with(ScanLathe) { l.gap(p) < 0 } } }
         ground?.let { it.clear(occ, t.lo, n, t.voxel, cyls, keep, log); lap("ground") }
-        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior)
+        val filled = mergeCarve(t, occ, t.lo, n, imgs, depths, floorY, o.threads, o.prior, dimg, only?.body)
         lap("carve occupied ${occ.count { it.toInt() != 0 }} filled $filled\n${ScanSil.lastLog}")
         // v0.120.0：輪郭の交わりで作った形にも、空いている所を反映する（深度の「中身」だけを削っても、輪郭の側が取っ手の穴や縁のまわりを埋め直していた）
         val open = if (ground == null || !lastHull) null else lastField?.let { f -> ground.clear(ByteArray(f.size) { if (f[it] > 0f) 1 else 0 }, lastFieldLo, lastFieldN, t.voxel, cyls, keep, log) }

@@ -367,7 +367,7 @@ object ScanFinish {
         val texPaint: (Int) -> ScanRefine.Img? = { i -> load(i, false, 1) }
         val r = if (outer != null) ScanRefine.runBox(outer, seen!!, imgs, bc, bs, ck.width.toFloat() / refW, texPaint, { i -> load(i, false, 2) }, min(threads, 4), progress)
             else if (lathe != null && !mixed) ScanRefine.paint(lathe!!.mesh, lathe!!.patches, lathe!!.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
-            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanGrade.upper(xyz, sigma, inp.boxSize), surePoints = ScanGrade.sure(xyz, sigma)),
+            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanGrade.upper(xyz, sigma, inp.boxSize), surePoints = ScanGrade.sure(xyz, sigma), viewPoints = obs3d.map { o -> FloatArray(o.size / 4 * 3) { o[it / 3 * 4 + 1 + it % 3] } }, focus = inp.boxCenter, focusSize = inp.boxSize),
             hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(obs3d, ba.pos, ba.fx), progress, texPaint,
             { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) }, cyls, ground, lathe)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()

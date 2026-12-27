@@ -9,6 +9,6 @@ fun main(a: Array<String>) {
     val imgs = ps.indices.map { img(it, refW, true) }; val bb = java.nio.ByteBuffer.wrap(File(a[1], "ba.bin").readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN); val xyz = FloatArray(bb.remaining() / 4) { bb.getFloat() }
     val obs = Array(ps.size) { ArrayList<Float>() }; File(a[1], "obs.txt").forEachLine { l -> val q = l.split(" "); obs[q[0].toInt()].apply { add(0f); add(q[3].toFloat()); add(q[4].toFloat()); add(q[5].toFloat()) } }
     val (c0, s0) = ScanFloor.grownBox(floatArrayOf(b[0], b[1], b[2]), b[3], fl, ScanFinish.FLOOR_MARGIN_M); val sh = ScanPrior.fit(xyz, c0, s0, fl); val (c, s) = sh?.grow(c0, s0) ?: (c0 to s0); val hi: (Int) -> ScanRefine.Img? = { img(it, 1920, false) }
-    val r = ScanRefine.run(imgs, c, s, fl, ScanRefine.Options(prior = sh, threads = 2, capPoints = ScanCap.baPoints(obs.map { it.toFloatArray() }, pose.map { it.t })), 1920f / refW, hi, emptyList(), { _, _, _ -> }, hi)
+    val r = ScanRefine.run(imgs, c, s, fl, ScanRefine.Options(prior = sh, threads = 2, capPoints = ScanCap.baPoints(obs.map { it.toFloatArray() }, pose.map { it.t }), viewPoints = obs.map { o -> FloatArray(o.size / 4 * 3) { o[it / 3 * 4 + 1 + it % 3] } }, focus = floatArrayOf(b[0], b[1], b[2]), focusSize = b[3]), 1920f / refW, hi, emptyList(), { _, _, _ -> }, hi, { img(it, 960, true) }, { img(it, 960, true) })
     print(r.log); File(a[2]).outputStream().use { ScanExport.writeTexturedGlb(r.textured!!, floatArrayOf(0f, 0f, 0f), it) }
 }

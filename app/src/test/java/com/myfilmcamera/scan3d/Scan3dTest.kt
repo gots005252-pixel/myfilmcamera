@@ -656,4 +656,26 @@ class Scan3dTest {
         val m = ScanMatch.matchFree(listOf(a, b, c), listOf(0 to 1, 0 to 2), 2); assertEquals(1, m.size); val ok = (0 until m[0].m.size / 2).count { m[0].m[it * 2] == m[0].m[it * 2 + 1] }; println("三角網の照合 ${m[0].m.size / 2} 組 正しい $ok")
         assertTrue(m[0].m.size / 2 > 1200); assertTrue(ok > 0.99 * m[0].m.size / 2)
     }
+
+    /** v0.125.0：明るさが同じで色だけの模様・距離が 1.6 倍ちがう写真でも、画素ごとの奥行きが決まる */
+    @Test fun depthFromColorAndScale() {
+        val r = java.util.Random(5); val n = 160; val tex = FloatArray(n * n) { r.nextFloat() }   // 平面 z=0 の模様（2.5 mm ごと）
+        fun hue(x: Float, y: Float): Float { val u = (x / 0.0025f + n / 2f).coerceIn(0f, n - 1.01f); val v = (y / 0.0025f + n / 2f).coerceIn(0f, n - 1.01f); val i = u.toInt(); val j = v.toInt(); val a = u - i; val b = v - j; return (tex[j * n + i] * (1 - a) + tex[j * n + i + 1] * a) * (1 - b) + (tex[(j + 1) * n + i] * (1 - a) + tex[(j + 1) * n + i + 1] * a) * b }
+        fun shot(deg: Double, dist: Float): ScanRefine.Img { val t = Math.toRadians(deg); val s = sin(t).toFloat(); val c = cos(t).toFloat(); val p = Pose(floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c), floatArrayOf(s * dist, 0f, -c * dist)); val w = 960; val h = 540; val f = 1100f
+            val rgb = IntArray(w * h) { i -> val dx = (i % w + .5f - 480) / f; val dy = (i / w + .5f - 270) / f; val x = c * dx - s; val z = s * dx + c; val k = c * dist / z; val q = hue(p.t[0] + k * x, k * dy); val red = (60 + 120 * q).toInt(); val g = ((110 - 0.299f * red) / 0.587f).toInt().coerceIn(0, 255); (red shl 16) or (g shl 8) or 60 }
+            return ScanRefine.Img(w, h, FloatArray(w * h) { v -> val a = rgb[v]; 0.299f * ((a shr 16) and 255) + 0.587f * ((a shr 8) and 255) + 0.114f * (a and 255) }, rgb, Intrinsics(f, f, 480f, 270f, w, h, 0.5f), p) }
+        val c0 = floatArrayOf(0f, 0f, 0f); val cs = listOf(shot(0.0, 0.5f), shot(12.0, 0.8f), shot(-12.0, 0.6f), shot(20.0, 0.5f)).map { ScanDepth.crop(it, c0, 0.16f)!! }; val nb = ScanDepth.neighbors(cs, c0)
+        assertEquals(cs[0].k.fx / 0.5f, cs[1].k.fx / 0.8f, 0.02f * cs[0].k.fx / 0.5f)   // 物の上の画素の大きさがそろう
+        val (zn, zf) = ScanDepth.range(cs[0], null, c0, 0.16f); val (d, _) = ScanDepth.sweep(cs[0], nb[0].map { cs[it] }, zn, zf); val w = cs[0].w; var ok = 0; var m = 0; for (y in 40 until cs[0].h - 40) for (x in 40 until w - 40) { m++; if (abs(d[y * w + x] - 0.5f) < 0.003f) ok++ }
+        println("色だけの模様の奥行き %d / %d".format(ok, m)); assertTrue(ok > 0.9 * m)
+        // 特徴点があれば、探す範囲はその前後だけ
+        val (a, b) = ScanDepth.range(cs[0], FloatArray(90) { if (it % 3 == 2) 0.01f * (it % 2) else 0.001f * it - 0.04f }, c0, 0.16f); assertTrue(a > 0.45f && b < 0.56f)
+    }
+
+    /** v0.125.0：中心の物と、離れた看板・砂利の粒を分ける */
+    @Test fun objectInTheMiddle() {
+        val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = 0.005f, voxelMaxM = 0.02f, depthMaxM = 3f), floatArrayOf(0f, 0.2f, 0f), 0.8f); val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }; val v = t.voxel
+        val log = StringBuilder(); assertTrue(ScanObject.mask(t, t.lo, n, floatArrayOf(0f, 0.2f, 0f), 0.5f, 0f, 0.006f, log) == null)
+        assertEquals(0.006f, ScanObject.rough(FloatArray(300) { if (it % 3 == 1) 0.0005f else it * 0.001f }, 0f), 1e-6f); assertTrue(ScanObject.rough(FloatArray(300) { if (it % 3 == 1) 0.008f * (it % 2) else it * 0.001f }, 0f) >= 0.006f); assertTrue(v > 0f)
+    }
 }
