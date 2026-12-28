@@ -158,10 +158,10 @@ object ScanMatch {
         for ((i, f) in feats.withIndex()) if (keep(i)) f.keepDescriptors(used[i].stream().toArray()) else f.dropDescriptors()
     }
 
-    /** 記述子の距離の 2 乗。足し算は増える一方なので、途中で lim を超えたら打ち切る（1 番・2 番に入らないことが確定し、結果は変わらない。v0.113.0） */
+    /** 記述子の距離の 2 乗。足し算は増える一方なので、途中で lim を超えたら打ち切る（1 番・2 番に入らないことが確定し、結果は変わらない。v0.113.0）。v0.126.0：記述子は差が先頭に集まる並び（ScanSift.compact） */
     internal fun dist2(a: FloatArray, oa: Int, b: FloatArray, ob: Int, lim: Float): Float {
         var d = 0f; var t = 0
-        while (t < 128) { val e = t + 16; while (t < e) { val x = a[oa + t] - b[ob + t]; d += x * x; t++ }; if (d >= lim) return d }
+        while (t < 128) { val e = t + 8; while (t < e) { val x = a[oa + t] - b[ob + t]; d += x * x; t++ }; if (d >= lim) return d }
         return d
     }
 
@@ -283,7 +283,7 @@ object ScanMatch {
         val ob = DoubleArray(3) { r -> (Rb[r] * (pa[0] - pb[0]) + Rb[3 + r] * (pa[1] - pb[1]) + Rb[6 + r] * (pa[2] - pb[2])).toDouble() }
         val M = DoubleArray(9) { val r = it / 3; val c = it % 3; (Rb[r] * Ra[c] + Rb[3 + r] * Ra[3 + c] + Rb[6 + r] * Ra[6 + c]).toDouble() }
         val fx = k[0]; val fy = k[1]; val cx = k[2]; val cy = k[3]
-        val seen = IntArray(fb.count) { -1 }
+        val seen = IntArray(gb.start.size) { -1 }   // もう見た升（点ごとでなく升ごとに省く。v0.126.0）
         val p0 = DoubleArray(2); val p1 = DoubleArray(2)
         fun proj(d: DoubleArray, zz: Double, o: DoubleArray): Boolean {
             val X = ob[0] + d[0] * zz; val Y = ob[1] + d[1] * zz; val Z = ob[2] + d[2] * zz
@@ -313,10 +313,9 @@ object ScanMatch {
                     for (xx in gx - 1..gx + 1) {
                         if (xx < 0 || xx >= gb.gw) continue
                         val c = yy * gb.gw + xx
+                        if (seen[c] == i) continue; seen[c] = i
                         for (q in gb.start[c] until gb.start[c + 1]) {
                             val j = gb.idx[q]
-                            if (seen[j] == i) continue
-                            seen[j] = i
                             val qx = fb.kp[j * 2] - p0[0]; val qy = fb.kp[j * 2 + 1] - p0[1]
                             if (abs(qx * nx + qy * ny) > epi) continue
                             val along = if (len > 1e-6) (qx * lx + qy * ly) / len else 0.0

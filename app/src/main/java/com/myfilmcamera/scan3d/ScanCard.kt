@@ -60,6 +60,12 @@ object ScanCard {
     private class Use(val q: Quads, val c: DoubleArray, val s: Int)
     private fun solve(us: List<Use>): Array<DoubleArray>? { val o = Array(4) { DoubleArray(3) }
         for (j in 0..3) { val a = DoubleArray(9); val b = DoubleArray(3); for (u in us) { val i = (j + u.s) % 4; val r = ray(u.q, u.c[i * 2], u.c[i * 2 + 1]); for (x in 0..2) for (y in 0..2) { val m = (if (x == y) 1.0 else 0.0) - r[x] * r[y]; a[x * 3 + y] += m; b[x] += m * u.q.pose.t[y] } }; o[j] = ScanBA.solve(a, b, 3) ?: return null }; return o }
+    /** v0.126.0：1 つ目の角だけ先に確かめる。2 本の視線の間がいちばん近づく所の隙間が、許す画素のずれ（TOL を 2 枚分）より大きければ、四隅を解いても必ず外れる */
+    private fun meets(a: Quads, c: DoubleArray, s: Int, b: Quads, d: DoubleArray, t: Int): Boolean {
+        val i = s % 4; val j = t % 4; val r = ray(a, c[i * 2], c[i * 2 + 1]); val q = ray(b, d[j * 2], d[j * 2 + 1]); val wx = (b.pose.t[0] - a.pose.t[0]).toDouble(); val wy = (b.pose.t[1] - a.pose.t[1]).toDouble(); val wz = (b.pose.t[2] - a.pose.t[2]).toDouble()
+        val nx = r[1] * q[2] - r[2] * q[1]; val ny = r[2] * q[0] - r[0] * q[2]; val nz = r[0] * q[1] - r[1] * q[0]; val l = nx * nx + ny * ny + nz * nz; if (l < 1e-6) return true
+        val gap = abs(wx * nx + wy * ny + wz * nz) / sqrt(l); val ta = ((wy * q[2] - wz * q[1]) * nx + (wz * q[0] - wx * q[2]) * ny + (wx * q[1] - wy * q[0]) * nz) / l; val tb = ((wy * r[2] - wz * r[1]) * nx + (wz * r[0] - wx * r[2]) * ny + (wx * r[1] - wy * r[0]) * nz) / l
+        return ta > 0 && tb > 0 && gap <= 1.5 * TOL * (ta / a.k.fx + tb / b.k.fx) }
     private fun err(q: Quads, c: DoubleArray, s: Int, p: Array<DoubleArray>): Double { var e = 0.0; for (j in 0..3) { val x = proj(q, p[j]) ?: return 99.0; val i = (j + s) % 4; e = max(e, hypot(x[0] - c[i * 2], x[1] - c[i * 2 + 1])) }; return e }
 
     /** 箱の中の板。size：箱の一辺、floorY：床（床の敷石・タイルは板とみなさない） */
@@ -67,7 +73,7 @@ object ScanCard {
         val all = qs.filter { it.list.isNotEmpty() }; log.append("四角形 写真 ${all.size} 枚 ${all.sumOf { it.list.size }} 個\n"); val out = ArrayList<Card>(); val used = HashSet<DoubleArray>()
         while (out.size < 4) { var best = emptyList<Use>()
             for (i in all.indices) for (j in i + 1 until all.size) for (c in all[i].list) for (d in all[j].list) { if (c in used || d in used) continue
-                for (s in 0..3) { val p = solve(listOf(Use(all[i], c, 0), Use(all[j], d, s))) ?: continue; if (!shape(p, center, size, floorY)) continue; if (err(all[i], c, 0, p) > TOL || err(all[j], d, s, p) > TOL) continue
+                for (s in 0..3) { if (!meets(all[i], c, 0, all[j], d, s)) continue; val p = solve(listOf(Use(all[i], c, 0), Use(all[j], d, s))) ?: continue; if (!shape(p, center, size, floorY)) continue; if (err(all[i], c, 0, p) > TOL || err(all[j], d, s, p) > TOL) continue
                     val u = all.mapNotNull { q -> q.list.filter { it !in used }.flatMap { e -> (0..3).map { Use(q, e, it) } }.minByOrNull { err(q, it.c, it.s, p) }?.takeIf { err(q, it.c, it.s, p) < 2 * TOL } }; if (u.size > best.size) best = u } }
             if (best.size < MIN_VIEWS) break; var p = solve(best) ?: break; repeat(3) { val k = best.filter { err(it.q, it.c, it.s, p) < 1.6 * TOL }; if (k.size >= MIN_VIEWS) { best = k; p = solve(k) ?: p } }
             used += best.map { it.c }

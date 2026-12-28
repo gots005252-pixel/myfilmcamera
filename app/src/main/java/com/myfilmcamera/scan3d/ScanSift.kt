@@ -2,7 +2,6 @@ package com.myfilmcamera.scan3d
 
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
@@ -143,12 +142,13 @@ object ScanSift {
         val n = 36; val hist = DoubleArray(n)
         val sw = 1.5 * k.sigma; val rad = (3 * sw).roundToInt()
         val cx = k.x.roundToInt(); val cy = k.y.roundToInt()
+        val we = DoubleArray(rad + 1) { exp(-(it * it) / (2 * sw * sw)) }   // 重みは縦横の積（v0.126.0）
         for (dy in -rad..rad) for (dx in -rad..rad) {
             val x = cx + dx; val y = cy + dy
             if (x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1) continue
             val gx = g[y * w + x + 1] - g[y * w + x - 1]; val gy = g[(y + 1) * w + x] - g[(y - 1) * w + x]
-            val wgt = exp(-(dx * dx + dy * dy) / (2 * sw * sw))
-            var a = atan2(gy.toDouble(), gx.toDouble()); if (a < 0) a += 2 * PI
+            val wgt = we[abs(dx)] * we[abs(dy)]
+            var a = atan2f(gy.toDouble(), gx.toDouble()); if (a < 0) a += 2 * PI
             val b = ((a * n / (2 * PI)).toInt()) % n
             hist[b] += wgt * sqrt((gx * gx + gy * gy).toDouble())
         }
@@ -175,6 +175,7 @@ object ScanSift {
         val hist = DoubleArray(d * d * nb)
         val cx = k.x.roundToInt(); val cy = k.y.roundToInt()
         val expScale = -1.0 / (d * d * 0.5)
+        val we = DoubleArray(rad + 1) { exp(it * it / (hw * hw) * expScale) }   // cRot² ＋ rRot² ＝ (dx² ＋ dy²) / hw²
         for (dy in -rad..rad) for (dx in -rad..rad) {
             val cRot = dx * c + dy * s; val rRot = -dx * s + dy * c
             val rbin = rRot + d / 2 - 0.5; val cbin = cRot + d / 2 - 0.5
@@ -182,9 +183,9 @@ object ScanSift {
             val x = cx + dx; val y = cy + dy
             if (x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1) continue
             val gx = (g[y * w + x + 1] - g[y * w + x - 1]).toDouble(); val gy = (g[(y + 1) * w + x] - g[(y - 1) * w + x]).toDouble()
-            var o = atan2(gy, gx) - ang; while (o < 0) o += 2 * PI; while (o >= 2 * PI) o -= 2 * PI
+            var o = atan2f(gy, gx) - ang; while (o < 0) o += 2 * PI; while (o >= 2 * PI) o -= 2 * PI
             val obin = o * nb / (2 * PI)
-            val mag = sqrt(gx * gx + gy * gy) * exp((cRot * cRot + rRot * rRot) * expScale)
+            val mag = sqrt(gx * gx + gy * gy) * we[abs(dx)] * we[abs(dy)]
             val r0 = floor(rbin).toInt(); val c0 = floor(cbin).toInt(); val o0 = floor(obin).toInt()
             val fr = rbin - r0; val fc = cbin - c0; val fo = obin - o0
             for (ri in 0..1) {
@@ -206,7 +207,24 @@ object ScanSift {
         norm = sqrt(hist.sumOf { it * it })
         val out = FloatArray(128)
         var l1 = 0.0; for (i in hist.indices) { hist[i] /= norm; l1 += hist[i] }
-        for (i in hist.indices) out[i] = sqrt(hist[i] / (l1 + 1e-12)).toFloat()   // RootSIFT
-        return out
+        for (i in hist.indices) hist[i] = sqrt(hist[i] / (l1 + 1e-12))   // RootSIFT
+        compact(hist, out); return out
     }
+
+    // v0.126.0：記述子を直交変換する（4×4 の升は DCT、8 向きは周期なので実フーリエ）。直交なので 2 点の距離は変わらないが、
+    //  差が先頭の成分に集まるので、照合の距離の計算（ScanMatch.dist2）は平均 50 → 16 個目で打ち切れる。ORDER は実写 4 記録での成分のばらつきの順
+    private val DCT = Array(4) { k -> DoubleArray(4) { n -> cos(PI * (n + 0.5) * k / 4) * sqrt(if (k == 0) 0.25 else 0.5) } }
+    private val FOU = Array(8) { k -> DoubleArray(8) { n -> when { k == 0 -> sqrt(0.125); k == 7 -> (if (n % 2 == 0) 1 else -1) * sqrt(0.125); k % 2 == 1 -> cos(2 * PI * ((k + 1) / 2) * n / 8) / 2; else -> sin(2 * PI * (k / 2) * n / 8) / 2 } } }
+    private val ORDER = intArrayOf(3, 9, 25, 1, 17, 34, 4, 0, 2, 66, 11, 50, 98, 42, 19, 114, 89, 74, 49, 41, 35, 10, 36, 8, 7, 12, 13, 106, 73, 82, 33, 57, 44, 43, 16, 18, 5, 20, 32, 81, 67, 51, 68, 52, 21, 75, 40, 64, 76, 65, 6, 38, 29, 100, 14, 27, 15, 37, 28, 58, 60, 99, 84, 26, 83, 23, 46, 108, 70, 45, 54, 72, 80, 77, 22, 105, 24, 48, 90, 69, 107, 102, 78, 59, 53, 116, 113, 39, 56, 92, 97, 96, 115, 122, 30, 121, 124, 91, 86, 85, 47, 118, 120, 112, 104, 93, 110, 71, 88, 62, 101, 61, 79, 55, 109, 31, 87, 123, 125, 117, 94, 103, 63, 111, 126, 119, 95, 127)
+    internal fun compact(h: DoubleArray, out: FloatArray) {
+        val a = DoubleArray(128); val b = DoubleArray(128); val c = DoubleArray(128)
+        for (i in 0 until 16) for (k in 0 until 8) { var s = 0.0; for (n in 0 until 8) s += FOU[k][n] * h[i * 8 + n]; a[i * 8 + k] = s }
+        for (r in 0 until 4) for (k in 0 until 4) for (o in 0 until 8) { var s = 0.0; for (n in 0 until 4) s += DCT[k][n] * a[(r * 4 + n) * 8 + o]; b[(r * 4 + k) * 8 + o] = s }
+        for (k in 0 until 4) for (q in 0 until 32) { var s = 0.0; for (n in 0 until 4) s += DCT[k][n] * b[n * 32 + q]; c[k * 32 + q] = s }
+        for (i in 0 until 128) out[i] = c[ORDER[i]].toFloat() }
+
+    /** atan2 の多項式（Abramowitz–Stegun 4.4.49、誤差 2e-8 rad）。標準の atan2 は 1 回が重く、特徴点の計算の 3 割を占めていた */
+    internal fun atan2f(y: Double, x: Double): Double { val ax = abs(x); val ay = abs(y); if (ax == 0.0 && ay == 0.0) return 0.0; val sw = ay > ax; val z = if (sw) ax / ay else ay / ax; val t = z * z
+        var a = z * (1 + t * (-.3333314528 + t * (.1999355085 + t * (-.1420889944 + t * (.1065626393 + t * (-.0752896400 + t * (.0429096138 + t * (-.0161657367 + t * .0028662257))))))))
+        if (sw) a = PI / 2 - a; if (x < 0) a = PI - a; return if (y < 0) -a else a }
 }

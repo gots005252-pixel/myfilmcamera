@@ -48,11 +48,12 @@ internal object ScanCylinder {
 
     /** 勾配の向きがそろう画素をつなげて線分にする（LSD の考え方）。roi の中だけ */
     private fun segments(s: ScanRound.Seen, roi: IntArray): Segs {
-        val v = s.v; val w = v.w; val used = BooleanArray(w * v.h); val ids = ArrayList<Int>()
-        fun mag(i: Int) = hypot(v.gx[i].toDouble(), v.gy[i].toDouble())
-        for (y in max(2, roi[1])..min(v.h - 3, roi[3])) for (x in max(2, roi[0])..min(w - 3, roi[2])) if (mag(y * w + x) > 14) ids += y * w + x
-        ids.sortByDescending { mag(it) }; val q = IntArray(ids.size + 1); val out = ArrayList<DoubleArray>()
-        for (i0 in ids) { if (used[i0]) continue; var cx = v.gx[i0].toDouble(); var cy = v.gy[i0].toDouble(); q[0] = i0; used[i0] = true; var a = 0; var b = 1
+        val v = s.v; val w = v.w; val used = BooleanArray(w * v.h); var key = LongArray(4096); var nk = 0
+        fun m2(i: Int) = v.gx[i] * v.gx[i] + v.gy[i] * v.gy[i]
+        fun mag(i: Int) = sqrt(m2(i).toDouble())
+        for (y in max(2, roi[1])..min(v.h - 3, roi[3])) for (x in max(2, roi[0])..min(w - 3, roi[2])) { val i = y * w + x; val m = m2(i); if (m > 196) { if (nk == key.size) key = key.copyOf(nk * 2); key[nk++] = (100000L - m shl 32) or i.toLong() } }   // 強い順（同じ強さは画素の順）。v0.126.0：数を 1 つの鍵にまとめて並べる
+        java.util.Arrays.sort(key, 0, nk); val q = IntArray(nk + 1); val out = ArrayList<DoubleArray>()
+        for (h in 0 until nk) { val i0 = key[h].toInt(); if (used[i0]) continue; var cx = v.gx[i0].toDouble(); var cy = v.gy[i0].toDouble(); q[0] = i0; used[i0] = true; var a = 0; var b = 1
             while (a < b) { val i = q[a++]; for (dy in -1..1) for (dx in -1..1) { val j = i + dy * w + dx; val x = j % w; val y = j / w; if (x < 2 || y < 2 || x > w - 3 || y > v.h - 3 || used[j] || b >= q.size) continue; val m = mag(j); if (m < 14) continue
                 val gx = v.gx[j].toDouble(); val gy = v.gy[j].toDouble(); if (gx * cx + gy * cy < 0.96 * m * hypot(cx, cy)) continue; used[j] = true; q[b++] = j; cx += gx; cy += gy } }
             if (b < 10) continue
@@ -67,7 +68,10 @@ internal object ScanCylinder {
     }
 
     /** 仮説：写真 i・j、軸の点 x（対の見ている所）、向き d、半径 r */
-    private class Hyp(val i: Int, val j: Int, val x: DoubleArray, val d: DoubleArray, val r: Double)
+    private class Hyp(val i: Int, val j: Int, val x: DoubleArray, val d: DoubleArray, val r: Double) { val foot = DoubleArray(3) }
+    /** 向き・半径の近い仮説の束。軸が中心にいちばん近づく点（foot）の座標 ax の順 */
+    private class Bunch(l: List<Hyp>) { val ax = l[0].d.let { d -> (0..2).minByOrNull { abs(d[it]) }!! }; val h = l.sortedBy { it.foot[ax] }; val k = DoubleArray(h.size) { h[it].foot[ax] }
+        inline fun near(x: DoubleArray, b: Double, f: (Hyp) -> Unit) { var i = java.util.Arrays.binarySearch(k, x[ax] - b).let { if (it < 0) -it - 1 else it }; while (i > 0 && k[i - 1] >= x[ax] - b) i--; while (i < k.size && k[i] <= x[ax] + b) f(h[i++]) } }
     private class Cand(var x: DoubleArray, var d: DoubleArray, var r: Double, var lo: Double, var hi: Double)
 
     fun find(seen: List<ScanRound.Seen>, center: DoubleArray, size: Double, floorY: Double, threads: Int, log: StringBuilder): List<Cyl> {
@@ -99,29 +103,36 @@ internal object ScanCylinder {
                     val g = d.maxByOrNull { abs(it) }!!; if (g < 0) for (k in 0..2) d[k] = -d[k]; o += Hyp(i, j, y, d, (ra + rb) / 2) }
                 o }.flatten().let { l -> if (l.size <= MAX_HYP) l else { val k = l.size / MAX_HYP + 1; l.filterIndexed { i, _ -> i % k == 0 } } }   // 多すぎるときは等間隔に間引く（数えるのは写真の枚数なので、間引いても順位は大きく変わらない）
             if (hyps.isEmpty()) return emptyList()
+            for (h in hyps) { val w = DoubleArray(3) { h.x[it] - center[it] }; val t = dot(w, h.d); for (k in 0..2) h.foot[k] = w[k] - t * h.d[k] }
             // 集まる所：粗い升で数えて、上位だけを「支持する写真の組の数」で数え直す
             class Cell(val k: Int) { val im = java.util.BitSet() }   // 数えるのは「支持する写真の枚数」（回数で数えると、1 枚に平行線の多い格子に候補を全部取られる）
             val cells = HashMap<Long, Cell>(); for ((k, h) in hyps.withIndex()) { val f = DoubleArray(3) { h.x[it] - center[it] }; val t = dot(f, h.d); var key = 0L; for (c in 0..2) { key = key * 40 + (h.d[c] * 14 + 15).toLong(); key = key * 400 + ((f[c] - t * h.d[c]) / 0.012 + 200).toLong() }; key = key * 40 + (kotlin.math.ln(h.r / 0.002) * 4).toLong(); val z = cells.getOrPut(key) { Cell(k) }; z.im.set(h.i); z.im.set(h.j) }
             fun near(a: Hyp, b: Hyp): Boolean { if (abs(a.r - b.r) > 0.15 * a.r || abs(dot(a.d, b.d)) < 0.99905) return false; val w = DoubleArray(3) { b.x[it] - a.x[it] }; val t = dot(w, a.d); return abs(t) < 0.45 * size && dot(w, w) - t * t < (0.004 + 0.15 * a.r).let { it * it } }
             // 近い向きの仮説だけを見る（向きの升 0.1、符号の違いは near が見る）
-            fun dk(x: Int, y: Int, z: Int) = (x + 20) * 2500 + (y + 20) * 50 + z + 20
+            // v0.126.0：半径の升（対数で 0.17 刻み＝near の ±15 % が必ず隣までに入る）も分ける。比べる数が 1/5 ほどになり、数える結果は同じ
+            fun dk(x: Int, y: Int, z: Int, r: Int) = (((x + 20) * 50 + (y + 20)) * 50 + z + 20) * 64 + r
+            fun rc(r: Double) = Math.floor(kotlin.math.ln(r / 0.001) / 0.17).toInt() + 2
             fun dc(v: Double) = Math.floor(v / 0.1).toInt()
-            val byDir = hyps.groupBy { dk(dc(it.d[0]), dc(it.d[1]), dc(it.d[2])) }
-            fun around(d: DoubleArray, f: (Hyp) -> Unit) { val seenKeys = HashSet<Int>(); for (g in intArrayOf(1, -1)) for (x in -1..1) for (y in -1..1) for (z in -1..1) { val k = dk(dc(g * d[0]) + x, dc(g * d[1]) + y, dc(g * d[2]) + z); if (seenKeys.add(k)) byDir[k]?.forEach(f) } }
+            val byDir = hyps.groupBy { dk(dc(it.d[0]), dc(it.d[1]), dc(it.d[2]), rc(it.r)) }.mapValues { Bunch(it.value) }
+            // 近い仮説（near）の foot は、向きの差 2.5°・長さ 0.45 size・横のずれから、必ずこの幅の中にある（幅の外は比べなくても結果は同じ）
+            fun reach(r: Double) = 0.066 * size + 0.004 + 0.15 * r
+            fun around(a: Hyp, f: (Hyp) -> Unit) { val d = a.d; val r0 = rc(a.r); val b = reach(a.r); val seenKeys = HashSet<Int>(); for (g in intArrayOf(1, -1)) for (x in -1..1) for (y in -1..1) for (z in -1..1) for (q in -1..1) { val k = dk(dc(g * d[0]) + x, dc(g * d[1]) + y, dc(g * d[2]) + z, r0 + q); if (seenKeys.add(k)) byDir[k]?.near(a.foot, b, f) } }
             // 枠は向き（約 10°）と場所（大きさの 1/5）ごとに分ける（手すりと同じ向きの格子に、枠を全部取られないように）
-            val top = cells.values.groupBy { z -> val d = hyps[z.k].d; val x = hyps[z.k].x; (0..2).fold(0L) { a, c -> (a * 20 + (d[c] * 6 + 7).toLong()) * 20 + ((x[c] - center[c]) / size * 5 + 8).toLong() } }.values.flatMap { l -> l.map { it.k to it.im.cardinality() }.sortedByDescending { it.second }.take(MAX_CELL) }; val votes = par(top.size) { k -> val a = hyps[top[k].first]; val s = java.util.BitSet(); val m = ArrayList<Hyp>(); around(a.d) { b -> if (near(a, b)) { m += b; s.set(b.i); s.set(b.j) } }; Triple(s.cardinality(), a, m) }.sortedByDescending { it.first }
-            if (System.getProperty("s3d.cyldbg") != null) for (z in votes.take(12)) println("  票 ${z.first} 集まり ${z.third.size} " + z.second.x.joinToString(",") { "%.0f".format(it * 1000) } + " r %.1f d ".format(z.second.r * 1000) + z.second.d.joinToString(",") { "%.2f".format(it) })
+            val top = cells.values.groupBy { z -> val d = hyps[z.k].d; val x = hyps[z.k].x; (0..2).fold(0L) { a, c -> (a * 20 + (d[c] * 6 + 7).toLong()) * 20 + ((x[c] - center[c]) / size * 5 + 8).toLong() } }.values.flatMap { l -> l.map { it.k to it.im.cardinality() }.sortedByDescending { it.second }.take(MAX_CELL) }; val votes = par(top.size) { k -> val a = hyps[top[k].first]; val s = java.util.BitSet(); around(a) { b -> if (near(a, b)) { s.set(b.i); s.set(b.j) } }; s.cardinality() to a }.sortedByDescending { it.first }
+            if (System.getProperty("s3d.cyldbg") != null) for (z in votes.take(12)) println("  票 ${z.first} " + z.second.x.joinToString(",") { "%.0f".format(it * 1000) } + " r %.1f d ".format(z.second.r * 1000) + z.second.d.joinToString(",") { "%.2f".format(it) })
             val first = ArrayList<Hyp>(); val cand0 = ArrayList<Cand>()
-            for ((c, a, m) in votes) { if (c < MIN_VOTES || cand0.size >= MAX_CAND) break; if (first.any { near(it, a) }) continue
+            for ((c, a) in votes) { if (c < MIN_VOTES || cand0.size >= MAX_CAND) break; if (first.any { near(it, a) }) continue
                 // 平行な候補がもう何本も並んでいる所（格子）は、それ以上取らない
                 if (first.count { y -> val w = DoubleArray(3) { a.x[it] - y.x[it] }; val t = dot(w, y.d); abs(dot(a.d, y.d)) > 0.99 && abs(t) < size / 3 && dot(w, w) - t * t < (0.1 * size).let { it * it } } >= CROWD) continue
-                first += a; fun med(f: (Hyp) -> Double): Double { return m.map(f).sorted()[m.size / 2] }; cand0 += Cand(DoubleArray(3) { k -> med { it.x[k] } }, unit(DoubleArray(3) { k -> med { it.d[k] * (if (dot(it.d, a.d) < 0) -1 else 1) } }), med { it.r }, -0.4 * size, 0.4 * size) }
+                first += a; val m = ArrayList<Hyp>(); around(a) { b -> if (near(a, b)) m += b }; fun med(f: (Hyp) -> Double): Double { return m.map(f).sorted()[m.size / 2] }; cand0 += Cand(DoubleArray(3) { k -> med { it.x[k] } }, unit(DoubleArray(3) { k -> med { it.d[k] * (if (dot(it.d, a.d) < 0) -1 else 1) } }), med { it.r }, -0.4 * size, 0.4 * size) }
             val t2 = System.nanoTime()
             // 3) 式で決め直す → 表で半径 → 陰影
             if (System.getProperty("s3d.cyldbg") != null) for (z in cand0) println("  候補 " + z.x.joinToString(",") { "%.0f".format(it * 1000) } + " r %.1f → ".format(z.r * 1000) + (refine(Cand(z.x, z.d, z.r, z.lo, z.hi), sg, seen, C, size)?.let { "r %.1f 長さ %.0f".format(it.r * 1000, (it.hi - it.lo) * 1000) } ?: "だめ"))
             val fit = par(cand0.size) { refine(cand0[it], sg, seen, C, size) }.filterNotNull()
-            val res = par(fit.size) { judge(fit[it], seen, C) }.filterNotNull()
             fun beside(q: Cand) = fit.count { y -> val w = DoubleArray(3) { y.x[it] - q.x[it] }; val t = dot(w, q.d); val o = sqrt(max(0.0, dot(w, w) - t * t)); abs(dot(y.d, q.d)) > 0.99 && o > 0.7 * q.r && o < max(0.07 * size, 4 * q.r) && abs(t) < size / 3 }
+            // v0.126.0：床に埋まる・何本も並ぶと分かっている候補は、重い検査（judge）の前に外す。検査で位置が少し動くので、はっきりしたものだけ
+            val hope = fit.filter { q -> q.x[1] + (q.lo + q.hi) / 2 * q.d[1] - floorY > 0.4 * q.r && beside(q) < 2 * BESIDE }
+            val res = par(hope.size) { judge(hope[it], seen, C) }.filterNotNull()
             val all = res.map { (q, j) -> val b = beside(q); val m = (q.lo + q.hi) / 2; val buried = q.x[1] + m * q.d[1] - floorY < 0.75 * q.r
                 Cyl(q.x, q.d, q.r, q.lo, q.hi, j[0].toInt(), j[1], j[2], b, j[3], j[4], j[5], buried, j[0] >= MIN_VIEWS && j[1] > SPAN && j[2] > LIFT && b < BESIDE && !buried && j[3] > CLEAR && j[4] < CONC) }
                 .sortedWith(compareBy<Cyl> { !it.ok }.thenByDescending { it.lift })

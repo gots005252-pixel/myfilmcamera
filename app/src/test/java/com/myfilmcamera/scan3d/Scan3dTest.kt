@@ -678,4 +678,22 @@ class Scan3dTest {
         val log = StringBuilder(); assertTrue(ScanObject.mask(t, t.lo, n, floatArrayOf(0f, 0.2f, 0f), 0.5f, 0f, 0.006f, log) == null)
         assertEquals(0.006f, ScanObject.rough(FloatArray(300) { if (it % 3 == 1) 0.0005f else it * 0.001f }, 0f), 1e-6f); assertTrue(ScanObject.rough(FloatArray(300) { if (it % 3 == 1) 0.008f * (it % 2) else it * 0.001f }, 0f) >= 0.006f); assertTrue(v > 0f)
     }
+
+    /** v0.126.0：記述子の直交変換で距離が変わらない、角度の近似が標準の atan2 と合う */
+    @Test fun descriptorTransformKeepsDistance() {
+        val r = java.util.Random(3); val a = DoubleArray(128) { r.nextDouble() }; val b = DoubleArray(128) { r.nextDouble() }; val x = FloatArray(128); val y = FloatArray(128); ScanSift.compact(a, x); ScanSift.compact(b, y)
+        org.junit.Assert.assertEquals((0 until 128).sumOf { (a[it] - b[it]) * (a[it] - b[it]) }, ScanMatch.dist2(x, 0, y, 0, Float.MAX_VALUE).toDouble(), 1e-3)
+        repeat(1000) { val u = r.nextGaussian(); val v = r.nextGaussian(); org.junit.Assert.assertEquals(Math.atan2(u, v), ScanSift.atan2f(u, v), 1e-6) } }
+
+    /** v0.126.0：光り方で円柱と六角柱を分ける（まわりの光：なめらかな 3 つの光源、雑音なし） */
+    @Test fun glossTellsPrismFromCylinder() {
+        fun light(x: Double, y: Double, z: Double) = 0.08 + 0.6 * Math.exp(-((x - .6) * (x - .6) + (y - .7) * (y - .7) + (z + .3) * (z + .3)) / .15) + 0.3 * Math.exp(-((x + .8) * (x + .8) + (y - .3) * (y - .3) + (z - .5) * (z - .5)) / .2) + 0.1 * y * y
+        val c = ScanCylinder.Cyl(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(1.0, 0.0, 0.0), 0.0165, -0.08, 0.08, 40, 300.0, 2.0, 0, 0.8, 0.2, 0.8, false, true); val R = c.r; val ap = R / Math.sqrt(6 * Math.sin(Math.PI / 3) / (2 * Math.PI)) * Math.cos(Math.PI / 6)
+        for (six in listOf(false, true)) { val o = ArrayList<Double>(); val d = ArrayList<Double>(); val I = ArrayList<Float>(); val f = ArrayList<Int>()
+            for (k in 0 until 40) { val t = 2 * Math.PI * k / 40 * 2.6; val e = 0.35 + 0.8 * k / 40; val p = doubleArrayOf(0.5 * Math.cos(t) * Math.cos(e), 0.5 * Math.sin(e), 0.5 * Math.sin(t) * Math.cos(e))
+                for (a in -4..4) for (b in -4..4) { val q = doubleArrayOf(a * 0.015, 0.0, 0.0); val side = ScanSurf.unit(ScanSurf.crossD(c.d, DoubleArray(3) { q[it] - p[it] })); val v = ScanSurf.unit(DoubleArray(3) { q[it] + side[it] * b * 0.003 - p[it] }); var n = DoubleArray(3)
+                    if (!six) { val A = v[1] * v[1] + v[2] * v[2]; val B = p[1] * v[1] + p[2] * v[2]; val s = (-B - Math.sqrt(Math.max(0.0, B * B - A * (p[1] * p[1] + p[2] * p[2] - R * R)))) / A; n = ScanSurf.unit(doubleArrayOf(0.0, p[1] + s * v[1], p[2] + s * v[2])) }
+                    else { var en = -9e9; for (m in 0..5) { val h = 0.2 + m * Math.PI / 3; val dn = v[1] * Math.cos(h) + v[2] * Math.sin(h); if (dn >= -1e-9) continue; val s = (ap - p[1] * Math.cos(h) - p[2] * Math.sin(h)) / dn; if (s > en) { en = s; n = doubleArrayOf(0.0, Math.cos(h), Math.sin(h)) } } }
+                    val w = 2 * (0..2).sumOf { v[it] * n[it] }; val l = light(v[0] - w * n[0], v[1] - w * n[1], v[2] - w * n[2]).toFloat(); for (j in 0..2) { o += p[j]; d += v[j]; I += l }; f += k % 4 } }
+            val (round, flat, _) = ScanGloss.section(c, ScanGloss.Rays(o.toDoubleArray(), d.toDoubleArray(), I.toFloatArray(), f.toIntArray())); org.junit.Assert.assertTrue("六角 $six 丸 $round 角 $flat", if (six) flat < round - 1.5 else round < flat - 1.5) } }
 }

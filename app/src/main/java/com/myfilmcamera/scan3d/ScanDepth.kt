@@ -57,13 +57,22 @@ object ScanDepth {
     private fun channels(im: ScanRefine.Img) = Array(3) { FloatArray(im.rgb.size) }.also { o -> for (i in im.rgb.indices) { val v = im.rgb[i]; val r = (v shr 16) and 255; val g = (v shr 8) and 255; val b = v and 255; o[0][i] = im.gray[i]; o[1][i] = (r - g).toFloat(); o[2][i] = (r + g) * 0.5f - b } }
 
     /** 横 5 画素・縦 5 画素の和（out は行 y の分だけ、x は R〜w−R−1）。tmp は長さ w */
-    private fun sumRow(a: FloatArray, w: Int, y: Int, tmp: FloatArray, out: FloatArray) {
+    private fun sumRow(a: FloatArray, w: Int, y: Int, tmp: FloatArray, out: FloatArray, xa: Int = R, xb: Int = w - R) {
         val r0 = (y - 2) * w; val r1 = r0 + w; val r2 = r1 + w; val r3 = r2 + w; val r4 = r3 + w
-        for (x in 0 until w) tmp[x] = a[r0 + x] + a[r1 + x] + a[r2 + x] + a[r3 + x] + a[r4 + x]
-        for (x in 2 until w - 2) out[x] = tmp[x - 2] + tmp[x - 1] + tmp[x] + tmp[x + 1] + tmp[x + 2] }
+        for (x in xa - R until xb + R) tmp[x] = a[r0 + x] + a[r1 + x] + a[r2 + x] + a[r3 + x] + a[r4 + x]
+        for (x in xa until xb) out[x] = tmp[x - 2] + tmp[x - 1] + tmp[x] + tmp[x + 1] + tmp[x + 2] }
+
+    var ZONES = System.getProperty("s3d.zone") != "0"; const val TILE = 24; private const val ZONE_POINTS = 6; private const val ZONE_PAD = 0.18f
+    /** タイルごとの探す段：まわり 3×3 タイルの点の最小〜最大に、範囲全体の ZONE_PAD ずつ余裕をつける。点が少なければ全部の段 */
+    private fun zones(im: ScanRefine.Img, pts: FloatArray, zn: Float, zf: Float, P: Int, tw: Int, th: Int, pa: IntArray, pb: IntArray) {
+        val lo = FloatArray(tw * th) { 1e9f }; val hi = FloatArray(tw * th) { -1e9f }; val cn = IntArray(tw * th); val p = FloatArray(3)
+        for (i in 0 until pts.size / 3) { im.pose.toCam(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2], p); if (p[2] < zn || p[2] > zf) continue; val u = im.k.fx * p[0] / p[2] + im.k.cx; val v = im.k.fy * p[1] / p[2] + im.k.cy; if (u < 0 || v < 0 || u >= im.w || v >= im.h) continue
+            val t = v.toInt() / TILE * tw + u.toInt() / TILE; val q = (1 / p[2] - 1 / zf) / (1 / zn - 1 / zf) * (P - 1); lo[t] = min(lo[t], q); hi[t] = max(hi[t], q); cn[t]++ }
+        for (y in 0 until th) for (x in 0 until tw) { var a = 1e9f; var b = -1e9f; var c = 0; for (dy in -1..1) for (dx in -1..1) { val i = x + dx; val j = y + dy; if (i < 0 || j < 0 || i >= tw || j >= th) continue; val t = j * tw + i; a = min(a, lo[t]); b = max(b, hi[t]); c += cn[t] }
+            if (c < ZONE_POINTS) continue; val m = ZONE_PAD * P; pa[y * tw + x] = max(0, (a - m).toInt()); pb[y * tw + x] = min(P - 1, (b + m + 1).toInt()) } }
 
     /** 画素ごとの奥行き [m]（0：決まらない、ScanRefine.FAR：探した範囲より奥）と、相関 */
-    fun sweep(ref: ScanRefine.Img, nbs: List<ScanRefine.Img>, zn: Float, zf: Float): Pair<FloatArray, FloatArray> {
+    fun sweep(ref: ScanRefine.Img, nbs: List<ScanRefine.Img>, zn: Float, zf: Float, pts: FloatArray? = null): Pair<FloatArray, FloatArray> {
         val w = ref.w; val h = ref.h; val n = w * h; val depth = FloatArray(n); val conf = FloatArray(n) { -1f }; if (nbs.size < 2 || w < 8 || h < 8) return depth to conf
         val A = 25f; val a = channels(ref); val nc = nbs.map { channels(it) }; val sumA = Array(3) { FloatArray(n) }; val varA = FloatArray(n) { -1f }; val tmp = FloatArray(w); val row = FloatArray(w)
         run { val sq = FloatArray(n) { a[0][it] * a[0][it] + a[1][it] * a[1][it] + a[2][it] * a[2][it] }
@@ -72,21 +81,26 @@ object ScanDepth {
         val M = nbs.map { nb -> val P = ref.pose.r; val N = nb.pose.r; FloatArray(9) { val i = it / 3; val j = it % 3; N[i] * P[j] + N[3 + i] * P[3 + j] + N[6 + i] * P[6 + j] } to FloatArray(3) { i -> (0..2).sumOf { (N[it * 3 + i] * (ref.pose.t[it] - nb.pose.t[it])).toDouble() }.toFloat() } }
         var mv = 0f; for ((q, nb) in nbs.withIndex()) { val b = M[q].second; mv = max(mv, nb.k.fx * sqrt(b[0] * b[0] + b[1] * b[1]) * (1 / zn - 1 / zf)) }
         val P = (mv * 0.9f).toInt().coerceIn(MIN_PLANES, MAX_PLANES)   // 段の数：いちばん動く写真で 1 段 1 画素ほど（多くても MAX_PLANES）
+        // v0.126.0：探す範囲をタイルごとに（照合の三角網と同じ考え）。見えている特徴点が近くに十分あるタイルは、その奥行きの前後だけを探す
+        val tw = (w + TILE - 1) / TILE; val th = (h + TILE - 1) / TILE; val pa = IntArray(tw * th); val pb = IntArray(tw * th) { P - 1 }; if (pts != null && ZONES) zones(ref, pts, zn, zf, P, tw, th, pa, pb)
+        val rb = IntArray(h * 2); val sb = IntArray(h * 2)   // 行ごとの、比べる画素の範囲 [始, 終) と、そのために写す範囲
         val best = FloatArray(n) { -3f }; val bp = IntArray(n) { -1 }; val prev = FloatArray(n) { -2f }; val b0 = FloatArray(n); val b2 = FloatArray(n) { -2f }; val m1 = FloatArray(n); val m2 = FloatArray(n)
         val wr = Array(3) { FloatArray(n) }; val sq = FloatArray(n); val pr = FloatArray(n); val s0 = FloatArray(w); val s1 = FloatArray(w); val s2 = FloatArray(w); val sq5 = FloatArray(w); val pr5 = FloatArray(w); val a0 = a[0]; val a1 = a[1]; val a2 = a[2]; val w0 = wr[0]; val w1 = wr[1]; val w2 = wr[2]
         for (p in 0 until P) { val z = 1 / (1 / zf + (1 / zn - 1 / zf) * p / (P - 1)); java.util.Arrays.fill(m1, -2f); java.util.Arrays.fill(m2, -2f)
+            for (y in 0 until h) { rb[y * 2] = w; rb[y * 2 + 1] = 0; if (y < R || y >= h - R) continue; val t = y / TILE * tw; for (i in 0 until tw) if (p >= pa[t + i] && p <= pb[t + i]) { rb[y * 2] = min(rb[y * 2], max(R, i * TILE)); rb[y * 2 + 1] = max(rb[y * 2 + 1], min(w - R, (i + 1) * TILE)) } }
+            for (y in 0 until h) { var a3 = w; var b3 = 0; for (q in max(0, y - R)..min(h - 1, y + R)) if (rb[q * 2] < rb[q * 2 + 1]) { a3 = min(a3, rb[q * 2]); b3 = max(b3, rb[q * 2 + 1]) }; sb[y * 2] = if (b3 > 0) a3 - R else 0; sb[y * 2 + 1] = if (b3 > 0) b3 + R else 0 }
             for ((q, nb) in nbs.withIndex()) { val (m, b) = M[q]; val nw = nb.w; val nh = nb.h; val g0 = nc[q][0]; val g1 = nc[q][1]; val g2 = nc[q][2]; val fx = nb.k.fx; val fy = nb.k.fy; val cx = nb.k.cx - 0.5f; val cy = nb.k.cy - 0.5f; val dx = 1 / ref.k.fx
                 for (y in 0 until h) { val yy = (y + 0.5f - ref.k.cy) / ref.k.fy; val x0 = (0.5f - ref.k.cx) / ref.k.fx; val X0 = z * (m[1] * yy + m[2]) + b[0]; val Y0 = z * (m[4] * yy + m[5]) + b[1]; val Z0 = z * (m[7] * yy + m[8]) + b[2]
-                    for (x in 0 until w) { val xx = (x0 + x * dx) * z; val i = y * w + x; val Z = m[6] * xx + Z0; if (Z > 1e-3f) { val u = fx * (m[0] * xx + X0) / Z + cx; val v = fy * (m[3] * xx + Y0) / Z + cy
+                    for (x in sb[y * 2] until sb[y * 2 + 1]) { val xx = (x0 + x * dx) * z; val i = y * w + x; val Z = m[6] * xx + Z0; if (Z > 1e-3f) { val u = fx * (m[0] * xx + X0) / Z + cx; val v = fy * (m[3] * xx + Y0) / Z + cy
                         if (u >= 0 && v >= 0 && u < nw - 1 && v < nh - 1) { val ui = u.toInt(); val vi = v.toInt(); val fu = u - ui; val fv = v - vi; val s = vi * nw + ui; val k3 = fu * fv; val k1 = fu - k3; val k2 = fv - k3; val k0 = 1 - fu - k2
                             val t0 = k0 * g0[s] + k1 * g0[s + 1] + k2 * g0[s + nw] + k3 * g0[s + nw + 1]; val t1 = k0 * g1[s] + k1 * g1[s + 1] + k2 * g1[s + nw] + k3 * g1[s + nw + 1]; val t2 = k0 * g2[s] + k1 * g2[s + 1] + k2 * g2[s + nw] + k3 * g2[s + nw + 1]
                             w0[i] = t0; w1[i] = t1; w2[i] = t2; sq[i] = t0 * t0 + t1 * t1 + t2 * t2; pr[i] = t0 * a0[i] + t1 * a1[i] + t2 * a2[i]; continue } }
                         w0[i] = 0f; w1[i] = 0f; w2[i] = 0f; sq[i] = Float.NaN; pr[i] = 0f } }   // 写真の外は NaN：窓に 1 画素でも入れば相関も使わない
-                for (y in R until h - R) { sumRow(w0, w, y, tmp, s0); sumRow(w1, w, y, tmp, s1); sumRow(w2, w, y, tmp, s2); sumRow(sq, w, y, tmp, sq5); sumRow(pr, w, y, tmp, pr5); val o = y * w; val r0 = sumA[0]; val r1 = sumA[1]; val r2 = sumA[2]
-                    for (x in R until w - R) { val i = o + x; val va = varA[i]; if (va < 0f) continue; val vb = sq5[x] - (s0[x] * s0[x] + s1[x] * s1[x] + s2[x] * s2[x]) / A; if (!(vb > A * SIGMA * SIGMA / 4)) continue
+                for (y in R until h - R) { val xa = rb[y * 2]; val xb = rb[y * 2 + 1]; if (xa >= xb) continue; sumRow(w0, w, y, tmp, s0, xa, xb); sumRow(w1, w, y, tmp, s1, xa, xb); sumRow(w2, w, y, tmp, s2, xa, xb); sumRow(sq, w, y, tmp, sq5, xa, xb); sumRow(pr, w, y, tmp, pr5, xa, xb); val o = y * w; val r0 = sumA[0]; val r1 = sumA[1]; val r2 = sumA[2]
+                    for (x in xa until xb) { val i = o + x; val va = varA[i]; if (va < 0f) continue; val vb = sq5[x] - (s0[x] * s0[x] + s1[x] * s1[x] + s2[x] * s2[x]) / A; if (!(vb > A * SIGMA * SIGMA / 4)) continue
                         val c = (pr5[x] - (s0[x] * r0[i] + s1[x] * r1[i] + s2[x] * r2[i]) / A) / sqrt(va * vb); if (c > m1[i]) { m2[i] = m1[i]; m1[i] = c } else if (c > m2[i]) m2[i] = c } } }
-            for (i in 0 until n) { val c = (m1[i] + m2[i]) / 2; if (bp[i] == p - 1) b2[i] = c; if (c > best[i]) { best[i] = c; bp[i] = p; b0[i] = prev[i]; b2[i] = -2f }; prev[i] = c } }   // よく合う 2 枚の平均（隠れた写真を除く）
-        for (i in 0 until n) { val q = bp[i]; conf[i] = best[i]; if (best[i] < NCC) continue; if (q == 0) { depth[i] = ScanRefine.FAR; continue }; if (q >= P - 1) continue
+            for (y in R until h - R) for (i0 in 0 until tw) { val t = y / TILE * tw + i0; if (p < pa[t] || p > pb[t]) continue; for (i in y * w + i0 * TILE until y * w + min(w, (i0 + 1) * TILE)) { val c = (m1[i] + m2[i]) / 2; if (bp[i] == p - 1) b2[i] = c; if (c > best[i]) { best[i] = c; bp[i] = p; b0[i] = prev[i]; b2[i] = -2f }; prev[i] = c } } }   // よく合う 2 枚の平均（隠れた写真を除く）
+        for (i in 0 until n) { val q = bp[i]; conf[i] = best[i]; if (best[i] < NCC) continue; if (q == 0) { depth[i] = ScanRefine.FAR; continue }; val t = i / w / TILE * tw + i % w / TILE; if (q >= pb[t] || q <= pa[t]) continue   // 範囲の端がいちばん合う＝山が範囲の外
             val d = b0[i] - 2 * best[i] + b2[i]; val e = if (d < 0f) (0.5f * (b0[i] - b2[i]) / d).coerceIn(-0.5f, 0.5f) else 0f; depth[i] = 1 / (1 / zf + (1 / zn - 1 / zf) * (q + e) / (P - 1)) }
         return depth to conf
     }

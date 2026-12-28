@@ -925,7 +925,7 @@ object ScanRefine {
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(dimg[k].w * dimg[k].h) to FloatArray(dimg[k].w * dimg[k].h)
-                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf) }
+                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf, o.viewPoints?.getOrNull(k)) }
                 else { val (zl, zh) = depthRange(imgs[k], center, size); depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o, center, size) }
                 progress("深度", done.incrementAndGet(), imgs.size)
                 res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }
@@ -1035,9 +1035,10 @@ object ScanRefine {
         progress("写真を貼る", 0, 1)
         val tex = try {
             // v0.116.0：格子の 1/3 を超えてつぶさない（多くても 3 万枚）
-            val s = ScanSimplify.run((if (cyls.isEmpty()) m else ScanCylinder.strip(m, cyls)).let { q -> if (lathe == null) q else ScanLathe.strip(q, lathe) }, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
+            val cy = if (System.getProperty("s3d.section") == "0") cyls else ScanGloss.check(cyls, imgs, m, log).also { if (cyls.isNotEmpty()) lap("section") }   // v0.126.0：角柱を円柱に置き換えない
+            val s = ScanSimplify.run((if (cy.isEmpty()) m else ScanCylinder.strip(m, cy)).let { q -> if (lathe == null) q else ScanLathe.strip(q, lathe) }, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cyls, lathe = lathe, sure = o.surePoints, others = others) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cy, lathe = lathe, sure = o.surePoints, others = others) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)
@@ -1123,6 +1124,10 @@ object ScanRefine {
         val baked = front?.bake?.takeIf { it.isNotEmpty() && ph != null }?.let { b -> try { bakeParts(b.map { it.second }, imgs, hiScale, ph!!).let { b.map { x -> x.first }.toSet() to it }.also { lap("bake parts ${b.size}") } } catch (e: OutOfMemoryError) { log.append("bake failed: out of memory\n"); null } }
         // v0.120.0：回転体は、式の形のまま写真を重ねて貼った絵を継ぎ足す
         val round = lathe?.patches?.takeIf { it.isNotEmpty() && ph != null }?.let { ps -> try { layer(ScanBake.run(ps, imgs, hiScale, ph!!, 4)).also { lap("lathe ${ps.size}") } } catch (e: OutOfMemoryError) { log.append("lathe bake failed: out of memory\n"); null } }
-        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet(), others).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.let { r -> round?.let { r.plus(listOf(it)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
+        // v0.126.0：箱の面は、まわりの光の強い映り込みを写真から引いてから貼る（ScanGloss）。箱でない物の平面は、形のずれが混ざって写真との一致が下がったので使わない（水飲み場 0.573 → 0.562）。小さい写真も同じように直す（この後は貼り付けにしか使わない）
+        val gloss = if (fp == null || bx == null && System.getProperty("s3d.gloss") != "1" || System.getProperty("s3d.gloss") == "0") emptyList() else try { ScanGloss.faces(fm, fp, imgs, 4, log) } catch (e: OutOfMemoryError) { log.append("gloss failed: out of memory\n"); emptyList() }
+        if (gloss.isNotEmpty()) java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> ScanCap.zbuffer(fm, imgs[k])?.let { ScanGloss.clean(imgs[k], gloss, it, imgs[k]) } }; if (bx != null) lap("gloss ${gloss.size}")
+        val pc = if (gloss.isEmpty() || ph == null) ph else { k -> ph(k)?.also { im -> ScanCap.zbuffer(fm, imgs[k])?.let { ScanGloss.clean(im, gloss, it, imgs[k]) } } }
+        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, pc?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet(), others).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.let { r -> round?.let { r.plus(listOf(it)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
     }
 }

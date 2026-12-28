@@ -162,7 +162,7 @@ object ScanJointBA {
         val ob = DoubleArray(3) { r -> (Rb[r] * (pa[0] - pb[0]) + Rb[3 + r] * (pa[1] - pb[1]) + Rb[6 + r] * (pa[2] - pb[2])).toDouble() }
         val M = DoubleArray(9) { val r = it / 3; val c = it % 3; (Rb[r] * Ra[c] + Rb[3 + r] * Ra[3 + c] + Rb[6 + r] * Ra[6 + c]).toDouble() }
         val fx = k[0]; val fy = k[1]; val cx = k[2]; val cy = k[3]
-        val seen = IntArray(fb.count) { -1 }; val d = DoubleArray(3); val p0 = DoubleArray(2); val p1 = DoubleArray(2)
+        val seen = IntArray(gb.start.size) { -1 }; val d = DoubleArray(3); val p0 = DoubleArray(2); val p1 = DoubleArray(2)
         fun proj(zz: Double, o: DoubleArray): Boolean { val X = ob[0] + d[0] * zz; val Y = ob[1] + d[1] * zz; val Z = ob[2] + d[2] * zz; if (Z < 0.03) return false; o[0] = fx * X / Z + cx; o[1] = fy * Y / Z + cy; return true }
         val da = fa.des; val db = fb.des; var tried = 0L
         for (i in 0 until fa.count) {
@@ -183,8 +183,9 @@ object ScanJointBA {
                 for (yy in gy - 2..gy + 2) { if (yy < 0 || yy >= gb.gh) continue
                     for (xx in gx - 2..gx + 2) { if (xx < 0 || xx >= gb.gw) continue
                         val c = yy * gb.gw + xx
+                        if (seen[c] == i) continue; seen[c] = i   // 升ごとに省く（v0.126.0）
                         for (q in gb.start[c] until gb.start[c + 1]) {
-                            val j = gb.idx[q]; if (seen[j] == i) continue; seen[j] = i
+                            val j = gb.idx[q]
                             val qx = fb.kp[j * 2] - p0[0]; val qy = fb.kp[j * 2 + 1] - p0[1]
                             val off = abs(qx * nx + qy * ny); if (off > WIDE_PX) continue
                             val along = if (len > 1e-6) (qx * lx + qy * ly) / len else 0.0

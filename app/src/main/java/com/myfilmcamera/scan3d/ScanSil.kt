@@ -27,8 +27,11 @@ object ScanSil {
     fun project(solid: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, im: ScanRefine.Img): ByteArray {
         val m = ByteArray(im.w * im.h); val c = FloatArray(3)
         val r = max(1, Math.round(voxel * im.k.fx / 0.4f / 2f)) // ボクセルの見かけの半径（0.4 m 先として）
+        // v0.126.0：表から 2 升より深い中身は、手前の升の下に隠れて印を変えないので写さない
+        val sy = nx; val sz = nx * ny
         for (z in 0 until nz) for (y in 0 until ny) for (x in 0 until nx) {
-            if (!solid[(z * ny + y) * nx + x]) continue
+            val i = (z * ny + y) * nx + x; if (!solid[i]) continue
+            if (x > 1 && y > 1 && z > 1 && x < nx - 2 && y < ny - 2 && z < nz - 2 && solid[i - 1] && solid[i + 1] && solid[i - 2] && solid[i + 2] && solid[i - sy] && solid[i + sy] && solid[i - 2 * sy] && solid[i + 2 * sy] && solid[i - sz] && solid[i + sz] && solid[i - 2 * sz] && solid[i + 2 * sz]) continue
             im.pose.toCam((x + lo[0]) * voxel, (y + lo[1]) * voxel, (z + lo[2]) * voxel, c)
             if (c[2] <= 0.05f) continue
             val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
@@ -270,10 +273,10 @@ object ScanSil {
         val full = imgs.indices.filter { masks[it] != null }
         if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
         fun votes(use: List<Int>): Pair<ByteArray, ByteArray> {
-        val out = ByteArray(nx * ny * nz); val inImg = ByteArray(nx * ny * nz); val c = FloatArray(3)
-        for (k in use) {
+        val out = ByteArray(nx * ny * nz); val inImg = ByteArray(nx * ny * nz)
+        java.util.stream.IntStream.range(0, nz).parallel().forEach { z -> val c = FloatArray(3); for (k in use) {   // v0.126.0：奥行きの段ごとに並列（書き込む所が重ならない）
             val im = imgs[k]; val m = masks[k]!!
-            for (z in 0 until nz) for (y in max(0, yMin) until ny) for (x in 0 until nx) {
+            for (y in max(0, yMin) until ny) for (x in 0 until nx) {
                 val id = (z * ny + y) * nx + x
                 im.pose.toCam((x + lo[0]) * voxel, (y + lo[1]) * voxel, (z + lo[2]) * voxel, c)
                 if (c[2] <= 0.05f) continue
@@ -282,7 +285,7 @@ object ScanSil {
                 if (inImg[id] < 100) inImg[id]++
                 if (m[v * im.w + u].toInt() == 0) out[id]++
             }
-        }
+        } }
         return out to inImg
         }
         // 1) 強めた条件の交わり 2) それと合わない切り抜きを外す 3) 残りで作り直す

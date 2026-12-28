@@ -179,14 +179,15 @@ object ScanCap {
                     val PP = PS * PS
                     val pats = Array(js.size) { FloatArray(O * PP) }
                     for ((vi, j) in js.withIndex()) {
-                        val im = imgs[j]; val pt = pats[vi]
+                        val im = imgs[j]; val pt = pats[vi]; val ps = im.pose; val R = ps.r; val fx = im.k.fx; val fy = im.k.fy; val ox = im.k.cx - im.k.centerOffset; val oy = im.k.cy - im.k.centerOffset
+                        // カメラの座標は、高さ off と小片の縦横について一次式（v0.126.0：1 点ごとの回転の計算を省く）
+                        ps.toCam(V[s * 3], V[s * 3 + 1], V[s * 3 + 2], c); val n0 = R[0] * nx + R[3] * ny + R[6] * nz; val n1 = R[1] * nx + R[4] * ny + R[7] * nz; val n2 = R[2] * nx + R[5] * ny + R[8] * nz
+                        val p0 = R[0] * t1x + R[3] * t1y + R[6] * t1z; val p1 = R[1] * t1x + R[4] * t1y + R[7] * t1z; val p2 = R[2] * t1x + R[5] * t1y + R[8] * t1z; val q0 = R[0] * t2x + R[3] * t2y + R[6] * t2z; val q1 = R[1] * t2x + R[4] * t2y + R[7] * t2z; val q2 = R[2] * t2x + R[5] * t2y + R[8] * t2z
                         for (oi in 0 until O) { val off = -DOUT_M + oi * STEP_M
-                            val bx = V[s * 3] - off * nx; val by = V[s * 3 + 1] - off * ny; val bz = V[s * 3 + 2] - off * nz
+                            val bx = c[0] - off * n0; val by = c[1] - off * n1; val bz = c[2] - off * n2
                             var q = 0
                             for (ia in 0 until PS) for (ib in 0 until PS) {
-                                val x = bx + a[ia] * t1x + a[ib] * t2x; val y = by + a[ia] * t1y + a[ib] * t2y; val z = bz + a[ia] * t1z + a[ib] * t2z
-                                im.pose.toCam(x, y, z, c)
-                                val u = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; val v = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset
+                                val iz = 1 / (bz + a[ia] * p2 + a[ib] * q2); val u = fx * (bx + a[ia] * p0 + a[ib] * q0) * iz + ox; val v = fy * (by + a[ia] * p1 + a[ib] * q1) * iz + oy
                                 pt[oi * PP + q++] = bil(im.gray, im.w, im.h, u, v)
                             }
                             // 正規化
