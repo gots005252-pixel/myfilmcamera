@@ -1,0 +1,51 @@
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/ScanRefine.kt b/app/src/main/java/com/myfilmcamera/scan3d/ScanRefine.kt
+index 6945f8d..d136822 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/ScanRefine.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/ScanRefine.kt
+@@ -444,6 +444,10 @@ object ScanRefine {
+         }
+         val out = BooleanArray(seeds.size)
+         if (best == 0) return out
++        if (System.getProperty("s3d.thin") == "1") { val cnt = IntArray(next + 1); for (l in lab) cnt[l]++
++            for (id in seeds.indices) if (lab[id] > 0 && cnt[lab[id]] >= 30) { val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny)
++                for (dz in -2..2) for (dy in -2..2) for (dx in -2..2) { val a = x + dx; val b = y + dy; val c = z + dz; if (a in 0 until nx && b in y0 until ny && c in 0 until nz) out[(c * ny + b) * nx + a] = true } }
++            return out }
+         val layers = Array(ny) { ArrayList<Long>() }
+         for (id in seeds.indices) if (lab[id] == best) { val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny); layers[y] += (x.toLong() shl 32) or z.toLong() }
+         for (y in y0 until ny) {
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/ScanSil.kt b/app/src/main/java/com/myfilmcamera/scan3d/ScanSil.kt
+index b08d7b3..8f7b1a5 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/ScanSil.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/ScanSil.kt
+@@ -226,6 +226,9 @@ object ScanSil {
+         }
+         val fg = ByteArray(w * h) { val t = tri[it].toInt(); if (t == ScanCut.FGD || t == ScanCut.PR_FGD) 1 else 0 }
+         // 一番大きな塊だけ残し、縁からつながらない背景（穴）を埋める
++        if (System.getProperty("s3d.thin") == "1") {   // 手がかりに触れる塊を全部残し、穴は埋めない
++            val sd = ByteArray(w * h) { if (fg[it].toInt() == 1 && init[it].toInt() == 1) 1 else 0 }; val all = flood(fg, w, h, sd, 1)
++            return if (grow > d && touchesBorder(all, w, h)) null else all }
+         val keep = largest(fg, w, h)
+         val bgSeed = ByteArray(w * h)
+         for (x in 0 until w) { bgSeed[x] = 1; bgSeed[(h - 1) * w + x] = 1 }
+@@ -300,7 +303,7 @@ object ScanSil {
+             if (gap > HULL_MAX_GAP || full.size - good.size > HULL_MAX_ODD * full.size) { lastLog = "hull: full views ${full.size} good ${good.size} gap %.0f deg, not used".format(gap); return null } }
+         if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
+         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
+-        val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
++        val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && (out[it] < VOTES || System.getProperty("s3d.thin") == "1" && out[it] < 0.25f * inImg[it]) && inImg[it] >= MIN_FULL }
+         lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
+         lastMasks = masks; lastGood = good
+         return keep
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/SurfaceNets.kt b/app/src/main/java/com/myfilmcamera/scan3d/SurfaceNets.kt
+index 4d70073..7370814 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/SurfaceNets.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/SurfaceNets.kt
+@@ -134,7 +134,7 @@ object SurfaceNets {
+         }
+ 
+         val mesh = Mesh(pos.toArray(), nrm.toArray(), cols.toArray(), wts.toArray(), idx.toArray())
+-        return if (removeSmallParts) dropSmallParts(mesh, ScanParams.SMALL_PART_RATIO) else mesh
++        return if (removeSmallParts) dropSmallParts(mesh, if (System.getProperty("s3d.thin") == "1") 0.0005f else ScanParams.SMALL_PART_RATIO) else mesh
+     }
+ 
+     /** 三角形でつながる塊のうち、三角形の数が全体の ratio 未満のものを捨てる */
