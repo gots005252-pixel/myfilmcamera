@@ -314,9 +314,8 @@ object ScanFinish {
             mixed = l0.clear == null && left > max(MIN_LEFT_CM3, MIN_LEFT * vol); if (mixed) latheLog.append("回転体とほかの形を合わせる\n") }
         // 3.7) 箱でも回転体でもなければ、軸線を見いだして円柱（手すり・管など）を部品にする（v0.116.0）
         val cyls = if (outer != null || lathe != null || seen == null || System.getProperty("s3d.cyl") == "0") emptyList() else try { progress("軸線を探しています", 0, 1)
-            ScanCylinder.find(seen!!, DoubleArray(3) { inp.boxCenter[it].toDouble() }, inp.boxSize.toDouble(), floorY.toDouble(), threads, latheLog).filter { it.ok }
-                // v0.124.0：机の木目を棒と見誤ったもの：中を通して地面が見える
-                .filter { c -> val a = ground?.against((1..19).map { c.at(c.lo + (c.hi - c.lo) * it / 20) }) ?: 0.0; latheLog.append("円柱の検査：地面の見える割合 %.3f%s\n".format(a, if (a > MAX_AGAINST) " → 除く" else "")); a <= MAX_AGAINST } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("軸線：メモリ不足\n"); emptyList() }
+            ScanCylinder.solid(ScanCylinder.find(seen!!, DoubleArray(3) { inp.boxCenter[it].toDouble() }, inp.boxSize.toDouble(), floorY.toDouble(), threads, latheLog).filter { it.ok },
+                MAX_AGAINST, latheLog) { p -> ground?.against(p) ?: 0.0 } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("軸線：メモリ不足\n"); emptyList() }
         if (outer == null) seen = null   // 輪郭の画像（約 90 MB）を抱えたままにしない
 
         // 4) 歪み取り・静止画の補正（写真ごとに独立なので並列）。形はプレビュー（調整の姿勢）、直した静止画は貼り付けだけ

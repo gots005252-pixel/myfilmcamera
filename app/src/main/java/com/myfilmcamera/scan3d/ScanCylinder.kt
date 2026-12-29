@@ -24,7 +24,9 @@ import kotlin.math.sqrt
  */
 internal object ScanCylinder {
     /** 軸の点 o、向き d、半径 r、o からの範囲 lo〜hi [m] */
-    class Cyl(val o: DoubleArray, val d: DoubleArray, val r: Double, val lo: Double, val hi: Double, val views: Int, val span: Double, val lift: Double, val beside: Int, val clear: Double, val conc: Double, val agree: Double, val buried: Boolean, val ok: Boolean) {
+    class Cyl(val o: DoubleArray, val d: DoubleArray, val r: Double, val lo: Double, val hi: Double, val views: Int, val span: Double, val lift: Double, val beside: Int, val clear: Double, val conc: Double, val agree: Double, val buried: Boolean) {
+        /** 合否 2)：1 つでも欠ければ軸だけを記録に残す */
+        val ok = views >= MIN_VIEWS && span > SPAN && lift > LIFT && beside < BESIDE && !buried && clear > CLEAR && conc < CONC
         val len get() = hi - lo
         fun at(t: Double) = DoubleArray(3) { o[it] + t * d[it] }
         override fun toString(): String { val m = at((lo + hi) / 2); return "%s 中心 %.0f,%.0f,%.0f 向き %.2f,%.2f,%.2f 半径 %.1f 長さ %.0f mm 写真 %d 範囲 %.0f° 偶然比 %.2f 並び %d 見える %.2f 集まり %.2f 向きの一致 %.2f%s".format(java.util.Locale.US, if (ok) "円柱" else "軸だけ",
@@ -35,6 +37,17 @@ internal object ScanCylinder {
     private const val SIDE = 1.02   // 見る範囲 [rad]：sin = 0.85
     /** 判定：偶然でもこれくらい合うという値との比、陰影の読める写真の割合、いちばん急な 12 % の幅に集まる明暗の変化、向きの範囲、並ぶ軸の数 */
     const val LIFT = 1.5; const val CLEAR = 0.55; const val CONC = 0.30; const val SPAN = 90.0; const val BESIDE = 4; const val MIN_VIEWS = 12
+
+    // ---- 円柱の合否はここにまとめる。1) 見込みなし → 2) 輪郭と陰影（Cyl.ok）→ 3) 地面 → 4) 光り方（面ができてから）の順で、1 つでも落ちれば円柱にしない ----
+    /** 1) 床に埋まる・何本も並ぶとはっきり分かる候補は、重い検査（judge）の前に外す（検査で位置が少し動くので、はっきりしたものだけ。v0.126.0） */
+    private fun hopeful(q: Cand, beside: Int, floorY: Double) = q.x[1] + (q.lo + q.hi) / 2 * q.d[1] - floorY > 0.4 * q.r && beside < 2 * BESIDE
+    /** 3) 中を通して地面が見える物は、机の木目などを棒と見誤ったもの（v0.124.0）。against：点の並び → 地面が見える割合 */
+    fun solid(cs: List<Cyl>, max: Double, log: StringBuilder, against: (List<DoubleArray>) -> Double) = cs.filter { c -> val a = against((1..19).map { c.at(c.lo + (c.hi - c.lo) * it / 20) })
+        log.append("円柱の検査：地面の見える割合 %.3f%s\n".format(a, if (a > max) " → 除く" else "")); a <= max }
+    /** 4) 光り方（ScanGloss.section）が、丸い形より角柱でよく説明できる物は除く。角柱を円柱に置き換えないため。金属だけの面でなければ（誤差が大きければ）判断しない */
+    fun round(cs: List<Cyl>, imgs: List<ScanRefine.Img>, m: Mesh, log: StringBuilder): List<Cyl> { if (cs.isEmpty()) return cs; val r = ScanGloss.sections(cs, imgs, m)
+        return cs.filterIndexed { h, _ -> val s = r[h] ?: return@filterIndexed true; val bad = s.second < s.first - 1.5 && s.second < ScanGloss.MAX_SECTION
+            log.append("円柱の光り方：丸い形 %.1f 角柱 %.1f（%d 角）%s\n".format(java.util.Locale.US, s.first, s.second, s.third, if (bad) " → 角柱なので除く" else "")); !bad } }
 
     private fun minEigen(m: DoubleArray): DoubleArray { val (e, v) = ScanBA.jacobiEigen(m, 3); var k = 0; for (i in 1..2) if (e[i] < e[k]) k = i; return doubleArrayOf(v[k], v[3 + k], v[6 + k]) }
 
@@ -125,11 +138,10 @@ internal object ScanCylinder {
             // 3) 式で決め直す → 表で半径 → 陰影
             val fit = par(cand0.size) { refine(cand0[it], sg, seen, C, size) }.filterNotNull()
             fun beside(q: Cand) = fit.count { y -> val w = DoubleArray(3) { y.x[it] - q.x[it] }; val t = dot(w, q.d); val o = sqrt(max(0.0, dot(w, w) - t * t)); abs(dot(y.d, q.d)) > 0.99 && o > 0.7 * q.r && o < max(0.07 * size, 4 * q.r) && abs(t) < size / 3 }
-            // v0.126.0：床に埋まる・何本も並ぶと分かっている候補は、重い検査（judge）の前に外す。検査で位置が少し動くので、はっきりしたものだけ
-            val hope = fit.filter { q -> q.x[1] + (q.lo + q.hi) / 2 * q.d[1] - floorY > 0.4 * q.r && beside(q) < 2 * BESIDE }
+            val hope = fit.filter { hopeful(it, beside(it), floorY) }
             val res = par(hope.size) { judge(hope[it], seen, C) }.filterNotNull()
             val all = res.map { (q, j) -> val b = beside(q); val m = (q.lo + q.hi) / 2; val buried = q.x[1] + m * q.d[1] - floorY < 0.75 * q.r
-                Cyl(q.x, q.d, q.r, q.lo, q.hi, j[0].toInt(), j[1], j[2], b, j[3], j[4], j[5], buried, j[0] >= MIN_VIEWS && j[1] > SPAN && j[2] > LIFT && b < BESIDE && !buried && j[3] > CLEAR && j[4] < CONC) }
+                Cyl(q.x, q.d, q.r, q.lo, q.hi, j[0].toInt(), j[1], j[2], b, j[3], j[4], j[5], buried) }
                 .sortedWith(compareBy<Cyl> { !it.ok }.thenByDescending { it.lift })
             // 金属の反射の境目でできた、内接する細い円柱は捨てる（輪郭は必ずいちばん外）
             fun inside(a: Cyl, b: Cyl): Boolean { if (b.r < 1.15 * a.r || abs(dot(a.d, b.d)) < 0.99) return false; val w = DoubleArray(3) { a.at((a.lo + a.hi) / 2)[it] - b.o[it] }; val t = dot(w, b.d); return t > b.lo && t < b.hi && sqrt(max(0.0, dot(w, w) - t * t)) < b.r - a.r + 0.3 * b.r }

@@ -543,7 +543,7 @@ object ScanJointBA {
                     .collect(java.util.stream.Collectors.toList()).forEach { (s1, g1) -> for (q in S.indices) S[q] += s1[q]; for (q in g.indices) g[q] += g1[q] }
                 for (r in 0 until 6 * n) for (c in 6 * (r / 6 + 1) until 6 * n + 6) S[c * NN + r] = S[r * NN + c]
                 for (a in 0 until NN) S[a * NN + a] += 1e-3
-                val dx = cholSolve(S, g, NN)
+                val dx = if (ScanBA.chol(S, NN)) ScanBA.cholBack(S, g, NN) else null
                 if (dx == null) { lam *= 10; continue }
                 for (a in dx.indices) dx[a] = -dx[a]
                 // 点の戻し代入：dp = -V^-1 (gp + W^T dc + Wkp^T dk)
@@ -603,22 +603,5 @@ object ScanJointBA {
         if (abs(det) < 1e-30) return null
         val id = 1 / det
         return doubleArrayOf(A * id, -(b * i - c * h) * id, (b * f - c * e) * id, B * id, (a * i - c * g) * id, -(a * f - c * d) * id, C * id, -(a * h - b * g) * id, (a * e - b * d) * id)
-    }
-
-    /** 対称正定値の連立方程式（コレスキー）。失敗なら null */
-    fun cholSolve(S: DoubleArray, b: DoubleArray, n: Int): DoubleArray? {
-        val L = S.copyOf()
-        for (j in 0 until n) {
-            var s = L[j * n + j]
-            for (k in 0 until j) s -= L[j * n + k] * L[j * n + k]
-            if (s <= 1e-300) return null
-            val d = sqrt(s); L[j * n + j] = d
-            for (i in j + 1 until n) { var t = L[i * n + j]; for (k in 0 until j) t -= L[i * n + k] * L[j * n + k]; L[i * n + j] = t / d }
-        }
-        val y = DoubleArray(n)
-        for (i in 0 until n) { var t = b[i]; for (k in 0 until i) t -= L[i * n + k] * y[k]; y[i] = t / L[i * n + i] }
-        val x = DoubleArray(n)
-        for (i in n - 1 downTo 0) { var t = y[i]; for (k in i + 1 until n) t -= L[k * n + i] * x[k]; x[i] = t / L[i * n + i] }
-        return x
     }
 }

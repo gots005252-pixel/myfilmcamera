@@ -27,12 +27,7 @@ internal object ScanGloss {
     private val LIN = FloatArray(256) { (it / 255.0).pow(2.2).toFloat() }
     private fun gam(x: Double) = 255 * max(0.0, x).pow(1 / 2.2)
 
-    /** 正定値の H x = g（右辺 3 列）。H は壊す */
-    private fun chol(H: DoubleArray, g: Array<DoubleArray>): Array<DoubleArray>? {
-        for (j in 0 until K) { val rj = j * K; var d = H[rj + j]; for (k in 0 until j) d -= H[rj + k] * H[rj + k]; if (d <= 0) return null; d = sqrt(d); H[rj + j] = d
-            for (i in j + 1 until K) { val ri = i * K; var s = H[ri + j]; for (k in 0 until j) s -= H[ri + k] * H[rj + k]; H[ri + j] = s / d } }
-        return Array(3) { c -> val x = g[c].copyOf(); for (i in 0 until K) { var s = x[i]; for (k in 0 until i) s -= H[i * K + k] * x[k]; x[i] = s / H[i * K + i] }; for (i in K - 1 downTo 0) { var s = x[i]; for (k in i + 1 until K) s -= H[k * K + i] * x[k]; x[i] = s / H[i * K + i] }; x } }
-    private fun solve(H: DoubleArray, g: Array<DoubleArray>): Array<DoubleArray>? { var tr = 0.0; for (i in 0 until K) tr += H[i * K + i]; tr = tr / K + 1e-12; val L = SMOOTH; val A = DoubleArray(K * K) { H[it] + 0.02 * tr * L[it] }; for (i in 0 until K) A[i * K + i] += 1e-4 * tr; return chol(A, g) }
+    private fun solve(H: DoubleArray, g: Array<DoubleArray>): Array<DoubleArray>? { var tr = 0.0; for (i in 0 until K) tr += H[i * K + i]; tr = tr / K + 1e-12; val L = SMOOTH; val A = DoubleArray(K * K) { H[it] + 0.02 * tr * L[it] }; for (i in 0 until K) A[i * K + i] += 1e-4 * tr; return if (ScanBA.chol(A, K)) Array(3) { ScanBA.cholBack(A, g[it], K) } else null }
 
     /** 標本：視点 o・視線 d（長さ 1）・明るさ I（線形 3 色）・写真の組 f（0〜FOLD−1） */
     class Rays(val o: DoubleArray, val d: DoubleArray, val I: FloatArray, val f: IntArray) { val n get() = f.size }
@@ -62,11 +57,11 @@ internal object ScanGloss {
         return Triple(round, flat, bm)
     }
     /** これより誤差が大きければ、金属だけの面ではない・別の物が写っているので判断しない [階調]（実物の手すり 9〜12、隠れた画素が混ざると 34） */
-    private const val MAX_SECTION = 24.0
-    /** 円柱の候補から、本当は角柱の物を除く。m：できた面（手前の物に隠れた画素を除くため） */
-    fun check(cs: List<ScanCylinder.Cyl>, imgs: List<ScanRefine.Img>, m: Mesh, log: StringBuilder): List<ScanCylinder.Cyl> { if (cs.isEmpty()) return cs; val zb = arrayOfNulls<FloatArray>(imgs.size); java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { zb[it] = ScanCap.zbuffer(m, imgs[it]) }
+    const val MAX_SECTION = 24.0
+    /** 円柱の候補ごとの [section]（標本が足りなければ null）。m：できた面（手前の物に隠れた画素を除くため） */
+    fun sections(cs: List<ScanCylinder.Cyl>, imgs: List<ScanRefine.Img>, m: Mesh): Array<Triple<Double, Double, Int>?> { val zb = arrayOfNulls<FloatArray>(imgs.size); java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { zb[it] = ScanCap.zbuffer(m, imgs[it]) }
         val r = arrayOfNulls<Triple<Double, Double, Int>>(cs.size); java.util.stream.IntStream.range(0, cs.size).parallel().forEach { h -> r[h] = rays(cs[h], imgs.size, { imgs[it] }) { i, j, z -> zb[i]?.let { it[j] < z - 0.035f } ?: false }?.let { section(cs[h], it) } }
-        return cs.filterIndexed { h, _ -> val s = r[h] ?: return@filterIndexed true; val bad = s.second < s.first - 1.5 && s.second < MAX_SECTION; log.append("円柱の光り方：丸い形 %.1f 角柱 %.1f（%d 角）%s\n".format(java.util.Locale.US, s.first, s.second, s.third, if (bad) " → 角柱なので除く" else "")); !bad } }
+        return r }
 
     /** I = E(r) を、写真を FOLD 組に分けて使っていない組で採点（階調 0〜255 の平均誤差） */
     private fun metal(s: Rays, r: IntArray): Double {

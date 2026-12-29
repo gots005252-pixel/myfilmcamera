@@ -1030,7 +1030,7 @@ object ScanRefine {
         progress("写真を貼る", 0, 1)
         val tex = try {
             // v0.116.0：格子の 1/3 を超えてつぶさない（多くても 3 万枚）
-            val cy = if (System.getProperty("s3d.section") == "0") cyls else ScanGloss.check(cyls, imgs, m, log).also { if (cyls.isNotEmpty()) lap("section") }   // v0.126.0：角柱を円柱に置き換えない
+            val cy = if (System.getProperty("s3d.section") == "0") cyls else ScanCylinder.round(cyls, imgs, m, log).also { if (cyls.isNotEmpty()) lap("section") }   // v0.126.0：角柱を円柱に置き換えない
             val s = ScanSimplify.run((if (cy.isEmpty()) m else ScanCylinder.strip(m, cy)).let { q -> if (lathe == null) q else ScanLathe.strip(q, lathe) }, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
             val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cy, lathe = lathe, sure = o.surePoints, others = others) { lap(it) }

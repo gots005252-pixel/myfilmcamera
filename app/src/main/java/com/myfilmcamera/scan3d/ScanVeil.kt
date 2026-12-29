@@ -195,7 +195,7 @@ object ScanVeil {
             // いちばん手前寄りの 3 割の高さから始め、外れた点の重みを下げながら合わせる
             repeat(15) { val A = Array(6) { DoubleArray(7) }
                 for ((k, i) in ok.withIndex()) { val r = row(i); for (a in 0..5) { for (b in 0..5) A[a][b] += wt[k] * r[a] * r[b]; A[a][6] += wt[k] * r[a] * z[i] } }
-                for (a in 0..5) A[a][a] += 1e-6 * ok.size; c = gauss(A) ?: return null
+                for (a in 0..5) A[a][a] += 1e-6 * ok.size; c = ScanBA.gauss(A, 1e-12) ?: return null
                 wt = DoubleArray(ok.size) { k -> val i = ok[k]; val r = row(i); var e = z[i].toDouble(); for (a in 0..5) e -= c[a] * r[a]; val t = e / (2 * dz); m[i] / ((1 + t * t) * (1 + t * t)) } }
             val q = FloatArray(n) { i -> val r = row(i); var s = 0.0; for (a in 0..5) s += c[a] * r[a]; s.toFloat() }
             // 二次の面から離れた升は、近くの確かな升の重みつき平均に従う（枝のように不ぞろいな物）
@@ -392,6 +392,5 @@ object ScanVeil {
             val c = DoubleArray(w); for (i in -r..r) { val b = i.coerceIn(0, h - 1) * w; for (x in 0 until w) c[x] += t[b + x].toDouble() }
             for (y in 0 until h) { val b = y * w; val p = min(h - 1, y + r + 1) * w; val q = max(0, y - r) * w; for (x in 0 until w) { o[b + x] = (c[x] / (2 * r + 1)).toFloat(); c[x] += (t[p + x] - t[q + x]).toDouble() } }
             a = o }; return a }
-    private fun gauss(A: Array<DoubleArray>): DoubleArray? { val n = A.size; for (c in 0 until n) { var p = c; for (r in c + 1 until n) if (abs(A[r][c]) > abs(A[p][c])) p = r; if (abs(A[p][c]) < 1e-12) return null; val t = A[p]; A[p] = A[c]; A[c] = t; for (r in 0 until n) if (r != c) { val k = A[r][c] / A[c][c]; for (j in c..n) A[r][j] -= k * A[c][j] } }; return DoubleArray(n) { A[it][n] / A[it][it] } }
     private fun dist(a: DoubleArray, b: DoubleArray) = sqrt((0..2).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
 }

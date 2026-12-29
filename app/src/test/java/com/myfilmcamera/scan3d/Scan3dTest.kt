@@ -521,7 +521,7 @@ class Scan3dTest {
                 val ox = p.t[0] - 0.17f; val oz = p.t[2]; val aa = d[0] * d[0] + d[2] * d[2]; val bb = ox * d[0] + oz * d[2]; val di = bb * bb - aa * (ox * ox + oz * oz - 0.015f * 0.015f); if (di > 0) { val t = (-bb - sqrt(di)) / aa; if (t < k && p.t[1] + t * d[1] in 0f..0.3f) c = 40f }
                 g[y * w + x] = c }
             ScanRefine.Img(w, h, g, IntArray(w * h), Intrinsics(f, f, w / 2f, h / 2f, w, h, 0.5f), p) }
-        val vx = 0.01f; val lo = intArrayOf(-12, 1, -10); val n = intArrayOf(36, 30, 21); val cy = ScanCylinder.Cyl(doubleArrayOf(0.17, 0.15, 0.0), doubleArrayOf(0.0, 1.0, 0.0), 0.015, -0.15, 0.15, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false, true)
+        val vx = 0.01f; val lo = intArrayOf(-12, 1, -10); val n = intArrayOf(36, 30, 21); val cy = ScanCylinder.Cyl(doubleArrayOf(0.17, 0.15, 0.0), doubleArrayOf(0.0, 1.0, 0.0), 0.015, -0.15, 0.15, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false)
         for (plain in listOf(false, true)) { val im = scene(plain); val occ = ByteArray(n[0] * n[1] * n[2]) { 1 }; val log = StringBuilder(); val gs = ScanGround.Seen.of(im.size, { im[it] }, doubleArrayOf(0.0, 0.0, 0.0), FloatArray(3), 2)
             // v0.120.0：同じ証拠での部品の検査：本物の中は地面が見えず、何もない所は見える。棒を知らなければ「説明できない塊」が残り、知っていれば残らない
             if (!plain) { val pts = { x: Double -> (5..25 step 5).map { doubleArrayOf(x, it / 100.0, 0.0) } }; val post = { p: DoubleArray -> abs(p[0]) < 0.122 && abs(p[2]) < 0.122 && p[1] < 0.322 }; val rod = { p: DoubleArray -> hypot(p[0] - 0.17, p[2]) < 0.037 && p[1] < 0.322 }
@@ -688,7 +688,7 @@ class Scan3dTest {
     /** v0.126.0：光り方で円柱と六角柱を分ける（まわりの光：なめらかな 3 つの光源、雑音なし） */
     @Test fun glossTellsPrismFromCylinder() {
         fun light(x: Double, y: Double, z: Double) = 0.08 + 0.6 * Math.exp(-((x - .6) * (x - .6) + (y - .7) * (y - .7) + (z + .3) * (z + .3)) / .15) + 0.3 * Math.exp(-((x + .8) * (x + .8) + (y - .3) * (y - .3) + (z - .5) * (z - .5)) / .2) + 0.1 * y * y
-        val c = ScanCylinder.Cyl(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(1.0, 0.0, 0.0), 0.0165, -0.08, 0.08, 40, 300.0, 2.0, 0, 0.8, 0.2, 0.8, false, true); val R = c.r; val ap = R / Math.sqrt(6 * Math.sin(Math.PI / 3) / (2 * Math.PI)) * Math.cos(Math.PI / 6)
+        val c = ScanCylinder.Cyl(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(1.0, 0.0, 0.0), 0.0165, -0.08, 0.08, 40, 300.0, 2.0, 0, 0.8, 0.2, 0.8, false); val R = c.r; val ap = R / Math.sqrt(6 * Math.sin(Math.PI / 3) / (2 * Math.PI)) * Math.cos(Math.PI / 6)
         for (six in listOf(false, true)) { val o = ArrayList<Double>(); val d = ArrayList<Double>(); val I = ArrayList<Float>(); val f = ArrayList<Int>()
             for (k in 0 until 40) { val t = 2 * Math.PI * k / 40 * 2.6; val e = 0.35 + 0.8 * k / 40; val p = doubleArrayOf(0.5 * Math.cos(t) * Math.cos(e), 0.5 * Math.sin(e), 0.5 * Math.sin(t) * Math.cos(e))
                 for (a in -4..4) for (b in -4..4) { val q = doubleArrayOf(a * 0.015, 0.0, 0.0); val side = ScanSurf.unit(ScanSurf.crossD(c.d, DoubleArray(3) { q[it] - p[it] })); val v = ScanSurf.unit(DoubleArray(3) { q[it] + side[it] * b * 0.003 - p[it] }); var n = DoubleArray(3)

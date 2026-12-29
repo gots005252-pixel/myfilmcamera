@@ -185,7 +185,7 @@ object ScanLathe {
             val r = DoubleArray(9) { i -> var s = 0.0; for (k in 0..2) s += p0[k * 3 + i / 3] * c.p[k * 3 + i % 3]; s }   // R0ᵀR
             val wr = doubleArrayOf((r[7] - r[5]) / 2, (r[2] - r[6]) / 2, (r[3] - r[1]) / 2); val dt = DoubleArray(3) { c.p[9 + it] - p0[9 + it] }
             for (a in 0..2) { A[a * 7] += lr; g[a] -= lr * wr[a]; A[(a + 3) * 7] += lt; g[a + 3] -= lt * (c.p[a] * dt[0] + c.p[3 + a] * dt[1] + c.p[6 + a] * dt[2]) }
-            val x = solve(A, g, 6) ?: break; val m = rodrigues(x[0], x[1], x[2]); val p = DoubleArray(12)
+            val x = ScanBA.solve(A, g, 6, 1e-12) ?: break; val m = ScanBA.rodrigues(x[0], x[1], x[2]); val p = DoubleArray(12)
             for (i in 0..2) { for (j in 0..2) for (k in 0..2) p[i * 3 + j] += c.p[i * 3 + k] * m[k * 3 + j]; p[9 + i] = c.p[9 + i] + c.p[i * 3] * x[3] + c.p[i * 3 + 1] * x[4] + c.p[i * 3 + 2] * x[5] }
             c = c.with(p) }
         val l = lines(c, shape(c)); return c to score(v, l, 0.0, 0.0, 1)
@@ -466,7 +466,7 @@ object ScanLathe {
     /** 側面のでこぼこ（半画素ほどの読み取りの揺れ）を除く：直線・2 次・3 次の曲線のうち、0.7 mm 以内で合ういちばん単純なもの。どれも合わなければ折れ線 */
     private fun ease(h: DoubleArray, r: DoubleArray): List<DoubleArray> { val n = h.size; val c = (h[0] + h[n - 1]) / 2; val w = (h[n - 1] - h[0]) / 2
         for (deg in 1..3) { val m = deg + 1; val A = DoubleArray(m * m); val b = DoubleArray(m); fun x(i: Int): Double { return (h[i] - c) / w }; for (i in 0 until n) { val v = DoubleArray(m); v[0] = 1.0; for (k in 1 until m) v[k] = v[k - 1] * x(i); for (a in 0 until m) { b[a] += v[a] * r[i]; for (e in 0 until m) A[a * m + e] += v[a] * v[e] } }
-            val s = solve(A, b, m) ?: continue; fun f(t: Double): Double { var o = 0.0; for (k in deg downTo 0) o = o * t + s[k]; return o }; val e = (0 until n).map { abs(f(x(it)) - r[it]) }.sorted(); if (e[(n * 0.95).toInt().coerceAtMost(n - 1)] < 0.0007) { val q = if (deg == 1) 1 else 12; return (0..q).map { doubleArrayOf(h[0] + (h[n - 1] - h[0]) * it / q, f(-1 + 2.0 * it / q)) } } }
+            val s = ScanBA.solve(A, b, m, 1e-12) ?: continue; fun f(t: Double): Double { var o = 0.0; for (k in deg downTo 0) o = o * t + s[k]; return o }; val e = (0 until n).map { abs(f(x(it)) - r[it]) }.sorted(); if (e[(n * 0.95).toInt().coerceAtMost(n - 1)] < 0.0007) { val q = if (deg == 1) 1 else 12; return (0..q).map { doubleArrayOf(h[0] + (h[n - 1] - h[0]) * it / q, f(-1 + 2.0 * it / q)) } } }
         return simplify(h.indices.map { doubleArrayOf(h[it], r[it]) }, 0.0003) }
     private fun simplify(p: List<DoubleArray>, tol: Double): List<DoubleArray> { if (p.size < 3) return p; val a = p[0]; val b = p.last(); val l = hypot(b[0] - a[0], b[1] - a[1]) + 1e-12; var m = 0.0; var k = 0
         for (i in 1 until p.size - 1) { val e = abs((b[0] - a[0]) * (p[i][1] - a[1]) - (b[1] - a[1]) * (p[i][0] - a[0])) / l; if (e > m) { m = e; k = i } }
@@ -477,13 +477,6 @@ object ScanLathe {
     private fun pose(p: DoubleArray) = Pose(FloatArray(9) { p[it].toFloat() }, FloatArray(3) { p[9 + it].toFloat() })
     internal fun perp(d: DoubleArray) = ScanSurf.unit(ScanSurf.crossD(if (abs(d[0]) < 0.7) doubleArrayOf(1.0, 0.0, 0.0) else doubleArrayOf(0.0, 0.0, 1.0), d))
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
-    private fun rodrigues(x: Double, y: Double, z: Double): DoubleArray { val t = sqrt(x * x + y * y + z * z); if (t < 1e-12) return doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0); val a = x / t; val b = y / t; val c = z / t; val s = sin(t); val k = cos(t); val v = 1 - k
-        return doubleArrayOf(k + a * a * v, a * b * v - c * s, a * c * v + b * s, a * b * v + c * s, k + b * b * v, b * c * v - a * s, a * c * v - b * s, b * c * v + a * s, k + c * c * v) }
-    /** 正定値の連立方程式（ガウスの消去） */
-    private fun solve(a0: DoubleArray, b0: DoubleArray, n: Int): DoubleArray? { val a = a0.copyOf(); val b = b0.copyOf()
-        for (i in 0 until n) { var p = i; for (r in i + 1 until n) if (abs(a[r * n + i]) > abs(a[p * n + i])) p = r; if (abs(a[p * n + i]) < 1e-12) return null; if (p != i) { for (k in 0 until n) { val t = a[i * n + k]; a[i * n + k] = a[p * n + k]; a[p * n + k] = t }; val t = b[i]; b[i] = b[p]; b[p] = t }
-            for (r in i + 1 until n) { val f = a[r * n + i] / a[i * n + i]; for (k in i until n) a[r * n + k] -= f * a[i * n + k]; b[r] -= f * b[i] } }
-        for (i in n - 1 downTo 0) { for (k in i + 1 until n) b[i] -= a[i * n + k] * b[k]; b[i] /= a[i * n + i] }; return b }
 
     private val UP = doubleArrayOf(0.0, 1.0, 0.0)
     const val WIDTH = 960           // 輪郭を見る画像の横幅

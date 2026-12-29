@@ -193,7 +193,7 @@ class ScanTrack(private val center: FloatArray, size: Float) {
             val w = doubleArrayOf(mx[3 * i] - cx, mx[3 * i + 1] - raw.t[1].toDouble(), mx[3 * i + 2] - cz)
             for (p in 0..2) for (r in 0..2) { val m = (if (p == r) 1.0 else 0.0) - d[p] * d[r]; A[p][r] += m; A[p][3] += m * w[r] }
         }
-        return gauss(A)?.let { Fix(yaw, it) }
+        return ScanBA.gauss(A, 1e-9)?.let { Fix(yaw, it) }
     }
 
     /** 再投影の誤差を最小にするガウス・ニュートン 1 回（ψ と t の 4 変数）。解が決まりきらない（どれかの向きが 5 mm より曖昧）なら null */
@@ -218,19 +218,8 @@ class ScanTrack(private val center: FloatArray, size: Float) {
         val w = (tol / 2) * (tol / 2); A[0][0] += w / (0.0175 * 0.0175)
         // 地図の点の誤差は互いに似ているので、点の数で割らず 20 点分までの情報とみなす
         for (p in 1..3) if (w / (A[p][p] * minOf(1.0, 20.0 / n)) > 0.005 * 0.005) return null
-        val x = gauss(A) ?: return null
+        val x = ScanBA.gauss(A, 1e-9) ?: return null
         return Fix(e.yaw + x[0], doubleArrayOf(e.t[0] + x[1], e.t[1] + x[2], e.t[2] + x[3]))
-    }
-
-    private fun gauss(A: Array<DoubleArray>): DoubleArray? {
-        val n = A.size
-        for (c in 0 until n) {
-            var p = c; for (r in c + 1 until n) if (abs(A[r][c]) > abs(A[p][c])) p = r
-            if (abs(A[p][c]) < 1e-9) return null
-            val t = A[p]; A[p] = A[c]; A[c] = t
-            for (r in 0 until n) if (r != c) { val k = A[r][c] / A[c][c]; for (j in c..n) A[r][j] -= k * A[c][j] }
-        }
-        return DoubleArray(n) { A[it][n] / A[it][it] }
     }
 
     /** 確かめられた写真から地図を増やす：直近の写真と照合し、2 本の光線が GROW_DEG 以上開いて交わる点だけ */
@@ -257,7 +246,7 @@ class ScanTrack(private val center: FloatArray, size: Float) {
         val x = DoubleArray(3) { (mx[3 * i + it] - p.t[it]).toDouble() }; val z = d[0] * x[0] + d[1] * x[1] + d[2] * x[2]; val w = 1 / (z * z)
         val A = Array(3) { DoubleArray(4) }; var k = 0
         for (a in 0..2) { for (b in a..2) { ma[6 * i + k] += (w * ((if (a == b) 1.0 else 0.0) - d[a] * d[b])).toFloat(); A[a][b] = ma[6 * i + k].toDouble(); A[b][a] = A[a][b]; k++ }; A[a][3] = w * (z * d[a] - x[a]) }
-        val e = gauss(A) ?: return; for (a in 0..2) mx[3 * i + a] += e[a].toFloat()
+        val e = ScanBA.gauss(A, 1e-9) ?: return; for (a in 0..2) mx[3 * i + a] += e[a].toFloat()
     }
 
     private fun pairUp(k: Key, f: Feat, p: Pose, used: BooleanArray) {

@@ -13,7 +13,7 @@ object ShapeTool { @JvmStatic fun main(a: Array<String>) {
     val imgs = ph.indices.map { img(it, 552) }; ScanRefine.recolor(m, imgs, 2); var t0 = System.nanoTime(); fun lap(s: String) { val t = System.nanoTime(); println("%s %.1f s".format(s, (t - t0) / 1e9)); t0 = t }
     val o = (a.getOrNull(3) ?: "9000/2/30000").split("/").map { it.toDouble() }; val s = ScanSimplify.run(m, o[0].toInt(), o[1] / 1000, o[2].toInt()); lap("simplify ${m.triangleCount} -> ${s.triangleCount}")
     File(a[2] + ".simp.glb").outputStream().use { ScanExport.writeGlb(s, floatArrayOf(0f, 0f, 0f), it) }; if (a.getOrNull(4) == "stop") return
-    val cy = a.drop(4).map { c -> val v = c.split(",").map { it.toDouble() }; ScanCylinder.Cyl(DoubleArray(3) { v[it] / 1000 }, DoubleArray(3) { v[3 + it] }, v[6] / 1000, -v[7] / 2000, v[7] / 2000, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false, true) }
+    val cy = a.drop(4).map { c -> val v = c.split(",").map { it.toDouble() }; ScanCylinder.Cyl(DoubleArray(3) { v[it] / 1000 }, DoubleArray(3) { v[3 + it] }, v[6] / 1000, -v[7] / 2000, v[7] / 2000, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false) }
     val r = ScanRefine.shapeAndPaint(s, imgs, 1920f / 552, { img(it, 1920) }, { img(it, 1920) }, null, { img(it, 960) }, cyls = cy) { lap(it) }
     print(r.second); File(a[2]).outputStream().use { ScanExport.writeTexturedGlb(r.first, floatArrayOf(0f, 0f, 0f), it) }
 } }

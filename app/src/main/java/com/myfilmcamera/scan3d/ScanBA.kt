@@ -89,12 +89,12 @@ object ScanBA {
         return DoubleArray(n) { a[it * n + it] } to v
     }
 
-    /** (A + λ diag) x = b をガウスの消去法で（n は小さい） */
-    fun solve(A0: DoubleArray, b0: DoubleArray, n: Int): DoubleArray? {
+    /** A x = b をガウスの消去法で（n は小さい）。枢軸が eps より小さければ解けないとして null */
+    fun solve(A0: DoubleArray, b0: DoubleArray, n: Int, eps: Double = 1e-18): DoubleArray? {
         val A = A0.copyOf(); val b = b0.copyOf()
         for (c in 0 until n) {
             var p = c; for (r in c + 1 until n) if (abs(A[r * n + c]) > abs(A[p * n + c])) p = r
-            if (abs(A[p * n + c]) < 1e-18) return null
+            if (abs(A[p * n + c]) < eps) return null
             if (p != c) { for (k in 0 until n) { val t = A[c * n + k]; A[c * n + k] = A[p * n + k]; A[p * n + k] = t }; val t = b[c]; b[c] = b[p]; b[p] = t }
             for (r in c + 1 until n) { val f = A[r * n + c] / A[c * n + c]; if (f == 0.0) continue; for (k in c until n) A[r * n + k] -= f * A[c * n + k]; b[r] -= f * b[c] }
         }
@@ -102,6 +102,34 @@ object ScanBA {
         for (r in n - 1 downTo 0) { var s = b[r]; for (k in r + 1 until n) s -= A[r * n + k] * x[k]; x[r] = s / A[r * n + r] }
         return x
     }
+
+    /** 右端の列に右辺を付けた行列 A（壊す）を掃き出し法で解く */
+    fun gauss(A: Array<DoubleArray>, eps: Double): DoubleArray? {
+        val n = A.size
+        for (c in 0 until n) {
+            var p = c; for (r in c + 1 until n) if (abs(A[r][c]) > abs(A[p][c])) p = r
+            if (abs(A[p][c]) < eps) return null
+            val t = A[p]; A[p] = A[c]; A[c] = t
+            for (r in 0 until n) if (r != c) { val k = A[r][c] / A[c][c]; for (j in c..n) A[r][j] -= k * A[c][j] }
+        }
+        return DoubleArray(n) { A[it][n] / A[it][it] }
+    }
+
+    /** 対称正定値の S をその場でコレスキー分解する（下三角）。正定値でなければ false */
+    fun chol(S: DoubleArray, n: Int): Boolean {
+        for (j in 0 until n) { val rj = j * n
+            var d = S[rj + j]; for (k in 0 until j) d -= S[rj + k] * S[rj + k]
+            if (d <= 1e-300) return false
+            d = sqrt(d); S[rj + j] = d
+            for (i in j + 1 until n) { val ri = i * n; var t = S[ri + j]; for (k in 0 until j) t -= S[ri + k] * S[rj + k]; S[ri + j] = t / d }
+        }
+        return true
+    }
+    /** [chol] の結果 L で L Lᵀ x = b を解く */
+    fun cholBack(L: DoubleArray, b: DoubleArray, n: Int): DoubleArray { val x = b.copyOf()
+        for (i in 0 until n) { var t = x[i]; for (k in 0 until i) t -= L[i * n + k] * x[k]; x[i] = t / L[i * n + i] }
+        for (i in n - 1 downTo 0) { var t = x[i]; for (k in i + 1 until n) t -= L[k * n + i] * x[k]; x[i] = t / L[i * n + i] }
+        return x }
 
     /** 回転ベクトル → 回転行列（行優先） */
     fun rodrigues(w0: Double, w1: Double, w2: Double): DoubleArray {
