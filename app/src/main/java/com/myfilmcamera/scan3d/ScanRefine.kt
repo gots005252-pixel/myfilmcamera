@@ -1009,7 +1009,11 @@ object ScanRefine {
         progress("なめらかに・色", 0, 1)
         smoothMesh(m)
         // v0.122.0：深度の刻みと格子では 3 cm より細かい起伏が半分しか残らないので、写真で高さを測り直す
-        if (midPaint != null && System.getProperty("s3d.detail") != "0") try { val vs = ArrayList<ScanDetail.View>(); val low = ArrayList<Img>(); for (k in imgs.indices) midPaint(k)?.let { vs += ScanDetail.view(it); low += imgs[k] }
+        // 同じ写真を札探しでも読むので、四角形もここで拾っておく（v0.128.0）
+        var quads: List<ScanCard.Quads>? = null; val card = texPaint != null && System.getProperty("s3d.card") != "0"
+        if (midPaint != null && System.getProperty("s3d.detail") != "0") try { val vs = ArrayList<ScanDetail.View>(); val low = ArrayList<Img>(); val qs = ArrayList<ScanCard.Quads>(); val two = Executors.newFixedThreadPool(max(1, o.threads))
+            try { imgs.indices.map { k -> two.submit<Pair<ScanDetail.View, ScanCard.Quads?>?> { midPaint(k)?.let { ScanDetail.view(it) to if (card) ScanCard.quads(it) else null } } }.forEachIndexed { k, f -> f.get()?.let { (v, q) -> vs += v; low += imgs[k]; if (q != null) qs += q } } } finally { two.shutdownNow() }
+            if (card) quads = qs; lap("detail photos")
             m = ScanDetail.run(m, vs, low, t.voxel, o.threads, log) { i, n2 -> progress("細部を測っています", i, n2) }; lap("detail") } catch (e: Throwable) { if (generateSequence(e) { it.cause }.none { it is OutOfMemoryError }) throw e; System.gc(); log.append("detail failed: out of memory\n") }   // 並列の仕事の中の不足は包まれて届く
         // v0.80.0：実測で削った後はクリギング・天面の切り揃えは使わない（二重に直さない）
         if (ctrl.isNotEmpty() && lastHull && !edgeOk) log.append(ScanKrig.apply(m, ctrl, floorY, rimLookup()))
@@ -1033,7 +1037,7 @@ object ScanRefine {
             val cy = if (System.getProperty("s3d.section") == "0") cyls else ScanCylinder.round(cyls, imgs, m, log).also { if (cyls.isNotEmpty()) lap("section") }   // v0.126.0：角柱を円柱に置き換えない
             val s = ScanSimplify.run((if (cy.isEmpty()) m else ScanCylinder.strip(m, cy)).let { q -> if (lathe == null) q else ScanLathe.strip(q, lathe) }, if (fused) 9000 else ScanSimplify.TARGET_TRIS, t.voxel / 3.0, 30000)
             lap("simplify tris ${s.triangleCount}")
-            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (texPaint == null || System.getProperty("s3d.card") == "0") null else { lg -> progress("貼り紙・板を探しています", 0, 1); ScanCard.search(imgs.size, midPaint ?: texPaint, center, size, floorY, lg) }, midHi, cyls = cy, lathe = lathe, sure = o.surePoints, others = others) { lap(it) }
+            val (tx, l) = shapeAndPaint(s, imgs, texHiScale, texHi, texPaint, if (!card) null else { lg -> progress("貼り紙・板を探しています", 0, 1); quads?.let { ScanCard.find(it, center, size, floorY, lg) } ?: ScanCard.search(imgs.size, midPaint ?: texPaint!!, center, size, floorY, lg) }, midHi, cyls = cy, lathe = lathe, sure = o.surePoints, others = others) { lap(it) }
             log.append(l); log.append(tx.log); lap("texture"); tx
         } catch (e: Throwable) { log.append("texture failed ${e.javaClass.simpleName}: ${e.message}\n"); null }
         return Result(t, m, log.toString(), keptRatio, tex)

@@ -160,6 +160,7 @@ object ScanCap {
             val chunk = (ns + threads * 8 - 1) / (threads * 8)
             (0 until (ns + chunk - 1) / chunk).map { ch -> pool.submit {
                 val c = FloatArray(3); val a = FloatArray(PS) { (it - (PS - 1) / 2f) * PSP_M }
+                val pats = Array(NV) { FloatArray((((DIN_UP_M + DOUT_M) / STEP_M).toInt() + 1) * PS * PS) }   // 小片の入れ物は使い回す（1 点ごとに作ると 1 MB 近く、全部で数十 GB になる。v0.128.0）
                 for (s in ch * chunk until min(ns, (ch + 1) * chunk)) {
                     val js = (0 until nvw).filter { cosv[s * nvw + it] > 0 }.sortedByDescending { cosv[s * nvw + it] }.take(NV)
                     if (js.size < 3) continue
@@ -177,7 +178,6 @@ object ScanCap {
                     val din = if (ny > UP) DIN_UP_M else DIN_M
                     val O = ((din + DOUT_M) / STEP_M).toInt() + 1
                     val PP = PS * PS
-                    val pats = Array(js.size) { FloatArray(O * PP) }
                     for ((vi, j) in js.withIndex()) {
                         val im = imgs[j]; val pt = pats[vi]; val ps = im.pose; val R = ps.r; val fx = im.k.fx; val fy = im.k.fy; val ox = im.k.cx - im.k.centerOffset; val oy = im.k.cy - im.k.centerOffset
                         // カメラの座標は、高さ off と小片の縦横について一次式（v0.126.0：1 点ごとの回転の計算を省く）

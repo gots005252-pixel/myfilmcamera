@@ -21,28 +21,35 @@ object ScanCard {
 
     /** 明るさの下限を変えて探す（白い札は、後ろの骨材・コンクリートの明るい所と、低いしきい値ではつながってしまう） */
     fun detect(im: ScanRefine.Img): Quads { val out = ArrayList<DoubleArray>()
-        for (t in intArrayOf(150, 175, 195, 215, 232)) for (q in detect(im, t)) if (out.none { o -> (0..7).all { abs(o[it] - q[it]) < 4 } }) out += q
+        // 白に近い画素の明るさ（色の付いた画素は 0）
+        val v = ByteArray(im.w * im.h) { val c = im.rgb[it]; val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255; val lo = min(r, min(g, b)); (if (max(r, max(g, b)) - lo < 45) lo else 0).toByte() }
+        for (t in intArrayOf(150, 175, 195, 215, 232)) for (q in detect(v, im.w, im.h, t)) if (out.none { o -> (0..7).all { abs(o[it] - q[it]) < 4 } }) out += q
         return Quads(out, im.k, im.pose) }
-    private fun detect(im: ScanRefine.Img, level: Int): List<DoubleArray> {
-        val w = im.w; val h = im.h; val m = BooleanArray(w * h) { val c = im.rgb[it]; val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255; min(r, min(g, b)) > level && max(r, max(g, b)) - min(r, min(g, b)) < 45 }
+    /** 5×5 の中の数が need 以上の画素（端の 2 画素は false）。列ごとの数を足し引きして数える */
+    private fun box(a: BooleanArray, w: Int, h: Int, need: Int): BooleanArray { val o = BooleanArray(w * h); val col = IntArray(w); for (y in 0 until min(4, h)) for (x in 0 until w) if (a[y * w + x]) col[x]++
+        for (y in 2 until h - 2) { val add = (y + 2) * w; val del = (y - 3) * w; for (x in 0 until w) { if (a[add + x]) col[x]++; if (y > 2 && a[del + x]) col[x]-- }
+            var n = col[0] + col[1] + col[2] + col[3]; for (x in 2 until w - 2) { n += col[x + 2]; if (x > 2) n -= col[x - 3]; o[y * w + x] = n >= need } }
+        return o }
+    private fun detect(v: ByteArray, w: Int, h: Int, level: Int): List<DoubleArray> {
         // 骨材・葉の明るい粒を外す（開く処理、半径 2）
-        fun box(a: BooleanArray, all: Boolean): BooleanArray { val o = BooleanArray(w * h); for (y in 2 until h - 2) for (x in 2 until w - 2) { var n = 0; for (dy in -2..2) { val i = (y + dy) * w + x; for (dx in -2..2) if (a[i + dx]) n++; if (all && n < (dy + 3) * 5) break; if (!all && n > 0) break }; o[y * w + x] = if (all) n == 25 else n > 0 }; return o }
-        val a = box(box(m, true), false); val lab = IntArray(w * h); val st = IntArray(w * h); var id = 0; val out = ArrayList<DoubleArray>()
-        for (s in a.indices) { if (!a[s] || lab[s] != 0) continue; id++; var q = 0; st[q++] = s; lab[s] = id; var n = 0; var edge = false; val lo = HashMap<Int, Int>(); val hi = HashMap<Int, Int>()
-            while (q > 0) { val i = st[--q]; val x = i % w; val y = i / w; n++; if (x < 3 || y < 3 || x > w - 4 || y > h - 4) { edge = true }; lo[y] = min(lo[y] ?: x, x); hi[y] = max(hi[y] ?: x, x)
+        val a = box(box(BooleanArray(w * h) { (v[it].toInt() and 255) > level }, w, h, 25), w, h, 1); val lab = IntArray(w * h); val st = IntArray(w * h); var id = 0; val out = ArrayList<DoubleArray>(); val lo = IntArray(h); val hi = IntArray(h)
+        for (s in a.indices) { if (!a[s] || lab[s] != 0) continue; id++; var q = 0; st[q++] = s; lab[s] = id; var n = 0; var edge = false; lo.fill(w); hi.fill(-1)
+            while (q > 0) { val i = st[--q]; val x = i % w; val y = i / w; n++; if (x < 3 || y < 3 || x > w - 4 || y > h - 4) { edge = true }; if (x < lo[y]) lo[y] = x; if (x > hi[y]) hi[y] = x
                 if (x > 0 && a[i - 1] && lab[i - 1] == 0) { lab[i - 1] = id; st[q++] = i - 1 }; if (x < w - 1 && a[i + 1] && lab[i + 1] == 0) { lab[i + 1] = id; st[q++] = i + 1 }; if (y > 0 && a[i - w] && lab[i - w] == 0) { lab[i - w] = id; st[q++] = i - w }; if (y < h - 1 && a[i + w] && lab[i + w] == 0) { lab[i + w] = id; st[q++] = i + w } }
             if (edge || n < 500 || n > w * h / 6) continue
-            val hull = ScanFloorHull.of(lo.keys.flatMap { y -> listOf(doubleArrayOf(lo[y]!!.toDouble(), y.toDouble()), doubleArrayOf(hi[y]!!.toDouble(), y.toDouble())) }); val ha = area(hull); if (n < 0.62 * ha) continue
+            val hull = ScanFloorHull.of((0 until h).filter { hi[it] >= 0 }.flatMap { y -> listOf(doubleArrayOf(lo[y].toDouble(), y.toDouble()), doubleArrayOf(hi[y].toDouble(), y.toDouble())) }); val ha = area(hull); if (n < 0.62 * ha) continue
             val quad = four(hull) ?: continue; if (ha < 0.86 * area(quad)) continue
             if ((0..3).any { hypot(quad[it][0] - quad[(it + 1) % 4][0], quad[it][1] - quad[(it + 1) % 4][1]) < 14 }) continue
             val cw = if (signed(quad) > 0) quad else quad.reversed(); out += DoubleArray(8) { cw[it / 2][it % 2] } }
         return out
     }
 
-    /** 貼り付け用の大きな写真から：半分に縮めて探す */
-    fun search(n: Int, hi: (Int) -> ScanRefine.Img?, center: FloatArray, size: Float, floorY: Float, log: StringBuilder): List<Card> = find(java.util.stream.IntStream.range(0, n).parallel().mapToObj { i -> hi(i)?.let { im ->
+    fun search(n: Int, hi: (Int) -> ScanRefine.Img?, center: FloatArray, size: Float, floorY: Float, log: StringBuilder): List<Card> =
+        find(java.util.stream.IntStream.range(0, n).parallel().mapToObj { i -> hi(i)?.let { quads(it) } }.collect(java.util.stream.Collectors.toList()).filterNotNull(), center, size, floorY, log)
+    /** 大きな写真は半分に縮めて探す */
+    fun quads(im: ScanRefine.Img): Quads =
         if (im.w <= WIDTH * 5 / 4) detect(im) else { val w = im.w / 2; val h = im.h / 2; val c = IntArray(w * h) { q -> val a = (q / w * 2) * im.w + q % w * 2; val p = im.rgb; var o = 0; for (s in intArrayOf(16, 8, 0)) o = o or ((((p[a] shr s) and 255) + ((p[a + 1] shr s) and 255) + ((p[a + im.w] shr s) and 255) + ((p[a + im.w + 1] shr s) and 255)) / 4 shl s); o }
-            detect(ScanRefine.Img(w, h, FloatArray(0), c, im.k.scaled(w, h), im.pose)) } } }.collect(java.util.stream.Collectors.toList()).filterNotNull(), center, size, floorY, log)
+            detect(ScanRefine.Img(w, h, FloatArray(0), c, im.k.scaled(w, h), im.pose)) }
 
     /** 凸な多角形の辺を、のばして 1 本ずつ減らし（増える面積の少ない順）、四角形にする */
     private fun four(p0: List<DoubleArray>): List<DoubleArray>? { val p = p0.toMutableList(); if (p.size < 4) return null
