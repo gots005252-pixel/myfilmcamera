@@ -1,6 +1,6 @@
 # HANDOFF（myfilmcamera の 3D スキャン）— 2026-12-29 v0.127.0（整理 A・B まで）
 
-再開：この枝 `handoff-20261224` の HANDOFF.md だけ読む（main の HANDOFF.md は v0.90.0 の古い版）。コードは `main`（6466f5c、CI・ART の検証 成功、自動テスト 44 件）。
+再開：この枝 `handoff-20261224` の HANDOFF.md だけ読む（main の HANDOFF.md は v0.90.0 の古い版）。コードは `main`（v0.127.0、c2242be、CI・ART の検証 成功、自動テスト 44 件）。
 詳しい経緯・研究の数値は notes/handoff_full_20261229.md（必要な節だけ grep で読む）。
 
 ## 現状
@@ -21,12 +21,12 @@
 ## 次の一手 1：整理（利用者の指示。12-29 にコードを調べて見つけた候補。A・B は済、次は C-1）
 scan3d は約 17,000 行。追加を重ねたので、機能を増やす前にまとめる。A → B → C の順に、1 項目ずつ直してテスト → 記録で比較。
 
-**A. 済（v0.126.1、枝 tidy-0.127、main へは未反映）**：dot・sub は Geometry.kt に 1 つ、投影は ScanBA.project、歪み取りは ScanFinish.flat。数値の切替と使われないデバッグ出力は定数化・削除（s3d.* は app 内で約 80 → 40）
+**A. 済（v0.126.1、main へ反映済み）**：dot・sub は Geometry.kt に 1 つ、投影は ScanBA.project、歪み取りは ScanFinish.flat。数値の切替と使われないデバッグ出力は定数化・削除（s3d.* は app 内で約 80 → 40）
 - F・A の前後で出力 8 ファイル（姿勢・形・貼り付け）がバイト単位で同じ。同じ版を 2 回流しても同じになるので、結果を変えない整理は NCC でなく cmp で確かめる
 - テスト 44 件・CI（dex・ART）成功。箱（S）・回転体（M）・岩（R）は記録がなく未比較。次に添付があれば cmp する（基準は main 6466f5c）
 - 残した切替：工程の入り切り（cut・joint・outer・lathe・cyl・box など）と、道具・README が使う dump 類
 
-**B. 済（v0.127.0、枝 tidy-0.127、main へは未反映）**：ScanZoom・ScanTube・ZoomTool、ScanGloss.faces/fit/clean、ScanVeil の箱でない物の経路を削除（約 420 行減）。F・A の出力はバイト単位で同じ、テスト 44 件・CI 成功。S・M・R は未比較
+**B. 済（v0.127.0、main へ反映済み）**：ScanZoom・ScanTube・ZoomTool、ScanGloss.faces/fit/clean、ScanVeil の箱でない物の経路を削除（約 420 行減）。F・A の出力はバイト単位で同じ、テスト 44 件・CI 成功。S・M・R は未比較
 - 利用者の条件：つや取りと箱でない層は「反射の分離・複層の検知で代用できるなら削除」。代用先は notes/reflect2/core.py（同じ式で全部の形・3 つの仮説）と notes/layers の lay4.py（自己採点で怪しければ使わない）。**どちらも研究だけでアプリには未搭載**
 - 利用者の方針：撮影した画素以上には拡大しない（写真どうしの画素のずれで実際に細かくなる分は考慮する）。ScanZoom は水飲み場で切り出しの 83 % が撮影画素を超える拡大（最大 1.8 倍）だった。拡大をやめると奥行き 123→67 s、模様の合う割合 0.61→0.64 だが、元の 0.71 に届かず不採用のまま → 削除。貼り付け（ScanTexture）の解像度は元の写真の幅まで
 
