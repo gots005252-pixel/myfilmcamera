@@ -94,6 +94,16 @@ if kind=='log':
             for k in range(0,nw,2): p=c0+(ring[k]-c0)*(a/nr);p[0]+=sg*(.0012*N3(p[1]*90,p[2]*90,1.)*(1-a/nr));E.append(p)
         nk=nw//2;G=[(a*nk+k,(a+1)*nk+k,(a+1)*nk+(k+1)%nk,a*nk+(k+1)%nk) for a in range(nr) for k in range(nk)];mesh('切り口',E,[g if sg<0 else g[::-1] for g in G],mat('cut%d'%i,(.20,.12,.06),(.50,.36,.21),120,.8))
     H0,size,camk=.07,.38,1.32
+elif kind=='smooth': # 無地でなめらかな陶器の置物：箱・回転体・円柱のどれでもない曲面
+    V,F=[],[];na,nb=160,90
+    for j in range(nb+1):
+        e=-math.pi/2+math.pi*j/nb
+        for i in range(na):
+            a=2*math.pi*i/na;d=np.array([math.cos(e)*math.cos(a),math.sin(e),math.cos(e)*math.sin(a)]);g=lambda q,k:math.exp(k*(float(d@nv(np.array(q,float)))-1))
+            r=.060+.045*g((.7,.75,.1),7)+.040*g((-1,.15,.25),6)-.012*g((.1,.9,.6),5)+.016*g((.2,-.1,-1),4);p=d*r*np.array([1.05,1.,.8]);p[1]=.048+max(p[1],-.048);V.append(p)
+    for j in range(nb):
+        for i in range(na): F.append((j*na+i,(j+1)*na+i,(j+1)*na+(i+1)%na,j*na+(i+1)%na))
+    mesh('置物',V,F,mat('glaze',(.33,.40,.42),(.40,.47,.48),22,.35));H0,size,camk=.07,.26,.88
 elif kind=='pine':
     A=Acc();lathe(A,[(.055,0),(.062,.012),(.07,.045),(.074,.048),(.074,.052),(.066,.052),(.064,.042)],64,1.15,.8,5);mesh('鉢',A.V,A.F,mat('pot',(.10,.045,.03),(.22,.11,.075),60,.45),False)
     G=Acc();n=110;g=np.linspace(-1,1,n);Vg=[(.073*x,.044+.012*(1-x*x)*(1-z*z)+.0020*N3(x*9,z*7,2)+.0010*N3(x*30,z*22,4),.050*z) for x in g for z in g];G.add(Vg,[(i*n+j,i*n+j+1,(i+1)*n+j+1,(i+1)*n+j) for i in range(n-1) for j in range(n-1)]);mesh('こけ',G.V,G.F,MM())

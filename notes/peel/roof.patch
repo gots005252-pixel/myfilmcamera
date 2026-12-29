@@ -1,0 +1,40 @@
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/ScanCap.kt b/app/src/main/java/com/myfilmcamera/scan3d/ScanCap.kt
+index 1cfb206..2443c50 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/ScanCap.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/ScanCap.kt
+@@ -38,6 +38,7 @@ object ScanCap {
+     // 屋根
+     const val UP = 0.5f
+     const val ROOF_R_M = 0.035f
++    const val ROOF_DEPTH_M = 0.03f
+     const val CAP_MARGIN_MM = 0.3f
+     // 局所の平面
+     const val PC_R_M = 0.030f
+@@ -278,7 +279,7 @@ object ScanCap {
+         // 屋根の下の確かな点
+         val q = ArrayList<Float>(); val tmp = FloatArray(3)
+         for (i in 0 until st.size) { if (!st.good(i) || st.nrm[i * 3 + 1] <= UP) continue; st.point(i, tmp)
+-            val r = roofAt(tmp[0], tmp[2]) ?: continue; val below = r - tmp[1]; if (below < -0.002f || below > 0.03f) continue
++            val r = roofAt(tmp[0], tmp[2]) ?: continue; val below = r - tmp[1]; if (below < -0.002f || below > ROOF_DEPTH_M) continue
+             q += tmp[0]; q += tmp[1]; q += tmp[2] }
+         val Q = q.toFloatArray(); val nq = Q.size / 3
+         if (nq < 4) { lastLog += "roof: points $nq\n"; return 0 }
+@@ -287,7 +288,7 @@ object ScanCap {
+         var capped = 0; val near = ArrayList<Int>()
+         for (iz in 0 until nz) for (ix in 0 until nx) {
+             val x = (ix + lo[0]) * voxel; val z = (iz + lo[2]) * voxel
+-            roofAt(x, z) ?: continue
++            val top = roofAt(x, z) ?: continue
+             near.clear(); val gx = floor(x / cell).toLong(); val gz = floor(z / cell).toLong()
+             for (a in -1..1) for (b in -1..1) grid[((gx + a) shl 32) or ((gz + b) and 0xFFFFFFFFL)]?.forEach { i -> val dx = Q[i * 3] - x; val dz = Q[i * 3 + 2] - z; if (dx * dx + dz * dz <= ROOF_R_M * ROOF_R_M) near += i }
+             if (near.size < 4) continue
+@@ -306,6 +307,9 @@ object ScanCap {
+                 w = BooleanArray(near.size) { res[it] < 2.5 * s }
+             }
+             if (cc.isNaN()) continue
++            // v0.129.0：点が裏付ける範囲だけを削る。片側に寄った数点の傾きを外へ延ばして、無地でなめらかな物を斜めに切り落としていた（点は屋根から ROOF_DEPTH_M までしか使っていないので、それより深くは削れない）
++            var mx = 0.0; var mz = 0.0; var c = 0; for ((j, i) in near.withIndex()) if (w[j]) { mx += Q[i * 3] - x; mz += Q[i * 3 + 2] - z; c++ }
++            if (c < 4 || sqrt(mx * mx + mz * mz) / c > ROOF_R_M / 2 || cc < top - ROOF_DEPTH_M) continue
+             var any = false
+             for (iy in 0 until ny) { val y = (iy + lo[1]) * voxel; val cap = ((cc - y) * 1000 + CAP_MARGIN_MM).toFloat(); val id = (iz * ny + iy) * nx + ix; if (cap < fl[id]) { fl[id] = cap; any = true } }
+             if (any) capped++
