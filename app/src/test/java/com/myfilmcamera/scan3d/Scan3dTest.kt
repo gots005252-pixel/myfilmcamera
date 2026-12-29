@@ -386,7 +386,7 @@ class Scan3dTest {
             val pose = Pose(FloatArray(9) { r -> (if (r % 3 == 0) x else if (r % 3 == 1) y else z)[r / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); ScanRefine.Img(w, h, FloatArray(w * h), rgb, k, pose) }
         val v = FloatArray(24) { val i = it / 3; if (it % 3 == 0) (if (i and 1 == 0) -0.065f else 0.065f) else if (it % 3 == 1) (if (i and 2 == 0) -0.065f else 0.065f) else if (i and 4 == 0) -0.12f else 0.03f }
         val f = intArrayOf(0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5); val log = StringBuilder()
-        val m = Mesh(v, FloatArray(24), IntArray(8), FloatArray(8), f); return ScanVeil.run(m, null, ScanVeil.frames(m, listOf(doubleArrayOf(0.0, 0.0, 1.0, -0.03)), true), imgs.map { it.pose }, { imgs[it] }, 2, log) to log.toString()
+        val m = Mesh(v, FloatArray(24), IntArray(8), FloatArray(8), f); return ScanVeil.run(m, null, ScanVeil.frames(m, listOf(doubleArrayOf(0.0, 0.0, 1.0, -0.03))), imgs.map { it.pose }, { imgs[it] }, 2, log) to log.toString()
     }
 
     @Test fun veilSeesThroughGrille() {

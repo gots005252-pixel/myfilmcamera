@@ -10,7 +10,7 @@ fun main(a: Array<String>) {
     val f = intArrayOf(0,2,1, 1,2,3, 4,5,6, 5,7,6, 0,1,4, 1,5,4, 2,6,3, 3,6,7, 0,4,2, 2,4,6, 1,3,5, 3,7,5); val pl = IntArray(12) { it / 2 }
     val planes = listOf(2 to -1, 2 to 1, 1 to -1, 1 to 1, 0 to -1, 0 to 1).map { (q, s) -> val n = DoubleArray(3) { s * b[3 * q + it] }; doubleArrayOf(n[0], n[1], n[2], -(0..2).sumOf { n[it] * b[9 + it] } - b[12 + q] / 2) }
     val m = Mesh(v, FloatArray(24), IntArray(8) { 0x808080 }, FloatArray(8), f); val log = StringBuilder(); val t0 = System.nanoTime()
-    val box = System.getProperty("s3d.dirs") != "1"; val r = ScanVeil.run(m, pl, ScanVeil.frames(m, planes, box), ph.map { it.second }, { img(it) }, 2, log); println("$log %.1f s".format((System.nanoTime() - t0) / 1e9)); r ?: return
+    val r = ScanVeil.run(m, pl, ScanVeil.frames(m, planes), ph.map { it.second }, { img(it) }, 2, log); println("$log %.1f s".format((System.nanoTime() - t0) / 1e9)); r ?: return
     for ((i, l) in r.layers.withIndex()) File("${a[3]}_$i.png").writeBytes(ScanTexture.encodePng(l.tex, l.w, l.h, true))
     val e = ScanTexture.Result(r.mesh.positions, r.mesh.normals, FloatArray(r.mesh.vertexCount * 2), r.mesh.colors, r.mesh.indices, IntArray(2048 * 2048) { 0x808080 }, 2048, "").plus(r.layers); File("${a[3]}.glb").outputStream().use { ScanExport.writeTexturedGlb(e, floatArrayOf(0f, 0f, 0f), it) }
 }

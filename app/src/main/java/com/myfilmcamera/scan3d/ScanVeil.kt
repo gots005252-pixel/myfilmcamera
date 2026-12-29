@@ -15,14 +15,14 @@ import kotlin.math.sqrt
  *  細かい成分＝元の明るさ − ぼかし、明るい側の包絡（穴埋め。暗い枝の向こうの明るい物）、暗い側の包絡（その逆）
  * 成分の深さが離れていて、奥の方が深ければ、そこは透けている（同じ写真で包絡のキャップの一致 0.4〜0.5、網の 25 mm 奥）。
  * 重ねる計算は、写真ごとに基準の面へ 1 回だけ写しておけば、別の深さへは「カメラの足元を中心にした拡大・縮小」だけで済む。
- * 手前は 2 通り：網のように詰まった物は、なめらかな 1 枚の面。枝のようにまばらな物（箱でない物だけ）は、奥の面を先に決め、その手前にある物を 1 つずつの深さで扱う
+ * 調べるのは箱の面だけ。枝のようにまばらな物は、実写で 8 方向のうち 7 つを誤って採ったので v0.127.0 で外した
  * 出力は、奥の面（不透明）と手前の面（すき間が抜けた模様）。証拠が無ければ何もしない
  */
 object ScanVeil {
     /** 探す面。o＝中心、n＝手前向き、ex・ey＝面の軸、hu・hv＝半分の大きさ、top・deep＝手前・奥へ探す範囲 [m]。id＝箱の面の番号（なければ -1） */
-    class Frame(val n: DoubleArray, val o: DoubleArray, val ex: DoubleArray, val ey: DoubleArray, val hu: Double, val hv: Double, val top: Double, val deep: Double, val sparse: Boolean)
+    class Frame(val n: DoubleArray, val o: DoubleArray, val ex: DoubleArray, val ey: DoubleArray, val hu: Double, val hv: Double, val top: Double, val deep: Double)
     /** 面と貼る絵。tex の上位 8 ビットが HOLE の画素は抜けている */
-    class Layer(val pos: FloatArray, val uv: FloatArray, val idx: IntArray, val tex: IntArray, val w: Int, val h: Int, val back: Int)
+    class Layer(val pos: FloatArray, val uv: FloatArray, val idx: IntArray, val tex: IntArray, val w: Int, val h: Int)
     class Out(val mesh: Mesh, val plane: IntArray?, val layers: List<Layer>)
     const val HOLE = 1
 
@@ -31,15 +31,14 @@ object ScanVeil {
     private const val LAP = 3; private const val EDGE = 8; private const val MIN_HIT = 0.42        // 奥の証拠が範囲の 5 % 以下のときの手前の一致。10 % 以上なら 0.30 まで緩める（部品の円が分かっているときだけ）
     private const val MIN_AREA = 100        // 奥の証拠の最小（粗い格子の升）
 
-    /** 箱なら側面と天面、それ以外はまわりの 8 方向 */
-    fun frames(m: Mesh, planes: List<DoubleArray>?, box: Boolean): List<Frame> {
-        val dirs = if (box && planes != null) planes.filter { it[1] > -0.8 }.map { doubleArrayOf(it[0], it[1], it[2]) } else (0 until 8).map { val a = Math.PI * it / 4; doubleArrayOf(Math.sin(a), 0.0, Math.cos(a)) }
+    /** 箱の側面と天面 */
+    fun frames(m: Mesh, planes: List<DoubleArray>): List<Frame> {
+        val dirs = planes.filter { it[1] > -0.8 }.map { doubleArrayOf(it[0], it[1], it[2]) }
         return dirs.map { n0 -> val n = ScanSurf.unit(n0); val ex = ScanSurf.unit(if (abs(n[1]) > 0.8) ScanSurf.crossD(n, doubleArrayOf(0.0, 0.0, 1.0)) else ScanSurf.crossD(doubleArrayOf(0.0, 1.0, 0.0), n)); val ey = ScanSurf.crossD(n, ex)
             val ax = arrayOf(ex, ey, n); val r = ax.map { a -> val v = DoubleArray(m.vertexCount) { m.positions[it * 3] * a[0] + m.positions[it * 3 + 1] * a[1] + m.positions[it * 3 + 2] * a[2] }; v.sort(); val e = v.size / 500; v[e] to v[v.size - 1 - e] }
             val c = r.map { (it.first + it.second) / 2 }; val t = r[2].second - r[2].first
-            // 箱は外側の面を基準に、ほかは物の中ほどを基準にする
-            val z = if (box) r[2].second else c[2]
-            Frame(n, DoubleArray(3) { c[0] * ex[it] + c[1] * ey[it] + z * n[it] }, ex, ey, (r[0].second - r[0].first) / 2, (r[1].second - r[1].first) / 2, if (box) 0.012 else t / 2, if (box) min(0.06, 0.6 * t) else t / 2, !box) }
+            val z = r[2].second   // 外側の面を基準にする
+            Frame(n, DoubleArray(3) { c[0] * ex[it] + c[1] * ey[it] + z * n[it] }, ex, ey, (r[0].second - r[0].first) / 2, (r[1].second - r[1].first) / 2, 0.012, min(0.06, 0.6 * t)) }
     }
 
     fun run(mesh: Mesh, plane: IntArray?, frames: List<Frame>, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder, rims: List<DoubleArray> = emptyList()): Out? {
@@ -47,7 +46,7 @@ object ScanVeil {
         for ((i, f) in frames.withIndex()) {
             val pick = views(f, poses); if (pick.size < MIN_VIEWS) { log.append("透ける層 面 $i 写真不足 ${pick.size}\n"); continue }
             val px = max(0.0005, 2 * max(f.hu, f.hv) / 380); val vs = pick.mapNotNull { k -> hi(k)?.let { View(f, it, px / 2) } }
-            val g = Grid(f, px, vs, threads, rims.filter { dot(doubleArrayOf(it[3], it[4], it[5]), f.n) > 0.97 }); g.raise(g.made, m.positions, m.indices, m.triangleCount); if (f.sparse) { g.made.copyInto(g.know); for (l in out) g.raise(g.know, l.pos, l.idx, l.back) }
+            val g = Grid(f, px, vs, threads, rims.filter { dot(doubleArrayOf(it[3], it[4], it[5]), f.n) > 0.97 }); g.raise(m.positions, m.indices)
             g.solve(log, i) ?: continue
             val (a, b) = cut(m, pl, g); m = a; pl = b; out += g.layer(log)
         }
@@ -93,18 +92,17 @@ object ScanVeil {
     /** 粗い格子（間隔 px）での探索と、結果 */
     private class Grid(val f: Frame, val px: Double, val vs: List<View>, val threads: Int, val rims: List<DoubleArray>) {
         val w = ceil(2 * f.hu / px).toInt(); val h = ceil(2 * f.hv / px).toInt(); val n = w * h
-        val front = FloatArray(n); val back = FloatArray(n); var region = BooleanArray(n); var proof = BooleanArray(n); var scale = 3; var loose = false
+        val front = FloatArray(n); val back = FloatArray(n); var region = BooleanArray(n); var proof = BooleanArray(n); var scale = 3
         /** 元の面を取り除く範囲（縁の重なりを除く） */
         var core: BooleanArray? = null
-        /** いまの形のいちばん手前の高さ（made＝元の形だけ、know＝作った奥の面も含む） */
-        val made = FloatArray(n) { -9f }; val know = FloatArray(n) { -9f }
-        /** 三角形の列の後ろ last 枚の高さを重ねる */
-        fun raise(o: FloatArray, p: FloatArray, idx: IntArray, last: Int) { val a = DoubleArray(9)
-            for (t in idx.size / 3 - last until idx.size / 3) { for (k in 0..2) { val i = idx[t * 3 + k] * 3; val d = DoubleArray(3) { p[i + it] - f.o[it] }; a[k * 3] = (dot(d, f.ex) + f.hu) / px - 0.5; a[k * 3 + 1] = (dot(d, f.ey) + f.hv) / px - 0.5; a[k * 3 + 2] = dot(d, f.n) }
+        /** いまの形のいちばん手前の高さ */
+        val made = FloatArray(n) { -9f }
+        fun raise(p: FloatArray, idx: IntArray) { val a = DoubleArray(9)
+            for (t in 0 until idx.size / 3) { for (k in 0..2) { val i = idx[t * 3 + k] * 3; val d = DoubleArray(3) { p[i + it] - f.o[it] }; a[k * 3] = (dot(d, f.ex) + f.hu) / px - 0.5; a[k * 3 + 1] = (dot(d, f.ey) + f.hv) / px - 0.5; a[k * 3 + 2] = dot(d, f.n) }
                 val e = (a[3] - a[0]) * (a[7] - a[1]) - (a[6] - a[0]) * (a[4] - a[1]); if (abs(e) < 1e-9) continue
                 for (y in max(0, ceil(min(a[1], min(a[4], a[7]))).toInt())..min(h - 1, max(a[1], max(a[4], a[7])).toInt())) for (x in max(0, ceil(min(a[0], min(a[3], a[6]))).toInt())..min(w - 1, max(a[0], max(a[3], a[6])).toInt())) {
                     val q = ((x - a[0]) * (a[7] - a[1]) - (a[6] - a[0]) * (y - a[1])) / e; val s = ((a[3] - a[0]) * (y - a[1]) - (x - a[0]) * (a[4] - a[1])) / e; if (q < -1e-6 || s < -1e-6 || q + s > 1.000001) continue
-                    val z = (a[2] + q * (a[5] - a[2]) + s * (a[8] - a[2])).toFloat(); val i = y * w + x; if (z > o[i]) o[i] = z } } }
+                    val z = (a[2] + q * (a[5] - a[2]) + s * (a[8] - a[2])).toFloat(); val i = y * w + x; if (z > made[i]) made[i] = z } } }
         fun u(x: Double) = -f.hu + (x + 0.5) * px; fun v(y: Double) = -f.hv + (y + 0.5) * px
 
         fun solve(log: StringBuilder, id: Int): Grid? {
@@ -132,7 +130,7 @@ object ScanVeil {
                 for ((_, p, g) in cand.sortedByDescending { it.first }) { val o = (0 until n).count { g[it] && reg[it] }; if (o > 0 && p.count { reg[it] } < 0.7 * p.size) continue; for (i in p) evs[i] = true; if (o == 0) for (i in 0 until n) if (g[i]) reg[i] = true }
                 ev = evs; val c = ev.count { it }
                 System.getProperty("s3d.veildbg")?.let { o -> val cm = coh.max(); val a = arrayOf(fm.second, near, FloatArray(n) { den[it] * 1.5f }, bm.second); val b = arrayOf(fm.first, fz, bm.first); java.io.File("${o}_${id}_$r.png").writeBytes(ScanTexture.encodePng(IntArray(8 * n) { q -> val x = q % (8 * w); val i = (h - 1 - q / (8 * w)) * w + x % w; val p = x / w; val g = (if (p < 4) a[p][i] * 500 else if (p < 7) (b[p - 4][i] - zs.last().toFloat()) / (zs[0] - zs.last()).toFloat() * 255 else if (ev[i]) 255f else 0f).toInt().coerceIn(0, 255); g * 0x10101 }, 8 * w, h)) }
-                if (c < MIN_AREA) { if (f.sparse) twigs(fs, fm, bm, zs, dz, r)?.let { note = it; best = 1; scale = r }; if (best > 0) break; continue }
+                if (c < MIN_AREA) continue
                 best = c; region = tidy(reg, evs.indices.filter { evs[it] }.let { disc(it.toIntArray()) != null }); for (i in 0 until n) if (!region[i]) ev[i] = false; proof = ev; scale = r; fz.copyInto(front); join(); fill(ev, bm.first, dz)
                 // 縁の LAP 升は元の面を残し、その上に手前・奥の面を重ねる（すき間から箱の裏側が見えないように）
                 val keep = erode(region, LAP); core = keep; for (i in 0 until n) if (!keep[i] && abs(made[i] - front[i]) < 0.015f) { front[i] = max(front[i], made[i] + 0.0006f); back[i] = max(back[i], made[i] + 0.0003f) }
@@ -185,27 +183,6 @@ object ScanVeil {
             return z to m }
         private fun at(s: Array<FloatArray>, zs: DoubleArray, i: Int, z: Float): Float { val k = ((z - zs[0]) / (zs[1] - zs[0])).toInt().coerceIn(1, zs.size - 2); return max(s[k][i], max(s[k - 1][i], s[k + 1][i])) }
         private fun near(s: Array<FloatArray>, zs: DoubleArray, z: FloatArray) = blur(FloatArray(n) { at(s, zs, it, z[it]) }, w, h, 6)
-
-        /** まばらな物：奥のひと続きの面と、その手前に浮いている細い物。どちらもはっきりしなければ null */
-        private fun twigs(fs: Array<FloatArray>, fm: Pair<FloatArray, FloatArray>, bm: Pair<FloatArray, FloatArray>, zs: DoubleArray, dz: Double, r: Int): String? {
-            val gap = max(6 * dz, 3 * r * px)
-            for (p in parts(open(BooleanArray(n) { bm.second[it] > BACK_MIN }, 2), bm.first, 3 * dz).sortedByDescending { it.size }.take(6)) { if (p.size < 6 * MIN_AREA) break
-                val e = BooleanArray(n); for (i in p) e[i] = true; val g = close(e, 3 * r); region = g; fill(e, bm.first, dz, true)
-                // 奥の面より手前だけで、細かい模様のいちばん合う深さ
-                val z = FloatArray(n); val m = FloatArray(n); for (i in 0 until n) if (g[i]) for (k in zs.indices) { if (zs[k] < back[i] + gap) break; if (fs[k][i] > m[i]) { m[i] = fs[k][i]; z[i] = zs[k].toFloat() } }
-                val on = BooleanArray(n) { g[it] && m[it] > 0.22f && m[it] > 0.8f * at(fs, zs, it, back[it]) }; val part = parts(on, z, 3 * dz).filter { it.size >= 25 }; val c = part.sumOf { it.size }; val a = g.count { it }
-                if (c < 0.02 * a || c > 0.6 * a) continue
-                // 元の形がもう奥の面と合っているなら、手前の物は体の一部（腕・取っ手など）で、触る必要がない。合わない所だけを作り直す
-                val thing = BooleanArray(n); for (q in part) for (i in q) thing[i] = true; val halo = dilate(thing, 2 * r); val bare = (0 until n).filter { g[it] && !halo[it] }
-                if (bare.count { abs(made[it] - back[it]) < 0.008f } > 0.6 * bare.size) continue
-                // 急な斜面（物の輪郭）は、隣の向きから見た方が正しい
-                val turn = BooleanArray(n) { val x = it % w; val y = it / w; x < 3 || y < 3 || x >= w - 3 || y >= h - 3 || abs(back[it + 3] - back[it - 3]) + abs(back[it + 3 * w] - back[it - 3 * w]) > 6 * px }
-                region = open(BooleanArray(n) { g[it] && !turn[it] && (halo[it] || abs(know[it] - back[it]) > 0.006f) }, 2); if (region.count { it } < MIN_AREA) continue
-                // 物のない升は手前の面なし（奥と同じ）。ある升とそのすぐまわりは、その物の深さ
-                val s = FloatArray(n); val t = FloatArray(n); for (q in part) for (i in q) { s[i] = m[i] * z[i]; t[i] = m[i] }; val sb = blur(s, w, h, 2); val tb = blur(t, w, h, 2)
-                for (i in 0 until n) front[i] = if (tb[i] > 0.01f) sb[i] / tb[i] else back[i]
-                loose = true; proof = e; return "まばら：奥の面 $a 升 %.1f mm 手前の物 ${part.size} 個 $c 升 %.1f mm".format(med(back, g) * 1000, med(z, on) * 1000) }
-            region = BooleanArray(n); return null }
 
         /** 手前の面：確かな升から、なめらかな二次の面（合わなければ近くの平均）で全体に広げる */
         private fun surface(z: FloatArray, m: FloatArray, dz: Double): FloatArray? {
@@ -281,11 +258,9 @@ object ScanVeil {
             val so = blur(off, w, h, 3); val m = blur(FloatArray(n) { if (region[it]) 1f else 0f }, w, h, 10); for (i in 0 until n) front[i] += so[i] * (2 * (1 - m[i])).coerceIn(0f, 1f) }
 
         /** 奥の面：証拠のある升は測れた深さ、ほかは範囲の縁（手前の面の少し奥）との間をなめらかにつなぐ */
-        private fun fill(ev: BooleanArray, z: FloatArray, dz: Double, alone: Boolean = false) {
+        private fun fill(ev: BooleanArray, z: FloatArray, dz: Double) {
             val a = FloatArray(n) { if (ev[it] && region[it]) z[it] else 0f }; val b = FloatArray(n) { if (ev[it] && region[it]) 1f else 0f }; val sa = blur(a, w, h, 3); val sb = blur(b, w, h, 3)
-            val fix = BooleanArray(n) { ev[it] || !region[it] }; for (i in 0 until n) back[i] = if (ev[i]) sa[i] / max(1e-6f, sb[i]) else if (alone) 0f else front[i] - dz.toFloat()
-            // 縁に手前の面がない（まばらな物の奥）：近くの確かな升の深さから始める
-            if (alone) for (rr in intArrayOf(8, 24, 60)) { val a0 = blur(a, w, h, rr); val b0 = blur(b, w, h, rr); for (i in 0 until n) if (!ev[i] && back[i] == 0f && b0[i] > 1e-4f) back[i] = a0[i] / b0[i] }
+            val fix = BooleanArray(n) { ev[it] || !region[it] }; for (i in 0 until n) back[i] = if (ev[i]) sa[i] / max(1e-6f, sb[i]) else front[i] - dz.toFloat()
             // 粗い格子から順に解く（ラプラスの式）
             var st = 32; while (st >= 1) { repeat(if (st == 1) 30 else 60) { for (y in st until h - st) for (x in st until w - st) { val i = y * w + x; if (!fix[i]) back[i] = (back[i - st] + back[i + st] + back[i - st * w] + back[i + st * w]) / 4 } }; st /= 2 }
         }
@@ -299,7 +274,6 @@ object ScanVeil {
             // 手前：正面に近い 8 枚を手前の面で重ねる。写真ごとの小さなずれは、細かい成分が中央の絵に合うようにずらして消す
             val near = vs.sortedBy { (it.cu * it.cu + it.cv * it.cv) / (it.ch * it.ch) }.take(12); val sh = Array(near.size) { DoubleArray(2) }
             fun pull(v: View, s: DoubleArray, z: FloatArray) = IntArray(nt) { i -> val x = x0 + (i % tw - 0.5) / 2; val y = y0 + (i / tw - 0.5) / 2; v.at(u(x) + s[0], v(y) + s[1], lerp(z, x, y)) }
-            if (loose) return build(x0, x1, y0, y1, big, twig(near, x0, y0, tw, th), tw, th)
             var st = near.mapIndexed { k, v -> pull(v, sh[k], front) }; var md = median(st, 0.5f)
             val sm = max(1, (0.35 * scale).toInt()); val hp = { p: IntArray -> val g = FloatArray(nt) { luma(p[it]) }; val b = blur(g, tw, th, 2 * scale); FloatArray(nt) { g[it] - b[it] } }
             repeat(2) { val ref = hp(md); for ((k, p) in st.withIndex()) { val g = hp(p); var b = -1e30; var bx = 0; var by = 0
@@ -352,33 +326,16 @@ object ScanVeil {
         }
 
         private fun build(x0: Int, x1: Int, y0: Int, y1: Int, big: BooleanArray, t: Pair<IntArray, IntArray>, tw: Int, th: Int): Layer { val nt = tw * th; val (fr, bk) = t
-            // 絵は左に手前、右に奥。面は 4 升ごと（網は枠に沿わせるため 2 升ごと）の格子
+            // 絵は左に手前、右に奥。面は 2 升ごと（網を枠に沿わせる）の格子
             val tex = IntArray(2 * nt); for (y in 0 until th) { fr.copyInto(tex, y * 2 * tw, y * tw, y * tw + tw); bk.copyInto(tex, y * 2 * tw + tw, y * tw, y * tw + tw) }
-            val pos = FloatList(); val uv = FloatList(); val idx = IntList(); val sg = if (loose) 4 else 2
-            var tail = 0; for (s in 0..1) { val from = idx.toArray().size; val z = if (s == 0) front else back; val nx = (x1 - x0) / sg + 1; val ny = (y1 - y0) / sg + 1; val id = IntArray((nx + 1) * (ny + 1)) { -1 }; var nv = pos.toArray().size / 3
+            val pos = FloatList(); val uv = FloatList(); val idx = IntList(); val sg = 2
+            for (s in 0..1) { val z = if (s == 0) front else back; val nx = (x1 - x0) / sg + 1; val ny = (y1 - y0) / sg + 1; val id = IntArray((nx + 1) * (ny + 1)) { -1 }; var nv = pos.toArray().size / 3
                 fun vert(i: Int, j: Int): Int { val k = j * (nx + 1) + i; if (id[k] < 0) { val x = min(x0 + i * sg, x1).toDouble(); val y = min(y0 + j * sg, y1).toDouble(); val a = u(x); val b = v(y); val c2 = lerp(z, x, y); val p = DoubleArray(3) { f.o[it] + a * f.ex[it] + b * f.ey[it] + c2 * f.n[it] }; pos.add(p[0].toFloat(), p[1].toFloat(), p[2].toFloat())
                         uv.add(((s * tw + ((x - x0) * 2 + 1).coerceIn(1.0, tw - 1.0)) / (2 * tw)).toFloat()); uv.add((((y - y0) * 2 + 1).coerceIn(1.0, th - 1.0) / th).toFloat()); id[k] = nv++ }; return id[k] }
                 for (j in 0 until ny) for (i in 0 until nx) { var hit = false; for (y in y0 + j * sg..min(y1, y0 + j * sg + sg)) for (x in x0 + i * sg..min(x1, x0 + i * sg + sg)) if (big[y * w + x]) hit = true; if (!hit) continue
-                    val a = vert(i, j); val b = vert(i + 1, j); val c1 = vert(i, j + 1); val d = vert(i + 1, j + 1); idx.add(a, b, c1); idx.add(b, d, c1) }; tail = (idx.toArray().size - from) / 3 }
-            return Layer(pos.toArray(), uv.toArray(), idx.toArray(), tex, 2 * tw, th, tail)
+                    val a = vert(i, j); val b = vert(i + 1, j); val c1 = vert(i, j + 1); val d = vert(i + 1, j + 1); idx.add(a, b, c1); idx.add(b, d, c1) } }
+            return Layer(pos.toArray(), uv.toArray(), idx.toArray(), tex, 2 * tw, th)
         }
-
-        /** まばらな物の絵：奥は写真の中央値。手前は、写真ごとに「手前の色」と「その視線の先の奥の色」のどちらに近いかを数え、多数決で物かすき間かを決める */
-        private fun twig(near: List<View>, x0: Int, y0: Int, tw: Int, th: Int): Pair<IntArray, IntArray> { val nt = tw * th
-            fun ux(i: Int) = x0 + (i % tw - 0.5) / 2
-            fun uy(i: Int) = y0 + (i / tw - 0.5) / 2
-            fun pull(v: View, z: FloatArray) = IntArray(nt) { v.at(u(ux(it)), v(uy(it)), lerp(z, ux(it), uy(it))) }
-            val bk = median(vs.map { pull(it, back) }, 0.5f); for (i in 0 until nt) bk[i] = (255 shl 24) or (bk[i] and 0xFFFFFF)
-            val st = near.map { pull(it, front) }; val md = median(st, 0.5f); val yes = IntArray(nt); val no = IntArray(nt)
-            fun far(a: Int, b: Int) = abs((a shr 16 and 255) - (b shr 16 and 255)) + abs((a shr 8 and 255) - (b shr 8 and 255)) + abs((a and 255) - (b and 255))
-            for ((k, v) in near.withIndex()) for (i in 0 until nt) { val x = ux(i); val y = uy(i); val zf = lerp(front, x, y); val c = st[k][i]; if ((c ushr 24) == 0 || zf < lerp(back, x, y) + 0.004) continue
-                // 視線 → 奥の面との交点（数回の繰り返し）
-                val a = u(x); val b = v(y); var p = x; var q = y; for (j in 0..3) { val zb = lerp(back, p, q); val t = (v.ch - zb) / (v.ch - zf); p = (v.cu + (a - v.cu) * t + f.hu) / px - 0.5; q = (v.cv + (b - v.cv) * t + f.hv) / px - 0.5 }
-                val tx = ((p - x0) * 2 + 0.5).toInt().coerceIn(0, tw - 1); val ty = ((q - y0) * 2 + 0.5).toInt().coerceIn(0, th - 1); val df = far(c, md[i]); val db = far(c, bk[ty * tw + tx]); if (df + 12 < db) yes[i]++ else if (db < df + 12) no[i]++ }
-            val fr = IntArray(nt) { (if (yes[it] >= 3 && yes[it] > no[it]) 255 shl 24 else HOLE shl 24) or (md[it] and 0xFFFFFF) }
-            // 多数決の境目に残る点・細い線を除く
-            val on = thin(BooleanArray(nt) { (fr[it] ushr 24) == 255 }, tw, th); for (i in 0 until nt) if (!on[i]) fr[i] = (HOLE shl 24) or (fr[i] and 0xFFFFFF)
-            return fr to bk }
 
         private fun ids(on: BooleanArray) = (on.indices step 7).filter { on[it] }
         /** b の画素のうち、小さく孤立した塊の数 */
@@ -386,7 +343,7 @@ object ScanVeil {
             for (s in b.indices) if (b[s] && on[s] && !id[s]) { id[s] = true; q[0] = s; var a = 0; var t = 1; var edge = false; while (a < t) { val i = q[a++]; val x = i % w; for (j in intArrayOf(if (x > 0) i - 1 else -1, if (x < w - 1) i + 1 else -1, i - w, i + w)) { if (j < 0 || j >= b.size || !on[j]) { edge = true; continue }; if (b[j] && !id[j]) { id[j] = true; q[t++] = j } } }; if (!edge && t in 8..most) o++ }
             return o }
         /** 面の座標 (a, b)・高さ c が、置き換える範囲の中か */
-        fun inside(a: Double, b: Double, c: Double): Boolean { val x = ((a + f.hu) / px).toInt(); val y = ((b + f.hv) / px).toInt(); if (a < -f.hu || b < -f.hv || x >= w || y >= h) return false; val i = y * w + x; return (core ?: region)[i] && (loose || c < front[i] + 0.008) && c > back[i] - 0.008 }
+        fun inside(a: Double, b: Double, c: Double): Boolean { val x = ((a + f.hu) / px).toInt(); val y = ((b + f.hv) / px).toInt(); if (a < -f.hu || b < -f.hv || x >= w || y >= h) return false; val i = y * w + x; return (core ?: region)[i] && c < front[i] + 0.008 && c > back[i] - 0.008 }
     }
 
     /** 透ける範囲にあった元の面を取り除く。境目の三角形は細かく割る */
@@ -412,7 +369,6 @@ object ScanVeil {
     private fun Grid.close(a: BooleanArray, r: Int) = erode(dilate(a, r), r)
     private fun Grid.dilate(a: BooleanArray, r: Int): BooleanArray { val g = morph(FloatArray(n) { if (a[it]) 1f else 0f }, w, h, r, true); return BooleanArray(n) { g[it] > 0.5f } }
     private fun Grid.erode(a: BooleanArray, r: Int): BooleanArray { val g = morph(FloatArray(n) { if (a[it]) 1f else 0f }, w, h, r, false); return BooleanArray(n) { g[it] > 0.5f } }
-    private fun thin(a: BooleanArray, w: Int, h: Int): BooleanArray { val g = morph(morph(FloatArray(a.size) { if (a[it]) 1f else 0f }, w, h, 1, false), w, h, 1, true); return BooleanArray(a.size) { g[it] > 0.5f } }
     private fun med(z: FloatArray, ok: BooleanArray): Float { val q = z.indices.filter { ok[it] }.map { z[it] }.sorted(); return if (q.isEmpty()) 0f else q[q.size / 2] }
     private fun luma(c: Int) = (2 * ((c shr 8) and 255) + ((c shr 16) and 255) + (c and 255)) / 4f
     private fun mix(a: Int, b: Int, c: Int, d: Int, fx: Double, fy: Double): Int { var o = 0; val wa = (1 - fx) * (1 - fy); val wb = fx * (1 - fy); val wc = (1 - fx) * fy; val wd = fx * fy

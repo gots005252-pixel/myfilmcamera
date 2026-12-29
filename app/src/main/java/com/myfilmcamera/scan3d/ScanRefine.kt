@@ -22,9 +22,6 @@ import kotlin.math.sqrt
  *     模様のない面（黒いスピーカーの側面）の穴が埋まる
  * 実験の結果：作業環境の C で 1 枚 11 秒（960×540・128 面）。アプリでは 640×360・64 面・並列で数十秒の見込み。
  */
-/** 手元の道具用：測り直す前の形を書き出す */
-internal var ScanZoomDump: ((String, Mesh, IntArray?, List<DoubleArray>?, List<ScanCard.Card>) -> Unit)? = null
-
 object ScanRefine {
     /** 写真 1 枚（縮めた灰色・色・内部パラメータ・カメラ→世界の姿勢） */
     class Img(val w: Int, val h: Int, val gray: FloatArray, val rgb: IntArray, val k: Intrinsics, val pose: Pose) {
@@ -1075,7 +1072,7 @@ object ScanRefine {
         // 層の絵は左半分だけ使う（ScanTexture.Result.plus は左右を別々に並べる）。使っていない下の行は捨てる
         val h = min(r.size, ((0 until r.vertexCount).maxOf { r.uvs[it * 2 + 1] } * r.size).toInt() + 4); val w = r.size; val tex = IntArray(2 * w * h) { 0xFF808080.toInt() }
         for (y in 0 until h) for (x in 0 until w) tex[y * 2 * w + x] = r.atlas[y * r.size + x] or (0xFF shl 24)
-        return ScanVeil.Layer(r.positions, FloatArray(r.uvs.size) { if (it % 2 == 0) r.uvs[it] / 2 else r.uvs[it] * r.size / h }, r.indices, tex, 2 * w, h, 0)
+        return ScanVeil.Layer(r.positions, FloatArray(r.uvs.size) { if (it % 2 == 0) r.uvs[it] / 2 else r.uvs[it] * r.size / h }, r.indices, tex, 2 * w, h)
     }
     private const val BAKE_VIEWS = 24
 
@@ -1106,13 +1103,9 @@ object ScanRefine {
         // v0.108.0：薄い板（貼り紙・札）は形に残らないので、四隅から作って足す
         val cards = try { findCards?.invoke(log) ?: emptyList() } catch (e: OutOfMemoryError) { log.append("cards failed: out of memory\n"); emptyList() }; if (findCards != null) lap("cards ${cards.size}")
         seenMap.clear(); var m0 = rp?.first ?: front?.mesh ?: mesh; var p0 = rp?.second ?: front?.plane ?: plane
-        // v0.109.0：形が信頼できない所（蛇口・札の支えなど）だけ、拡大した写真で測り直す。箱・回転体の物には使わない
-        // v0.116.0：既定では使わない。三角形を減らすときに蛇口などをつぶさなくなったので、150 秒かけても写真との一致は上がらない（水飲み場 NCC 0.480 → 0.465）
-        if (bx == null && texHi != null && System.getProperty("s3d.zoom") == "1") { System.getProperty("s3d.zoomdump")?.let { ScanZoomDump?.invoke(it, m0, p0, planes, cards) }
-            try { ScanZoom.run(m0, p0, planes, cards, imgs, { k -> (texPaint ?: texHi)(k) }, 4, log)?.let { m0 = it.first; p0 = it.second } } catch (e: OutOfMemoryError) { log.append("zoom failed: out of memory\n") }; lap("zoom") }
         if (bx == null && cyls.isNotEmpty()) ScanCylinder.put(m0, p0, cyls, log).let { m0 = it.first; p0 = it.second }
-        // v0.112.0：網のすき間から見える奥を、別の面に分ける（箱の各面）。v0.116.0：箱でない物（枝）は合成の試験だけで、実写の水飲み場では 8 方向のうち 7 つを誤って採り形を壊したので使わない
-        val veil = if ((texPaint ?: texHi) == null || System.getProperty("s3d.veil") == "0" || bx == null && System.getProperty("s3d.veil") != "1") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes, bx != null).let { fr -> val rm = front?.rims ?: emptyList()
+        // v0.112.0：網のすき間から見える奥を、別の面に分ける（箱の各面）
+        val veil = if ((texPaint ?: texHi) == null || bx == null || planes == null || System.getProperty("s3d.veil") == "0") null else try { ScanVeil.run(m0, p0, ScanVeil.frames(m0, planes).let { fr -> val rm = front?.rims ?: emptyList()
             // v0.114.0：網は面の上の部品（輪）に張ってあるので、輪が見つかっていればその面だけを調べる（ほかの面は毎回「証拠なし」で 8 割の時間を使っていた）
             fr.filter { f -> rm.isEmpty() || rm.any { r -> (0..2).sumOf { r[3 + it] * f.n[it] } > 0.97 } } }, imgs.map { it.pose }, { k -> (texPaint ?: texHi)!!(k) }, 4, log, front?.rims ?: emptyList()).also { lap("veil ${it?.layers?.size ?: 0}") } } catch (e: OutOfMemoryError) { log.append("veil failed: out of memory\n"); null }
         veil?.let { m0 = it.mesh; p0 = it.plane }
@@ -1122,10 +1115,6 @@ object ScanRefine {
         val baked = front?.bake?.takeIf { it.isNotEmpty() && ph != null }?.let { b -> try { bakeParts(b.map { it.second }, imgs, hiScale, ph!!).let { b.map { x -> x.first }.toSet() to it }.also { lap("bake parts ${b.size}") } } catch (e: OutOfMemoryError) { log.append("bake failed: out of memory\n"); null } }
         // v0.120.0：回転体は、式の形のまま写真を重ねて貼った絵を継ぎ足す
         val round = lathe?.patches?.takeIf { it.isNotEmpty() && ph != null }?.let { ps -> try { layer(ScanBake.run(ps, imgs, hiScale, ph!!, 4)).also { lap("lathe ${ps.size}") } } catch (e: OutOfMemoryError) { log.append("lathe bake failed: out of memory\n"); null } }
-        // v0.126.0：平らな面のつや（まわりの光の映り込み）を写真から引く（ScanGloss.faces・clean）。既定では使わない：使っていない写真との色の差は、箱 14.54 → 14.53 で変わらず、水飲み場は 31.3 → 33 に悪化（-Ds3d.gloss=1 で試せる）
-        val gloss = if (fp == null || System.getProperty("s3d.gloss") != "1") emptyList() else try { ScanGloss.faces(fm, fp, imgs, 4, log) } catch (e: OutOfMemoryError) { log.append("gloss failed: out of memory\n"); emptyList() }
-        if (gloss.isNotEmpty()) java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { k -> ScanCap.zbuffer(fm, imgs[k])?.let { ScanGloss.clean(imgs[k], gloss, it, imgs[k]) } }; if (gloss.isNotEmpty()) lap("gloss ${gloss.size}")
-        val pc = if (gloss.isEmpty() || ph == null) ph else { k -> ph(k)?.also { im -> ScanCap.zbuffer(fm, imgs[k])?.let { ScanGloss.clean(im, gloss, it, imgs[k]) } } }
-        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, pc?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet(), others).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.let { r -> round?.let { r.plus(listOf(it)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
+        return ScanTexture.run(fm, imgs + signs.map { it.lo }, hiScale, ph?.let { p -> { k -> if (k < imgs.size) p(k) else signs[k - imgs.size].hi() } }, fp, if (cards.isEmpty()) Int.MAX_VALUE else m0.triangleCount, signs, baked?.first ?: emptySet(), others).let { r -> veil?.layers?.let { r.plus(it) } ?: r }.let { r -> baked?.let { r.plus(listOf(it.second)) } ?: r }.let { r -> round?.let { r.plus(listOf(it)) } ?: r }.also { r -> if (veil == null) front?.clear?.let { r.clear = it; r.clearTint = floatArrayOf(0.09f, 0.09f, 0.1f, 0.35f) } } to log.toString()
     }
 }
