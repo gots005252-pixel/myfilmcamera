@@ -1,0 +1,5 @@
+import sys;Kx=int(sys.argv[1])
+exec(open('/home/claude/vec/dbg.py').read())
+from ov import show;S=pickle.load(open('/home/claude/vec/log_S.pkl','rb'));material_s(vw,S,[1,2,3])
+p,h=fit(vw,o,o.p0,range(0,60,2),it=6,step=.004,extra=o.prior,tex=False);rp('輪郭だけ',p)
+p,h=fit(vw,o,p,range(0,60),it=6,volume=volume,step=.004,extra=o.prior,tex=True,rng=(20,16),hs=.006,sp_px=.0012);rp('輪郭＋模様',p);pickle.dump((o,p,X,N,fl,cp),open('/home/claude/vec/log4.pkl','wb'));show(vw,o,p,(4,18,32,50),None,'/home/claude/vec/ov.png')
