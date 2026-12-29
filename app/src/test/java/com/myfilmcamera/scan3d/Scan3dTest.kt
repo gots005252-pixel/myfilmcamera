@@ -696,4 +696,20 @@ class Scan3dTest {
                     else { var en = -9e9; for (m in 0..5) { val h = 0.2 + m * Math.PI / 3; val dn = v[1] * Math.cos(h) + v[2] * Math.sin(h); if (dn >= -1e-9) continue; val s = (ap - p[1] * Math.cos(h) - p[2] * Math.sin(h)) / dn; if (s > en) { en = s; n = doubleArrayOf(0.0, Math.cos(h), Math.sin(h)) } } }
                     val w = 2 * (0..2).sumOf { v[it] * n[it] }; val l = light(v[0] - w * n[0], v[1] - w * n[1], v[2] - w * n[2]).toFloat(); for (j in 0..2) { o += p[j]; d += v[j]; I += l }; f += k % 4 } }
             val (round, flat, _) = ScanGloss.section(c, ScanGloss.Rays(o.toDoubleArray(), d.toDoubleArray(), I.toFloatArray(), f.toIntArray())); org.junit.Assert.assertTrue("六角 $six 丸 $round 角 $flat", if (six) flat < round - 1.5 else round < flat - 1.5) } }
+
+    /** v0.129.0：写真ごとに奥の色が変わる膜は削り、測れた球と、色のそろう無地の張り出しは残す */
+    @Test fun peelRemovesMembraneOnly() {
+        val vx = 0.002f; val n = intArrayOf(64, 40, 40); val lo = intArrayOf(-20, -20, -20); val r = 14; val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vx, voxelMaxM = vx, depthMaxM = 3f), floatArrayOf(0.024f, 0f, 0f), 0.16f); val v = t.voxel
+        fun xyz(id: Int) = intArrayOf(id % 64 + lo[0], id / 64 % 40 + lo[1], id / 2560 + lo[2])
+        fun ball(p: IntArray) = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < r * r
+        fun slab(p: IntArray) = p[0] in 8..34 && Math.abs(p[1]) < 8 && Math.abs(p[2]) < 4
+        for (film in listOf(true, false)) {
+            val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = ScanSurf.unit(DoubleArray(3) { -c[it] }); val x = ScanSurf.unit(ScanSurf.crossD(z, doubleArrayOf(0.0, -1.0, 0.0)).let { q -> DoubleArray(3) { -q[it] } }); val y = ScanSurf.crossD(z, x)
+                val pose = Pose(FloatArray(9) { q -> (if (q % 3 == 0) x else if (q % 3 == 1) y else z)[q / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); val back = if (film) (i * 97 % 200 + 20) * 0x10000 + (i * 53 % 200 + 20) * 0x100 + (i * 31 % 200 + 20) else 0x646464
+                val rad = 320 * r * v / Math.sqrt(0.4 * 0.4 + 0.15 * 0.15); val rgb = IntArray(320 * 240) { val dx = it % 320 - 160.0; val dy = it / 320 - 120.0; if (dx * dx + dy * dy < rad * rad) 0x646464 else back }
+                ScanRefine.Img(320, 240, FloatArray(320 * 240), rgb, Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), pose) }
+            val f = FloatArray(64 * 1600) { val p = xyz(it); if (ball(p) || slab(p)) 2f else -2f }; val extra = f.indices.filter { slab(xyz(it)) && !ball(xyz(it)) }
+            ScanPeel.run(f, lo, n, v, -1f, imgs, 2, { ball(xyz(it)) }) { ScanRefine.writeField(t, f, lo, n); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) }
+            val left = extra.count { f[it] > 0f } / extra.size.toFloat(); println("膜 $film 残り $left ${ScanPeel.lastLog}")
+            assertTrue(f.indices.all { !ball(xyz(it)) || f[it] > 0f }); assertTrue("膜 $film 残り $left", if (film) left < 0.4f else left == 1f) } }
 }
