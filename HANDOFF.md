@@ -94,5 +94,5 @@ scan3d は約 17,000 行。追加を重ねたので、機能を増やす前に�
 
 ## 道具と手順
 - 実行用は notes/run/（/home/claude に置く前提）：b.sh ビルド、t.sh テスト、runx.sh・all.sh 通し、ct.sh 円柱だけ、cmpr.sh 前後の出力をバイト単位で比べる、rt.sh 形から後だけ、db.sh 深度の採点、prof.sh＋jf.sh 時間の内訳。採点は tools/scan3d/backtest.py
-- 記録（zip）はリポジトリに無い。新しいチャットでは利用者に添付してもらう：Scan_20261223_123932（F）、Scan_20261226_101404（R）、Scan_20261227_173243（A）、Scan_20261223_225450（M）、Scan_20261225_222515（S、黒いスピーカー）
+- 記録は非公開リポジトリ 1tokan/scan-data（main、zip を展開したままの形、1 記録 1 フォルダ）。新しいチャットでは add_repo で足して、要る記録だけ取る（README に手順）。利用者に添付を頼まない。写真に室内が写るので、この公開リポジトリには写真を置かない：Scan_20261223_123932（F）、Scan_20261226_101404（R）、Scan_20261227_173243（A）、Scan_20261223_225450（M）、Scan_20261225_222515（S、黒いスピーカー）
 - APK：枝を push → `gh workflow run build.yml --ref <枝>` → release debug-latest を gh api で取る（artifact の直接取得は不可）→ チャットに添付
