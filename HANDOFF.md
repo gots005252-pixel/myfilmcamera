@@ -1,4 +1,4 @@
-# HANDOFF（myfilmcamera の 3D スキャン）— 2026-12-29 v0.126.0
+# HANDOFF（myfilmcamera の 3D スキャン）— 2026-12-29 v0.126.1（整理 A まで）
 
 再開：この枝 `handoff-20261224` の HANDOFF.md だけ読む（main の HANDOFF.md は v0.90.0 の古い版）。コードは `main`（6466f5c、CI・ART の検証 成功、自動テスト 44 件）。
 詳しい経緯・研究の数値は notes/handoff_full_20261229.md（必要な節だけ grep で読む）。
@@ -18,14 +18,13 @@
 
 - 時間は計算機の都合で 2〜3 割ぶれる。前後は続けて単独で流して比べる。NCC の 0.01 前後の差は判断に使わない
 
-## 次の一手 1：整理（利用者の指示。12-29 にコードを調べて見つけた候補。未着手）
+## 次の一手 1：整理（利用者の指示。12-29 にコードを調べて見つけた候補。A は済、次は B の確認）
 scan3d は約 17,000 行。追加を重ねたので、機能を増やす前にまとめる。A → B → C の順に、1 項目ずつ直してテスト → 記録で比較。
 
-**A. 結果が変わらないはず（安全）**
-1. 内積 `dot`（DoubleArray 3 つ）が 16 ファイルに同じ写し。ScanSurf の crossD・unit の隣に 1 つ置く。ScanRelief の cross、ScanCylinder の cross・unit（中継だけ）も
-2. レンズの歪みつき投影が ScanBA.project と ScanStillFix.project に 2 つ。奥行きの下限だけ違う（1e-6／1e-4）
-3. 写真を読んで歪みを取る式が ScanFinish に 4 か所（outline、Seen.of、切り抜き、load）。引数（姿勢 posed／recs、露出の補正の有無、縮小率）を持つ 1 つの関数に
-4. `-Ds3d.*` の切替が約 75 個。役目を終えた実験用（relarea・reltol・absdeg など）は定数に戻す。残すのは max・width・baonly・zone・section など評価に使うもの
+**A. 済（v0.126.1、枝 tidy-0.127、main へは未反映）**：dot・sub は Geometry.kt に 1 つ、投影は ScanBA.project、歪み取りは ScanFinish.flat。数値の切替と使われないデバッグ出力は定数化・削除（s3d.* は app 内で約 80 → 40）
+- F・A の前後で出力 8 ファイル（姿勢・形・貼り付け）がバイト単位で同じ。同じ版を 2 回流しても同じになるので、結果を変えない整理は NCC でなく cmp で確かめる
+- テスト 44 件・CI（dex・ART）成功。箱（S）・回転体（M）・岩（R）は記録がなく未比較。次に添付があれば cmp する（基準は main 6466f5c）
+- 残した切替：工程の入り切り（cut・joint・outer・lathe・cyl・box など）と、道具・README が使う dump 類
 
 **B. 既定で動いていない処理（消すかは利用者に確認）**
 1. ScanZoom.run（約 200 行。150 s かけて NCC 低下、v0.116.0 から切）。ScanSign が ScanZoom.zbuffer を使うので、先に C-1
