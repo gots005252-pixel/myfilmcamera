@@ -31,8 +31,6 @@ object ScanFace {
     private const val MIN_AREA3 = 0.0015 // 1 辺を補うとき
     private const val COVER = 0.5        // 辺のこの割合以上に線がある
 
-    private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
 
     private class Corner(val to: Int, val x: DoubleArray, val n: DoubleArray)

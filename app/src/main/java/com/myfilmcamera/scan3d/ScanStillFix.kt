@@ -20,7 +20,7 @@ import kotlin.math.sqrt
 object ScanStillFix {
     /** 白とびとみなす値、白とびの割合の上限（ほぼ真っ白な静止画は照合せずにプレビューへ。実機 203446 のバックテストで 0.25 より 1.0 が良かった） */
     const val CLIP_LEVEL = 250
-    val MAX_CLIP = (System.getProperty("s3d.maxclip") ?: "0.95").toFloat()
+    const val MAX_CLIP = 0.95f
     const val MIN_INLIERS = 30
     const val INLIER_PX = 3.0
     const val MIN_COLOR = 20
@@ -65,16 +65,8 @@ object ScanStillFix {
 
     // ---------------------------------------------------------------- 姿勢
 
-    private fun project(R: DoubleArray, t: DoubleArray, p: FloatArray, k: DoubleArray, out: DoubleArray): Boolean {
-        val x = R[0] * p[0] + R[1] * p[1] + R[2] * p[2] + t[0]; val y = R[3] * p[0] + R[4] * p[1] + R[5] * p[2] + t[1]
-        val z = R[6] * p[0] + R[7] * p[1] + R[8] * p[2] + t[2]
-        if (z <= 1e-4) return false
-        val a = x / z; val b = y / z; val r2 = a * a + b * b; val d = 1 + k[4] * r2 + k[5] * r2 * r2
-        out[0] = k[0] * a * d + k[2]; out[1] = k[1] * b * d + k[3]; return true
-    }
-
     private fun err(R: DoubleArray, t: DoubleArray, p: FloatArray, u: FloatArray, k: DoubleArray, o: DoubleArray): Double =
-        if (!project(R, t, p, k, o)) 1e9 else sqrt((o[0] - u[0]) * (o[0] - u[0]) + (o[1] - u[1]) * (o[1] - u[1]))
+        if (!ScanBA.project(R, t, p[0].toDouble(), p[1].toDouble(), p[2].toDouble(), k, o)) 1e9 else sqrt((o[0] - u[0]) * (o[0] - u[0]) + (o[1] - u[1]) * (o[1] - u[1]))
 
     /** idx の点で Gauss-Newton（Huber の重み、hub px）。cam_from_world の R, t を直す */
     private fun gn(R0: DoubleArray, t0: DoubleArray, X: List<FloatArray>, uv: List<FloatArray>, idx: List<Int>, k: DoubleArray, iters: Int, hub: Double): kotlin.Pair<DoubleArray, DoubleArray>? {

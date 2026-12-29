@@ -22,16 +22,16 @@ import kotlin.math.sqrt
  *    平面に合わせた形と面ごとに 1 枚の写真はそのまま（場を彫って面を作り直すと、減らしで前面全体ががたがたになった）
  */
 object ScanRelief {
-    val MIN_AREA = System.getProperty("s3d.relarea")?.toDouble() ?: 0.006   // 60 cm²
+    const val MIN_AREA = 0.006   // 60 cm²
     const val RES = 0.001          // 高さの地図の升 [m]
     const val H_MIN = -40; const val H_MAX = 30   // 掃引の範囲 [mm]
     const val WIN = 7
-    val VIEW_COS = System.getProperty("s3d.relcos")?.toDouble() ?: 0.75
+    const val VIEW_COS = 0.75
     const val BASE_MIN = 0.03; const val BASE_MAX = 0.15
     const val ANG_MIN = 3.0; const val ANG_MAX = 35.0
     const val REFS = 3; const val PARTNERS = 4
-    val VAR_MIN = System.getProperty("s3d.relvar")?.toFloat() ?: 4f      // 窓の中の明るさの分散（暗い面の模様）
-    val CONF_MIN = System.getProperty("s3d.relconf")?.toFloat() ?: 0.6f
+    const val VAR_MIN = 4f      // 窓の中の明るさの分散（暗い面の模様）
+    const val CONF_MIN = 0.6f
     const val CONF_ONE = 0.75f
     const val AGREE_MM = 3f
     const val EDGE_MM = 5
@@ -39,14 +39,14 @@ object ScanRelief {
     /** 面の縁からこの升数の測りは使わない（窓に背景が入り、縁で +10 mm・側面で −30 mm の偽の高さが出た） */
     const val EDGE_SKIP = 10
     /** 縁を除いた面のうち測れた割合がこれ未満の面は凹凸を付けない（側面・天面は黒く模様がなく、縁の偽の値だけが残った） */
-    val MIN_MEASURED = System.getProperty("s3d.relmin")?.toFloat() ?: 0.2f
+    const val MIN_MEASURED = 0.2f
     /** 平らでない所の塊がこの升数（1 mm²）未満なら捨てる（天面の映り込みの斑点） */
     const val MIN_BLOB = 150
-    val FLAT_MM = System.getProperty("s3d.relflat")?.toFloat() ?: 2f
+    const val FLAT_MM = 2f
     const val BUMP_MAX_MM = 10f    // 外への出っ張りは輪郭の交わりの外へ大きく足さない
     const val HULL_MM = 2f
     const val BLOCK = 4
-    val TOL_MM = System.getProperty("s3d.reltol")?.toFloat() ?: 1.5f       // 細かくする：地図と三角形の直線の差
+    const val TOL_MM = 1.5f       // 細かくする：地図と三角形の直線の差
     const val SPLIT_MIN = 0.0025   // これより短い辺は分けない [m]
     const val MAX_ADD = 8000       // 足す三角形の上限
     const val COVER_MIN = 0.5f
@@ -113,7 +113,7 @@ object ScanRelief {
             val n = doubleArrayOf(pl[0], pl[1], pl[2]); val d = pl[3]
             val sd = n[0] * cen[0] + n[1] * cen[1] + n[2] * cen[2] + d; for (q in 0..2) cen[q] -= sd * n[q]
             val a = if (abs(n[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0)
-            val e1 = norm(cross(a, n)); val e2 = cross(n, e1)
+            val e1 = norm(ScanSurf.crossD(a, n)); val e2 = ScanSurf.crossD(n, e1)
             // 面の範囲（平面の座標）
             var u0 = 1e9; var u1 = -1e9; var v0 = 1e9; var v1 = -1e9
             for (t in ts) for (j in 0..2) { val vi = F[t * 3 + j]
@@ -382,7 +382,7 @@ object ScanRelief {
     private fun tri(p: FloatArray, F: IntArray, t: Int): DoubleArray {
         val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
         val u = DoubleArray(3) { (p[b * 3 + it] - p[a * 3 + it]).toDouble() }; val v = DoubleArray(3) { (p[c * 3 + it] - p[a * 3 + it]).toDouble() }
-        val x = cross(u, v); val ar = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / 2
+        val x = ScanSurf.crossD(u, v); val ar = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / 2
         return doubleArrayOf((p[a * 3] + p[b * 3] + p[c * 3]) / 3.0, (p[a * 3 + 1] + p[b * 3 + 1] + p[c * 3 + 1]) / 3.0, (p[a * 3 + 2] + p[b * 3 + 2] + p[c * 3 + 2]) / 3.0, ar)
     }
 
@@ -524,6 +524,5 @@ object ScanRelief {
                 a[i] = t / c } }
     }
 
-    private fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
     private fun norm(a: DoubleArray): DoubleArray { val l = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); return doubleArrayOf(a[0] / l, a[1] / l, a[2] / l) }
 }

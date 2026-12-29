@@ -159,6 +159,6 @@ internal object ScanGloss {
                     for (e in 0..2) { val sh = 16 - 8 * e; val l = LIN[(p shr sh) and 255]; val m = (g[j + e] * (1 - fx) + g[j + 3 + e] * fx) * (1 - fy) + (g[j + gw * 3 + e] * (1 - fx) + g[j + gw * 3 + 3 + e] * fx) * fy; q = q or (INV[(max(l - m, KEEP * l) * 4095 + 0.5f).toInt().coerceIn(0, 4095)] shl sh) }
                     im.rgb[i] = (p and (0xFF shl 24)) or q; im.gray[i] = 0.299f * ((q shr 16) and 255) + 0.587f * ((q shr 8) and 255) + 0.114f * (q and 255); cnt++ } } }
         return cnt }
-    private val KEEP = System.getProperty("s3d.keep")?.toFloat() ?: 0.5f; private val BASE = System.getProperty("s3d.gbase")?.toDouble() ?: 0.5
+    private const val KEEP = 0.5f; private const val BASE = 0.5
     private val INV = IntArray(4096) { (gam(it / 4095.0) + 0.5).toInt().coerceIn(0, 255) }
 }

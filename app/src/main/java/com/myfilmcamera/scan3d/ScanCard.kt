@@ -121,7 +121,5 @@ object ScanCard {
         pl?.let { o -> val mx = (o.maxOrNull() ?: -1) + 1; val per = f.size / 3 / (cards.size * 2); pl = o + IntArray(f.size / 3) { mx + it / per } }
         return r to pl
     }
-    private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
 }

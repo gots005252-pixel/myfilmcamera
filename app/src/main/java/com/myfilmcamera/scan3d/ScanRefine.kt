@@ -741,7 +741,6 @@ object ScanRefine {
      */
     /** v0.77.2：ScanSil.field が数えた「輪郭が通る写真の枚数」を頂点の位置で引く（近く 3×3×3 の最大）。無ければ null */
     private fun rimLookup(): ((Float, Float, Float) -> Int)? {
-        if (System.getProperty("s3d.rim") == "0") return null
         val rim = ScanSil.lastRim ?: return null; val g = ScanSil.lastRimGrid ?: return null; val vx = ScanSil.lastRimVoxel
         return { x, y, z ->
             val ix = Math.round(x / vx) - g[3]; val iy = Math.round(y / vx) - g[4]; val iz = Math.round(z / vx) - g[5]
@@ -994,7 +993,6 @@ object ScanRefine {
                     val st = ScanCap.stereo(mE, imgs, floorY, o.threads) { i, k -> progress("ステレオ", i, k) }
                     lap("stereo samples ${st.size} good ${(0 until st.size).count { st.good(it) }}")
                     System.getProperty("s3d.dumpst")?.let { fn -> java.io.File(fn).printWriter().use { w -> for (i in 0 until st.size) w.println("${st.v[i * 3]} ${st.v[i * 3 + 1]} ${st.v[i * 3 + 2]} ${st.nrm[i * 3]} ${st.nrm[i * 3 + 1]} ${st.nrm[i * 3 + 2]} ${st.d[i]} ${st.score[i]} ${st.second[i]} ${st.agree[i]} ${st.tex[i]}") } }
-                    System.getProperty("s3d.dumpmesh")?.let { fn -> java.io.File(fn).outputStream().use { ScanExport.writeGlb(mE, floatArrayOf(0f, 0f, 0f), it) } }
                     ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY)
                     writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
@@ -1012,7 +1010,7 @@ object ScanRefine {
         var m = ScanFloor.cut(m0, floorY + if (lastHull) -0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
         progress("なめらかに・色", 0, 1)
-        if (System.getProperty("s3d.nosmooth") == null) smoothMesh(m)
+        smoothMesh(m)
         // v0.122.0：深度の刻みと格子では 3 cm より細かい起伏が半分しか残らないので、写真で高さを測り直す
         if (midPaint != null && System.getProperty("s3d.detail") != "0") try { val vs = ArrayList<ScanDetail.View>(); val low = ArrayList<Img>(); for (k in imgs.indices) midPaint(k)?.let { vs += ScanDetail.view(it); low += imgs[k] }
             m = ScanDetail.run(m, vs, low, t.voxel, o.threads, log) { i, n2 -> progress("細部を測っています", i, n2) }; lap("detail") } catch (e: Throwable) { if (generateSequence(e) { it.cause }.none { it is OutOfMemoryError }) throw e; System.gc(); log.append("detail failed: out of memory\n") }   // 並列の仕事の中の不足は包まれて届く

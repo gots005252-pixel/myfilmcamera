@@ -106,7 +106,7 @@ object ScanKrig {
         // 縁の点（残差 0）：升目ごとに 1 点
         var nRim = 0
         if (rimAt != null) {
-            val rimViews = (System.getProperty("s3d.rimv")?.toInt()) ?: max(3, Math.round(RIM_FRAC * (ScanSil.lastGood?.size ?: 0)))
+            val rimViews = max(3, Math.round(RIM_FRAC * (ScanSil.lastGood?.size ?: 0)))
             val cells = HashSet<Long>()
             for (v in 0 until nv) {
                 val x = p[v * 3]; val y = p[v * 3 + 1]; val z = p[v * 3 + 2]

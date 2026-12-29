@@ -123,7 +123,7 @@ object ScanBA {
     }
 
     /** 投影（OpenCV の約束、放射方向の歪み k1・k2）。後ろなら false */
-    private fun project(R: DoubleArray, t: DoubleArray, X: Double, Y: Double, Z: Double, k: DoubleArray, out: DoubleArray): Boolean {
+    internal fun project(R: DoubleArray, t: DoubleArray, X: Double, Y: Double, Z: Double, k: DoubleArray, out: DoubleArray): Boolean {
         val x = R[0] * X + R[1] * Y + R[2] * Z + t[0]; val y = R[3] * X + R[4] * Y + R[5] * Z + t[1]; val z = R[6] * X + R[7] * Y + R[8] * Z + t[2]
         if (z <= 1e-6) return false
         val a = x / z; val b = y / z; val r2 = a * a + b * b; val d = 1 + k[4] * r2 + k[5] * r2 * r2

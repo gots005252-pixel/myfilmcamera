@@ -29,8 +29,6 @@ object ScanSpine {
     const val MIN_WRAP = 140.0       // 芯のまわりに面が見えている角度 [°]
     private const val SEP = 0.34     // sin(20°)：球に触れる 2 点が中心から見て 40° 以上離れていること（近くの雑音で球がつぶれない）
 
-    private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
 
     /** p・q：表面の点と外向きの面の向き（3 つずつ）、use：使う点か */

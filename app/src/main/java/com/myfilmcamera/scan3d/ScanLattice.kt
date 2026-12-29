@@ -60,7 +60,6 @@ internal object ScanLattice {
         for (i in v.indices) v[i] = ((v[i] - lo) / (hi - lo)).toFloat().coerceIn(0f, 1f)
         // 線の側：網の線は縦横につながり、穴は孤立する。明るい側・暗い側それぞれで、縦横につながるのに要る面積を求め、少なくて済む方を線とする
         val nm = DoubleArray(tp.size) { (tp[it] - lo) / (hi - lo) }; val a = joined(nm); val b = joined(DoubleArray(nm.size) { 1 - nm[it] }); val up = a.first <= b.first
-        if (System.getProperty("s3d.latdbg") != null) { println("つながる面積 明 %.2f 暗 %.2f".format(a.first, b.first)); for (y in 0 until BINS) println((0 until BINS).joinToString("") { " .:-=+*#%@"[(nm[y * BINS + it] * 9.99).toInt()].toString() }.repeat(2)) }
         // 線は 2 方向の周期に沿う（編んだ網・打ち抜きの網）：型が「縦の筋＋横の筋」で説明できるなら、2 組の平行線とみなす。写真のぼけで線は太く写るので、太さは周期の WIRE まで
         val n1 = if (up) nm else DoubleArray(nm.size) { 1 - nm[it] }; val mean = n1.average(); val px = DoubleArray(BINS) { x -> (0 until BINS).sumOf { n1[it * BINS + x] } / BINS - mean }; val py = DoubleArray(BINS) { y -> (0 until BINS).sumOf { n1[y * BINS + it] } / BINS - mean }
         val sep = 1 - n1.indices.sumOf { val e = n1[it] - mean - px[it % BINS] - py[it / BINS]; e * e } / n1.sumOf { (it - mean) * (it - mean) }

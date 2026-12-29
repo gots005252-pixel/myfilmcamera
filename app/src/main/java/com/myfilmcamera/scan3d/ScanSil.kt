@@ -190,7 +190,7 @@ object ScanSil {
     fun widestGap(az: List<Double>): Double { if (az.isEmpty()) return 360.0; val a = az.sorted(); return a.indices.maxOf { if (it + 1 < a.size) a[it + 1] - a[it] else a[0] + 360 - a[it] } }
     const val ROBUST_VOTES = 3
     const val ROBUST_FRAC = 0.15f
-    val GROW_TRIES = System.getProperty("s3d.grow")?.toIntOrNull() ?: 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
+    const val GROW_TRIES = 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
     const val GROW_TOUCH_MIN = 8     // 帯に接してよい画素数
     const val GROW_TOUCH_FRAC = 0.5f // 〃 物の面積の平方根に対する割合
     @Volatile var dumpHook: ((Int, ScanRefine.Img, ByteArray, ByteArray, ByteArray?) -> Unit)? = null
@@ -318,8 +318,8 @@ object ScanSil {
     const val RIM_MM = 1.0f
 
     /** v0.77.1：連続値の交わりで、輪郭からの符号つき距離を何枚分そろえて平均するか（一番小さい 1 枚は外す） */
-    val FIELD_K = System.getProperty("s3d.fieldk")?.toIntOrNull() ?: 5
-    val FIELD_SKIP = System.getProperty("s3d.fieldskip")?.toIntOrNull() ?: 1
+    const val FIELD_K = 5
+    const val FIELD_SKIP = 1
 
     /** 1 次元の距離の 2 乗の変換（Felzenszwalb）。f：0 か大きな値 */
     private fun edt1(f: FloatArray, n: Int, d: FloatArray, v: IntArray, z: FloatArray) {

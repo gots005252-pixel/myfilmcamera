@@ -211,7 +211,7 @@ object ScanJointBA {
      * 決まっている 3D の点（写真に写る位置と奥行き）を 80 画素の升に入れ、まわり 3×3 升の最小÷PAD〜最大×PAD。点が少ない所は、その写真全体の範囲（端の 2 % を除く）に余裕をつける
      */
     fun depths(f: List<ScanMatch.Features>, b: ScanBA.Result, each: Boolean): List<FloatArray> = f.indices.map { i -> val o = b.obs3d.getOrNull(i) ?: FloatArray(0); val kp = f[i].kp; val r = b.rot[i]; val p = b.pos[i]
-        val m = o.size / 4; val mode = System.getProperty("s3d.depth") ?: "2"; if (mode == "0" || m < 30) return@map FloatArray(kp.size) { if (it % 2 == 0) 0.08f else 4f }
+        val m = o.size / 4; if (m < 30) return@map FloatArray(kp.size) { if (it % 2 == 0) 0.08f else 4f }
         val z = FloatArray(m) { q -> r[2] * (o[q * 4 + 1] - p[0]) + r[5] * (o[q * 4 + 2] - p[1]) + r[8] * (o[q * 4 + 3] - p[2]) }; val s = z.sortedArray(); val lo = max(0.08f, s[m / 50] / DEPTH_PAD_ALL); val hi = min(6f, s[m - 1 - m / 50] * DEPTH_PAD_ALL)
         val gw = f[i].width / DEPTH_CELL + 1; val gh = f[i].height / DEPTH_CELL + 1; val a = FloatArray(gw * gh) { 9f }; val e = FloatArray(gw * gh); val c = IntArray(gw * gh)
         fun cell(k: Int) = (kp[k * 2 + 1] / DEPTH_CELL).toInt().coerceIn(0, gh - 1) * gw + (kp[k * 2] / DEPTH_CELL).toInt().coerceIn(0, gw - 1)
@@ -220,13 +220,13 @@ object ScanJointBA {
             if (u < 0 || v < 0 || u >= gw || v >= gh) continue; val k = v.toInt() * gw + u.toInt(); a[k] = min(a[k], z[q]); e[k] = max(e[k], z[q]); c[k]++ }
         val out = FloatArray(kp.size)
         // v0.123.0：姿勢に使う強い点は、決まっている点の三角網で、入る三角形と隣の三角形の奥行きの範囲だけを探す（比べる回数 1/3〜）。網の外は写真全体の範囲
-        if (!each && mode != "3") { val id = (0 until m).filter { z[it] > 0.05f }; val xy = FloatArray(id.size * 2); for ((h, q) in id.withIndex()) { val x = o[q * 4 + 1] - p[0]; val y = o[q * 4 + 2] - p[1]; val w = o[q * 4 + 3] - p[2]; xy[h * 2] = ((r[0] * x + r[3] * y + r[6] * w) / z[q] * b.fx + b.cx).toFloat(); xy[h * 2 + 1] = ((r[1] * x + r[4] * y + r[7] * w) / z[q] * b.fy + b.cy).toFloat() }
+        if (!each) { val id = (0 until m).filter { z[it] > 0.05f }; val xy = FloatArray(id.size * 2); for ((h, q) in id.withIndex()) { val x = o[q * 4 + 1] - p[0]; val y = o[q * 4 + 2] - p[1]; val w = o[q * 4 + 3] - p[2]; xy[h * 2] = ((r[0] * x + r[3] * y + r[6] * w) / z[q] * b.fx + b.cx).toFloat(); xy[h * 2 + 1] = ((r[1] * x + r[4] * y + r[7] * w) / z[q] * b.fy + b.cy).toFloat() }
             val T = ScanTri(xy, f[i].width, f[i].height)
             for (k in 0 until kp.size / 2) { val t = T.find(kp[k * 2], kp[k * 2 + 1]); if (t < 0) { out[k * 2] = lo; out[k * 2 + 1] = hi; continue }; var x = 9f; var y = 0f
                 for (e in -1..2) { val u = if (e < 0) t else T.nbr[t * 3 + e]; if (u >= 0) for (c2 in 0..2) { val v = z[id[T.tri[u * 3 + c2]]]; x = min(x, v); y = max(y, v) } }; out[k * 2] = max(0.08f, x / TRI_Z); out[k * 2 + 1] = y * TRI_Z }
             return@map out }
         for (k in 0 until kp.size / 2) { val g = cell(k); var n = 0; var x = 9f; var y = 0f; for (dy in -1..1) for (dx in -1..1) { val cx = g % gw + dx; val cy = g / gw + dy; if (cx < 0 || cy < 0 || cx >= gw || cy >= gh) continue; val j = cy * gw + cx; n += c[j]; x = min(x, a[j]); y = max(y, e[j]) }
-            if ((each || mode == "1") && n >= DEPTH_MIN) { out[k * 2] = max(0.08f, x / DEPTH_PAD); out[k * 2 + 1] = y * DEPTH_PAD } else { out[k * 2] = lo; out[k * 2 + 1] = hi } }
+            if (n >= DEPTH_MIN) { out[k * 2] = max(0.08f, x / DEPTH_PAD); out[k * 2 + 1] = y * DEPTH_PAD } else { out[k * 2] = lo; out[k * 2 + 1] = hi } }
         out }
 
     private fun matchAll(f: List<ScanMatch.Features>, pairs: List<kotlin.Pair<Int, Int>>, rot: List<FloatArray>, pos: List<FloatArray>, k: DoubleArray, z: List<FloatArray>,

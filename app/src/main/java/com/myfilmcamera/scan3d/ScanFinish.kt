@@ -86,9 +86,6 @@ object ScanFinish {
         val ok get() = result.kept >= MIN_KEPT || result.kept >= MIN_KEPT_FIRM && ba.points >= FIRM_TOTAL && ba.reproj < FIRM_PX }
     const val MIN_KEPT_FIRM = 0.05f; const val FIRM_TOTAL = 3000; const val FIRM_PX = 0.8
 
-    fun selectPhotos(n: Int, cap: Int = MAX_PHOTOS): List<Int> =
-        if (n <= cap) List(n) { it } else List(cap) { Math.round(it * (n - 1).toDouble() / (cap - 1)).toInt() }
-
     /**
      * v0.88.0：見る向き（物の中心からの方位 AZ_BINS・高さの帯 EL_EDGES）の升ごとに順番に選ぶ。番号順に等間隔だと
      * 低い所から撮った写真が 16 枚中 6 枚しか残らず、背面の下が崩れた（175309）。升の中では静止画のある写真、次に番号の離れた写真
@@ -139,6 +136,12 @@ object ScanFinish {
     /** 試験用（-Ds3d.baonly=1）：同時の調整の結果だけを返すための例外。アプリでは使わない */
     class BaOnly(val used: List<Int>, val ba: ScanBA.Result, val info: String = "") : RuntimeException()
 
+    /** 読んだ写真（作業の幅の何倍でもよい）の歪みを、調整の結果 ba のレンズで取る。zoom はピント位置による倍率 */
+    private fun flat(p: Triple<IntArray, Int, Int>, ba: ScanBA.Result, pose: Pose, zoom: ScanBreath.Zoom? = null, width: Int = p.second, threads: Int = 1): ScanRefine.Img {
+        val (px, w, h) = p; val s = w.toDouble() / ScanMatch.WORK_WIDTH
+        return ScanRefine.undistortImg(px, w, h, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, width, Math.round(width.toFloat() * h / w), pose, zoom, threads)
+    }
+
     private fun camOf(b: ScanBA.Result, i: Int) = DoubleArray(12) { if (it < 9) b.rot[i][it].toDouble() else b.pos[i][it - 9].toDouble() }
     /** 箱とのずれがこれより大きく、輪郭の一致が GAIN より上がる写真だけを直す */
     const val FIX_MOVE_M = 0.002; const val FIX_GAIN = 0.1; const val FIX_MAX = 0.4
@@ -174,7 +177,7 @@ object ScanFinish {
         fun sec(a: Long, b: Long) = "%.1f".format((b - a) / 1e9)
         val ck = inp.ck; val threads = inp.threads
         val cap = System.getProperty("s3d.max")?.toIntOrNull() ?: inp.maxPhotos
-        val used = if (System.getProperty("s3d.select") == "index") selectPhotos(inp.photos.size, cap) else selectByView(inp.photos, inp.boxCenter, cap)
+        val used = selectByView(inp.photos, inp.boxCenter, cap)
         var recs = used.map { inp.photos[it] }
         // v0.87.1：ブリージングの補正（画像ごとに基準のピントの画角へ拡大・縮小）。Source の番号は used の番号
         val breathF = System.getProperty("s3d.breath")?.toDoubleOrNull() ?: inp.lensFocalM.toDouble()
@@ -254,9 +257,8 @@ object ScanFinish {
         fun outline(ba: ScanBA.Result): List<ScanRound.Seen>? = try {
             System.gc(); val rt = Runtime.getRuntime(); val lw = if (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory()) > 220L shl 20) ScanLathe.WIDTH else 640
             val doneL = AtomicInteger(0)
-            parallel(recs.size, min(threads, 4)) { i -> val (pp, pw, ph) = raw.preview(used[i], max(1, ck.width / ScanLathe.WIDTH)) ?: raw.preview(used[i], previewSample)!!; val s = pw.toDouble() / ScanMatch.WORK_WIDTH
-                val w = min(pw, lw); val u = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, pw, ph, recs[i].pose, zoomP(i))
-                progress("輪郭", doneL.incrementAndGet(), recs.size); val v = ScanLathe.view(u.rgb, pw, ph, w); val s1 = w / ScanMatch.WORK_WIDTH.toDouble()
+            parallel(recs.size, min(threads, 4)) { i -> val u = flat(raw.preview(used[i], max(1, ck.width / ScanLathe.WIDTH)) ?: raw.preview(used[i], previewSample)!!, ba, recs[i].pose, zoomP(i)); val w = min(u.w, lw)
+                progress("輪郭", doneL.incrementAndGet(), recs.size); val v = ScanLathe.view(u.rgb, u.w, u.h, w); val s1 = w / ScanMatch.WORK_WIDTH.toDouble()
                 ScanRound.Seen(v, ScanLathe.Cam(DoubleArray(12) { if (it < 9) ba.rot[i][it].toDouble() else ba.pos[i][it - 9].toDouble() }, ba.fx * s1, ba.fy * s1, (ba.cx + 0.5) * s1 - 0.5, (ba.cy + 0.5) * s1 - 0.5)) }
         } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("輪郭：メモリ不足\n"); null }
         var seen = outline(ba1)
@@ -300,7 +302,7 @@ object ScanFinish {
         fun posed(i: Int) = lathe?.poses?.get(i) ?: Pose(ba.rot[i], ba.pos[i])
         // v0.120.0：地面の証拠を 1 回だけ作り、回転体の検査とすき間の処理の両方に使う（別々に決めると、片方が空けた所をもう片方が埋める）
         var ground = if (outer != null || System.getProperty("s3d.ground") == "0") null else try { progress("地面の見える所", 0, 1)
-            ScanGround.Seen.of(recs.size, { i -> raw.preview(used[i], 2)?.let { (px, w, h) -> val s2 = w.toDouble() / ScanMatch.WORK_WIDTH; ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5, ba.k1, ba.k2, w, h, posed(i), zoomP(i), 1) } },
+            ScanGround.Seen.of(recs.size, { i -> raw.preview(used[i], 2)?.let { flat(it, ba, posed(i), zoomP(i)) } },
                 ScanGround.plane(ScanGrade.upper(xyz, sigma, inp.boxSize), inp.boxCenter, floorY), inp.boxCenter, min(threads, 4)).also { latheLog.append(it.log) } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("地面：メモリ不足\n"); null }
         // 回転体の検査：1) 中を通る視線に地面が見える部品は誤り 2) 回転体で説明できない物が残っていれば、ふつうの仕上げと合わせる（mixed）
         var mixed = false
@@ -323,7 +325,7 @@ object ScanFinish {
         val doneU = AtomicInteger(0)
         val pairsU = parallel(recs.size, min(threads, STILL_THREADS)) { i ->
             val rec = recs[i]
-            val (pp, pw, ph) = (if (outer != null) src.preview(used[i], 2 * previewSample) else null) ?: readPreview(i)
+            val pv = (if (outer != null) src.preview(used[i], 2 * previewSample) else null) ?: readPreview(i); val (pp, pw, ph) = pv
             val col = ScanPhoto.sample(pp, pw, ph, feats[i].kp, ScanMatch.WORK_WIDTH)
             val stP = if (useStill && outer == null) rec.stillPose else null   // 静止画は輪郭の合わせ直しだけに使うので、外形が決まっていれば読まない
             if (stP != null) src.still(used[i], max(1, src.stillWidth(used[i]) / 1000))?.let { (sp, sw, sh) ->
@@ -331,9 +333,7 @@ object ScanFinish {
                 fixes[i] = ScanStillFix.fix(feats[i], ba.obs3d[i], pp, pw, ph, sp, sw, sh, kBa,
                     listOf(baP, ScanStill.transfer(baP, rec.pose, stP)), i.toLong())
             }
-            val s2 = pw.toDouble() / ScanMatch.WORK_WIDTH
-            val img = ScanRefine.undistortImg(pp, pw, ph, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                ba.k1, ba.k2, refW, Math.round(refW.toFloat() * ph / pw), posed(i))
+            val img = flat(pv, ba, posed(i), width = refW)
             progress("歪み取り・静止画の補正", doneU.incrementAndGet(), recs.size)
             img to col
         }
@@ -355,11 +355,9 @@ object ScanFinish {
         fun stillSample(k: Int) = if (src.stillWidth(used[k]) > 2 * ScanEdgeHull.SD_MAX_W - 100) 2 else 1
         val hiW = recs.indices.firstOrNull { stillOk(it) }?.let { src.stillWidth(used[it]) / stillSample(it) } ?: ck.width
         /** 写真 i を 1/sample で読み、歪みと明るさを直す */
-        fun load(i: Int, still: Boolean, sample: Int): ScanRefine.Img? = (if (still) raw.still(used[i], sample) else raw.preview(used[i], sample))?.let { (px, w, h) ->
-            if (still) ScanStillFix.applyLut(px, fixes[i]!!.lut!!)
-            val s2 = w.toDouble() / ScanMatch.WORK_WIDTH
-            ScanPhoto.apply(ScanRefine.undistortImg(px, w, h, ba.fx * s2, ba.fy * s2, (ba.cx + 0.5) * s2 - 0.5, (ba.cy + 0.5) * s2 - 0.5,
-                ba.k1, ba.k2, w, h, if (still) poseOf(i) else posed(i), if (still) zoomS(i) else zoomP(i), threads), gains, i)
+        fun load(i: Int, still: Boolean, sample: Int): ScanRefine.Img? = (if (still) raw.still(used[i], sample) else raw.preview(used[i], sample))?.let { p ->
+            if (still) ScanStillFix.applyLut(p.first, fixes[i]!!.lut!!)
+            ScanPhoto.apply(flat(p, ba, if (still) poseOf(i) else posed(i), if (still) zoomS(i) else zoomP(i), threads = threads), gains, i)
         }
         val texHi: (Int) -> ScanRefine.Img? = { i -> if (stillOk(i)) load(i, true, stillSample(i)) else load(i, false, 1) }
         // v0.85.0：貼り付けはプレビューを元の大きさ（静止画と同じ 1920×1080）で、同時の調整の姿勢で。

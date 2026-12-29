@@ -438,5 +438,4 @@ object ScanVeil {
             a = o }; return a }
     private fun gauss(A: Array<DoubleArray>): DoubleArray? { val n = A.size; for (c in 0 until n) { var p = c; for (r in c + 1 until n) if (abs(A[r][c]) > abs(A[p][c])) p = r; if (abs(A[p][c]) < 1e-12) return null; val t = A[p]; A[p] = A[c]; A[c] = t; for (r in 0 until n) if (r != c) { val k = A[r][c] / A[c][c]; for (j in c..n) A[r][j] -= k * A[c][j] } }; return DoubleArray(n) { A[it][n] / A[it][it] } }
     private fun dist(a: DoubleArray, b: DoubleArray) = sqrt((0..2).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

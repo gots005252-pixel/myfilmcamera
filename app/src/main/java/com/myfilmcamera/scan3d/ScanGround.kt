@@ -25,7 +25,7 @@ internal object ScanGround {
      * v0.124.0：判定できた写真のうち、地面が見えた写真の割合の下限（円柱のまわり以外）。2 枚だけで空けると、机の色に似たリンゴの底や縁を 4.7 万升も削った。
      * 円柱のまわりの狭いすき間は、見通せる写真がもともと少ないので枚数だけで決める（割合にすると水飲み場の手すりのすき間が埋まった）
      */
-    val SHARE = System.getProperty("s3d.share")?.toDouble() ?: 0.2
+    const val SHARE = 0.2
     /** 地面 y = a·x + b·z + c。pts：調整の 3D 点（x, y, z の並び）。近くの点が少なければ水平 */
     fun plane(pts: FloatArray?, center: FloatArray, floorY: Float): DoubleArray {
         val flat = doubleArrayOf(0.0, 0.0, floorY.toDouble()); if (pts == null) return flat

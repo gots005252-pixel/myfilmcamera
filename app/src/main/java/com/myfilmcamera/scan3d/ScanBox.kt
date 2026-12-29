@@ -40,7 +40,6 @@ object ScanBox {
             for (k in 0..2) c[t * 3 + k] = (p[a * 3 + k] + p[b * 3 + k] + p[e * 3 + k]) / 3.0
         }
         fun n(i: Int) = doubleArrayOf(planes[i][0], planes[i][1], planes[i][2])
-        fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
         val cosA = kotlin.math.cos(Math.toRadians(AXIS_DEG)); val sinA = kotlin.math.sin(Math.toRadians(AXIS_DEG))
         val order = planes.indices.sortedByDescending { pa[it] }
         // 軸：いちばん広い面と、それに直角ないちばん広い面から始め、同じ向きの面の平均（面積の重み）で直し、直交させる

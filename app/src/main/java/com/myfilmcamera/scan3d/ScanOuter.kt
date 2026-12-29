@@ -108,7 +108,6 @@ internal object ScanOuter {
         val a0 = cam(w0.c.p); val a1 = cam(c.p)
         return Moved(c.p, sqrt((0..2).sumOf { (a0[it] - a1[it]) * (a0[it] - a1[it]) }), s0, s1)
     }
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
     private fun observe(b: Box, view: Int, w: ScanRound.Seen, half: Int = 20, tabs: ArrayList<Pair<DoubleArray, DoubleArray>>? = null): List<Ob> { val nb0 = 2 * half + 1; val out = ArrayList<Ob>(); val p = DoubleArray(3); val q = DoubleArray(3); val e = DoubleArray(3)
         val mid = DoubleArray(3) { i -> (0..2).sumOf { k -> (b.pos[k][0] + b.pos[k][1]) / 2 * b.ax[k][i] } }; val c = w.c.p

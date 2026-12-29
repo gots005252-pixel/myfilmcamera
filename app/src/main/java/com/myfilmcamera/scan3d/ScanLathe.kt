@@ -256,14 +256,13 @@ object ScanLathe {
         // 箱の縦の角も、写真を動かせば「側面」に見えてしまう。回転体なら、底・縁・段の輪が一周の楕円として見えるはず
         val round = solid.h.indices.filter { it % 2 == 0 || it == solid.h.size - 1 }.let { l -> c.par(l.size) { k -> ring(vs, cs, solid.o, solid.d, solid.h[l[k]], solid.r[l[k]], 2.0) } }.max()
         log.append("輪の一致 %.2f\n".format(java.util.Locale.US, round)); if (round < MIN_RING) { log.append("輪が見えない（回転体ではない）\n"); return null }
-        if (System.getProperty("s3d.latheonly") == "1") return Result((0 until n).map { pose(c.cams[it].p) }, listOf(solid), emptyList(), 0.0, mesh(listOf(solid), emptyList(), 0.0, 0.0, null), log.toString())
         val cup = cup(vs, cs, solid, u, log); val bed = if (cup > 0) bed(vs, cs, solid, cup, u, log) else 0.0; val see = inner
         see?.let { log.append("透ける壁の内側 $it\n") }
         // 残りの輪郭：本体の像を隠して、別の回転体と、それにつながる棒・取っ手を探す
         val parts = ArrayList<Solid>(); val bars = ArrayList<ScanForms.Bar>()
         hide(c, vs, cs, listOf(solid)); try {
             extra(c, vs, cs, solid, box, size, u, floorY, top, log)?.let { e -> hide(c, vs, cs, listOf(solid, e)); val b = link(c, vs, cs, solid, e, u, log); if (b != null) { parts += e; bars += b } }
-            if (bars.isEmpty()) { hide(c, vs, cs, listOf(solid)); (if (System.getProperty("s3d.nohandle") == "1") null else handle(c, vs, cs, solid, u, log))?.let { bars += it } }
+            if (bars.isEmpty()) { hide(c, vs, cs, listOf(solid)); handle(c, vs, cs, solid, u, log)?.let { bars += it } }
         } finally { views.forEach { it.mask = null } }
         // 見いだした部品すべての輪郭で、写真をもう一度合わせる（取っ手・腕があると、軸のまわりの向きも決まる）
         if (bars.isNotEmpty()) { val p2 = Profile(solid.h, solid.r, solid.h); val a2 = Axis(solid.o, solid.d, 0.0); val on2 = BooleanArray(solid.h.size) { true }; val r2 = c.par(n) { k -> fit(views[k], c.cams[k], { cam -> outline(cam, a2, p2, on2, parts, bars) }, false, if (trust) 0.1 else 1.5, st) }
@@ -477,8 +476,6 @@ object ScanLathe {
 
     private fun pose(p: DoubleArray) = Pose(FloatArray(9) { p[it].toFloat() }, FloatArray(3) { p[9 + it].toFloat() })
     internal fun perp(d: DoubleArray) = ScanSurf.unit(ScanSurf.crossD(if (abs(d[0]) < 0.7) doubleArrayOf(1.0, 0.0, 0.0) else doubleArrayOf(0.0, 0.0, 1.0), d))
-    private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
     private fun rodrigues(x: Double, y: Double, z: Double): DoubleArray { val t = sqrt(x * x + y * y + z * z); if (t < 1e-12) return doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0); val a = x / t; val b = y / t; val c = z / t; val s = sin(t); val k = cos(t); val v = 1 - k
         return doubleArrayOf(k + a * a * v, a * b * v - c * s, a * c * v + b * s, a * b * v + c * s, k + b * b * v, b * c * v - a * s, a * c * v - b * s, b * c * v + a * s, k + c * c * v) }

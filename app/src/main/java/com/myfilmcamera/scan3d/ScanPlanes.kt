@@ -16,20 +16,20 @@ object ScanPlanes {
     const val GROW_DIST = 0.004f
     const val MAX_RMS = 0.003
     const val MIN_AREA = 0.0015          // 15 cm²
-    val ABSORB_DEG = System.getProperty("s3d.absdeg")?.toDouble() ?: 40.0
-    val ABSORB_DIST = System.getProperty("s3d.absdist")?.toDouble() ?: 0.010
+    const val ABSORB_DEG = 40.0
+    const val ABSORB_DIST = 0.010
     const val SNAP_MAX = 0.030   // 平面へ入れる判定（取り込み 10 mm・平らに 15 mm）で距離は決まる。島（とげ）は 13 mm ほど出ていた
-    val SNAP_MAX_EDGE = System.getProperty("s3d.snapedge")?.toDouble() ?: 0.030   // 稜・角（2〜3 平面）へは縁の欠けの分まで動かす
+    const val SNAP_MAX_EDGE = 0.030   // 稜・角（2〜3 平面）へは縁の欠けの分まで動かす
     const val CLIP_MIN = 0.0015
-    val CLIP_MAX = System.getProperty("s3d.clipmax")?.toDouble() ?: 0.012
-    val CLIP_BAND = System.getProperty("s3d.clipband")?.toDouble() ?: 0.015
-    val DENT_MAX = System.getProperty("s3d.dentmax")?.toDouble() ?: 0.012
+    const val CLIP_MAX = 0.012
+    const val CLIP_BAND = 0.015
+    const val DENT_MAX = 0.012
     const val DENT_MIN_DEG = 60.0
     const val DENT_MAX_DEG = 120.0
-    val MERGE_DEG = System.getProperty("s3d.mergedeg")?.toDouble() ?: 22.0
+    const val MERGE_DEG = 22.0
     val FLAT_AREA = 0.005
-    val FLAT_DEG = System.getProperty("s3d.flatdeg")?.toDouble() ?: 100.0
-    val FLAT_DIST = System.getProperty("s3d.flatdist")?.toDouble() ?: 0.015
+    const val FLAT_DEG = 100.0
+    const val FLAT_DIST = 0.015
     const val ISLAND_MAX_AREA = 0.006   // 60 cm²
     const val ISLAND_DEG = 45.0
     const val ISLAND_SPIKE_AREA = 0.002   // 20 cm²
@@ -353,8 +353,6 @@ object ScanPlanes {
     /** 点 x と三角形（頂点の位置の番号 a, b, c）の距離の 2 乗 */
     internal fun triDist2(x: DoubleArray, p: FloatArray, a: Int, b: Int, c: Int): Double {
         fun v(i: Int) = DoubleArray(3) { p[i + it].toDouble() }
-        fun dot(s: DoubleArray, t: DoubleArray) = s[0] * t[0] + s[1] * t[1] + s[2] * t[2]
-        fun sub(s: DoubleArray, t: DoubleArray) = DoubleArray(3) { s[it] - t[it] }
         val A = v(a); val B = v(b); val C = v(c); val ab = sub(B, A); val ac = sub(C, A); val ap = sub(x, A); val n = ScanSurf.crossD(ab, ac); val nn = dot(n, n)
         if (nn > 1e-20) { val g = dot(ScanSurf.crossD(ab, ap), n) / nn; val h = dot(ScanSurf.crossD(ap, ac), n) / nn; if (g >= 0 && h >= 0 && g + h <= 1) return dot(ap, n).let { it * it / nn } }
         fun seg(s: DoubleArray, t: DoubleArray): Double { val d = sub(t, s); val w = (dot(sub(x, s), d) / (dot(d, d) + 1e-18)).coerceIn(0.0, 1.0); return (0..2).sumOf { (s[it] + w * d[it] - x[it]).let { q -> q * q } } }
@@ -422,7 +420,6 @@ object ScanPlanes {
 
     /** x を平面へ（1 つ）、交線へ（2 つ、角度が開いているとき）、交点へ（3 つ） */
     private fun snap(x: DoubleArray, ps: List<DoubleArray>): DoubleArray? {
-        fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
         val use = ArrayList<DoubleArray>()
         for (pl in ps) { if (use.all { abs(dot(it, pl)) < 0.9 }) use += pl; if (use.size == 3) break }
         if (use.size >= 3) {

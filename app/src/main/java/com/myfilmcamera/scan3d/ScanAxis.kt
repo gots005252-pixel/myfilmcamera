@@ -25,8 +25,6 @@ object ScanAxis {
 
     private const val MIN_W = 3.0   // 円の重み（回数×見つかる割合、面に載っていれば 2 倍）の下限
 
-    private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
 
     fun find(segs: List<ScanFace.Seg>, faces: List<ScanFace.Face>, circles: List<Circle>): List<Axis> = prisms(segs, faces) + pyramids(faces) + revolved(faces, circles)

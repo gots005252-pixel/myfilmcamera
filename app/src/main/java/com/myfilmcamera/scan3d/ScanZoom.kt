@@ -200,6 +200,5 @@ object ScanZoom {
         for (x in z.positions) pos.add(x); for (c in z.colors) col.add(c); for (x in z.indices) idx.add(x + n); repeat(z.triangleCount) { ids.add(-1) }; n += z.vertexCount
         val r = Mesh(pos.toArray(), FloatArray(n * 3), col.toArray(), FloatArray(n) { 1f }, idx.toArray()); ScanSimplify.vertexNormals(r); return r to plane?.let { ids.toArray() } }
 
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 

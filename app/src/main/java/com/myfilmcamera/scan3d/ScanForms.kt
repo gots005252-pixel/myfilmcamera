@@ -445,7 +445,7 @@ class ScanForms {
         val hh = b.h1 - b.h0; val rm = max(b.r0, b.r1); if (hh < 0.03) return null
         val lo = doubleArrayOf(-99.0, -0.1, 0.4, 0.012, -0.3, 0.012, 0.3, 0.002, 0.002); val hi = doubleArrayOf(99.0, 0.6, 1.05, 2 * rm, 0.8, 2 * rm, 1.4, 0.014, 0.014)
         val cand = ArrayList<Pair<Double, DoubleArray>>()
-        for (f in 0 until 36) if (System.getProperty("s3d.nobar") == null || f !in 25..36) for (e in doubleArrayOf(0.6, 0.9, 1.3)) for (h in arrayOf(doubleArrayOf(0.15, 0.85), doubleArrayOf(0.35, 0.9), doubleArrayOf(0.1, 0.65))) {
+        for (f in 0 until 36) for (e in doubleArrayOf(0.6, 0.9, 1.3)) for (h in arrayOf(doubleArrayOf(0.15, 0.85), doubleArrayOf(0.35, 0.9), doubleArrayOf(0.1, 0.65))) {
             val v = doubleArrayOf(f * PI / 18, h[0], h[1], e * rm, h[0], e * rm, h[1], 0.005, 0.005); cand += fitBar(b, v, ks, 24.0, 12) to v }
         var best = 0.0; var bv: DoubleArray? = null; val step0 = doubleArrayOf(0.08, 0.08, 0.08, 0.008, 0.12, 0.008, 0.12, 0.0015, 0.0015)
         for ((_, v0) in cand.sortedByDescending { it.first }.take(8)) {
@@ -454,7 +454,7 @@ class ScanForms {
                 repeat(14) { var up = false; for (i in v.indices) for (g in doubleArrayOf(1.0, -1.0)) { val w = v.copyOf(); w[i] = (w[i] + g * st[i]).coerceIn(lo[i], hi[i]); val t = fitBar(b, w, ks, sig, 14); if (t > s) { s = t; w.copyInto(v); up = true } }; if (!up) for (i in st.indices) st[i] *= 0.6 } }
             val s = fitBar(b, v, ks, 8.0, 20); if (s > best) { best = s; bv = v }
         }
-        last = best; if (System.getProperty("s3d.bar") != null) for (f in 0 until 36) println("%d %.2f".format(f * 10, cand.filter { it.second[0] == f * PI / 18 }.maxOf { it.first }))
+        last = best;
         return if (best > MIN_BAR && bv!![2] - bv[1] > 0.25) barOf(b, bv, 20, best) else null
     }
     /** 記録用：直近の所要 */
@@ -483,8 +483,6 @@ class ScanForms {
         fun wire(b: Bar): List<Pair<DoubleArray, DoubleArray>> { val out = ArrayList<Pair<DoubleArray, DoubleArray>>(); val n = b.path.size
             for (i in 0 until n) for (j in 0 until 12) { if (i % 2 == 0) out += b.at(i, j * PI / 6) to b.at(i, (j + 1) * PI / 6); if (i < n - 1 && j % 2 == 0) out += b.at(i, j * PI / 6) to b.at(i + 1, j * PI / 6) }; return out }
 
-        private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-        private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
         private fun len(a: DoubleArray) = sqrt(dot(a, a))
         private fun toSeg(x: DoubleArray, a: DoubleArray, b: DoubleArray): Double { val d = sub(b, a); val t = (dot(sub(x, a), d) / (dot(d, d) + 1e-12)).coerceIn(0.0, 1.0); return len(DoubleArray(3) { x[it] - a[it] - t * d[it] }) }
 

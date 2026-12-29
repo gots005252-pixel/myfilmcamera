@@ -125,5 +125,4 @@ internal object ScanNet {
             repeat(3) { for (q in lo..hi) { val y = c0 + q * st; val z = solve(y) ?: continue; if (bs == null || z.second > bs!!.second) { bs = z; by = y } }; c0 = by; st /= 5; lo = -5; hi = 5 }
             return bs?.let { Placed(mid, it.first, by, it.second, qs.size) }
     }
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

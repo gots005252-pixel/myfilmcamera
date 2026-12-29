@@ -165,7 +165,6 @@ object ScanFront {
     /** 面の三角形の向きが n と同じなら 1、逆なら −1（箱の面の作りに合わせる） */
     private fun facing(m: Mesh, plane: IntArray, id: Int, n: DoubleArray): Double { var s = 0.0; val p = m.positions; for (t in 0 until m.triangleCount) if (plane[t] == id) { val a = m.indices[t * 3] * 3; val b = m.indices[t * 3 + 1] * 3; val c = m.indices[t * 3 + 2] * 3; s += dot(ScanSurf.crossD(DoubleArray(3) { (p[b + it] - p[a + it]).toDouble() }, DoubleArray(3) { (p[c + it] - p[a + it]).toDouble() }), n) }; return if (s >= 0) 1.0 else -1.0 }
 
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
     private fun len(a: DoubleArray) = sqrt(dot(a, a))
     private const val SEG = 72
 }

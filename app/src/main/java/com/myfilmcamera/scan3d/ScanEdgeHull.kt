@@ -19,7 +19,7 @@ import kotlin.math.sqrt
  *  1) 写真（1920 幅、静止画は 3840 幅）に今の形を描いて輪郭を取り、輪郭の法線に沿って ±R_PX の範囲で
  *     「内側は物の色・外側は背景の色」が一番よく分かれる位置（色の 3 次元ヒストグラムの対数尤度比の累積）を探し、
  *     明るさの勾配の山で 1 画素以下に合わせる。確かでない所（色が分かれない・写真の端・まわりと食い違う）は削らない。
- *  2) ボクセルごとに写真の符号つき距離（mm）の小さい 3 つ v1 ≤ v2 ≤ v3 を持ち、値 = max(v2, v3 − DELTA_MM)（v0.81.0、SKIP）。
+ *  2) ボクセルごとに写真の符号つき距離（mm）の小さい 3 つ v1 ≤ v2 ≤ v3 を持ち、値 = max(v2, v3 − DELTA_MM)（v0.81.0）。
  *     一番深く削る 1 枚は外し、残りの 1 枚だけが深く削る所は DELTA_MM までに抑える。
  * 手元（Python の試作、233852）：側面 符号つき中央値 +0.1〜+0.2 mm、|誤差| の p90 2.3〜3.0 mm。
  */
@@ -30,11 +30,10 @@ object ScanEdgeHull {
     const val SD_MAX_W = 1920     // 符号つき距離を作る画像の幅の上限
     @Volatile var lastLog = ""
     /**
-     * v0.81.0：一番小さい 1 枚を外し、2・3 番目で max(v2, v3 − DELTA_MM)（-Ds3d.ehskip=0 で v0.80.0 の max(v1, v2 − DELTA_MM)）。
+     * v0.81.0：一番小さい 1 枚を外し、2・3 番目で max(v2, v3 − DELTA_MM)（v0.80.0 は max(v1, v2 − DELTA_MM)）。
      * 側面は真横に近い写真が多く、その中の最小を取ると輪郭の誤差の内側の端を拾って細る（実機 201239：幅 132.9→135.1／実寸 136、
      * 側面の符号つき中央値 −1.1/−1.6→−0.2/−0.7 mm、p90 3.6/5.2→3.3/3.6、天面 p90 2.2→1.8）。201239 の 1 スキャンでの判断
      */
-    val SKIP = System.getProperty("s3d.ehskip")?.toIntOrNull() ?: 1
 
     class Snap(val sd: FloatArray, val w: Int, val h: Int, val scale: Float, val conf: Float, val offMed: Float)
 
@@ -286,7 +285,7 @@ object ScanEdgeHull {
         for (bi in 0 until B) {
             if (v2[bi] == Float.MAX_VALUE) continue
             val id = band[bi]; val y = (id / nx) % ny
-            var r = if (SKIP == 0 || v3[bi] == Float.MAX_VALUE) max(v1[bi], v2[bi] - DELTA_MM) else max(v2[bi], v3[bi] - DELTA_MM)
+            var r = if (v3[bi] == Float.MAX_VALUE) max(v1[bi], v2[bi] - DELTA_MM) else max(v2[bi], v3[bi] - DELTA_MM)
             r = min(r, ((y + lo[1]) * voxel - floorY) * 1000f)
             out[id] = r; changed++
         }

@@ -24,7 +24,7 @@ object ScanMatch {
     const val CONTRAST = 0.02
     const val EPI_PX = 16.0
     /** 弱い点の下限（物の範囲だけ）。姿勢には使わず、決まった姿勢で後から足す（ScanJointBA.extend） */
-    val CONTRAST_IN = System.getProperty("s3d.cin")?.toDouble() ?: 0.005
+    const val CONTRAST_IN = 0.005
     private const val CELL = 16
 
     class Features(val kp: FloatArray, des: FloatArray, val width: Int, val height: Int) {

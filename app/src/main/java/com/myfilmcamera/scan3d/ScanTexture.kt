@@ -29,21 +29,21 @@ object ScanTexture {
     const val SMOOTH_ITERS = 10
     const val SMOOTH_BONUS = 1.0f       // 隣と同じ写真 1 辺ごとの得点の上乗せ（v0.83.0：0.6 → 1.0）
     const val REGION_DEG = 25f          // 平らな面とみなす法線の角度（v0.84.0）
-    val SIL_PEN = System.getProperty("s3d.silpen")?.toDouble() ?: 0.8
+    const val SIL_PEN = 0.8
     const val BAND_MAX_PX = 12f        // imgs（約 576 幅）の画素。約 1 cm
     const val BAND_TOL = 28
     const val TILT_W = 4.0                // 平らな面の写真の傾き（tan）に掛ける
     const val REGION_LUM_SCALE = 8.0
-    val BAND_SCALE = System.getProperty("s3d.bandscale")?.toFloat() ?: 1.5f
+    const val BAND_SCALE = 1.5f
     const val REGION_MERGE_DEG = 30.0
     const val REGION_COVER = 0.95       // 面の面積のこれ以上を写す写真があれば面全体を 1 枚に
     const val REGION_MIN_TRIS = 8
     val DBG = System.getProperty("s3d.texdbg") == "1"
     const val SMALL_CHART = 3           // これ以下の三角形の切れ端は隣の写真へ寄せる（v0.83.0）
-    val LUM_SIGMA = System.getProperty("s3d.lumsig")?.toFloat() ?: 15f           // 明るさの多数決：中央値からのずれ（0〜255）の幅（v0.83.0）
+    const val LUM_SIGMA = 15f           // 明るさの多数決：中央値からのずれ（0〜255）の幅（v0.83.0）
     const val SEAM_W = 1.0              // 境目のならし：境目で色を合わせる重み
     const val LEVEL_SMOOTH_W = 0.2      // 　　　　　　　切れ端の中で補正をなめらかにする重み
-    val LEVEL_ANCHOR_W = System.getProperty("s3d.anchor")?.toDouble() ?: 0.2     // 　　　　　　　写真の中央値の色に寄せる重み
+    const val LEVEL_ANCHOR_W = 0.2     // 　　　　　　　写真の中央値の色に寄せる重み
     const val COLOR_MIN_VIEWS = 3
     const val COLOR_OUTLIER_MIN = 25f   // 平均色（0〜255）の中央値からのずれがこれ未満なら外れ値にしない
     const val COLOR_OUTLIER_SCORE = 0.05f

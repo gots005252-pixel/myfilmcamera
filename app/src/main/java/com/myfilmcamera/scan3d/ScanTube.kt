@@ -66,5 +66,4 @@ object ScanTube {
             k = 0; for (q in 0 until l) { while (z[k + 1] < q) k++; d[o + q * st[ax]] = (q - v[k]) * (q - v[k]).toFloat() + f[v[k]] } } }
         for (i in d.indices) d[i] = sqrt(d[i]); return d }
     private fun dist(a: DoubleArray, b: DoubleArray) = sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]))
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }

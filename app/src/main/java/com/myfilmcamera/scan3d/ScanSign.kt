@@ -81,6 +81,4 @@ object ScanSign {
     private fun inside(im: ScanRefine.Img, p: DoubleArray): Boolean { val o = FloatArray(3); im.pose.toCam(p[0].toFloat(), p[1].toFloat(), p[2].toFloat(), o); if (o[2] < 0.05f) return false; val u = im.k.fx * o[0] / o[2] + im.k.cx; val v = im.k.fy * o[1] / o[2] + im.k.cy; return u > -0.15f * im.w && v > -0.15f * im.h && u < 1.15f * im.w && v < 1.15f * im.h }
     private fun bil(p: IntArray, w: Int, h: Int, u0: Float, v0: Float): Int { val u = u0.coerceIn(0f, w - 1.001f); val v = v0.coerceIn(0f, h - 1.001f); val x = u.toInt(); val y = v.toInt(); val a = u - x; val b = v - y; val i = y * w + x; val c0 = p[i]; val c1 = p[i + 1]; val c2 = p[i + w]; val c3 = p[i + w + 1]; var o = 0
         for (s in intArrayOf(16, 8, 0)) { val e = (((c0 shr s) and 255) * (1 - a) + ((c1 shr s) and 255) * a) * (1 - b) + (((c2 shr s) and 255) * (1 - a) + ((c3 shr s) and 255) * a) * b; o = (o shl 8) or (e + 0.5f).toInt() }; return o }
-    private fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
-    private fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
