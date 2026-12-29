@@ -41,7 +41,7 @@ object ScanVeil {
             Frame(n, DoubleArray(3) { c[0] * ex[it] + c[1] * ey[it] + z * n[it] }, ex, ey, (r[0].second - r[0].first) / 2, (r[1].second - r[1].first) / 2, 0.012, min(0.06, 0.6 * t)) }
     }
 
-    fun run(mesh: Mesh, plane: IntArray?, frames: List<Frame>, poses: List<Pose>, hi: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder, rims: List<DoubleArray> = emptyList()): Out? {
+    fun run(mesh: Mesh, plane: IntArray?, frames: List<Frame>, poses: List<Pose>, hi: (Int) -> ScanImg?, threads: Int, log: StringBuilder, rims: List<DoubleArray> = emptyList()): Out? {
         var m = mesh; var pl = plane; val out = ArrayList<Layer>()
         for ((i, f) in frames.withIndex()) {
             val pick = views(f, poses); if (pick.size < MIN_VIEWS) { log.append("透ける層 面 $i 写真不足 ${pick.size}\n"); continue }
@@ -61,7 +61,7 @@ object ScanVeil {
     }
 
     /** 写真 1 枚を、基準の面（高さ 0）の細かい格子（間隔 q）へ写したもの。奥や手前も写るよう、まわりを広げる */
-    private class View(f: Frame, im: ScanRefine.Img, val q: Double) {
+    private class View(f: Frame, im: ScanImg, val q: Double) {
         private val c = DoubleArray(3) { im.pose.t[it] - f.o[it] }
         val cu = dot(c, f.ex); val cv = dot(c, f.ey); val ch = dot(c, f.n)
         private val pad = 0.35 * max(f.hu, f.hv)

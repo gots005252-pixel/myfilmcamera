@@ -81,7 +81,7 @@ object ScanRelief {
     private class G(val w: Int, val h: Int, val g: FloatArray, val k: Intrinsics, val pose: Pose)
 
     /** 高解像度の写真を WORK_W へ縮める（灰色だけ） */
-    private fun shrink(im: ScanRefine.Img): G {
+    private fun shrink(im: ScanImg): G {
         if (im.w <= WORK_W) return G(im.w, im.h, im.gray, im.k, im.pose)
         val s = im.w.toDouble() / WORK_W; val ow = WORK_W; val oh = (im.h / s).toInt()
         val out = FloatArray(ow * oh); val r = max(1, s.toInt())
@@ -99,7 +99,7 @@ object ScanRelief {
      * mesh・plane：ScanPlanes の結果（三角形ごとの平面の番号、−1 は平面なし）、planes：(nx, ny, nz, d)。
      * poses：写真ごとの姿勢（選ぶため）、hi：写真の読み込み（null なら飛ばす）
      */
-    fun measure(mesh: Mesh, plane: IntArray, planes: List<DoubleArray>, hull: Mesh, poses: List<Pose>, box: Boolean = false, hi: (Int) -> ScanRefine.Img?): List<Map> {
+    fun measure(mesh: Mesh, plane: IntArray, planes: List<DoubleArray>, hull: Mesh, poses: List<Pose>, box: Boolean = false, hi: (Int) -> ScanImg?): List<Map> {
         val log = StringBuilder(); val out = ArrayList<Map>()
         val p = mesh.positions; val F = mesh.indices
         val cache = HashMap<Int, G?>()

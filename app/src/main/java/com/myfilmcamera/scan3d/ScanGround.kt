@@ -10,7 +10,7 @@ import kotlin.math.sqrt
 /**
  * v0.119.0：地面が見えている視線で空間を空ける（Android に依存しない）。
  *
- * 深度の取れない所は「見通せない＝中身」として埋まる（ScanRefine.carve）。手すりと石の間は幅 13 画素ほどで、奥の地面の深度が隣の写真との一致検査で落ち、埋まったままだった。
+ * 深度の取れない所は「見通せない＝中身」として埋まる（ScanField.carve）。手すりと石の間は幅 13 画素ほどで、奥の地面の深度が隣の写真との一致検査で落ち、埋まったままだった。
  * 地面は平面と分かっているので、深さを探さずに確かめられる：
  *  1) 全部の写真を地面へ写し、升ごとの中央値で「地面の見本」を作る（物に隠れた写真は少数なので消える）
  *  2) 写真の画素のまわり 7×7 が、その視線の先の見本と合えば（相関 MIN_NCC 以上）、カメラから地面までは空いている
@@ -73,7 +73,7 @@ internal object ScanGround {
     class Seen private constructor(private val looks: List<Look?>, private val floor: Floor, private val threads: Int, val log: String) {
         companion object {
             /** load：歪みを除いた写真（960 幅前後） */
-            fun of(count: Int, load: (Int) -> ScanRefine.Img?, pl: DoubleArray, center: FloatArray, threads: Int): Seen = pool(threads) { par ->
+            fun of(count: Int, load: (Int) -> ScanImg?, pl: DoubleArray, center: FloatArray, threads: Int): Seen = pool(threads) { par ->
                 val g = (2 * HALF / CELL).toInt(); val x0 = center[0] - HALF; val z0 = center[2] - HALF
                 // 1) 見本
                 val pick = (0 until min(count, SAMPLES)).map { it * count / min(count, SAMPLES) }
@@ -123,16 +123,16 @@ internal object ScanGround {
             best * (c * 100.0) * (c * 100.0) * (c * 100.0) }
     }
 
-    private fun look(im: ScanRefine.Img, ref: FloatArray, g: Int, x0: Float, z0: Float, pl: DoubleArray, fl: Floor): Look {
+    private fun look(im: ScanImg, ref: FloatArray, g: Int, x0: Float, z0: Float, pl: DoubleArray, fl: Floor): Look {
         val w = im.w; val h = im.h; val N = w * h; val s = FloatArray(N); val ok = FloatArray(N); val r = im.pose.r; val t = im.pose.t; val bk = IntArray(N) { -1 }; val hh = t[1] - pl[0] * t[0] - pl[1] * t[2] - pl[2]
         for (y in 0 until h) for (x in 0 until w) { val a = (x + im.k.centerOffset - im.k.cx) / im.k.fx; val b = (y + im.k.centerOffset - im.k.cy) / im.k.fy; val dx = r[0] * a + r[1] * b + r[2]; val dy = r[3] * a + r[4] * b + r[5]; val dz = r[6] * a + r[7] * b + r[8]
             val den = dy - pl[0] * dx - pl[1] * dz; if (den > -1e-3) continue; val k = (-hh / den).toFloat(); if (k < 0) continue
             val u = (t[0] + k * dx - x0) / CELL - 0.5f; val v = (t[2] + k * dz - z0) / CELL - 0.5f; if (u < 0 || v < 0 || u >= g - 1 || v >= g - 1) continue; val q = v.toInt() * g + u.toInt(); if (ref[q] == 0f || ref[q + 1] == 0f || ref[q + g] == 0f || ref[q + g + 1] == 0f) continue
             s[y * w + x] = bi(ref, g, u, v); ok[y * w + x] = 1f; bk[y * w + x] = fl.id((t[0] + k * dx).toDouble(), (t[2] + k * dz).toDouble()) }
-        val W1 = w + 1; val sz = W1 * (h + 1); fun sum(f: (Int) -> Float) = DoubleArray(sz).also { ScanRefine.integral(FloatArray(N) { f(it) }, w, h, it) }
+        val W1 = w + 1; val sz = W1 * (h + 1); fun sum(f: (Int) -> Float) = DoubleArray(sz).also { ScanImg.integral(FloatArray(N) { f(it) }, w, h, it) }
         val A = ((2 * R + 1) * (2 * R + 1)).toDouble(); val i1 = sum { im.gray[it] }; val i2 = sum { im.gray[it] * im.gray[it] }; val s1 = sum { s[it] }; val s2 = sum { s[it] * s[it] }; val c1 = sum { s[it] * im.gray[it] }; val o1 = sum { ok[it] }; val g0 = ByteArray(N); val l = Look(w, h, im.k, im.pose)
-        for (y in R until h - R) for (x in R until w - R) { if (ScanRefine.box(o1, W1, x, y, R) < A - 0.5) continue; val a = ScanRefine.box(i1, W1, x, y, R); val b = ScanRefine.box(s1, W1, x, y, R); val va = ScanRefine.box(i2, W1, x, y, R) - a * a / A; val vb = ScanRefine.box(s2, W1, x, y, R) - b * b / A; if (vb < MIN_VAR * A) continue; l.tex.set(y * w + x); if (va < MIN_VAR * A) continue
-            if ((ScanRefine.box(c1, W1, x, y, R) - a * b / A) / sqrt(va * vb) >= MIN_NCC) g0[y * w + x] = 1 }
+        for (y in R until h - R) for (x in R until w - R) { if (ScanImg.box(o1, W1, x, y, R) < A - 0.5) continue; val a = ScanImg.box(i1, W1, x, y, R); val b = ScanImg.box(s1, W1, x, y, R); val va = ScanImg.box(i2, W1, x, y, R) - a * a / A; val vb = ScanImg.box(s2, W1, x, y, R) - b * b / A; if (vb < MIN_VAR * A) continue; l.tex.set(y * w + x); if (va < MIN_VAR * A) continue
+            if ((ScanImg.box(c1, W1, x, y, R) - a * b / A) / sqrt(va * vb) >= MIN_NCC) g0[y * w + x] = 1 }
         for (y in 1 until h - 1) for (x in 1 until w - 1) { val i = y * w + x; if (g0[i].toInt() == 0) continue; l.near.set(i); if (g0[i - 1] + g0[i + 1] + g0[i - w] + g0[i + w] + g0[i - w - 1] + g0[i - w + 1] + g0[i + w - 1] + g0[i + w + 1] == 8) l.sure.set(i) }
         val tot = IntArray(NB * NB); val hit = IntArray(NB * NB); var i = l.tex.nextSetBit(0); while (i >= 0) { val b = bk[i]; if (b >= 0) { tot[b]++; if (g0[i].toInt() == 1) hit[b]++ }; i = l.tex.nextSetBit(i + 1) }
         synchronized(fl) { for (b in tot.indices) { fl.tot[b] += tot[b]; fl.hit[b] += hit[b] } }; return l

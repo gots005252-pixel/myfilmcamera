@@ -42,7 +42,7 @@ object SpineTest {
             for (sq in listOf(false, true)) { val d = tube(arc(0.05 + 0.002 * k, 100.0), 0.0017 * (50 + 2 * k), 0.007, 0.001, k, sq); if (ScanSpine.find(d.first, d.second, vox).none { it.kind == ScanSpine.Kind.ARC && abs(it.bend - 0.05 - 0.002 * k) < 0.1 * it.bend }) miss++ } }
         println("20 通り：板・箱での誤り $bad/80、曲がった管・角棒の見落とし $miss/40")
         for (f in a) { val inp = DataInputStream(File(f).inputStream().buffered()); val voxel = inp.readFloat(); val floorY = inp.readFloat(); val lo = IntArray(3) { inp.readInt() }; val n = IntArray(3) { inp.readInt() }; val fe = FloatArray(n[0] * n[1] * n[2]) { inp.readFloat() }
-            val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = voxel, voxelMaxM = voxel, depthMaxM = 3f, maxVoxels = 8_000_000), floatArrayOf(0f, 0f, 0f), 0.3f); ScanRefine.writeField(t, fe, lo, n)
+            val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = voxel, voxelMaxM = voxel, depthMaxM = 3f, maxVoxels = 8_000_000), floatArrayOf(0f, 0f, 0f), 0.3f); ScanField.writeField(t, fe, lo, n)
             val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT); println("実物 $f（床 $floorY）→ " + ScanSpine.find(m.positions, m.normals, 0.003).joinToString(" | ")) }
         println("--- 写真の弧から")
         fun edge(r: Double, z: Double, a0: Int, a1: Int, c: Double = 0.0) = ScanSpine.ArcEdge(doubleArrayOf(c, 0.0, z), doubleArrayOf(0.0, 0.0, 1.0), r, (a0..a1 step 11).map { doubleArrayOf(c + r * cos(Math.toRadians(it.toDouble())), r * sin(Math.toRadians(it.toDouble())), z) }, (a1 - a0) / 360.0, 10.0)

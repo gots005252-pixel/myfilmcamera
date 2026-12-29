@@ -24,7 +24,7 @@ object ScanSil {
     @Volatile var lastLog = ""
 
     /** 中身（solid、x 速い順）を写真に描いた物の形（0/1） */
-    fun project(solid: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, im: ScanRefine.Img): ByteArray {
+    fun project(solid: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, im: ScanImg): ByteArray {
         val m = ByteArray(im.w * im.h); val c = FloatArray(3)
         val r = max(1, Math.round(voxel * im.k.fx / 0.4f / 2f)) // ボクセルの見かけの半径（0.4 m 先として）
         // v0.126.0：表から 2 升より深い中身は、手前の升の下に隠れて印を変えないので写さない
@@ -71,7 +71,7 @@ object ScanSil {
     }
 
     /** 写真から物を切り抜く（0/1）。init は手がかり */
-    fun segment(im: ScanRefine.Img, init: ByteArray, seen: ByteArray): ByteArray {
+    fun segment(im: ScanImg, init: ByteArray, seen: ByteArray): ByteArray {
         val w = im.w; val h = im.h
         // 物の奥：確かめた面を描いて穴を閉じ、少し縮めたもの（今の中身の余分な所を含めない）
         val core = morph(morph(morph(seen, w, h, 6), w, h, -6 - ERODE), w, h, 0).also { for (i in it.indices) if (init[i].toInt() == 0) it[i] = 0 }
@@ -140,7 +140,7 @@ object ScanSil {
      * 輪郭による削り出し。solid（今の中身）を手がかりに切り抜き、物が全部写った写真で削る。
      * 戻り値：残すボクセル（solid の内側だけ）。使える写真が MIN_FULL 枚未満なら null（使わない）
      */
-    fun carve(solid: BooleanArray, seen: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, threads: Int): BooleanArray? {
+    fun carve(solid: BooleanArray, seen: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanImg>, threads: Int): BooleanArray? {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         val masks = try {
             imgs.map { im -> pool.submit<ByteArray?> {
@@ -193,11 +193,11 @@ object ScanSil {
     const val GROW_TRIES = 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
     const val GROW_TOUCH_MIN = 8     // 帯に接してよい画素数
     const val GROW_TOUCH_FRAC = 0.5f // 〃 物の面積の平方根に対する割合
-    @Volatile var dumpHook: ((Int, ScanRefine.Img, ByteArray, ByteArray, ByteArray?) -> Unit)? = null
+    @Volatile var dumpHook: ((Int, ScanImg, ByteArray, ByteArray, ByteArray?) -> Unit)? = null
     const val HULL_FG_FRAC = 0.1f // 確かな物・背景の幅＝手がかりの面積の平方根 × これ（6〜30 px、横 720）
 
     /** GrabCut で物を切り抜く（0/1）。init は手がかり（物のおおよその形）。手がかりが写真の縁に触れていれば null */
-    fun cutMask(im: ScanRefine.Img, init: ByteArray, prior: ByteArray = init): ByteArray? {
+    fun cutMask(im: ScanImg, init: ByteArray, prior: ByteArray = init): ByteArray? {
         val w = im.w; val h = im.h
         val area = init.count { it.toInt() == 1 }
         if (area < 300) return null
@@ -260,7 +260,7 @@ object ScanSil {
      * 輪郭の交わり：格子のボクセルのうち、物が全部写った写真の MIN_FULL 枚以上に写り、輪郭の外に写ったのが VOTES 枚未満のもの。
      * yMin より下（床）は含めない。使える写真が MIN_FULL 枚未満なら null
      */
-    fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, yMin: Int, threads: Int, extra: BooleanArray? = null): BooleanArray? {
+    fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanImg>, yMin: Int, threads: Int, extra: BooleanArray? = null): BooleanArray? {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         val prior = columnFill(init, nx, ny, nz, max(0, yMin)).also { pr -> extra?.let { e -> for (i in pr.indices) if (e[i]) pr[i] = true } }
         val masks = try {
@@ -356,7 +356,7 @@ object ScanSil {
      * 最小値（＝交わりそのもの）は写真ごとの雑音で必ず小さく偏る（極値の偏り。実機 203446 で −1.6 mm）ので、接する写真の平均でならす。
      * 床の面も 1 枚の輪郭とみなし min(値, 床からの高さ) とする。+ が物の中。写真が MIN_FULL 枚未満のボクセルは −10。
      */
-    fun field(hull0: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanRefine.Img>, floorY: Float, threads: Int): FloatArray? {
+    fun field(hull0: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanImg>, floorY: Float, threads: Int): FloatArray? {
         val masks = lastMasks ?: return null; val good = lastGood ?: return null
         val out = FloatArray(nx * ny * nz); val rim = ByteArray(nx * ny * nz)
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))

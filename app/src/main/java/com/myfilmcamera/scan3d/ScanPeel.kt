@@ -26,7 +26,7 @@ object ScanPeel {
     @Volatile var lastLog = ""
 
     /** f（mm、+ が中）を書き換える。solid(id)＝測れた面かその裏（削らない）。戻り値は削った升の数 */
-    fun run(f: FloatArray, lo: IntArray, n: IntArray, voxel: Float, floorY: Float, imgs: List<ScanRefine.Img>, threads: Int, sure: (Int) -> Boolean, others: Mesh? = null, mesh: () -> Mesh): Int {
+    fun run(f: FloatArray, lo: IntArray, n: IntArray, voxel: Float, floorY: Float, imgs: List<ScanImg>, threads: Int, sure: (Int) -> Boolean, others: Mesh? = null, mesh: () -> Mesh): Int {
         val nx = n[0]; val ny = n[1]; val nz = n[2]; val out = -0.7f * voxel * 1000f; var total = 0; var first = 0; val sb = StringBuilder("peel"); var thr = 0f
         val pool = Executors.newFixedThreadPool(max(1, threads))
         try { val front = others?.let { o -> imgs.map { im -> pool.submit<FloatArray?> { ScanCap.zbuffer(o, im, true) } }.map { it.get() } }
@@ -55,11 +55,11 @@ object ScanPeel {
     private inline fun near(q: Int, nx: Int, ny: Int, sure: (Int) -> Boolean): Boolean { for (dz in -1..1) for (dy in -1..1) for (dx in -1..1) if (sure(q + dx + nx * (dy + ny * dz))) return true; return false }
 
     /** まわりの物（看板など）が手前にある画素か。粗い面なので 3 画素の余裕を見る */
-    private fun hidden(zb: FloatArray?, im: ScanRefine.Img, u: Int, w: Int, z: Float): Boolean { if (zb == null) return false
+    private fun hidden(zb: FloatArray?, im: ScanImg, u: Int, w: Int, z: Float): Boolean { if (zb == null) return false
         for (y in max(0, w - 3)..min(im.h - 1, w + 3)) for (x in max(0, u - 3)..min(im.w - 1, u + 3)) if (zb[y * im.w + x] < 0.985f * z) return true; return false }
 
     /** 頂点ごとの、見えている写真どうしの色のばらつき（中央値からのずれの中央値、RGB の和）。見える写真が足りなければ −1 */
-    private fun spread(m: Mesh, imgs: List<ScanRefine.Img>, front: List<FloatArray?>?, pool: java.util.concurrent.ExecutorService, threads: Int): FloatArray {
+    private fun spread(m: Mesh, imgs: List<ScanImg>, front: List<FloatArray?>?, pool: java.util.concurrent.ExecutorService, threads: Int): FloatArray {
         val nv = m.vertexCount; val p = m.positions; val no = m.normals; val K = imgs.size; val col = Array(K) { IntArray(0) }
         imgs.indices.map { k -> pool.submit { val im = imgs[k]; val o = IntArray(nv) { -1 }; val zb = ScanCap.zbuffer(m, im); val c = FloatArray(3)
             if (zb != null) for (v in 0 until nv) {

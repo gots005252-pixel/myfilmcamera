@@ -29,7 +29,7 @@ object ScanBake {
     private val DX = intArrayOf(1, 1, 0, -1, -1, -1, 0, 1); private val DY = intArrayOf(0, 1, 1, 1, 0, -1, -1, -1)
     const val MIN_COS = 0.22f; const val SIGMA = 13f; private const val PAD = 3
 
-    fun run(ps: List<Patch>, imgs: List<ScanRefine.Img>, hiScale: Float, hi: ((Int) -> ScanRefine.Img?)?, threads: Int): ScanTexture.Result {
+    fun run(ps: List<Patch>, imgs: List<ScanImg>, hiScale: Float, hi: ((Int) -> ScanImg?)?, threads: Int): ScanTexture.Result {
         // 展開図の並べ方：1 m あたりの画素数を写真に合わせ、入らなければ下げる
         val c0 = FloatArray(3) { k -> (ps.sumOf { q -> (0 until q.rows * q.cols).sumOf { q.p[it * 3 + k] } } / ps.sumOf { it.rows * it.cols }).toFloat() }
         val z = imgs.map { im -> sqrt((0..2).sumOf { ((im.pose.t[it] - c0[it]) * (im.pose.t[it] - c0[it])).toDouble() }) }.sorted()[imgs.size / 3]
@@ -110,7 +110,7 @@ object ScanBake {
     /** 絵柄の縁まで含むように、模様の強さをまわりの最大へ 2 回広げてから 1 回ならす */
     private fun widen(m: FloatArray, b: Int, g: Patch) { val c = g.nc; repeat(3) { t -> val o = m.copyOfRange(b, b + g.rows * c); for (i in 0 until g.rows) for (j in 0 until c) { var mx = 0f; var sm = 0f; for (dy in -1..1) for (dx in -1..1) { val x = if (g.wrap) (j + dx + c - 1) % (c - 1) else (j + dx).coerceIn(0, c - 1); val v = o[(i + dy).coerceIn(0, g.rows - 1) * c + x]; mx = max(mx, v); sm += v }; m[b + i * c + j] = if (t < 2) mx else sm / 9 } } }
     /** ぼかした写真：B×B 画素の平均（なめらかに読むので、実質 2B の幅） */
-    private class Soft(private val im: ScanRefine.Img, val B: Int) { val w = im.w / B; val h = im.h / B; val a = FloatArray(w * h * 3).also { a -> for (y in 0 until h * B) for (x in 0 until w * B) { val c = im.rgb[y * im.w + x]; val o = (y / B * w + x / B) * 3; a[o] += ((c shr 16) and 255).toFloat(); a[o + 1] += ((c shr 8) and 255).toFloat(); a[o + 2] += (c and 255).toFloat() }; for (i in a.indices) a[i] /= (B * B).toFloat() }
+    private class Soft(private val im: ScanImg, val B: Int) { val w = im.w / B; val h = im.h / B; val a = FloatArray(w * h * 3).also { a -> for (y in 0 until h * B) for (x in 0 until w * B) { val c = im.rgb[y * im.w + x]; val o = (y / B * w + x / B) * 3; a[o] += ((c shr 16) and 255).toFloat(); a[o + 1] += ((c shr 8) and 255).toFloat(); a[o + 2] += (c and 255).toFloat() }; for (i in a.indices) a[i] /= (B * B).toFloat() }
         /** 細かい模様の強さ（ぼかした色との差の平均）。ぶれた・ピントの外れた写真では小さい */
         val sharp = FloatArray(w * h).also { e -> val r = FloatArray(3); for (y in 0 until h * B step 2) for (x in 0 until w * B step 2) { at(x.toFloat(), y.toFloat(), r); e[y / B * w + x / B] += abs(((im.rgb[y * im.w + x] shr 8) and 255) - r[1]) }; for (i in e.indices) e[i] /= (B * B / 4f) }
         fun sharpAt(x0: Float, y0: Float): Float { val x = ((x0 + 0.5f) / B - 0.5f).coerceIn(0f, w - 1.001f); val y = ((y0 + 0.5f) / B - 0.5f).coerceIn(0f, h - 1.001f); val i = x.toInt(); val j = y.toInt(); val u = x - i; val v = y - j; val o = j * w + i; return (sharp[o] * (1 - u) + sharp[o + 1] * u) * (1 - v) + (sharp[o + w] * (1 - u) + sharp[o + w + 1] * u) * v }
@@ -120,10 +120,10 @@ object ScanBake {
     private const val TEX0 = 3.5f
     private fun d(a: ShortArray, i: Int) = (a[i].toInt() and 0xFFFF) * 1e-4f
     private fun lum(s: FloatArray) = 0.299f * s[0] + 0.587f * s[1] + 0.114f * s[2]
-    private fun sample(im: ScanRefine.Img, x0: Float, y0: Float): FloatArray { val x = x0.coerceIn(0f, im.w - 1.001f); val y = y0.coerceIn(0f, im.h - 1.001f); val i = x.toInt(); val j = y.toInt(); val u = x - i; val v = y - j; val o = j * im.w + i; val r = FloatArray(3); val a = im.rgb[o]; val b = im.rgb[o + 1]; val c = im.rgb[o + im.w]; val d = im.rgb[o + im.w + 1]
+    private fun sample(im: ScanImg, x0: Float, y0: Float): FloatArray { val x = x0.coerceIn(0f, im.w - 1.001f); val y = y0.coerceIn(0f, im.h - 1.001f); val i = x.toInt(); val j = y.toInt(); val u = x - i; val v = y - j; val o = j * im.w + i; val r = FloatArray(3); val a = im.rgb[o]; val b = im.rgb[o + 1]; val c = im.rgb[o + im.w]; val d = im.rgb[o + im.w + 1]
         for (k in 0..2) { val s = 16 - 8 * k; r[k] = ((a shr s) and 255) * (1 - u) * (1 - v) + ((b shr s) and 255) * u * (1 - v) + ((c shr s) and 255) * (1 - u) * v + ((d shr s) and 255) * u * v }; return r }
     /** 部品の面の奥行きの絵（いちばん手前） */
-    private fun zbuf(p: FloatArray, f: IntArray, im: ScanRefine.Img): FloatArray { val w = im.w; val h = im.h; val o = FloatArray(w * h) { 1e9f }; val n = p.size / 3; val x = FloatArray(n); val y = FloatArray(n); val z = FloatArray(n); val c = FloatArray(3)
+    private fun zbuf(p: FloatArray, f: IntArray, im: ScanImg): FloatArray { val w = im.w; val h = im.h; val o = FloatArray(w * h) { 1e9f }; val n = p.size / 3; val x = FloatArray(n); val y = FloatArray(n); val z = FloatArray(n); val c = FloatArray(3)
         for (i in 0 until n) { im.pose.toCam(p[i * 3], p[i * 3 + 1], p[i * 3 + 2], c); z[i] = c[2]; if (c[2] > 0.05f) { x[i] = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; y[i] = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset } }
         for (t in 0 until f.size / 3) { val a = f[t * 3]; val b = f[t * 3 + 1]; val d = f[t * 3 + 2]; if (z[a] < 0.05f || z[b] < 0.05f || z[d] < 0.05f) continue; val den = (x[b] - x[a]) * (y[d] - y[a]) - (x[d] - x[a]) * (y[b] - y[a]); if (abs(den) < 1e-6f) continue
             val x0 = max(0, min(x[a], min(x[b], x[d])).toInt()); val x1 = min(w - 1, max(x[a], max(x[b], x[d])).toInt() + 1); val y0 = max(0, min(y[a], min(y[b], y[d])).toInt()); val y1 = min(h - 1, max(y[a], max(y[b], y[d])).toInt() + 1)

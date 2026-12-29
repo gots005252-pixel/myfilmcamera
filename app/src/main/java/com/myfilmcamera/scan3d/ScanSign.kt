@@ -16,11 +16,11 @@ import kotlin.math.sqrt
  */
 object ScanSign {
     /** key：ScanCard.attach が足す面の番号（板の番号×2＋裏なら 1） */
-    class View(val key: Int, val lo: ScanRefine.Img, val hi: () -> ScanRefine.Img)
+    class View(val key: Int, val lo: ScanImg, val hi: () -> ScanImg)
     private const val W = 960; private const val TX = 9; private const val TY = 6; private const val MAX = 8
     private class Shot(val c: Array<FloatArray>, val ok: BooleanArray, val q: Double)
 
-    fun compose(cards: List<ScanCard.Card>, m: Mesh, imgs: List<ScanRefine.Img>, hiW: Int, photo: (Int) -> ScanRefine.Img?, threads: Int, log: StringBuilder): List<View> {
+    fun compose(cards: List<ScanCard.Card>, m: Mesh, imgs: List<ScanImg>, hiW: Int, photo: (Int) -> ScanImg?, threads: Int, log: StringBuilder): List<View> {
         val pool = Executors.newFixedThreadPool(max(1, threads)); try {
             val zb = arrayOfNulls<FloatArray>(imgs.size); val out = ArrayList<View>()
             for ((ci, c) in cards.withIndex()) for (side in 0..1) { val s = if (side == 0) 1.0 else -1.0; val o = DoubleArray(3) { k -> c.p.sumOf { it[k] } / 4 }; val a = imgs[0]
@@ -36,12 +36,12 @@ object ScanSign {
                 if (shots.size < 4) { log.append("札 $ci ${if (side == 0) "表" else "裏"}：見える写真 ${shots.size} 枚（合成しない）\n"); continue }
                 val rgb = blend(shots, on, h, pool); val rep = shots.size
                 val paper = IntArray(3) { r -> val l = ArrayList<Int>(); for (q in 0 until n step 7) if (on[q]) l += (rgb[q] shr (16 - 8 * r)) and 255; l.sort(); l[l.size * 3 / 4] }.let { (it[0] shl 16) or (it[1] shl 8) or it[2] }; for (q in 0 until n) if (!on[q]) rgb[q] = paper
-                fun img(w: Int): ScanRefine.Img { val hh = w * k.height / k.width; val px = IntArray(w * hh); val f = W.toFloat() / w; for (j in 0 until hh) for (i in 0 until w) px[j * w + i] = bil(rgb, W, h, (i + 0.5f) * f - 0.5f, (j + 0.5f) * f - 0.5f); return ScanRefine.Img(w, hh, FloatArray(w * hh) { val e = px[it]; 0.299f * ((e shr 16) and 255) + 0.587f * ((e shr 8) and 255) + 0.114f * (e and 255) }, px, k.scaled(w, hh), pose) }
+                fun img(w: Int): ScanImg { val hh = w * k.height / k.width; val px = IntArray(w * hh); val f = W.toFloat() / w; for (j in 0 until hh) for (i in 0 until w) px[j * w + i] = bil(rgb, W, h, (i + 0.5f) * f - 0.5f, (j + 0.5f) * f - 0.5f); return ScanImg(w, hh, FloatArray(w * hh) { val e = px[it]; 0.299f * ((e shr 16) and 255) + 0.587f * ((e shr 8) and 255) + 0.114f * (e and 255) }, px, k.scaled(w, hh), pose) }
                 out += View(ci * 2 + side, img(a.w)) { img(hiW) }; log.append("札 $ci ${if (side == 0) "表" else "裏"}：写真 $rep 枚から合成\n") }
             return out } finally { pool.shutdownNow() } }
 
     /** 写真 1 枚を仮のカメラの絵に直す。zb は（低い解像度の lo での）面の奥行き：手前に物があれば使わない */
-    private fun shot(im: ScanRefine.Img, lo: ScanRefine.Img, zb: FloatArray, X: FloatArray, on: BooleanArray, cnt: Int, g: Double): Shot? { val n = on.size; val c = Array(3) { FloatArray(n) }; val ok = BooleanArray(n); val o = FloatArray(3); var good = 0
+    private fun shot(im: ScanImg, lo: ScanImg, zb: FloatArray, X: FloatArray, on: BooleanArray, cnt: Int, g: Double): Shot? { val n = on.size; val c = Array(3) { FloatArray(n) }; val ok = BooleanArray(n); val o = FloatArray(3); var good = 0
         for (q in 0 until n) { if (!on[q]) continue; im.pose.toCam(X[q * 3], X[q * 3 + 1], X[q * 3 + 2], o); if (o[2] < 0.05f) continue; val u = im.k.fx * o[0] / o[2] + im.k.cx - im.k.centerOffset; val v = im.k.fy * o[1] / o[2] + im.k.cy - im.k.centerOffset; if (u < 0 || v < 0 || u >= im.w - 1 || v >= im.h - 1) continue
             val lu = (lo.k.fx * o[0] / o[2] + lo.k.cx - lo.k.centerOffset + 0.5f).toInt(); val lv = (lo.k.fy * o[1] / o[2] + lo.k.cy - lo.k.centerOffset + 0.5f).toInt(); var hid = false; for (dy in -1..1) for (dx in -1..1) { val a = lu + dx; val b = lv + dy; if (a in 0 until lo.w && b in 0 until lo.h && zb[b * lo.w + a] < o[2] - 0.015f) hid = true }; if (hid) continue
             val e = bil(im.rgb, im.w, im.h, u, v); c[0][q] = ((e shr 16) and 255).toFloat(); c[1][q] = ((e shr 8) and 255).toFloat(); c[2][q] = (e and 255).toFloat(); ok[q] = true; good++ }
@@ -78,7 +78,7 @@ object ScanSign {
     /** 升ごとのずれを、升の中心の間でなめらかに */
     private fun tile(t: FloatArray, x: Int, y: Int, h: Int): FloatArray { val u = ((x + 0.5f) * TX / W - 0.5f).coerceIn(0f, TX - 1.001f); val v = ((y + 0.5f) * TY / h - 0.5f).coerceIn(0f, TY - 1.001f); val i = u.toInt(); val j = v.toInt(); val a = u - i; val b = v - j; val k = (j * TX + i) * 2; return FloatArray(2) { (t[k + it] * (1 - a) + t[k + 2 + it] * a) * (1 - b) + (t[k + TX * 2 + it] * (1 - a) + t[k + TX * 2 + 2 + it] * a) * b } }
 
-    private fun inside(im: ScanRefine.Img, p: DoubleArray): Boolean { val o = FloatArray(3); im.pose.toCam(p[0].toFloat(), p[1].toFloat(), p[2].toFloat(), o); if (o[2] < 0.05f) return false; val u = im.k.fx * o[0] / o[2] + im.k.cx; val v = im.k.fy * o[1] / o[2] + im.k.cy; return u > -0.15f * im.w && v > -0.15f * im.h && u < 1.15f * im.w && v < 1.15f * im.h }
+    private fun inside(im: ScanImg, p: DoubleArray): Boolean { val o = FloatArray(3); im.pose.toCam(p[0].toFloat(), p[1].toFloat(), p[2].toFloat(), o); if (o[2] < 0.05f) return false; val u = im.k.fx * o[0] / o[2] + im.k.cx; val v = im.k.fy * o[1] / o[2] + im.k.cy; return u > -0.15f * im.w && v > -0.15f * im.h && u < 1.15f * im.w && v < 1.15f * im.h }
     private fun bil(p: IntArray, w: Int, h: Int, u0: Float, v0: Float): Int { val u = u0.coerceIn(0f, w - 1.001f); val v = v0.coerceIn(0f, h - 1.001f); val x = u.toInt(); val y = v.toInt(); val a = u - x; val b = v - y; val i = y * w + x; val c0 = p[i]; val c1 = p[i + 1]; val c2 = p[i + w]; val c3 = p[i + w + 1]; var o = 0
         for (s in intArrayOf(16, 8, 0)) { val e = (((c0 shr s) and 255) * (1 - a) + ((c1 shr s) and 255) * a) * (1 - b) + (((c2 shr s) and 255) * (1 - a) + ((c3 shr s) and 255) * a) * b; o = (o shl 8) or (e + 0.5f).toInt() }; return o }
 }

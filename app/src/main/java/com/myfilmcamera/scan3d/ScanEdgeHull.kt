@@ -39,7 +39,7 @@ object ScanEdgeHull {
 
     // ------------------------------------------------------------ 描画・輪郭
     /** メッシュを写真に塗る（物＝1）。カメラの後ろに頂点があれば null */
-    fun meshMask(m: Mesh, im: ScanRefine.Img): ByteArray? {
+    fun meshMask(m: Mesh, im: ScanImg): ByteArray? {
         val w = im.w; val h = im.h; val p = m.positions; val nv = m.vertexCount
         val uv = FloatArray(nv * 2); val c = FloatArray(3)
         for (v in 0 until nv) {
@@ -119,7 +119,7 @@ object ScanEdgeHull {
     }
 
     /** 写真 im（高い解像度）と前の形の塗り prior から、合わせ直した輪郭の符号つき距離（+ が物の中、画素）を作る */
-    fun snap(im: ScanRefine.Img, prior: ByteArray): Snap? {
+    fun snap(im: ScanImg, prior: ByteArray): Snap? {
         val w = im.w; val h = im.h; val sc = w / 1920f; val R = (R_PX * sc).toFloat()
         val cont = outerContour(prior, w, h) ?: return null
         val n = cont.size / 2
@@ -224,7 +224,7 @@ object ScanEdgeHull {
     }
 
     /** 縦横半分（2×2 の平均）。内部パラメータも合わせる */
-    fun half(im: ScanRefine.Img): ScanRefine.Img {
+    fun half(im: ScanImg): ScanImg {
         val w2 = im.w / 2; val h2 = im.h / 2; val rgb = IntArray(w2 * h2); val g = FloatArray(w2 * h2)
         for (y in 0 until h2) for (x in 0 until w2) {
             var r = 0; var gg = 0; var b = 0; var gs = 0f
@@ -233,7 +233,7 @@ object ScanEdgeHull {
         }
         val k = im.k; val co = k.centerOffset
         val kk = Intrinsics(k.fx / 2, k.fy / 2, (k.cx - co + 0.5f) / 2 - 0.5f + co, (k.cy - co + 0.5f) / 2 - 0.5f + co, w2, h2, co)
-        return ScanRefine.Img(w2, h2, g, rgb, kk, im.pose)
+        return ScanImg(w2, h2, g, rgb, kk, im.pose)
     }
 
     // ------------------------------------------------------------ 場の作り直し
@@ -242,7 +242,7 @@ object ScanEdgeHull {
      * 戻り値：作り直した場（作れなければ null）
      */
     fun refine(prior: Mesh, fl: FloatArray, lo: IntArray, nn: IntArray, voxel: Float, floorY: Float, views: Int,
-               hi: (Int) -> ScanRefine.Img?, threads: Int, progress: (Int, Int) -> Unit = { _, _ -> }): FloatArray? {
+               hi: (Int) -> ScanImg?, threads: Int, progress: (Int, Int) -> Unit = { _, _ -> }): FloatArray? {
         val nx = nn[0]; val ny = nn[1]; val nz = nn[2]
         // 帯のボクセル
         val band = ArrayList<Int>()
@@ -253,7 +253,7 @@ object ScanEdgeHull {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads) + 1)
         try {
             // 次の写真は、今の写真を計算している間に読んでおく（v0.113.0。持つ写真は 2 枚まで）
-            fun load(k: Int) = if (k >= views) null else pool.submit<ScanRefine.Img?> { hi(k)?.let { if (it.w > 2 * SD_MAX_W - 100) half(it) else it } }
+            fun load(k: Int) = if (k >= views) null else pool.submit<ScanImg?> { hi(k)?.let { if (it.w > 2 * SD_MAX_W - 100) half(it) else it } }
             var next = load(0)
             for (k in 0 until views) {
                 progress(k, views)

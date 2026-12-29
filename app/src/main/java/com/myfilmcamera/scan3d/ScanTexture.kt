@@ -87,7 +87,7 @@ object ScanTexture {
      * hi：写真 k を元の大きさ（歪み取り・明るさの補正済み）で返す。null なら imgs から貼る（v0.72.0）。
      * hiScale：hi の幅 ÷ imgs の幅。貼る解像度をそこまで上げる（アトラスは MAX_ATLAS まで）
      */
-    fun run(m: Mesh, imgs: List<ScanRefine.Img>, hiScale: Float = 1f, hi: ((Int) -> ScanRefine.Img?)? = null,
+    fun run(m: Mesh, imgs: List<ScanImg>, hiScale: Float = 1f, hi: ((Int) -> ScanImg?)? = null,
             planeSeg: IntArray? = null, cardFrom: Int = Int.MAX_VALUE, signs: List<ScanSign.View> = emptyList(), hide: Set<Int> = emptySet(), /** 貼り付けず、隠れの判定だけに使う面 */ others: Mesh? = null): Result {
         // hide：この番号の平面は、隠れの判定だけに使い、貼り付けも出力もしない（別に貼る曲面。v0.113.0）
         // signs：imgs の終わりに足した仮の写真（ScanSign）。札の、その面だけに使う
@@ -444,7 +444,7 @@ object ScanTexture {
             // v0.77.1：hi が別の姿勢（静止画）なら、写真 k の深度（模型を描いた z）で 3D に戻し、hi に写して色を取る
             val zb = if (src != null && !samePose(src.pose, imgs[k].pose)) depthBuffer(p, F, nt, imgs[k]) else null
             val q = FloatArray(3); val wq = FloatArray(3); val ik = imgs[k].k
-            fun colorAt(im: ScanRefine.Img, zb: FloatArray?, f: Float, sx: Float, sy: Float): Int =
+            fun colorAt(im: ScanImg, zb: FloatArray?, f: Float, sx: Float, sy: Float): Int =
                 if (zb == null) bilinear(im, (sx + 0.5f) * f - 0.5f, (sy + 0.5f) * f - 0.5f) else {
                     val z = zb[sy.toInt().coerceIn(0, imgs[k].h - 1) * imgs[k].w + sx.toInt().coerceIn(0, imgs[k].w - 1)]
                     if (z <= 0f || z == Float.MAX_VALUE) bilinear(imgs[k], sx, sy) else {
@@ -520,7 +520,7 @@ object ScanTexture {
      * 縁に沿って 7 か所、内向きに 0.5 画素ずつ歩き、切れ端の色（中央値）に近い色が 3 歩続く所までを帯とする（上限 BAND_MAX_PX）。
      * 戻り値は 1 本につき (x0, y0, x1, y1, 内向き nx, ny, 帯の幅) [imgs の画素]
      */
-    private fun silBands(m: Mesh, F: IntArray, nb: IntArray, chart: IntArray, ts: IntArray, ci: Int, k: Int, im: ScanRefine.Img, uvPx: FloatArray,
+    private fun silBands(m: Mesh, F: IntArray, nb: IntArray, chart: IntArray, ts: IntArray, ci: Int, k: Int, im: ScanImg, uvPx: FloatArray,
                          tc: FloatArray, tn: FloatArray, sgn: Float, score: FloatArray, ni: Int, flat: Boolean, col: (Float, Float) -> Int): List<FloatArray> {
         val off = k * m.vertexCount * 2; val C = im.pose.t
         // 切れ端の色の中央値（重心）
@@ -560,7 +560,7 @@ object ScanTexture {
      * 頂点×切れ端ごとに色の足し算 g を未知数にし、①境目では両側の色（貼った色＋g）が等しい ②切れ端の中では g がなめらか
      * ③頂点の色が、写っている写真の中央値に近い、を最小二乗で解く（色ごとに共役勾配法）。g は三角形の中で重心座標で補間してアトラスに足す
      */
-    private fun level(m: Mesh, imgs: List<ScanRefine.Img>, F: IntArray, nt: Int, ni: Int, score: FloatArray, uvPx: FloatArray,
+    private fun level(m: Mesh, imgs: List<ScanImg>, F: IntArray, nt: Int, ni: Int, score: FloatArray, uvPx: FloatArray,
                       chart: IntArray, charts: List<IntArray>, vmap: HashMap<Long, Int>, idx: IntArray, UV: FloatArray, nv: Int,
                       atlas: IntArray, size: Int, planeSeg: IntArray?): String {
         val orig = IntArray(nv); val vch = IntArray(nv)
@@ -706,7 +706,7 @@ object ScanTexture {
     private fun samePose(a: Pose, b: Pose): Boolean = (0..8).all { abs(a.r[it] - b.r[it]) < 1e-6f } && (0..2).all { abs(a.t[it] - b.t[it]) < 1e-6f }
 
     /** 模型を写真 im に描いた奥行き（カメラの z、写っていなければ MAX） */
-    private fun depthBuffer(p: FloatArray, F: IntArray, nt: Int, im: ScanRefine.Img): FloatArray {
+    private fun depthBuffer(p: FloatArray, F: IntArray, nt: Int, im: ScanImg): FloatArray {
         val w = im.w; val h = im.h; val zb = FloatArray(w * h) { Float.MAX_VALUE }
         val c = FloatArray(3); val u = FloatArray(3); val v = FloatArray(3); val z = FloatArray(3)
         for (t in 0 until nt) {
@@ -733,7 +733,7 @@ object ScanTexture {
         return zb
     }
 
-    private fun bilinear(im: ScanRefine.Img, x: Float, y: Float): Int {
+    private fun bilinear(im: ScanImg, x: Float, y: Float): Int {
         val x0 = x.toInt().coerceIn(0, im.w - 1); val y0 = y.toInt().coerceIn(0, im.h - 1)
         val x1 = min(x0 + 1, im.w - 1); val y1 = min(y0 + 1, im.h - 1)
         val fx = (x - x0).coerceIn(0f, 1f); val fy = (y - y0).coerceIn(0f, 1f)

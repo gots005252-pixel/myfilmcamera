@@ -36,7 +36,7 @@ fun sphereTest() {
     val fe = FloatArray(60 * 60 * 60) { val x = (it % 60 + lo[0]) * vox; val y = (it / 60 % 60 + lo[1]) * vox; val z = (it / 3600 + lo[2]) * vox
         val r = sqrt(x * x + y * y + z * z); minOf(30f - r * 1000f, r * 1000f - 10f) } // mm、+ が中
     val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox, depthMaxM = 3f, maxVoxels = 8_000_000), floatArrayOf(0f, 0f, 0f), 0.3f)
-    ScanRefine.writeField(t, fe, lo, n, 0f)
+    ScanField.writeField(t, fe, lo, n, 0f)
     val m = SurfaceNets.extract(t, removeSmallParts = false)
     var outN = 0; var inN = 0
     for (tr in 0 until m.triangleCount) {
@@ -59,12 +59,12 @@ fun main(args: Array<String>) {
     val fe = FloatArray(n[0] * n[1] * n[2]) { inp.readFloat() }
     val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = voxel, voxelMaxM = voxel, depthMaxM = 3f, maxVoxels = 8_000_000), floatArrayOf(0f, 0f, 0f), 0.3f)
     require(kotlin.math.abs(t.voxel - voxel) < 1e-7f) { "voxel ${t.voxel} != $voxel" }
-    ScanRefine.writeField(t, fe, lo, n, System.getProperty("s3d.fsig")?.toFloat() ?: ScanRefine.FIELD_SIGMA_VOX)
+    ScanField.writeField(t, fe, lo, n, System.getProperty("s3d.fsig")?.toFloat() ?: ScanField.FIELD_SIGMA_VOX)
     var t0 = System.nanoTime()
     fun lap() = "%.1f s".format((System.nanoTime() - t0) / 1e9).also { t0 = System.nanoTime() }
     val m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT); println("extract  ${meshStats(m0)} ${lap()}")
     val m = ScanFloor.cut(m0, floorY - 0.001f); println("floorcut ${meshStats(m)} ${lap()}")
-    ScanRefine.smoothMesh(m); println("smooth   ${meshStats(m)} ${lap()}")
+    ScanField.smoothMesh(m); println("smooth   ${meshStats(m)} ${lap()}")
     val s = ScanSimplify.run(m); println("simplify ${meshStats(s)} ${lap()}")
     args.getOrNull(1)?.let { fn -> File(fn).outputStream().use { ScanExport.writeGlb(s, floatArrayOf(0f, 0f, 0f), it) }
         File(fn.replace(".glb", "_full.glb")).outputStream().use { ScanExport.writeGlb(m, floatArrayOf(0f, 0f, 0f), it) } }

@@ -24,7 +24,7 @@ fun main(a: Array<String>) { val ff = File(a[1])
     print(ba1.log.lines().filter { it.startsWith("joint") }.joinToString("\n", postfix = "\n")); println("全部 ${s()} 比べた記述子 ${ScanJointBA.tries.get() / 1000000} M")
     val s1 = System.nanoTime()
     fun seen(b: ScanBA.Result) = d.names.indices.toList().parallelStream().map { i -> val r = readPx(File(a[0], d.names[i]), false); val (px, w, h) = halve(r.first, r.second, r.third); val s = w.toDouble() / ScanMatch.WORK_WIDTH
-        val im = ScanRefine.undistortImg(px, w, h, b.fx * s, b.fy * s, (b.cx + 0.5) * s - 0.5, (b.cy + 0.5) * s - 0.5, b.k1, b.k2, w, h, Pose(b.rot[i], b.pos[i])); val co = im.k.centerOffset
+        val im = ScanImg.undistortImg(px, w, h, b.fx * s, b.fy * s, (b.cx + 0.5) * s - 0.5, (b.cy + 0.5) * s - 0.5, b.k1, b.k2, w, h, Pose(b.rot[i], b.pos[i])); val co = im.k.centerOffset
         ScanRound.Seen(ScanLathe.view(im.rgb, w, h, w), ScanLathe.Cam(DoubleArray(12) { if (it < 9) b.rot[i][it].toDouble() else b.pos[i][it - 9].toDouble() }, im.k.fx.toDouble(), im.k.fy.toDouble(), im.k.cx - co.toDouble(), im.k.cy - co.toDouble())) }.collect(java.util.stream.Collectors.toList())
     var ba = ba1
     if (System.getProperty("s3d.fix") != null) repeat(System.getProperty("s3d.fix").toInt()) { val l = StringBuilder(); val sn = seen(ba); val fl = ScanFloor.estimate(ba.xyz, c, box[3], 0f)?.y ?: 0f; val bx = ScanOuter.find(ba.xyz, c, box[3], fl, sn, l); print(l); val t1 = System.nanoTime()

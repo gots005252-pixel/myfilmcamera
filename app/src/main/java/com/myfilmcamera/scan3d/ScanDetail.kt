@@ -21,7 +21,7 @@ object ScanDetail {
     const val MAX_TRIS = 80000   // これより多ければ分けない（スマホのメモリと時間）
 
     class View(val g: ByteArray, val w: Int, val h: Int, val k: Intrinsics, val pose: Pose)
-    fun view(im: ScanRefine.Img) = View(ByteArray(im.gray.size) { im.gray[it].coerceIn(0f, 255f).toInt().toByte() }, im.w, im.h, im.k, im.pose)
+    fun view(im: ScanImg) = View(ByteArray(im.gray.size) { im.gray[it].coerceIn(0f, 255f).toInt().toByte() }, im.w, im.h, im.k, im.pose)
 
     private fun at(v: View, x: Float, y: Float): Float { val i = x.toInt(); val j = y.toInt(); val a = x - i; val b = y - j; val o = j * v.w + i; val g = v.g
         return ((g[o].toInt() and 255) * (1 - a) + (g[o + 1].toInt() and 255) * a) * (1 - b) + ((g[o + v.w].toInt() and 255) * (1 - a) + (g[o + v.w + 1].toInt() and 255) * a) * b }
@@ -37,7 +37,7 @@ object ScanDetail {
         return Mesh(p, FloatArray(n * 3), IntArray(n) { if (it < nv) m.colors[it] else m.colors[(add[it - nv] shr 32).toInt()] }, FloatArray(n) { if (it < nv) m.weights[it] else m.weights[(add[it - nv] shr 32).toInt()] }, f) }
 
     /** m の頂点を動かした面を返す（m 自身も動く）。step は格子の大きさ [m]、low は隠れの判定に使う小さな写真（views と同じ順） */
-    fun run(m0: Mesh, views: List<View>, low: List<ScanRefine.Img>, step: Float, threads: Int, log: StringBuilder, progress: (Int, Int) -> Unit = { _, _ -> }): Mesh {
+    fun run(m0: Mesh, views: List<View>, low: List<ScanImg>, step: Float, threads: Int, log: StringBuilder, progress: (Int, Int) -> Unit = { _, _ -> }): Mesh {
         if (m0.vertexCount == 0 || views.size < 3) return m0; var m = m0
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         try { for ((ri, rd) in ROUNDS.withIndex()) {

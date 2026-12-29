@@ -59,7 +59,7 @@ internal object ScanGloss {
     /** これより誤差が大きければ、金属だけの面ではない・別の物が写っているので判断しない [階調]（実物の手すり 9〜12、隠れた画素が混ざると 34） */
     const val MAX_SECTION = 24.0
     /** 円柱の候補ごとの [section]（標本が足りなければ null）。m：できた面（手前の物に隠れた画素を除くため） */
-    fun sections(cs: List<ScanCylinder.Cyl>, imgs: List<ScanRefine.Img>, m: Mesh): Array<Triple<Double, Double, Int>?> { val zb = arrayOfNulls<FloatArray>(imgs.size); java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { zb[it] = ScanCap.zbuffer(m, imgs[it]) }
+    fun sections(cs: List<ScanCylinder.Cyl>, imgs: List<ScanImg>, m: Mesh): Array<Triple<Double, Double, Int>?> { val zb = arrayOfNulls<FloatArray>(imgs.size); java.util.stream.IntStream.range(0, imgs.size).parallel().forEach { zb[it] = ScanCap.zbuffer(m, imgs[it]) }
         val r = arrayOfNulls<Triple<Double, Double, Int>>(cs.size); java.util.stream.IntStream.range(0, cs.size).parallel().forEach { h -> r[h] = rays(cs[h], imgs.size, { imgs[it] }) { i, j, z -> zb[i]?.let { it[j] < z - 0.035f } ?: false }?.let { section(cs[h], it) } }
         return r }
 
@@ -75,7 +75,7 @@ internal object ScanGloss {
         return z.sumOf { min(it, 60.0) } / s.n }
 
     /** 円柱 c の写る画素（長さ 14 × 幅 11 か所）を写真から拾う。load(i) は歪みを取った写真（明るさをそろえたもの） */
-    fun rays(c: ScanCylinder.Cyl, n: Int, load: (Int) -> ScanRefine.Img?, /** 写真・画素の番号・奥行き → 手前の物に隠れているか */ hidden: (Int, Int, Float) -> Boolean = { _, _, _ -> false }): Rays? {
+    fun rays(c: ScanCylinder.Cyl, n: Int, load: (Int) -> ScanImg?, /** 写真・画素の番号・奥行き → 手前の物に隠れているか */ hidden: (Int, Int, Float) -> Boolean = { _, _, _ -> false }): Rays? {
         val o = ArrayList<Double>(); val d = ArrayList<Double>(); val I = ArrayList<Float>(); val f = ArrayList<Int>(); val p = FloatArray(3); var used = 0
         for (i in 0 until n) { val im = load(i) ?: continue; val t = im.pose.t; val v = DoubleArray(3) { c.at((c.lo + c.hi) / 2)[it] - t[it] }; val x = ScanSurf.unit(ScanSurf.crossD(c.d, v)); val at = o.size; var k = 0
             for (a in 0 until 14) for (b in 0 until 11) { val q = c.at(c.lo + c.len * (0.1 + 0.8 * a / 13)); val h = c.r * 0.78 * (b / 5.0 - 1); val y = DoubleArray(3) { q[it] + h * x[it] }; im.pose.toCam(y[0].toFloat(), y[1].toFloat(), y[2].toFloat(), p); if (p[2] < 0.05f) continue

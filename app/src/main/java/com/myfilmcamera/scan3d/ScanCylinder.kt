@@ -45,7 +45,7 @@ internal object ScanCylinder {
     fun solid(cs: List<Cyl>, max: Double, log: StringBuilder, against: (List<DoubleArray>) -> Double) = cs.filter { c -> val a = against((1..19).map { c.at(c.lo + (c.hi - c.lo) * it / 20) })
         log.append("円柱の検査：地面の見える割合 %.3f%s\n".format(a, if (a > max) " → 除く" else "")); a <= max }
     /** 4) 光り方（ScanGloss.section）が、丸い形より角柱でよく説明できる物は除く。角柱を円柱に置き換えないため。金属だけの面でなければ（誤差が大きければ）判断しない */
-    fun round(cs: List<Cyl>, imgs: List<ScanRefine.Img>, m: Mesh, log: StringBuilder): List<Cyl> { if (cs.isEmpty()) return cs; val r = ScanGloss.sections(cs, imgs, m)
+    fun round(cs: List<Cyl>, imgs: List<ScanImg>, m: Mesh, log: StringBuilder): List<Cyl> { if (cs.isEmpty()) return cs; val r = ScanGloss.sections(cs, imgs, m)
         return cs.filterIndexed { h, _ -> val s = r[h] ?: return@filterIndexed true; val bad = s.second < s.first - 1.5 && s.second < ScanGloss.MAX_SECTION
             log.append("円柱の光り方：丸い形 %.1f 角柱 %.1f（%d 角）%s\n".format(java.util.Locale.US, s.first, s.second, s.third, if (bad) " → 角柱なので除く" else "")); !bad } }
 

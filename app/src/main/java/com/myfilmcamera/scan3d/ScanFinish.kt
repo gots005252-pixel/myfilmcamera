@@ -137,9 +137,9 @@ object ScanFinish {
     class BaOnly(val used: List<Int>, val ba: ScanBA.Result, val info: String = "") : RuntimeException()
 
     /** 読んだ写真（作業の幅の何倍でもよい）の歪みを、調整の結果 ba のレンズで取る。zoom はピント位置による倍率 */
-    private fun flat(p: Triple<IntArray, Int, Int>, ba: ScanBA.Result, pose: Pose, zoom: ScanBreath.Zoom? = null, width: Int = p.second, threads: Int = 1): ScanRefine.Img {
+    private fun flat(p: Triple<IntArray, Int, Int>, ba: ScanBA.Result, pose: Pose, zoom: ScanBreath.Zoom? = null, width: Int = p.second, threads: Int = 1): ScanImg {
         val (px, w, h) = p; val s = w.toDouble() / ScanMatch.WORK_WIDTH
-        return ScanRefine.undistortImg(px, w, h, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, width, Math.round(width.toFloat() * h / w), pose, zoom, threads)
+        return ScanImg.undistortImg(px, w, h, ba.fx * s, ba.fy * s, (ba.cx + 0.5) * s - 0.5, (ba.cy + 0.5) * s - 0.5, ba.k1, ba.k2, width, Math.round(width.toFloat() * h / w), pose, zoom, threads)
     }
 
     private fun camOf(b: ScanBA.Result, i: Int) = DoubleArray(12) { if (it < 9) b.rot[i][it].toDouble() else b.pos[i][it - 9].toDouble() }
@@ -354,14 +354,14 @@ object ScanFinish {
         fun stillSample(k: Int) = if (src.stillWidth(used[k]) > 2 * ScanEdgeHull.SD_MAX_W - 100) 2 else 1
         val hiW = recs.indices.firstOrNull { stillOk(it) }?.let { src.stillWidth(used[it]) / stillSample(it) } ?: ck.width
         /** 写真 i を 1/sample で読み、歪みと明るさを直す */
-        fun load(i: Int, still: Boolean, sample: Int): ScanRefine.Img? = (if (still) raw.still(used[i], sample) else raw.preview(used[i], sample))?.let { p ->
+        fun load(i: Int, still: Boolean, sample: Int): ScanImg? = (if (still) raw.still(used[i], sample) else raw.preview(used[i], sample))?.let { p ->
             if (still) ScanStillFix.applyLut(p.first, fixes[i]!!.lut!!)
             ScanPhoto.apply(flat(p, ba, if (still) poseOf(i) else posed(i), if (still) zoomS(i) else zoomP(i), threads = threads), gains, i)
         }
-        val texHi: (Int) -> ScanRefine.Img? = { i -> if (stillOk(i)) load(i, true, stillSample(i)) else load(i, false, 1) }
+        val texHi: (Int) -> ScanImg? = { i -> if (stillOk(i)) load(i, true, stillSample(i)) else load(i, false, 1) }
         // v0.85.0：貼り付けはプレビューを元の大きさ（静止画と同じ 1920×1080）で、同時の調整の姿勢で。
         //  静止画は補正した姿勢・色の表がわずかにずれ、シールの裂け・ドームの筋が出た（091358）。静止画は輪郭の合わせ直しだけに使う
-        val texPaint: (Int) -> ScanRefine.Img? = { i -> load(i, false, 1) }
+        val texPaint: (Int) -> ScanImg? = { i -> load(i, false, 1) }
         val r = if (outer != null) ScanRefine.runBox(outer, seen!!, imgs, bc, bs, ck.width.toFloat() / refW, texPaint, { i -> load(i, false, 2) }, min(threads, 4), progress)
             else if (lathe != null && !mixed) ScanRefine.paint(lathe!!.mesh, lathe!!.patches, lathe!!.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
             ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanGrade.upper(xyz, sigma, inp.boxSize), surePoints = ScanGrade.sure(xyz, sigma), viewPoints = obs3d.map { o -> FloatArray(o.size / 4 * 3) { o[it / 3 * 4 + 1 + it % 3] } }, focus = inp.boxCenter, focusSize = inp.boxSize),

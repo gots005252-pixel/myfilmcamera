@@ -253,14 +253,14 @@ class Scan3dTest {
         val d = FloatArray(w * h) { 0.5f }
         for (y in 10..12) for (x in 10..12) d[y * w + x] = 0.3f          // 9 画素の小島（宙に浮いた点）
         for (y in 30..34) for (x in 40..44) d[y * w + x] = 0f            // 穴
-        val removed = ScanRefine.cleanDepth(d, w, h, minPix = 20)
+        val removed = ScanStereo.cleanDepth(d, w, h, minPix = 20)
         assertTrue("removed $removed", removed >= 9)
         assertEquals(0f, d[11 * w + 11], 0f)
         // 島のまわりの縁（3% 以上の段差）も消える。穴埋めのために島の所を戻す
         for (i in d.indices) if (d[i] == 0f && !(i / w in 30..34 && i % w in 40..44)) d[i] = 0.5f
         val k = Intrinsics(100f, 100f, 40f, 30f, w, h)
-        val img = ScanRefine.Img(w, h, FloatArray(w * h) { 100f }, IntArray(w * h) { 0x646464 }, k, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f)))
-        val filled = ScanRefine.fillDepth(img, emptyList(), d, FloatArray(w * h))
+        val img = ScanImg(w, h, FloatArray(w * h) { 100f }, IntArray(w * h) { 0x646464 }, k, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f)))
+        val filled = ScanStereo.fillDepth(img, emptyList(), d, FloatArray(w * h))
         assertEquals(25, filled.count { it })
         assertEquals(0.5f, d[32 * w + 42], 1e-4f)
     }
@@ -270,7 +270,7 @@ class Scan3dTest {
         val w = 120; val h = 80
         val rgb = IntArray(w * h) { val x = it % w; val y = it / w; if (x in 40..79 && y in 20..59) 0x202020 else 0xC09060 + ((x * 7 + y * 3) % 16) }
         val k = Intrinsics(100f, 100f, 60f, 40f, w, h)
-        val im = ScanRefine.Img(w, h, FloatArray(w * h), rgb, k, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f)))
+        val im = ScanImg(w, h, FloatArray(w * h), rgb, k, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f)))
         val init = ByteArray(w * h) { val x = it % w; val y = it / w; if (x in 34..85 && y in 14..65) 1 else 0 }
         val seen = ByteArray(w * h) { val x = it % w; val y = it / w; if (x in 45..74 && y in 25..54) 1 else 0 }
         val m = ScanSil.segment(im, init, seen)
@@ -383,7 +383,7 @@ class Scan3dTest {
                 val (u, v) = hit(0.027); val g = if (!grille) smooth(fine, u, v) else { val m = u * u + v * v < 0.045 * 0.045; val s = 0.004; val r = 0.0006
                     if (m && (abs((u + 1) % s - s / 2) < r || abs((v + 1) % s - s / 2) < r)) 15.0 else if (m) hit(-0.001).let { smooth(tex, it.first, it.second) } else 90.0 }
                 val o = g.toInt().coerceIn(0, 255); (255 shl 24) or (o * 0x10101) }
-            val pose = Pose(FloatArray(9) { r -> (if (r % 3 == 0) x else if (r % 3 == 1) y else z)[r / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); ScanRefine.Img(w, h, FloatArray(w * h), rgb, k, pose) }
+            val pose = Pose(FloatArray(9) { r -> (if (r % 3 == 0) x else if (r % 3 == 1) y else z)[r / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); ScanImg(w, h, FloatArray(w * h), rgb, k, pose) }
         val v = FloatArray(24) { val i = it / 3; if (it % 3 == 0) (if (i and 1 == 0) -0.065f else 0.065f) else if (it % 3 == 1) (if (i and 2 == 0) -0.065f else 0.065f) else if (i and 4 == 0) -0.12f else 0.03f }
         val f = intArrayOf(0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5); val log = StringBuilder()
         val m = Mesh(v, FloatArray(24), IntArray(8), FloatArray(8), f); return ScanVeil.run(m, null, ScanVeil.frames(m, listOf(doubleArrayOf(0.0, 0.0, 1.0, -0.03))), imgs.map { it.pose }, { imgs[it] }, 2, log) to log.toString()
@@ -520,7 +520,7 @@ class Scan3dTest {
                 var t0 = 0f; var t1 = 9f; for ((e, b) in listOf(0 to (-0.10f to 0.10f), 1 to (0f to 0.3f), 2 to (-0.1f to 0.1f))) { val m = (b.first - p.t[e]) / d[e]; val n = (b.second - p.t[e]) / d[e]; t0 = maxOf(t0, min(m, n)); t1 = min(t1, maxOf(m, n)) }; if (t0 < t1 && t0 < k) { k = t0; c = 200f }
                 val ox = p.t[0] - 0.17f; val oz = p.t[2]; val aa = d[0] * d[0] + d[2] * d[2]; val bb = ox * d[0] + oz * d[2]; val di = bb * bb - aa * (ox * ox + oz * oz - 0.015f * 0.015f); if (di > 0) { val t = (-bb - sqrt(di)) / aa; if (t < k && p.t[1] + t * d[1] in 0f..0.3f) c = 40f }
                 g[y * w + x] = c }
-            ScanRefine.Img(w, h, g, IntArray(w * h), Intrinsics(f, f, w / 2f, h / 2f, w, h, 0.5f), p) }
+            ScanImg(w, h, g, IntArray(w * h), Intrinsics(f, f, w / 2f, h / 2f, w, h, 0.5f), p) }
         val vx = 0.01f; val lo = intArrayOf(-12, 1, -10); val n = intArrayOf(36, 30, 21); val cy = ScanCylinder.Cyl(doubleArrayOf(0.17, 0.15, 0.0), doubleArrayOf(0.0, 1.0, 0.0), 0.015, -0.15, 0.15, 20, 180.0, 2.0, 0, 1.0, 0.0, 1.0, false)
         for (plain in listOf(false, true)) { val im = scene(plain); val occ = ByteArray(n[0] * n[1] * n[2]) { 1 }; val log = StringBuilder(); val gs = ScanGround.Seen.of(im.size, { im[it] }, doubleArrayOf(0.0, 0.0, 0.0), FloatArray(3), 2)
             // v0.120.0：同じ証拠での部品の検査：本物の中は地面が見えず、何もない所は見える。棒を知らなければ「説明できない塊」が残り、知っていれば残らない
@@ -593,7 +593,7 @@ class Scan3dTest {
     @Test fun undistortSeparable() {
         val rnd = Random(1); val w = 160; val h = 90; val px = IntArray(w * h) { rnd.nextInt(0x1000000) }; val f = 116.0; val cx = 81.3; val cy = 43.8; val k1 = 0.06; val k2 = -0.12
         for (ow in intArrayOf(160, 80, 46)) { val oh = Math.round(ow * 9f / 16f); val s = ow.toDouble() / w
-            val im = ScanRefine.undistortImg(px, w, h, f, f, cx, cy, k1, k2, ow, oh, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), FloatArray(3)))
+            val im = ScanImg.undistortImg(px, w, h, f, f, cx, cy, k1, k2, ow, oh, Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), FloatArray(3)))
             for (y in 4 until oh - 4) for (x in 4 until ow - 4) { val xn = (x - ((cx + 0.5) * s - 0.5)) / (f * s); val yn = (y - ((cy + 0.5) * s - 0.5)) / (f * s); val r2 = xn * xn + yn * yn; val d = 1 + k1 * r2 + k2 * r2 * r2; var g = 0.0
                 for (oy in 0..1) for (ox in 0..1) { val u = f * xn * d + cx + (ox - 0.5) * 0.5 / s; val v = f * yn * d + cy + (oy - 0.5) * 0.5 / s; val i = Math.floor(u).toInt(); val j = Math.floor(v).toInt(); val fu = u - i; val fv = v - j; val o = j * w + i
                     fun c(q: Int): Double { return ((px[q] shr 8) and 255).toDouble() }
@@ -661,9 +661,9 @@ class Scan3dTest {
     @Test fun depthFromColorAndScale() {
         val r = java.util.Random(5); val n = 160; val tex = FloatArray(n * n) { r.nextFloat() }   // 平面 z=0 の模様（2.5 mm ごと）
         fun hue(x: Float, y: Float): Float { val u = (x / 0.0025f + n / 2f).coerceIn(0f, n - 1.01f); val v = (y / 0.0025f + n / 2f).coerceIn(0f, n - 1.01f); val i = u.toInt(); val j = v.toInt(); val a = u - i; val b = v - j; return (tex[j * n + i] * (1 - a) + tex[j * n + i + 1] * a) * (1 - b) + (tex[(j + 1) * n + i] * (1 - a) + tex[(j + 1) * n + i + 1] * a) * b }
-        fun shot(deg: Double, dist: Float): ScanRefine.Img { val t = Math.toRadians(deg); val s = sin(t).toFloat(); val c = cos(t).toFloat(); val p = Pose(floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c), floatArrayOf(s * dist, 0f, -c * dist)); val w = 960; val h = 540; val f = 1100f
+        fun shot(deg: Double, dist: Float): ScanImg { val t = Math.toRadians(deg); val s = sin(t).toFloat(); val c = cos(t).toFloat(); val p = Pose(floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c), floatArrayOf(s * dist, 0f, -c * dist)); val w = 960; val h = 540; val f = 1100f
             val rgb = IntArray(w * h) { i -> val dx = (i % w + .5f - 480) / f; val dy = (i / w + .5f - 270) / f; val x = c * dx - s; val z = s * dx + c; val k = c * dist / z; val q = hue(p.t[0] + k * x, k * dy); val red = (60 + 120 * q).toInt(); val g = ((110 - 0.299f * red) / 0.587f).toInt().coerceIn(0, 255); (red shl 16) or (g shl 8) or 60 }
-            return ScanRefine.Img(w, h, FloatArray(w * h) { v -> val a = rgb[v]; 0.299f * ((a shr 16) and 255) + 0.587f * ((a shr 8) and 255) + 0.114f * (a and 255) }, rgb, Intrinsics(f, f, 480f, 270f, w, h, 0.5f), p) }
+            return ScanImg(w, h, FloatArray(w * h) { v -> val a = rgb[v]; 0.299f * ((a shr 16) and 255) + 0.587f * ((a shr 8) and 255) + 0.114f * (a and 255) }, rgb, Intrinsics(f, f, 480f, 270f, w, h, 0.5f), p) }
         val c0 = floatArrayOf(0f, 0f, 0f); val cs = listOf(shot(0.0, 0.5f), shot(12.0, 0.8f), shot(-12.0, 0.6f), shot(20.0, 0.5f)).map { ScanDepth.crop(it, c0, 0.16f)!! }; val nb = ScanDepth.neighbors(cs, c0)
         assertEquals(cs[0].k.fx / 0.5f, cs[1].k.fx / 0.8f, 0.02f * cs[0].k.fx / 0.5f)   // 物の上の画素の大きさがそろう
         val (zn, zf) = ScanDepth.range(cs[0], null, c0, 0.16f); val (d, _) = ScanDepth.sweep(cs[0], nb[0].map { cs[it] }, zn, zf); val w = cs[0].w; var ok = 0; var m = 0; for (y in 40 until cs[0].h - 40) for (x in 40 until w - 40) { m++; if (abs(d[y * w + x] - 0.5f) < 0.003f) ok++ }
@@ -707,9 +707,9 @@ class Scan3dTest {
             val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = ScanSurf.unit(DoubleArray(3) { -c[it] }); val x = ScanSurf.unit(ScanSurf.crossD(z, doubleArrayOf(0.0, -1.0, 0.0)).let { q -> DoubleArray(3) { -q[it] } }); val y = ScanSurf.crossD(z, x)
                 val pose = Pose(FloatArray(9) { q -> (if (q % 3 == 0) x else if (q % 3 == 1) y else z)[q / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); val back = if (film) (i * 97 % 200 + 20) * 0x10000 + (i * 53 % 200 + 20) * 0x100 + (i * 31 % 200 + 20) else 0x646464
                 val rad = 320 * r * v / Math.sqrt(0.4 * 0.4 + 0.15 * 0.15); val rgb = IntArray(320 * 240) { val dx = it % 320 - 160.0; val dy = it / 320 - 120.0; if (dx * dx + dy * dy < rad * rad) 0x646464 else back }
-                ScanRefine.Img(320, 240, FloatArray(320 * 240), rgb, Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), pose) }
+                ScanImg(320, 240, FloatArray(320 * 240), rgb, Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), pose) }
             val f = FloatArray(64 * 1600) { val p = xyz(it); if (ball(p) || slab(p)) 2f else -2f }; val extra = f.indices.filter { slab(xyz(it)) && !ball(xyz(it)) }
-            ScanPeel.run(f, lo, n, v, -1f, imgs, 2, { ball(xyz(it)) }) { ScanRefine.writeField(t, f, lo, n); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) }
+            ScanPeel.run(f, lo, n, v, -1f, imgs, 2, { ball(xyz(it)) }) { ScanField.writeField(t, f, lo, n); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) }
             val left = extra.count { f[it] > 0f } / extra.size.toFloat(); println("膜 $film 残り $left ${ScanPeel.lastLog}")
             assertTrue(f.indices.all { !ball(xyz(it)) || f[it] > 0f }); assertTrue("膜 $film 残り $left", if (film) left < 0.4f else left == 1f) } }
 }

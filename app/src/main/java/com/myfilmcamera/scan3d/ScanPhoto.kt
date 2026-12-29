@@ -68,7 +68,7 @@ object ScanPhoto {
     }
 
     /** 倍率をかけた写真（rgb と gray） */
-    fun apply(im: ScanRefine.Img, g: FloatArray, i: Int): ScanRefine.Img {
+    fun apply(im: ScanImg, g: FloatArray, i: Int): ScanImg {
         val f = FloatArray(3) { exp(-g[i * 3 + it]) }
         if (f.all { kotlin.math.abs(it - 1f) < 0.01f }) return im
         val rgb = IntArray(im.rgb.size) { k ->
@@ -78,7 +78,7 @@ object ScanPhoto {
         }
         val fl = 0.299f * f[0] + 0.587f * f[1] + 0.114f * f[2]
         val gray = FloatArray(im.gray.size) { im.gray[it] * fl }
-        return ScanRefine.Img(im.w, im.h, gray, rgb, im.k, im.pose)
+        return ScanImg(im.w, im.h, gray, rgb, im.k, im.pose)
     }
 
     fun log(g: FloatArray): String {

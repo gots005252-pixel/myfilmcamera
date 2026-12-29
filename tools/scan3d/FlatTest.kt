@@ -74,8 +74,8 @@ object BoxTest {
             "L 字" to { x, y, z -> max(box(x, y, z, 0.06, 0.04, 0.05), min(box(x, y, z, 0.06, 0.09, 0.05), -x)) }, "角錐" to { x, y, z -> min(y, 0.06 - 0.35 * y - max(abs(x), abs(z))) },
             "球" to { x, y, z -> 0.06 - sqrt(x * x + (y - 0.07).pow(2) + z * z) }, "六角柱" to { x, y, z -> min(min(y, 0.18 - y), (0..5).minOf { 0.05 - (x * cos(it * PI / 3) + z * sin(it * PI / 3)) }) })) {
             val fe = FloatArray(n[0] * n[1] * n[2]) { (f((it % n[0] + lo[0]) * vox.toDouble(), (it / n[0] % n[1] + lo[1]) * vox.toDouble(), (it / n[0] / n[1] + lo[2]) * vox.toDouble()) * 1000).toFloat() }
-            val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox, depthMaxM = 3f, maxVoxels = 8_000_000), floatArrayOf(0f, 0f, 0f), 0.3f); ScanRefine.writeField(t, fe, lo, n)
-            val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT); ScanRefine.smoothMesh(m); val sp = ScanPlanes.run(ScanSimplify.run(m)); val r = ScanBox.fit(sp.mesh, sp.plane, sp.planes)
+            val t = Tsdf(ScanParams.OBJECT.copy(voxelMinM = vox, voxelMaxM = vox, depthMaxM = 3f, maxVoxels = 8_000_000), floatArrayOf(0f, 0f, 0f), 0.3f); ScanField.writeField(t, fe, lo, n)
+            val m = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT); ScanField.smoothMesh(m); val sp = ScanPlanes.run(ScanSimplify.run(m)); val r = ScanBox.fit(sp.mesh, sp.plane, sp.planes)
             println("$name → ${if (r == null) "置き換えない" else "置き換え ${r.size.joinToString("x") { "%.0f".format(it * 1000) }}"}  ${ScanBox.lastLog.trim()}") }
     }
 }
