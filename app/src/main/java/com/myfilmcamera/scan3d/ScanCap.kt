@@ -92,15 +92,16 @@ object ScanCap {
         return nrm
     }
 
-    /** 写真ごとの奥行きの描画（三角形の z を補間、近い方） */
-    internal fun zbuffer(m: Mesh, im: ScanRefine.Img): FloatArray? {
+    /** 写真ごとの奥行きの描画（三角形の z を補間、近い方）。part＝カメラの後ろにかかる三角形だけ飛ばす（まわりの物用） */
+    internal fun zbuffer(m: Mesh, im: ScanRefine.Img, part: Boolean = false): FloatArray? {
         val w = im.w; val h = im.h; val p = m.positions; val nv = m.vertexCount; val c = FloatArray(3)
         val u = FloatArray(nv); val vv = FloatArray(nv); val z = FloatArray(nv)
-        for (v in 0 until nv) { im.pose.toCam(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], c); if (c[2] < 0.05f) return null
+        for (v in 0 until nv) { im.pose.toCam(p[v * 3], p[v * 3 + 1], p[v * 3 + 2], c); if (c[2] < 0.05f) { if (!part) return null; z[v] = -1f; continue }
             z[v] = c[2]; u[v] = im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset; vv[v] = im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset }
         val zb = FloatArray(w * h) { Float.MAX_VALUE }; val idx = m.indices
         for (t in 0 until idx.size / 3) {
             val a = idx[t * 3]; val b = idx[t * 3 + 1]; val cc = idx[t * 3 + 2]
+            if (part && min(z[a], min(z[b], z[cc])) < 0f) continue
             val x0 = max(0, floor(min(u[a], min(u[b], u[cc]))).toInt()); val x1 = min(w - 1, floor(max(u[a], max(u[b], u[cc]))).toInt() + 1)
             val y0 = max(0, floor(min(vv[a], min(vv[b], vv[cc]))).toInt()); val y1 = min(h - 1, floor(max(vv[a], max(vv[b], vv[cc]))).toInt() + 1)
             if (x0 > x1 || y0 > y1) continue

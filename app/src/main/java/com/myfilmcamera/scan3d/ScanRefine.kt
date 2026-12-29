@@ -996,7 +996,7 @@ object ScanRefine {
                     fused = System.getProperty("s3d.fuse") != "0" && fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
                     clearField(fe); writeField(t, fe, lo, nn)
                     // v0.129.0：測れていない面のうち、写真どうしで色がそろわない所（葉・枝の間の膜）を外す
-                    if (fused && System.getProperty("s3d.peel") != "0" && ScanPeel.run(fe, lo, nn, t.voxel, floorY, imgs, o.threads, { seenSurface.w[it] >= 15 && seenSurface.dist[it] < 100 }) { writeField(t, fe, lo, nn); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) } > 0) writeField(t, fe, lo, nn)
+                    if (fused && System.getProperty("s3d.peel") != "0" && ScanPeel.run(fe, lo, nn, t.voxel, floorY, imgs, o.threads, { seenSurface.w[it] >= 15 && seenSurface.dist[it] < 100 }, others) { writeField(t, fe, lo, nn); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) } > 0) writeField(t, fe, lo, nn)
                     if (fused) lap(ScanPeel.lastLog)
                     m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     System.getProperty("s3d.dumpfield")?.let { fn -> java.io.DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(fn))).use { w ->
