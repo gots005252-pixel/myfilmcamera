@@ -188,6 +188,7 @@ object ScanSil {
     const val HULL_MAX_GAP = 90.0; const val HULL_MAX_ODD = 0.25
     /** 向き [°] を 1 周に並べたときの、いちばん広い空き */
     fun widestGap(az: List<Double>): Double { if (az.isEmpty()) return 360.0; val a = az.sorted(); return a.indices.maxOf { if (it + 1 < a.size) a[it + 1] - a[it] else a[0] + 360 - a[it] } }
+    const val SPILL_OK = 0.10f; const val RECUT = 4; const val RECUT_IN = 0.4f
     const val ROBUST_VOTES = 3
     const val ROBUST_FRAC = 0.15f
     const val GROW_TRIES = 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
@@ -263,14 +264,12 @@ object ScanSil {
     fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanImg>, yMin: Int, threads: Int, extra: BooleanArray? = null): BooleanArray? {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         val prior = columnFill(init, nx, ny, nz, max(0, yMin)).also { pr -> extra?.let { e -> for (i in pr.indices) if (e[i]) pr[i] = true } }
-        val masks = try {
-            imgs.map { im -> pool.submit<ByteArray?> {
-                cutMask(im, project(init, nx, ny, nz, lo, voxel, im), project(prior, nx, ny, nz, lo, voxel, im))
-            } }.map { it.get() }
-        } finally { pool.shutdown() }
+        fun cut() = imgs.map { im -> pool.submit<ByteArray?> { cutMask(im, project(init, nx, ny, nz, lo, voxel, im), project(prior, nx, ny, nz, lo, voxel, im)) } }.map { it.get() }
+        try {
+        var masks = cut()
         // 手元の検証用（Harness が設定）：写真ごとの手がかり・範囲・切り抜き
         dumpHook?.let { hk -> for (k in imgs.indices) hk(k, imgs[k], project(init, nx, ny, nz, lo, voxel, imgs[k]), project(prior, nx, ny, nz, lo, voxel, imgs[k]), masks[k]) }
-        val full = imgs.indices.filter { masks[it] != null }
+        var full = imgs.indices.filter { masks[it] != null }
         if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
         fun votes(use: List<Int>): Pair<ByteArray, ByteArray> {
         val out = ByteArray(nx * ny * nz); val inImg = ByteArray(nx * ny * nz)
@@ -289,8 +288,22 @@ object ScanSil {
         return out to inImg
         }
         // 1) 強めた条件の交わり 2) それと合わない切り抜きを外す 3) 残りで作り直す
-        val (o1, i1) = votes(full)
-        val robust = BooleanArray(o1.size) { (it / nx) % ny >= yMin && i1[it] >= MIN_FULL && (o1[it] < ROBUST_VOTES || o1[it] < ROBUST_FRAC * i1[it]) }
+        fun core(v: Pair<ByteArray, ByteArray>) = BooleanArray(v.first.size) { (it / nx) % ny >= yMin && v.second[it] >= MIN_FULL && (v.first[it] < ROBUST_VOTES || v.first[it] < ROBUST_FRAC * v.second[it]) }
+        /** 切り抜きのうち、交わりを写した形からはみ出す割合（写真の中央値）。切り抜きどうしが合っていれば小さい */
+        fun spill(b: BooleanArray): Float = full.map { k -> val pr = project(b, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]!!; var a = 0; var o = 0; for (i in m.indices) if (m[i].toInt() == 1) { a++; if (pr[i].toInt() == 0) o++ }; if (a == 0) 1f else o.toFloat() / a }.sorted().let { it[it.size / 2] }
+        var v1 = votes(full); var robust = core(v1); var sp = spill(robust); var again = "spill %.3f".format(sp)
+        System.err.println(again)
+        for (r in 0 until RECUT) {
+            if (sp <= SPILL_OK) break
+            for (i in prior.indices) if ((i / nx) % ny >= yMin && v1.second[i] >= MIN_FULL && v1.first[i] < (1 - RECUT_IN) * v1.second[i]) prior[i] = true
+            val m0 = masks; val f0 = full; val v0 = v1; val r0 = robust
+            masks = cut(); full = imgs.indices.filter { masks[it] != null }; if (full.size < MIN_FULL) { masks = m0; full = f0; break }
+            v1 = votes(full); robust = core(v1); val s1 = spill(robust); again += " -> %.3f".format(s1)
+            if (s1 >= sp) { masks = m0; full = f0; v1 = v0; robust = r0; break }
+            sp = s1
+        }
+        dumpHook?.let { hk -> if (again.contains("->")) for (k in imgs.indices) hk(k, imgs[k], project(init, nx, ny, nz, lo, voxel, imgs[k]), project(prior, nx, ny, nz, lo, voxel, imgs[k]), masks[k]) }
+        val (o1, i1) = v1
         val good = full.filter { k ->
             val pr = project(robust, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]!!
             var a = 0; var both = 0
@@ -304,9 +317,10 @@ object ScanSil {
         if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
-        lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
+        lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }} $again"
         lastMasks = masks; lastGood = good
         return keep
+        } finally { pool.shutdown() }
     }
 
     @Volatile var lastMasks: List<ByteArray?>? = null
