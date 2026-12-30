@@ -712,4 +712,16 @@ class Scan3dTest {
             ScanPeel.run(f, lo, n, v, -1f, imgs, 2, { ball(xyz(it)) }) { ScanField.writeField(t, f, lo, n); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) }
             val left = extra.count { f[it] > 0f } / extra.size.toFloat(); println("膜 $film 残り $left ${ScanPeel.lastLog}")
             assertTrue(f.indices.all { !ball(xyz(it)) || f[it] > 0f }); assertTrue("膜 $film 残り $left", if (film) left < 0.4f else left == 1f) } }
+
+    /** v0.131.0：輪郭の内側を空にする削り（球の上半分）は戻し、輪郭を変えない削り（横の浅い穴）は残す */
+    @Test fun silhouettesUndoOvercut() {
+        val vx = 0.002f; val n = intArrayOf(40, 40, 40); val lo = intArrayOf(-20, -20, -20); val r = 14
+        fun xyz(id: Int) = intArrayOf(id % 40 - 20, id / 40 % 40 - 20, id / 1600 - 20)
+        val ball = BooleanArray(64000) { val p = xyz(it); p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < r * r }; val before = FloatArray(64000) { if (ball[it]) 2f else -2f }
+        val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = ScanSurf.unit(DoubleArray(3) { -c[it] }); val x = ScanSurf.unit(ScanSurf.crossD(doubleArrayOf(0.0, -1.0, 0.0), z)); val y = ScanSurf.crossD(z, x)
+            ScanImg(320, 240, FloatArray(0), IntArray(320 * 240), Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), Pose(FloatArray(9) { q -> (if (q % 3 == 0) x else if (q % 3 == 1) y else z)[q / 3].toFloat() }, FloatArray(3) { c[it].toFloat() })) }
+        try { ScanSil.lastMasks = imgs.map { ScanSil.project(ball, 40, 40, 40, lo, vx, it) }; ScanSil.lastGood = imgs.indices.toList()
+            val half = FloatArray(64000) { if (xyz(it)[1] > 0) -2f else before[it] }; assertTrue(ScanSil.restore(before, half, n, lo, vx, imgs) > 0); assertTrue(half.contentEquals(before))
+            val pit = FloatArray(64000) { val p = xyz(it); if (p[0] > 9 && p[1] * p[1] + p[2] * p[2] < 16) -2f else before[it] }; val q = pit.copyOf(); assertTrue(!pit.contentEquals(before)); assertEquals(0, ScanSil.restore(before, pit, n, lo, vx, imgs)); assertTrue(pit.contentEquals(q))
+        } finally { ScanSil.lastMasks = null; ScanSil.lastGood = null } }
 }
