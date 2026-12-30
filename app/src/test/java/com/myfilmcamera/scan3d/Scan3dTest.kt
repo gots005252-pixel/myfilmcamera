@@ -748,4 +748,13 @@ class Scan3dTest {
         ScanDetail.fair(m, nb, 0.002f); fun rough(q: FloatArray) = (0 until n * n).filter { it / n in 14..25 && it % n in 14..25 }.maxOf { abs(q[it * 3 + 1]) }
         println("ならし ${rough(was)} → ${rough(p)}"); assertTrue(rough(p) < 0.1f * rough(was))
         for (v in 0 until n * n) assertTrue(Math.sqrt((0..2).sumOf { c -> (p[v * 3 + c] - was[v * 3 + c]).toDouble().let { it * it } }) <= ScanDetail.FAIR_MAX * 0.002 + 1e-6) }
+
+    /** v0.133.0：茎が細くて切れた花（離れた塊）も、それぞれの凸包で残す。間の空きは埋めない。小さな切れ端は捨てる */
+    @Test fun sliceHullKeepsDetachedFlower() {
+        val n = 40; val b = BooleanArray(n * n * n)
+        fun at(x: Int, y: Int, z: Int): Int { return (z * n + y) * n + x }
+        fun shell(cx: Int, cy: Int, r: Int) { for (z in 0 until n) for (y in 0 until n) for (x in 0 until n) { val d = Math.sqrt(((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - 20) * (z - 20)).toDouble()); if (abs(d - r) < 0.9) b[at(x, y, z)] = true } }
+        shell(12, 10, 8); shell(31, 12, 4); b[at(20, 35, 20)] = true
+        val one = ScanField.sliceHull(b, n, n, n, 0); val all = ScanField.sliceHull(b, n, n, n, 0, ScanField.MIN_PART)
+        assertTrue(one[at(12, 10, 20)] && !one[at(31, 12, 20)]); assertTrue(all[at(12, 10, 20)] && all[at(31, 12, 20)]); assertTrue(!all[at(24, 12, 20)] && !all[at(20, 35, 20)]) }
 }
