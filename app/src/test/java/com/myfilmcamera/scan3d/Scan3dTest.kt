@@ -757,4 +757,12 @@ class Scan3dTest {
         shell(12, 10, 8); shell(31, 12, 4); b[at(20, 35, 20)] = true
         val one = ScanField.sliceHull(b, n, n, n, 0); val all = ScanField.sliceHull(b, n, n, n, 0, ScanField.MIN_PART)
         assertTrue(one[at(12, 10, 20)] && !one[at(31, 12, 20)]); assertTrue(all[at(12, 10, 20)] && all[at(31, 12, 20)]); assertTrue(!all[at(24, 12, 20)] && !all[at(20, 35, 20)]) }
+
+    /** v0.133.0：床で切ったあと、床から離れて浮いた塊（茎の切れた花）は残し、床の近くの切れ端は捨てる */
+    @Test fun floorCutKeepsFloatingFlower() {
+        val p = ArrayList<Float>(); val f = ArrayList<Int>()
+        fun sheet(x0: Float, y0: Float, n: Int) { val b = p.size / 3; for (i in 0..n) for (j in 0..n) p += listOf(x0 + i * 0.002f, y0 + j * 0.002f, 0f); for (i in 0 until n) for (j in 0 until n) { val a = b + i * (n + 1) + j; f += listOf(a, a + n + 1, a + n + 2, a, a + n + 2, a + 1) } }
+        sheet(0f, 0f, 20); sheet(0.1f, 0.05f, 8); sheet(0.2f, 0.005f, 8); sheet(0.3f, 0.05f, 2); val nv = p.size / 3
+        val m = ScanFloor.cut(Mesh(p.toFloatArray(), FloatArray(nv * 3), IntArray(nv), FloatArray(nv), f.toIntArray()), 0f)
+        assertEquals((20 * 20 + 8 * 8) * 2, m.triangleCount) }
 }
