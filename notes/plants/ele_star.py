@@ -29,7 +29,8 @@ def congeal(ks,cs_):
     E1=np.array([cv2.GaussianBlur(e,(0,0),1.2) for e in E1]);sc=[]
     RT=[(a,x,y) for a in np.arange(36)*np.pi/18 for x in(-4,0,4) for y in(-4,0,4)];E1=E1[:130];L1=L1[:130];n=len(E1);dw=lambda a:a.reshape(HS,2,HS,2).mean((1,3));BK=np.zeros((n,len(RT),HS,HS),np.float32)
     for a_,e in enumerate(E1):
-        for b_,q in enumerate(RT): BK[a_,b_]=dw(nm(rot(e,*q))*np.sqrt(win));BK/=np.sqrt((BK**2).sum((2,3),keepdims=True))+1e-6
+        for b_,q in enumerate(RT): BK[a_,b_]=dw(nm(rot(e,*q))*np.sqrt(win))
+    BK/=np.sqrt((BK**2).sum((2,3),keepdims=True))+1e-6
     # 種：他ともっともよく似る 1 枚
     z0=36//2*0+4;best=(-1,None)
     for k in range(min(n,40)): c=TD(BK,BK[k,z0]).max(1);best=max(best,(np.sort(c)[::-1][1:max(6,n//3)].mean(),k),key=lambda a:a[0])
