@@ -724,4 +724,28 @@ class Scan3dTest {
             val half = FloatArray(64000) { if (xyz(it)[1] > 0) -2f else before[it] }; assertTrue(ScanSil.restore(before, half, n, lo, vx, imgs) > 0); assertTrue(half.contentEquals(before))
             val pit = FloatArray(64000) { val p = xyz(it); if (p[0] > 9 && p[1] * p[1] + p[2] * p[2] < 16) -2f else before[it] }; val q = pit.copyOf(); assertTrue(!pit.contentEquals(before)); assertEquals(0, ScanSil.restore(before, pit, n, lo, vx, imgs)); assertTrue(pit.contentEquals(q))
         } finally { ScanSil.lastMasks = null; ScanSil.lastGood = null } }
+
+    /** 球（半径 50 mm）か立方体の面 */
+    private fun blob(cube: Boolean): Mesh {
+        val na = 48; val nb = 24; val p = ArrayList<Float>(); val f = ArrayList<Int>()
+        if (cube) { val n = 12; for (s in 0 until 6) { val b = p.size / 3; val ax = s / 2; val sg = if (s % 2 == 0) 1f else -1f
+            for (i in 0..n) for (j in 0..n) { val q = FloatArray(3); q[ax] = 0.05f * sg; q[(ax + 1) % 3] = 0.1f * i / n - 0.05f; q[(ax + 2) % 3] = (0.1f * j / n - 0.05f) * sg; p += q.toList() }
+            for (i in 0 until n) for (j in 0 until n) { val a = b + i * (n + 1) + j; f += listOf(a, a + n + 1, a + n + 2, a, a + n + 2, a + 1) } } }
+        else { for (j in 0..nb) for (i in 0 until na) { val e = -Math.PI / 2 + Math.PI * j / nb; val a = 2 * Math.PI * i / na; val r = 0.05; p += (r * Math.cos(e) * Math.cos(a)).toFloat(); p += (r * Math.sin(e)).toFloat(); p += (r * Math.cos(e) * Math.sin(a)).toFloat() }
+            for (j in 0 until nb) for (i in 0 until na) { val a = j * na + i; val b = j * na + (i + 1) % na; f += listOf(a, a + na, b + na, a, b + na, b) } }
+        val nv = p.size / 3; return Mesh(p.toFloatArray(), FloatArray(nv * 3), IntArray(nv), FloatArray(nv) { 1f }, f.toIntArray()) }
+
+    /** v0.132.0：なめらかな曲面を平面の寄せ集めにしない。立方体の 6 面は平面のまま */
+    @Test fun smoothBallIsNotPlanes() {
+        val ball = blob(false); val r = ScanPlanes.run(ball); println(r.log); assertEquals(0, r.planes.size)
+        for (i in 0 until r.mesh.vertexCount) assertEquals(0.05, Math.sqrt((0..2).sumOf { (r.mesh.positions[i * 3 + it] * r.mesh.positions[i * 3 + it]).toDouble() }), 1e-4)
+        assertEquals(6, ScanPlanes.run(blob(true)).planes.size) }
+
+    /** v0.132.0：無地の面のならし。細かい波打ちが消え、どの頂点も上限より動かない */
+    @Test fun fairSmoothsWithinLimit() {
+        val n = 40; val p = FloatArray(n * n * 3); for (i in 0 until n) for (j in 0 until n) { val o = (i * n + j) * 3; p[o] = i * 0.002f; p[o + 1] = 0.0006f * sin(i * 0.9f) * cos(j * 0.9f); p[o + 2] = j * 0.002f }; val was = p.copyOf()
+        val m = Mesh(p, FloatArray(p.size), IntArray(n * n), FloatArray(n * n), IntArray(0)); val nb = Array(n * n) { v -> listOf(v / n - 1 to v % n, v / n + 1 to v % n, v / n to v % n - 1, v / n to v % n + 1).filter { it.first in 0 until n && it.second in 0 until n }.map { it.first * n + it.second }.toIntArray() }
+        ScanDetail.fair(m, nb, 0.002f); fun rough(q: FloatArray) = (0 until n * n).filter { it / n in 14..25 && it % n in 14..25 }.maxOf { abs(q[it * 3 + 1]) }
+        println("ならし ${rough(was)} → ${rough(p)}"); assertTrue(rough(p) < 0.1f * rough(was))
+        for (v in 0 until n * n) assertTrue(Math.sqrt((0..2).sumOf { c -> (p[v * 3 + c] - was[v * 3 + c]).toDouble().let { it * it } }) <= ScanDetail.FAIR_MAX * 0.002 + 1e-6) }
 }
