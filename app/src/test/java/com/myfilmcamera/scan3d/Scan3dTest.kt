@@ -590,6 +590,36 @@ class Scan3dTest {
         for (a in intArrayOf(28, 38)) c.mark(at(a.toDouble(), 8.0)); assertNull(c.gap(at(33.0, -4.0)))
     }
 
+    /** v0.131.0：上からの写真が無い 90° ごとに 1 枚を求め、その中のどの升で撮っても消えるか */
+    @Test fun topPhotosAreAskedPerQuadrant() {
+        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanGuide.NEED[it / az] }
+        assertEquals(0, ScanGuide.topMissing(ScanGuide.shortage(n))); assertEquals(4, ScanGuide.shortage(n).sum())
+        n[4 * az] = 1; n[4 * az + 5] = 1; assertEquals(2, ScanGuide.shortage(n).sum())
+        n[4 * az + 7] = 1; n[4 * az + 11] = 1; assertEquals(0, ScanGuide.shortage(n).sum())
+        n[az] = 3; assertEquals(1, ScanGuide.shortage(n)[az])
+        for (a in 0 until az) n[3 * az + a] = 0; assertEquals(4, ScanGuide.topMissing(ScanGuide.shortage(n)))
+        n[3 * az + 1] = 1; n[3 * az + 8] = 2; assertEquals(2, ScanGuide.topMissing(ScanGuide.shortage(n)))
+    }
+
+    /** 物の範囲は、離れた少数の点に引っぱられず、点が少なければ出さない */
+    @Test fun extentIgnoresStrayPoints() {
+        val r = java.util.Random(1); val p = FloatArray(3000) { r.nextFloat() * 0.1f }; for (i in 0 until 10) p[i * 3] = 5f
+        val (lo, hi) = ScanGuide.extent(p)!!; for (k in 0..2) { assertEquals(0f, lo[k], 0.005f); assertEquals(0.1f, hi[k], 0.005f) }
+        assertNull(ScanGuide.extent(p.copyOf(300)))
+    }
+
+    /** 壁で水平に撮れない向きを外すと、次は同じ方位の斜め上を求め、それも外すと求めなくなるか。上からの段も 90° ごとに外せるか */
+    @Test fun skippedCellsAreNotAsked() {
+        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanGuide.NEED[it / az] }; n[4 * az] = 1; n[4 * az + 4] = 1; n[4 * az + 7] = 1
+        n[az + 11] = 0; n[2 * az + 11] = 0
+        val skip = BooleanArray(n.size); val asked = ArrayList<Int>()
+        while (true) { val t = ScanGuide.target(ScanGuide.shortage(n, skip), az); if (t < 0) break; asked += t; skip[t] = true }
+        assertEquals(listOf(az + 11, 2 * az + 11, 4 * az + 10), asked)
+        assertEquals(-1, ScanGuide.azStep(az, az + 11)); assertEquals(-1, ScanGuide.target(ScanGuide.shortage(n), -1))
+        // 斜め上にいても、足りない水平の段を先に
+        assertEquals(az + 11, ScanGuide.target(ScanGuide.shortage(n), 2 * az + 5))
+    }
+
     /** v0.114.0：深度の荒れた同じ面（黒い板）を続けて見ても、面が重複して残らないか */
     @Test fun sameFaceKeptOnce() {
         val rnd = Random(5); val sf = ScanSurf(); val c = listOf(doubleArrayOf(-0.07, -0.09, 0.0), doubleArrayOf(0.07, -0.09, 0.0), doubleArrayOf(0.07, 0.09, 0.0), doubleArrayOf(-0.07, 0.09, 0.0))
