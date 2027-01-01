@@ -54,7 +54,7 @@ def build(T,ax,lab):
     orders(TR);return TR
 if __name__=='__main__':
     TR=pickle.load(open('twig_%s.pkl'%TAG,'rb'))['TR'] if '--ev' in sys.argv else build(T,ax,lab);log('枝',np.bincount([b['od'] for b in TR]));pickle.dump(dict(TR=TR,T=T,lab=lab),open('twig_%s.pkl'%TAG,'wb'))
-    LC=z['LC'];evi.ev(TR0,TR0,SKT,LC,None,'前の認識');evi.ev(TR,TR0,SKT,LC,None,'房からの枝')
+    LC=z['LCT'];evi.ev(TR0,TR0,SKT,LC,None,'前の認識');evi.ev(TR,TR0,SKT,LC,None,'房からの枝')
     P,qi=dens([b['P'] for b in SKT]);od=np.array([b['od'] for b in SKT])[qi]
     for nm,X in(('前の認識',TR0),('房からの枝',TR)):
         for o_ in((0,1),(2,9)) if nm!='前の認識' else ((0,9),):
