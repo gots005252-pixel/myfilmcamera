@@ -82,22 +82,25 @@ object ScanDepth {
      * （張り出しの下・すき間の膜）。背景は細かさが要らないので、半分の写真なら手前の探索の 1〜2 割の時間で済む
      */
     fun behind(near: Pair<FloatArray, FloatArray>, w: Int, ref: ScanImg, nbs: List<ScanImg>, zf: Float): Pair<FloatArray, FloatArray> { if (ref.w <= 1 || nbs.size < 2) return near
-        val (d, c) = near; val (fd, fc) = sweep(ref, nbs, zf * 0.98f, 1000f)
+        val (d, c) = near; val todo = BooleanArray(ref.w * ref.h); for (i in d.indices) if (d[i] == 0f && c[i] < NCC) { val x = i % w / 2; val y = i / w / 2; if (x < ref.w && y < ref.h) todo[y * ref.w + x] = true }
+        val (fd, fc) = sweep(ref, nbs, zf * 0.98f, 1000f, null, todo)
         for (i in d.indices) { if (d[i] != 0f || c[i] >= NCC) continue; val x = i % w / 2; val y = i / w / 2; if (x >= ref.w || y >= ref.h) continue; val j = y * ref.w + x; if (fd[j] != 0f) { d[i] = fd[j]; c[i] = fc[j] } }
         return near }
 
     /** 画素ごとの奥行き [m]（0：決まらない、ScanStereo.FAR：探した範囲より奥）と、相関 */
-    fun sweep(ref: ScanImg, nbs: List<ScanImg>, zn: Float, zf: Float, pts: FloatArray? = null): Pair<FloatArray, FloatArray> {
+    fun sweep(ref: ScanImg, nbs: List<ScanImg>, zn: Float, zf: Float, pts: FloatArray? = null, /** 探す画素（null は全部） */ only: BooleanArray? = null): Pair<FloatArray, FloatArray> {
         val w = ref.w; val h = ref.h; val n = w * h; val depth = FloatArray(n); val conf = FloatArray(n) { -1f }; if (nbs.size < 2 || w < 8 || h < 8) return depth to conf
         val A = 25f; val a = channels(ref); val nc = nbs.map { channels(it) }; val sumA = Array(3) { FloatArray(n) }; val varA = FloatArray(n) { -1f }; val tmp = FloatArray(w); val row = FloatArray(w)
         run { val sq = FloatArray(n) { a[0][it] * a[0][it] + a[1][it] * a[1][it] + a[2][it] * a[2][it] }
             for (y in R until h - R) { for (c in 0..2) { sumRow(a[c], w, y, tmp, row); System.arraycopy(row, R, sumA[c], y * w + R, w - 2 * R) }; sumRow(sq, w, y, tmp, row)
-                for (x in R until w - R) { val i = y * w + x; val v = row[x] - (sumA[0][i] * sumA[0][i] + sumA[1][i] * sumA[1][i] + sumA[2][i] * sumA[2][i]) / A; if (v > A * SIGMA * SIGMA) varA[i] = v } } }
+                for (x in R until w - R) { val i = y * w + x; val v = row[x] - (sumA[0][i] * sumA[0][i] + sumA[1][i] * sumA[1][i] + sumA[2][i] * sumA[2][i]) / A; if (v > A * SIGMA * SIGMA && (only == null || only[i])) varA[i] = v } } }
         val M = nbs.map { nb -> val P = ref.pose.r; val N = nb.pose.r; FloatArray(9) { val i = it / 3; val j = it % 3; N[i] * P[j] + N[3 + i] * P[3 + j] + N[6 + i] * P[6 + j] } to FloatArray(3) { i -> (0..2).sumOf { (N[it * 3 + i] * (ref.pose.t[it] - nb.pose.t[it])).toDouble() }.toFloat() } }
         var mv = 0f; for ((q, nb) in nbs.withIndex()) { val b = M[q].second; mv = max(mv, nb.k.fx * sqrt(b[0] * b[0] + b[1] * b[1]) * (1 / zn - 1 / zf)) }
         val P = (mv * 0.9f).toInt().coerceIn(MIN_PLANES, MAX_PLANES)   // 段の数：いちばん動く写真で 1 段 1 画素ほど（多くても MAX_PLANES）
         // v0.126.0：探す範囲をタイルごとに（照合の三角網と同じ考え）。見えている特徴点が近くに十分あるタイルは、その奥行きの前後だけを探す
         val tw = (w + TILE - 1) / TILE; val th = (h + TILE - 1) / TILE; val pa = IntArray(tw * th); val pb = IntArray(tw * th) { P - 1 }; if (pts != null && ZONES) zones(ref, pts, zn, zf, P, tw, th, pa, pb)
+        // 調べる画素の無いタイル（無地・探し終えた所）は探さない
+        val live = BooleanArray(tw * th); for (i in 0 until n) if (varA[i] >= 0f) live[i / w / TILE * tw + i % w / TILE] = true; for (t in live.indices) if (!live[t]) { pa[t] = 1; pb[t] = 0 }
         val rb = IntArray(h * 2); val sb = IntArray(h * 2)   // 行ごとの、比べる画素の範囲 [始, 終) と、そのために写す範囲
         val best = FloatArray(n) { -3f }; val bp = IntArray(n) { -1 }; val prev = FloatArray(n) { -2f }; val b0 = FloatArray(n); val b2 = FloatArray(n) { -2f }; val m1 = FloatArray(n); val m2 = FloatArray(n)
         val wr = Array(3) { FloatArray(n) }; val sq = FloatArray(n); val pr = FloatArray(n); val s0 = FloatArray(w); val s1 = FloatArray(w); val s2 = FloatArray(w); val sq5 = FloatArray(w); val pr5 = FloatArray(w); val a0 = a[0]; val a1 = a[1]; val a2 = a[2]; val w0 = wr[0]; val w1 = wr[1]; val w2 = wr[2]

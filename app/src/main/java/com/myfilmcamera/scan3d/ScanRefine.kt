@@ -142,7 +142,7 @@ object ScanRefine {
                 if (fe != null) {
                     ScanField.writeField(t, fe, lo, nn); val mE = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     ScanCap.lastLog = ""
-                    val st = ScanCap.stereo(mE, imgs, floorY, o.threads) { i, k -> progress("ステレオ", i, k) }
+                    val st = ScanCap.stereo(mE, imgs, floorY, o.threads, t.voxel) { i, k -> progress("ステレオ", i, k) }
                     lap("stereo samples ${st.size} good ${(0 until st.size).count { st.good(it) }}")
                     System.getProperty("s3d.dumpst")?.let { fn -> java.io.File(fn).printWriter().use { w -> for (i in 0 until st.size) w.println("${st.v[i * 3]} ${st.v[i * 3 + 1]} ${st.v[i * 3 + 2]} ${st.nrm[i * 3]} ${st.nrm[i * 3 + 1]} ${st.nrm[i * 3 + 2]} ${st.d[i]} ${st.score[i]} ${st.second[i]} ${st.agree[i]} ${st.tex[i]}") } }
                     ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY, imgs)
