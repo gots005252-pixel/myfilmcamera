@@ -572,7 +572,7 @@ class Scan3dTest {
 
     /** v0.131.0：上からの写真が無い 90° ごとに 1 枚を求め、その中のどの升で撮っても消えるか */
     @Test fun topPhotosAreAskedPerQuadrant() {
-        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanParams.COVER_NEED[it / az] }
+        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanGuide.NEED[it / az] }
         assertEquals(0, ScanGuide.topMissing(ScanGuide.shortage(n))); assertEquals(4, ScanGuide.shortage(n).sum())
         n[4 * az] = 1; n[4 * az + 5] = 1; assertEquals(2, ScanGuide.shortage(n).sum())
         n[4 * az + 7] = 1; n[4 * az + 11] = 1; assertEquals(0, ScanGuide.shortage(n).sum())
@@ -590,7 +590,7 @@ class Scan3dTest {
 
     /** 壁で水平に撮れない向きを外すと、次は同じ方位の斜め上を求め、それも外すと求めなくなるか。上からの段も 90° ごとに外せるか */
     @Test fun skippedCellsAreNotAsked() {
-        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanParams.COVER_NEED[it / az] }; n[4 * az] = 1; n[4 * az + 4] = 1; n[4 * az + 7] = 1
+        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanGuide.NEED[it / az] }; n[4 * az] = 1; n[4 * az + 4] = 1; n[4 * az + 7] = 1
         n[az + 11] = 0; n[2 * az + 11] = 0
         val skip = BooleanArray(n.size); val asked = ArrayList<Int>()
         while (true) { val t = ScanGuide.target(ScanGuide.shortage(n, skip), az); if (t < 0) break; asked += t; skip[t] = true }

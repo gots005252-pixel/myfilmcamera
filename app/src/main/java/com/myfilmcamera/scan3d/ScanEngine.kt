@@ -59,7 +59,7 @@ data class ScanUi(
     val camCell: Int = -1,
     /** 追跡が外れている（または戻って落ち着くのを待っている）ときの、最後の写真（戻る目印） */
     val lostThumb: android.graphics.Bitmap? = null,
-    /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 COVER_NEED と比べる） */
+    /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 ScanGuide.NEED と比べる） */
     val coverCounts: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
     /** 升目ごとの、あと何枚欲しいか（ScanGuide.shortage。「撮れない」と外した升は 0） */
     val coverShort: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),

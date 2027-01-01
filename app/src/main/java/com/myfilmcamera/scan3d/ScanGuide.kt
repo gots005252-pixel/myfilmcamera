@@ -82,24 +82,30 @@ object ScanGuide {
 
     const val LINK_DEG = 18f; const val LINK_AZ = 20f; const val LINK_TOP = 55f
 
+    /**
+     * 仰角の段ごとに 1 升（30°）で欲しい写真の枚数（v0.135.0。ScanParams.COVER_NEED の 5・2・0 に替わるもの）。合計 88 枚のまま 4・1・2 に配り直した。
+     * 60° 以内の角度から 3 枚以上写らない面：マグ 27→5 %・リンゴ 3.8→4.2・岩 6.3→6.2・スピーカー 0→0。仕上げ直しではリンゴの余分な面が 16→2 %（向きを変えた 3 回の平均。notes/guide/plan.md）
+     */
+    val NEED = intArrayOf(0, 4, 1, 2, 0)
+
     /** ほぼ真上の段（60°〜）と、そこで 1 枚は欲しい方位の幅（升 3 つ＝90°） */
     const val TOP_ROW = 4; const val TOP_SPAN = 3
 
     /**
-     * 升目ごとの、あと何枚欲しいか。水平・斜め・上の段は COVER_NEED のとおり、60° より上は 90° ごとに 1 枚（足りない方位の真ん中の升に 1 を立てる）。
+     * 升目ごとの、あと何枚欲しいか。水平・斜め・上の段は NEED のとおり、60° より上は 90° ごとに 1 枚（足りない方位の真ん中の升に 1 を立てる）。
      * 35° より上の写真を抜いて仕上げ直すと、3 mm 超の面がマグ 5→45 %・リンゴ 1→11 %（箱形のスピーカーは変わらない）。0° より下の写真は抜いても変わらない。
      * skip：利用者が「撮れない」と外した升（壁・物陰）。求めない
      */
     fun shortage(counts: IntArray, skip: BooleanArray? = null): IntArray {
         val az = ScanParams.COVER_AZ
-        val s = IntArray(counts.size) { (ScanParams.COVER_NEED[it / az] - counts[it]).coerceAtLeast(0) }
+        val s = IntArray(counts.size) { (NEED[it / az] - counts[it]).coerceAtLeast(0) }
         for (a in 0 until az step TOP_SPAN) { val r = TOP_ROW * az + a; if ((r until r + TOP_SPAN).all { counts[it] == 0 }) s[r + TOP_SPAN / 2] = 1 }
         if (skip != null) for (i in s.indices) if (skip[i]) s[i] = 0
         return s
     }
     /** 上からの写真（40〜60°）が 1 枚も無い方位の数（90° ごと、0〜4）。short は shortage の戻り値 */
     fun topMissing(short: IntArray): Int { val az = ScanParams.COVER_AZ; val r = TOP_ROW - 1
-        return (0 until az step TOP_SPAN).count { a -> (a until a + TOP_SPAN).all { short[r * az + it] >= ScanParams.COVER_NEED[r] } } }
+        return (0 until az step TOP_SPAN).count { a -> (a until a + TOP_SPAN).all { short[r * az + it] >= NEED[r] } } }
 
     /**
      * 案内が次に指す升（なければ −1）。いまの升が足りなければそこ、上から撮っていて水平の段が足りなければ水平の段、ほかは近い順。
