@@ -61,6 +61,10 @@ data class ScanUi(
     val lostThumb: android.graphics.Bitmap? = null,
     /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 COVER_NEED と比べる） */
     val coverCounts: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
+    /** 升目ごとの、あと何枚欲しいか（ScanGuide.shortage。「撮れない」と外した升は 0） */
+    val coverShort: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
+    /** 「撮れない」と外した升の数 */
+    val skipped: Int = 0,
     /** 戻って、落ち着くのを待っている */
     val settling: Boolean = false,
     /** v0.111.0：位置が違うおそれがある（確かめている途中） */
@@ -188,6 +192,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val cellCount = IntArray(ScanParams.COVER_AZ * (ScanParams.COVER_EL + 1) + 1)
     private val cellWorst = FloatArray(ScanParams.COVER_AZ * (ScanParams.COVER_EL + 1) + 1)
     @Volatile private var camGap: FloatArray? = null
+    /** 利用者が「撮れない」と外した升（壁・物陰）。差し替えるだけで中は書き換えない */
+    @Volatile private var skip = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
+    fun skipCell(i: Int) { if (phase == Phase.SCANNING && i in skip.indices) { skip = skip.copyOf().also { it[i] = true }; diag.skipped = skip.count { it }; push(true) } }
+    fun unskip() { skip = BooleanArray(skip.size); diag.skipped = 0; push(true) }
+    private fun coverCounts() = IntArray(coverage.cells.size) { cellCount[it + 1] }
     @Volatile private var replaced = 0
 
     /** worker で呼ぶ。升目の写真が PHOTO_PER_CELL 枚を超えたら、一番ぶれた 1 枚を消す */
@@ -305,6 +314,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         message = null
         // v0.79.1：先に全部を初期化し、最後に SCANNING にする（旧：先に SCANNING にしたため、GL スレッドが古い selector・coverage や
         // 消している途中の seen を使い、diag も書き込み中に 0 に戻していた）
+        skip = BooleanArray(skip.size)
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
         lostSinceNs = 0L; resumeAtNs = 0L; lastThumb = null
         track = ScanTrack(center, size); trackLastNs = 0L; movedUntilMs = 0L
@@ -800,7 +810,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     if (fresh) { recFrame(frame, cam, raw); liveFrame(frame, it, rel) }
                     drawLive(rel)
                     camCell = coverage.cell(floatArrayOf(rel.tx(), rel.ty(), rel.tz())); camGap = coverage.gap(floatArrayOf(rel.tx(), rel.ty(), rel.tz()))
-                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
+                    val counts = coverCounts()
+                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, counts, ScanGuide.shortage(counts, skip), camCell, 22f)
                 }
             }
             if (fresh && phase == Phase.SCANNING && watchTracking()) try { processFrame(frame, cam, rel, raw) } catch (e: Throwable) { diag.error(e) }
@@ -1285,12 +1296,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (!force && now - lastUiMs < 250) return
         if (phase == Phase.BUILDING) message?.let { ScanWorkService.progress(context, it) }
         lastUiMs = now
+        val counts = coverCounts(); val skip = skip
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
             if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photos.size, diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
             lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null,
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
-            coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] },
+            coverCounts = counts, coverShort = ScanGuide.shortage(counts, skip), skipped = skip.count { it },
             trouble = phase == Phase.SCANNING && track?.trouble == true, movedMm = if (phase == Phase.SCANNING && now < movedUntilMs) movedMm else null,
             unsharp = phase == Phase.SCANNING && now < unsharpUntilMs, gap = if (phase == Phase.SCANNING) camGap else null)
         main.post { onUi(ui) }

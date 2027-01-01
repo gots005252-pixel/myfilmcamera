@@ -79,16 +79,33 @@ object ScanGuide {
     /**
      * 升目ごとの、あと何枚欲しいか。水平と斜めの段は COVER_NEED のとおり。
      * v0.131.0：40〜60° は 90° ごとに 1 枚（足りない方位の真ん中の升に 1 を立てる）。35° より上の写真を抜いて仕上げ直すと、3 mm 超の面が
-     * マグ 5→45 %・リンゴ 1→11 %、4 方向 1 枚ずつ残すと 9・3 %（箱形のスピーカーは変わらない）。0° より下の写真は抜いても変わらない
+     * マグ 5→45 %・リンゴ 1→11 %、4 方向 1 枚ずつ残すと 9・3 %（箱形のスピーカーは変わらない）。0° より下の写真は抜いても変わらない。
+     * skip：利用者が「撮れない」と外した升（壁・物陰）。求めない
      */
-    fun shortage(counts: IntArray): IntArray {
+    fun shortage(counts: IntArray, skip: BooleanArray? = null): IntArray {
         val az = ScanParams.COVER_AZ
         val s = IntArray(counts.size) { (ScanParams.COVER_NEED[it / az] - counts[it]).coerceAtLeast(0) }
         for (a in 0 until az step TOP_SPAN) { val r = TOP_ROW * az + a; if ((r until r + TOP_SPAN).all { counts[it] == 0 }) s[r + TOP_SPAN / 2] = 1 }
+        if (skip != null) for (i in s.indices) if (skip[i]) s[i] = 0
         return s
     }
-    /** 上からの写真が無い方位の数（0〜4） */
-    fun topMissing(counts: IntArray) = shortage(counts).let { s -> (TOP_ROW * ScanParams.COVER_AZ until (TOP_ROW + 1) * ScanParams.COVER_AZ).sumOf { s[it] } }
+    /** 上からの写真が無い方位の数（0〜4）。short は shortage の戻り値 */
+    fun topMissing(short: IntArray) = (TOP_ROW * ScanParams.COVER_AZ until (TOP_ROW + 1) * ScanParams.COVER_AZ).sumOf { short[it] }
+
+    /**
+     * 案内が次に指す升（なければ −1）。いまの升が足りなければそこ、上から撮っていて水平の段が足りなければ水平の段、ほかは近い順。
+     * 画面の案内と「撮れない」ボタンが同じ升を指すように、ここだけで決める
+     */
+    fun target(short: IntArray, cam: Int): Int {
+        if (cam < 0) return -1
+        if (short[cam] > 0) return cam
+        val az = ScanParams.COVER_AZ
+        val low = if (cam / az >= 2) (az until 2 * az).filter { short[it] > 0 } else emptyList()
+        return low.ifEmpty { short.indices.filter { short[it] > 0 } }
+            .minByOrNull { val da = azStep(cam, it); val de = (it - it % az - cam + cam % az) / az; da * da + de * de } ?: -1
+    }
+    /** from から to への方位の升の数（右回りが +） */
+    fun azStep(from: Int, to: Int): Int { val az = ScanParams.COVER_AZ; return Math.floorMod(to % az - from % az + az / 2, az) - az / 2 }
 
     class Coverage(val center: FloatArray) {
         val cells = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)

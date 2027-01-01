@@ -169,10 +169,10 @@ internal class ScanGl {
      * 写真の向きの升目を、物のまわりの半球（半径 radius）に大きな点で描く（v0.62.0）。
      * 緑＝写真あり、赤＝まだ（低い 3 段だけ。上の 2 段は灰）、白＝いまの位置。点の方向から撮れば埋まる
      */
-    /** counts：升目ごとの写真の枚数。欲しい枚数（ScanGuide.shortage）に届いたら緑、途中は黄、足りない升は赤 */
-    fun drawDome(mvp: FloatArray, center: FloatArray, radius: Float, counts: IntArray, camCell: Int, sizePx: Float) {
+    /** counts：升目ごとの写真の枚数。欲しい枚数に届いたら緑、途中は黄、足りない升は赤。short：ScanGuide.shortage */
+    fun drawDome(mvp: FloatArray, center: FloatArray, radius: Float, counts: IntArray, short: IntArray, camCell: Int, sizePx: Float) {
         val az = ScanParams.COVER_AZ; val el = ScanParams.COVER_EL
-        val elMid = floatArrayOf(-15f, 10f, 30f, 50f, 75f); val short = ScanGuide.shortage(counts)
+        val elMid = floatArrayOf(-15f, 10f, 30f, 50f, 75f)
         val d = FloatArray(az * el * 6)
         for (e in 0 until el) for (a in 0 until az) {
             val i = e * az + a
