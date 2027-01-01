@@ -38,7 +38,7 @@ V_,F_,vw,mem=V0,F0,v0_,{};
 for r in range(NR_):
     V_,F_,PTS,bad,ex=rnd2(V_,F_,vw,mem);vw=views(V_,F_);a=agree2(*vw[:2],ref);d=KT(V_).query(V0)[0]*1e3;print('回 %d：一致 %.0f%% 似方 %.3f 前の形からの動き 中央 %.2f 9割 %.2f mm 三角形 %d %s'%(r+1,100*a[0],a[1],*np.percentile(d,[50,90]),len(F_),ex),flush=True)
 exec(open('gate.py').read())
-np.savez('/home/claude/run/loop_%s.npz'%os.path.basename(O),V=V_,F=F_)
+np.savez('/home/claude/run/loop_%s.npz'%os.path.basename(O),V=V_,F=F_,P=np.concatenate([lift(i,*PTS[i]) for i in PTS]))   # P＝2 枚以上で測れた点
 V_,F_,w=merge_(V0,F0,v0_,PTS,vw,V_,F_);a=agree2(*views(V_,F_)[:2],ref);print('場所ごとの採否のあと：一致 %.0f%% 似方 %.3f'%(100*a[0],a[1]),flush=True)
 hs=np.nonzero(hold)[0];row=[]
 for i in hs[[1,len(hs)//2]]:
