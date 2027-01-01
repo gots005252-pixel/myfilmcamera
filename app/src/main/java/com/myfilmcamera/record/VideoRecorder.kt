@@ -68,6 +68,9 @@ class VideoRecorder(private val context: Context) {
     var fileName: String = ""
         private set
 
+    /** ファイルの大きさの上限に近づいたら呼ばれる（知らせがないと、書き込みだけが止まったまま録画中の表示が続く） */
+    var onFull: (() -> Unit)? = null
+
     /** 録画を始め、映像の入力サーフェスを返す。engine は動いている（start 済みの）もの */
     fun start(c: VideoConfig, audio: com.myfilmcamera.audio.AudioEngine?): Surface {
         config = c
@@ -91,6 +94,10 @@ class VideoRecorder(private val context: Context) {
             r.setVideoFrameRate(c.fps)
             r.setVideoSize(c.width, c.height)
             r.setOrientationHint(c.orientationHint)
+            r.setMaxFileSize(MAX_BYTES)
+            r.setOnInfoListener { _, what, _ ->
+                if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED) onFull?.invoke()
+            }
             r.prepare()
             val surface = r.surface
             r.start()
@@ -176,7 +183,7 @@ class VideoRecorder(private val context: Context) {
     }
 
     companion object {
-        const val WIDTH = 1920
-        const val HEIGHT = 1080
+        /** 映像の大きさの上限。4 GB（32 bit の位置の上限）に、あとから書き足す音の分を残す */
+        private const val MAX_BYTES = 3_500_000_000L
     }
 }

@@ -88,6 +88,13 @@ class PreviewRenderer(
     @Volatile var textureAspect: Float = 4f / 3f
     /** タッチした位置（映像全体に対する 0〜1、左上原点）。そこを重く測る。null = 測光モードどおり */
     @Volatile var meterPoint: Pair<Float, Float>? = null
+    /** 露出を合わせる顔（映像全体に対する 0〜1）。評価測光のときだけ使う */
+    @Volatile var meterFace: com.myfilmcamera.camera.FaceBox? = null
+    /** 顔の優先の度合い（出入りで明るさが段にならないよう、測るたびに少しずつ変える）と、最後に測った顔の明るさ */
+    private var faceWeight = 0f
+    private var faceEv = Float.NaN
+    /** アプリのノイズ処理・シャープネスを使わない（4K・60p の録画。CameraController.heavyVideo） */
+    @Volatile var ispOnly: Boolean = false
     /** センサーの ISO（撮影結果から。ノイズリダクションの強さを決める） */
     @Volatile var sensorIso: Int = 0
     /** カメラ映像の大きさ（バッファの画素数）。ノイズリダクションの1画素の大きさに使う */
@@ -628,9 +635,9 @@ class PreviewRenderer(
         // 本体の NR の切り替えはノイズの粒の性質ごと変わるので、描画用も追従させずに切り替える
         if (ispNr != profileIspNr) { profileIspNr = ispNr; measureSoon = true; profileNow()?.let { noiseProfile = it }; snapShownProfile() }
         else if (noiseProfile != null && abs(isoPos(sensorIso) - isoPos(profileIso)) > ISO_REFRESH_STEP) profileNow()?.let { noiseProfile = it }
-        if (frame % NOISE_EVERY == 0 || measureSoon) measureNoise()
+        if (!ispOnly && (frame % NOISE_EVERY == 0 || measureSoon)) measureNoise()
         // 多重解像度の分解は、ノイズリダクションかシャープネスのどちらかを使うときに作る
-        val nrOn = (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && shownProfile != null && buildPyramid()
+        val nrOn = !ispOnly && (noiseStrength > 0f || (sharpness > 0 && !sharpCalib)) && shownProfile != null && buildPyramid()
         if (!nrOn) temporalReset = true
         scanner?.let { if (!it.busy && frame % SCAN_EVERY == 0) captureForScan(it) }
 
@@ -697,11 +704,21 @@ class PreviewRenderer(
         // そのまま渡すと映像だけが何日も後ろにずれるので、映像の時刻を音声と同じ時計に直す
         val pts = toNanoTime(timestampNs)
         if (encoderFirstPtsNs == 0L) encoderFirstPtsNs = pts
+        else encoderFrames += 1
+        encoderLastPtsNs = pts
         EGLExt.eglPresentationTimeANDROID(dpy, enc.surface, pts)
         EGL14.eglSwapBuffers(dpy, enc.surface)
         EGL14.eglMakeCurrent(dpy, draw, read, ctx)
         GLES30.glViewport(0, 0, viewW, viewH)
     }
+
+    @Volatile private var encoderLastPtsNs = 0L
+    /** 最初のコマのあとに書いたコマの数 */
+    @Volatile private var encoderFrames = 0
+
+    /** 録画で抜けたコマの数（最初と最後のコマの間に、あるはずの数との差） */
+    fun droppedFrames(fps: Int): Int =
+        if (encoderFirstPtsNs == 0L) 0 else (((encoderLastPtsNs - encoderFirstPtsNs) * fps / 1e9).roundToInt() - encoderFrames).coerceAtLeast(0)
 
     /** 録画を始める：surface（MediaRecorder の入力）を録画先にする。結果は GL スレッドから返す */
     fun attachEncoder(surface: Surface, width: Int, height: Int, onResult: (Boolean) -> Unit) {
@@ -709,6 +726,8 @@ class PreviewRenderer(
         encoderFirstFrameMs = 0L
         encoderFirstFrameTs = 0L
         encoderFirstPtsNs = 0L
+        encoderLastPtsNs = 0L
+        encoderFrames = 0
         view.queueEvent {
             val ok = runCatching {
                 val dpy = EGL14.eglGetCurrentDisplay()
@@ -766,7 +785,10 @@ class PreviewRenderer(
             sum += e * weights[i]
             wsum += weights[i]
         }
-        val meanEv = sum / wsum
+        val face = if (evaluative) meterFace else null
+        if (face != null) FaceMeter.faceEv(rawEvs, METER_W, METER_H, face).let { if (!it.isNaN()) faceEv = if (faceWeight < 0.01f || faceEv.isNaN()) it else faceEv + (it - faceEv) * 0.5f }
+        faceWeight = if (!evaluative) 0f else faceWeight + ((if (face != null) FaceMeter.weight(face) else 0f) - faceWeight) * SMOOTHING
+        val meanEv = (sum / wsum).let { if (faceWeight < 0.01f || faceEv.isNaN()) it else FaceMeter.blend(it, faceEv, faceWeight) }
         lastMeterEv = meanEv
         if (!gainLocked) { updateTint(); measureBlack() }
         // 明るい側の色成分（上位 2%）。評価測光のときだけ、白飛びを防ぐのに使う
