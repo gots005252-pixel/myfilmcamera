@@ -859,4 +859,13 @@ class Scan3dTest {
             for (i in 0..10) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
             if (moved) { assertTrue("${off(r.pos[11], pose[11].t)}", off(r.pos[11], pose[11].t) < 0.003); assertTrue((0 until r.obs3d[11].size / 4).all { r.obs3d[11][it * 4] < nO }); assertEquals(nP, r.sigma.size) } else assertEquals(0.0, off(r.pos[11], at[11]), 0.0) }
     }
+
+    /** v0.137.0：探す範囲（0.5〜1 m）より奥にある壁（2 m）の奥行きが、半分の写真で分かる */
+    @Test fun depthBehindTheObject() {
+        val rnd = java.util.Random(3); val tex = Array(200) { FloatArray(200) { rnd.nextFloat() * 200 + 20 } }
+        fun at(x: Float, y: Float): Float { val u = (x + 2f) * 15; val v = (y + 2f) * 15; val i = u.toInt().coerceIn(0, 198); val j = v.toInt().coerceIn(0, 198); val a = u - i; val b = v - j; return (tex[j][i] * (1 - a) + tex[j][i + 1] * a) * (1 - b) + (tex[j + 1][i] * (1 - a) + tex[j + 1][i + 1] * a) * b }
+        val imgs = List(5) { k -> val t = floatArrayOf((k - 2) * 0.1f, 0f, 0f); val g = FloatArray(160 * 120) { i -> at(t[0] + (i % 160 + 0.5f - 80) / 150 * 2, (i / 160 + 0.5f - 60) / 150 * 2) }
+            ScanImg(160, 120, g, IntArray(g.size) { val c = g[it].toInt(); (c shl 16) or (c shl 8) or c }, Intrinsics(150f, 150f, 80f, 60f, 160, 120), Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), t)) }
+        val nb = listOf(imgs[0], imgs[1], imgs[3], imgs[4]); val d = ScanDepth.sweep(imgs[2], nb, 0.5f, 1f); val n0 = d.first.count { it > 1.5f }
+        ScanDepth.behind(d, 160, ScanDepth.half(imgs[2]), nb.map { ScanDepth.half(it) }, 1f); val ok = d.first.count { abs(it - 2f) < 0.15f }; println("奥の壁 $n0 → $ok / ${d.first.size}"); assertEquals(0, n0); assertTrue(ok > 0.5 * d.first.size) }
 }

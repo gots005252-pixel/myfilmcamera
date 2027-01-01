@@ -281,7 +281,6 @@ object ScanTexture {
                     System.err.println("region tris %d area %.0f cm2 n %.2f %.2f %.2f bestCover %.3f view %d".format(ts.size, A * 1e4, n[0] / A, n[1] / A, n[2] / A, bc, bk)) }
                 return bk >= 0
             }
-            val nPlaneReg = nReg
             for (s0 in (0 until nt).sortedByDescending { ta[it] }) {
                 if (region[s0] >= 0) continue
                 var mx = tn[s0 * 3] * ta[s0]; var my = tn[s0 * 3 + 1] * ta[s0]; var mz = tn[s0 * 3 + 2] * ta[s0]
