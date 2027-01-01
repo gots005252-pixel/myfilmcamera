@@ -238,7 +238,7 @@ object ScanLathe {
             val h = DoubleArray(n) { hs[it] }.let { if (t >= n) it + hs[t] else it }; h[0] = floorY; val s = Solid(ax.o, ax.d, h, DoubleArray(h.size) { pr.r[min(it, body - 1)] }, (0 until n).sumOf { pr.q[it] } / n)
             val lean = (s.r.last() - s.radius(h.last() - 6 * u)) / (6 * u)
             log.append("$s\n器の縁の輪 %.2f（ほかの高さ %.2f） 口の傾き %.2f\n".format(java.util.Locale.US, rg[t], usual, lean)); if (rg[t] < MIN_RIM || rg[t] < RIM_PEAK * usual || hs[t] < floorY + 0.5 * b.n * st || lean < -0.6) { log.append("口が見えない（器としない）\n"); return null }
-            val cup = min(0.0035, 0.1 * s.r.last()); bedSeen = false; val bed = bed(views, cs, s, cup, u, log); log.append("花・木の入った器 ${sec()}\n")
+            val cup = min(0.0035, 0.1 * s.r.last()); val bed = bed(views, cs, s, cup, u, log); log.append("花・木の入った器 ${sec()}\n")
             return Result(poses, listOf(s), emptyList(), cup, mesh(listOf(s), emptyList(), cup, bed, null), log.toString(), null, bed, Inside(s.h.last(), cup, if (bedSeen) bed else -1e9)).also { it.patches = patches }
         } finally { pool.shutdownNow() }
     }
@@ -298,7 +298,9 @@ object ScanLathe {
         // 箱の縦の角も、写真を動かせば「側面」に見えてしまう。回転体なら、底・縁・段の輪が一周の楕円として見えるはず
         val round = solid.h.indices.filter { it % 2 == 0 || it == solid.h.size - 1 }.let { l -> c.par(l.size) { k -> ring(vs, cs, solid.o, solid.d, solid.h[l[k]], solid.r[l[k]], 2.0) } }.max()
         log.append("輪の一致 %.2f\n".format(java.util.Locale.US, round)); if (round < MIN_RING) { log.append("輪が見えない（回転体ではない）\n"); return null }
-        val cup = cup(vs, cs, solid, u, log); val bed = if (cup > 0) bed(vs, cs, solid, cup, u, log) else 0.0; val see = inner
+        var cup = cup(vs, cs, solid, u, log); var bed = if (cup > 0) bed(vs, cs, solid, cup, u, log) else 0.0; val see = inner
+        // ふたの輪だけでは決められないとき（境目のすぐ上）：口を通して底の輪が見えれば器、見えなければふた
+        if (cup > 0 && unsure && !bedSeen) { log.append("内側の底が見えない → ふた\n"); cup = 0.0; bed = 0.0 }
         see?.let { log.append("透ける壁の内側 $it\n") }
         // 残りの輪郭：本体の像を隠して、別の回転体と、それにつながる棒・取っ手を探す
         val parts = ArrayList<Solid>(); val bars = ArrayList<ScanForms.Bar>()
@@ -362,11 +364,13 @@ object ScanLathe {
         val v = hi.map { vs[it] }; val c = hi.map { cs[it] }; val h = s.h.last(); val r = s.r.last(); val rim = (0..6).maxOf { ring(v, c, s.o, s.d, h, r + (it - 3) * 0.3 * u, 2.0) }
         // ふたの面にある輪（つまみ・段）：半径の 25〜80%
         val lid = (0..11).maxOf { ring(v, c, s.o, s.d, h, r * (0.25 + 0.05 * it), 2.0) }; val flat = (0..11).map { ring(v, c, s.o, s.d, h, r * (0.25 + 0.05 * it), 2.0) }.average()
-        val cup = rim > 0.4 && lid < 0.45 * rim && r > 0.012; log.append("縁の輪 %.2f ふたの輪 %.2f（平均 %.2f） %s\n".format(java.util.Locale.US, rim, lid, flat, if (cup) "器" else "ふた")); return if (cup) min(0.0035, 0.1 * r) else 0.0
+        val cup = rim > 0.4 && lid < 0.6 * rim && r > 0.012; unsure = lid >= 0.45 * rim; log.append("縁の輪 %.2f ふたの輪 %.2f（平均 %.2f） %s\n".format(java.util.Locale.US, rim, lid, flat, if (!cup) "ふた" else if (unsure) "器かふたか、底で決める" else "器")); return if (cup) min(0.0035, 0.1 * r) else 0.0
     }
 
+    /** cup だけでは器かふたか決まらない（run が bed の結果で決める） */
+    private var unsure = false
     /** 器の内側の底の高さ：見下ろした写真で、内壁の輪がいちばんはっきり見える高さ。見えなければ肉厚の 1.5 倍とみなす */
-    private fun bed(vs: List<View>, cs: List<Cam>, s: Solid, cup: Double, u: Double, log: StringBuilder): Double {
+    private fun bed(vs: List<View>, cs: List<Cam>, s: Solid, cup: Double, u: Double, log: StringBuilder): Double { bedSeen = false
         val hi = cs.indices.filter { k -> val g = sub(cs[k].p.copyOfRange(9, 12), s.o); (dot(g, s.d) - s.h[0]) / (len(g) + 1e-9) > 0.7 }; val low = s.h[0] + 1.5 * cup; if (hi.size < 5) { log.append("内側の底：見下ろした写真が足りない\n"); return low }
         // 口を通して見える点だけ：カメラと点を結ぶ線が、縁の高さで口の内側を通る
         val top = s.h.last(); val mouth = s.r.last() - cup - 0.002; val open = { e: DoubleArray, p: DoubleArray -> val a = doubleArrayOf(e[9] - s.o[0], e[10] - s.o[1], e[11] - s.o[2]); val b = sub(p, s.o); val ha = dot(a, s.d); val hb = dot(b, s.d); val t = (top - hb) / (ha - hb); val x = DoubleArray(3) { b[it] + t * (a[it] - b[it]) - top * s.d[it] }; t in 0.0..1.0 && len(x) < mouth }

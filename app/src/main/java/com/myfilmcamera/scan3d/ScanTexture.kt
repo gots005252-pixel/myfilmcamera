@@ -30,7 +30,7 @@ object ScanTexture {
     const val SMOOTH_BONUS = 1.0f       // 隣と同じ写真 1 辺ごとの得点の上乗せ（v0.83.0：0.6 → 1.0）
     const val REGION_DEG = 25f          // 平らな面とみなす法線の角度（v0.84.0）
     const val SIL_PEN = 0.8
-    const val BAND_MAX_PX = 12f        // imgs（約 576 幅）の画素。約 1 cm
+    val BAND_IN = floatArrayOf(6f, 12f); const val BAND_OUT = 4f; const val BAND_NEAR = 12f; const val BAND_MORE = 0.75f /* 境目の混ざった画素 */   // 物の色・背景の色を見る所（縁から内・外へ。imgs の画素、約 1 mm）
     const val BAND_TOL = 28
     const val TILT_W = 4.0                // 平らな面の写真の傾き（tan）に掛ける
     const val REGION_LUM_SCALE = 8.0
@@ -112,6 +112,7 @@ object ScanTexture {
         val score = FloatArray(nt * ni)
         val meanCol = FloatArray(nt * ni * 3)
         val uvPx = FloatArray(ni * m.vertexCount * 2)
+        val back = Array(ni) { java.util.BitSet() }   // 写真ごとの、模型の写らない画素（背景）
         val c3 = FloatArray(3)
         for ((k, im) in imgs.withIndex()) {
             val w = im.w; val h = im.h
@@ -136,6 +137,7 @@ object ScanTexture {
                     if (zz < zb[i]) { zb[i] = zz; id[i] = t }
                 }
             }
+            for (i in 0 until w * h) if (id[i] < 0) back[k].set(i)
             val sr = FloatArray(nt); val sg = FloatArray(nt); val sb = FloatArray(nt)
             for (i in 0 until w * h) { val t = id[i]; if (t >= 0) { cnt[t]++; if (im.spec[i]) spec[t]++; val c = im.rgb[i]; sr[t] += ((c shr 16) and 255).toFloat(); sg[t] += ((c shr 8) and 255).toFloat(); sb[t] += (c and 255).toFloat() } }
             for (t in 0 until nt) if (cnt[t] > 0) { meanCol[(t * ni + k) * 3] = sr[t] / cnt[t]; meanCol[(t * ni + k) * 3 + 1] = sg[t] / cnt[t]; meanCol[(t * ni + k) * 3 + 2] = sb[t] / cnt[t] }
@@ -240,7 +242,7 @@ object ScanTexture {
                 if (cand.size > 1) {
                     val ts0 = ts; val rc = regionChart(ts, nt); var best = -1; var bv = 0.0; val dbg = StringBuilder()
                     for ((k, sc) in cand) {
-                        val bands = silBands(m, F, nb, rc, ts0, 0, k, imgs[k], uvPx, tc, tn, sgn, score, ni, planeSeg != null && planeSeg[ts[0]] >= 0) { x, y -> bilinear(imgs[k], x, y) }
+                        val bands = silBands(m, F, nb, rc, ts0, 0, k, imgs[k], uvPx, back[k]) { x, y -> bilinear(imgs[k], x, y) }
                         val bw = if (bands.isEmpty()) 0f else bands.map { it[6] }.sorted()[bands.size * 3 / 4]
                         // 映り込み（白い光の帯）：面の三角形の明るさが、写っている写真の中央値からどれだけずれるか（面積の重みの平均）
                         var dev = 0.0; var aw = 0.0
@@ -468,6 +470,11 @@ object ScanTexture {
         }
         // 平らな面は、多くの写真を重ねた絵に置き換える（ScanPlate）。メモリが足りなければ 1 枚の写真のまま
         val plateLog = if (planeSeg == null || hi == null || System.getProperty("s3d.plate") == "0") "" else try { ScanPlate.run(rects.asSequence().mapNotNull { plate(it.k, it.x0, it.y0, it.w, it.h, it.ax, it.ay, it.rot, charts[it.c], scale, planeSeg, min(nt, cardFrom), sign0, imgs, F, p, tn, tc, uvPx, m.vertexCount, sgn, atlas, size, gain[it.c]) }, imgs, sign0, hi) { depthBuffer(p, F, nt, it) } } catch (e: OutOfMemoryError) { "plate failed: out of memory\n" }
+        // v0.137.0：輪郭の縁に入り込んだ背景の帯を、すぐ内側の絵で塗り直す（明るい床に置いた黒い箱の縁が白く光っていた）
+        var trimmed = 0
+        if (System.getProperty("s3d.trim") != "0") for (r in rects) { if (r.k >= sign0) continue
+            val bands = silBands(m, F, nb, chart, charts[r.c], r.c, r.k, imgs[r.k], uvPx, back[r.k]) { x, y -> bilinear(imgs[r.k], x, y) }
+            if (bands.isNotEmpty()) trimmed += trim(bands, r.x0, r.y0, max(1, (r.w * scale).toInt() + 1), max(1, (r.h * scale).toInt() + 1), scale, atlas) { x, y -> if (r.rot) (r.ay + x) * size + r.ax + y else (r.ay + y) * size + r.ax + x } }
         // 灰色の場所（右下の 4×4）
         var gr = 0L; var gg = 0L; var gb = 0L; var gn = 0
         for (t in noTex) for (j in 0..2) { val c = m.colors[F[t * 3 + j]]; gr += (c shr 16) and 255; gg += (c shr 8) and 255; gb += c and 255; gn++ }
@@ -508,7 +515,7 @@ object ScanTexture {
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
         val log = "texture tris $nt charts ${charts.size} regions $nReg single $regOne (area %.2f) grown $grown filled $filled merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(regOneArea / max(1e-9, regArea), scale) +
-            "texture $levelLog\n" + plateLog
+            "texture $levelLog trimmed $trimmed\n" + plateLog
         return Result(P, mesh.normals, UV, col, shown, atlas, size, log)
     }
 
@@ -534,45 +541,52 @@ object ScanTexture {
             atlas[i] = if (c != 0) c else (0..2).fold(0xFF) { a, e -> (a shl 8) or (((atlas[i] shr (16 - 8 * e)) and 255) / gain[e] + add(x, y, e) + 0.5f).toInt().coerceIn(0, 255) } } }
     }
 
+    /** 帯 bands（[silBands]、写真の画素）の中と外 3 画素を、帯の内側の端で折り返した所の絵に置き換える。at は切れ端の画素 → アトラスの番号。戻り値は塗り直した画素数 */
+    private fun trim(bands: List<FloatArray>, x0: Int, y0: Int, w: Int, h: Int, scale: Float, atlas: IntArray, at: (Int, Int) -> Int): Int {
+        val px = FloatArray(w * h) { x0 + it % w / scale }; val py = FloatArray(w * h) { y0 + it / w / scale }; val hit = BooleanArray(w * h)
+        repeat(2) { for (b in bands) { val lx = b[2] - b[0]; val ly = b[3] - b[1]; val l = sqrt(lx * lx + ly * ly); val g = b[6]; val m = 2 * BAND_IN.last()   // 2 回：角では 2 本の縁の帯が重なる
+            val xa = (((min(b[0], b[2]) - m - x0) * scale).toInt()).coerceIn(0, w - 1); val xb = (((max(b[0], b[2]) + m - x0) * scale).toInt()).coerceIn(0, w - 1); val ya = (((min(b[1], b[3]) - m - y0) * scale).toInt()).coerceIn(0, h - 1); val yb = (((max(b[1], b[3]) + m - y0) * scale).toInt()).coerceIn(0, h - 1)
+            for (y in ya..yb) for (x in xa..xb) { val i = y * w + x; val dx = px[i] - b[0]; val dy = py[i] - b[1]; val s = (dx * lx + dy * ly) / l; if (s < -1f || s > l + 1f) continue; val d = dx * b[4] + dy * b[5]; if (d >= g || d < -3f) continue
+                px[i] += 2 * (g - d) * b[4]; py[i] += 2 * (g - d) * b[5]; hit[i] = true } } }
+        val was = IntArray(w * h) { atlas[at(it % w, it / w)] }; var n = 0
+        for (i in hit.indices) if (hit[i]) { val u = ((px[i] - x0) * scale).coerceIn(0f, w - 1.001f); val v = ((py[i] - y0) * scale).coerceIn(0f, h - 1.001f); val a = u.toInt(); val b = v.toInt(); val fu = u - a; val fv = v - b; val a1 = min(w - 1, a + 1); val b1 = min(h - 1, b + 1)
+            atlas[at(i % w, i / w)] = (0..2).fold(0xFF) { c, e -> val s = 16 - 8 * e; fun q(xx: Int, yy: Int): Float { return ((was[yy * w + xx] shr s) and 255).toFloat() }; (c shl 8) or ((q(a, b) * (1 - fu) + q(a1, b) * fu) * (1 - fv) + (q(a, b1) * (1 - fu) + q(a1, b1) * fu) * fv + 0.5f).toInt() }; n++ }
+        return n }
+
     private fun regionChart(ts: IntArray, nt: Int): IntArray = IntArray(nt) { -1 }.also { a -> for (t in ts) a[t] = 0 }
 
     /**
-     * v0.85.0：切れ端の縁のうち、写真 k で輪郭になる所（外の三角形がこの写真で裏向き・写らない）で、背景が内側に入り込んだ幅を測る。
-     * 縁に沿って 7 か所、内向きに 0.5 画素ずつ歩き、切れ端の色（中央値）に近い色が 3 歩続く所までを帯とする（上限 BAND_MAX_PX）。
+     * v0.85.0：切れ端の縁のうち、写真 k で輪郭になる所（すぐ外が背景 back）で、背景が内側に入り込んだ幅を測る。
+     * 縁に沿って 7 か所、内向きに 0.25 画素ずつ歩き、外（背景）より内側（物）の色に近くなる所までを帯とする（v0.137.0。前は切れ端全体の中央の色と比べていて、模様のある物で使えなかった）。
      * 戻り値は 1 本につき (x0, y0, x1, y1, 内向き nx, ny, 帯の幅) [imgs の画素]
      */
-    private fun silBands(m: Mesh, F: IntArray, nb: IntArray, chart: IntArray, ts: IntArray, ci: Int, k: Int, im: ScanImg, uvPx: FloatArray,
-                         tc: FloatArray, tn: FloatArray, sgn: Float, score: FloatArray, ni: Int, flat: Boolean, col: (Float, Float) -> Int): List<FloatArray> {
-        val off = k * m.vertexCount * 2; val C = im.pose.t
-        // 切れ端の色の中央値（重心）
-        val cs = ts.map { t -> col((uvPx[off + F[t * 3] * 2] + uvPx[off + F[t * 3 + 1] * 2] + uvPx[off + F[t * 3 + 2] * 2]) / 3,
-            (uvPx[off + F[t * 3] * 2 + 1] + uvPx[off + F[t * 3 + 1] * 2 + 1] + uvPx[off + F[t * 3 + 2] * 2 + 1]) / 3) }
-        if (cs.isEmpty()) return emptyList()
-        val med = IntArray(3) { s -> cs.map { (it shr (16 - 8 * s)) and 255 }.sorted()[cs.size / 2] }
-        fun near(c: Int) = (0..2).sumOf { s -> abs(((c shr (16 - 8 * s)) and 255) - med[s]) } / 3 < BAND_TOL
-        val out = ArrayList<FloatArray>()
+    private fun silBands(m: Mesh, F: IntArray, nb: IntArray, chart: IntArray, ts: IntArray, ci: Int, k: Int, im: ScanImg, uvPx: FloatArray, back: java.util.BitSet, col: (Float, Float) -> Int): List<FloatArray> {
+        val off = k * m.vertexCount * 2
+        fun dif(a: Int, b: Int) = (0..2).sumOf { s -> abs(((a shr (16 - 8 * s)) and 255) - ((b shr (16 - 8 * s)) and 255)) }
+        val out = ArrayList<FloatArray>(); val all = ArrayList<FloatArray>()
         for (t in ts) for (j in 0..2) {
             val o = nb[t * 3 + j]
             if (o >= 0 && chart[o] == ci) continue
-            if (o < 0 && flat) continue   // 平らな面の中の切れ目（切り抜きで辺を共有しなくなった所）は縁ではない
-            val sil = o < 0 || score[o * ni + k] <= 0f ||
-                sgn * ((C[0] - tc[o * 3]) * tn[o * 3] + (C[1] - tc[o * 3 + 1]) * tn[o * 3 + 1] + (C[2] - tc[o * 3 + 2]) * tn[o * 3 + 2]) <= 0f
-            if (!sil) continue
             val a = F[t * 3 + j]; val b = F[t * 3 + (j + 1) % 3]; val c = F[t * 3 + (j + 2) % 3]
             val x0 = uvPx[off + a * 2]; val y0 = uvPx[off + a * 2 + 1]; val x1 = uvPx[off + b * 2]; val y1 = uvPx[off + b * 2 + 1]
-            val ex = x1 - x0; val ey = y1 - y0; val l = sqrt(ex * ex + ey * ey); if (l < 1f) continue
+            val ex = x1 - x0; val ey = y1 - y0; val l = sqrt(ex * ex + ey * ey); if (l < 0.1f) continue
             var nx = -ey / l; var ny = ex / l
             if ((uvPx[off + c * 2] - x0) * nx + (uvPx[off + c * 2 + 1] - y0) * ny < 0) { nx = -nx; ny = -ny }
+            // すぐ外が背景の縁だけ
+            val ox = ((x0 + x1) / 2 - nx * BAND_OUT + 0.5f).toInt(); val oy = ((y0 + y1) / 2 - ny * BAND_OUT + 0.5f).toInt(); if (ox < 0 || oy < 0 || ox >= im.w || oy >= im.h || !back[oy * im.w + ox]) continue
             val ds = ArrayList<Float>()
             for (q in 1..7) {
                 val px = x0 + ex * q / 8f; val py = y0 + ey * q / 8f
-                var d = 0f; var run = 0; var found = -1f
-                while (d <= BAND_MAX_PX) { if (near(col(px + nx * d, py + ny * d))) { run++; if (run == 3) { found = d - 1f; break } } else run = 0; d += 0.5f }
-                ds += if (found < 0f) 0f else max(0f, found)   // 見つからなければ（縁まで物の色でない＝模様）何もしない
+                // すぐ外（背景）と、少し内側（物）の色を比べ、物の色に近くなる所までが帯。2 つの色が近ければ、入り込んでも目立たないので 0
+                val bg = col(px - nx * BAND_OUT, py - ny * BAND_OUT); var g = -1f   // −1：背景と物の色が近い（入り込んでも目立たない）
+                for (far in BAND_IN) { val own = col(px + nx * far, py + ny * far); if (dif(bg, own) <= 3 * BAND_TOL) continue; g = 0f; while (g < far) { val c = col(px + nx * g, py + ny * g); if (dif(c, own) < dif(c, bg)) break; g += 0.25f }; break }
+                ds += g
             }
-            val band = ds.sorted()[ds.size / 2]
-            if (band > 0.25f) out += floatArrayOf(x0, y0, x1, y1, nx, ny, band + 0.5f)
+            out += floatArrayOf(x0, y0, x1, y1, nx, ny, 0f); all += ds.toFloatArray()
         }
+        // 帯の幅は、近く（BAND_NEAR）の縁の測り値をまとめた中央値（丸い角の短い縁、傷や模様で測れない所も、まわりと同じ幅にする）
+        for (b in out) { val x = (b[0] + b[2]) / 2; val y = (b[1] + b[3]) / 2; val l = ArrayList<Float>(); for ((i, o) in out.withIndex()) { val dx = (o[0] + o[2]) / 2 - x; val dy = (o[1] + o[3]) / 2 - y; if (o === b || dx * dx + dy * dy < BAND_NEAR * BAND_NEAR && o[4] * b[4] + o[5] * b[5] > 0.3f) for (d in all[i]) l += d }; l.sort(); b[6] = l[l.size / 2] + BAND_MORE }
+        out.removeAll { it[6] < BAND_MORE }
         return out
     }
 
