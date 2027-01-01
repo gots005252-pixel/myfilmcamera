@@ -1,0 +1,18 @@
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/ScanTexture.kt b/app/src/main/java/com/myfilmcamera/scan3d/ScanTexture.kt
+index 83ad0ac..32c1180 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/ScanTexture.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/ScanTexture.kt
+@@ -105,11 +105,8 @@ object ScanTexture {
+             tn[t * 3] = nx; tn[t * 3 + 1] = ny; tn[t * 3 + 2] = nz
+             for (k in 0..2) tc[t * 3 + k] = (p[a * 3 + k] + p[b * 3 + k] + p[c * 3 + k]) / 3
+         }
+-        // 面の向きが外向きか（重心から見て法線が外を向くか）。SurfaceNets の向きに依らないよう、全体の重心で決める
+-        val cx = (0 until nt).map { tc[it * 3] }.average().toFloat(); val cy = (0 until nt).map { tc[it * 3 + 1] }.average().toFloat(); val cz = (0 until nt).map { tc[it * 3 + 2] }.average().toFloat()
+-        var outward = 0
+-        for (t in 0 until nt) if ((tc[t * 3] - cx) * tn[t * 3] + (tc[t * 3 + 1] - cy) * tn[t * 3 + 1] + (tc[t * 3 + 2] - cz) * tn[t * 3 + 2] > 0) outward++
+-        val sgn = if (outward * 2 >= nt) 1f else -1f
++        // 面はどれも外向き（SurfaceNets・式の部品とも）。重心からの多数決だと、くぼんだ面が半分を超える形（器の中だけ残った面）で表裏が逆になる
++        val sgn = 1f
+ 
+         // 1)・2) 写真ごとの得点
+         val score = FloatArray(nt * ni)
