@@ -562,6 +562,26 @@ class Scan3dTest {
         for (n in intArrayOf(4, 6)) { val l2 = StringBuilder(); val e = ScanCylinder.find(views(n), DoubleArray(3), 0.4, -0.5, 2, l2).filter { it.ok }; println("$n 角柱\n$l2"); assertEquals("$n $l2", 0, e.size) }
     }
 
+    /** v0.135.0：葉の出た丸い器（高さ 50 mm、口の半径 56 mm）を見つけ、四角い鉢・球は器としないか */
+    @Test fun vesselUnderLeavesFound() {
+        val w = 960; val h = 540; val f = 700f; val q = FloatArray(3); val poses = (0 until 42).map { i -> val a = 2 * PI * i / 42; val y = doubleArrayOf(0.16, 0.3, 0.42)[i % 3]; Pose.lookAt(floatArrayOf((0.4 * sin(a)).toFloat(), y.toFloat(), (0.4 * cos(a)).toFloat()), floatArrayOf(0f, 0.08f, 0f)) }
+        val rnd = Random(4); val leaves = (0 until 60).map { val a = rnd.nextDouble() * 2 * PI; val r = rnd.nextDouble() * 0.09; val y = 0.075 + rnd.nextDouble() * 0.15; val x0 = r * sin(a); val z0 = r * cos(a); val b = rnd.nextDouble() * 2 * PI; val l = 0.03; val u = doubleArrayOf(l * sin(b), 0.3 * l, l * cos(b)); val v = doubleArrayOf(0.25 * l * cos(b), 0.1 * l, -0.25 * l * sin(b))
+            (0 until 4).map { c -> val g = if (c == 1 || c == 2) 1 else 0; val e = if (c >= 2) 1 else 0; DoubleArray(3) { d -> doubleArrayOf(x0, y, z0)[d] + g * u[d] + e * v[d] } } }
+        fun run(side: Int, prof: List<Pair<Double, Double>>, top: Boolean, leaf: Boolean): Pair<ScanLathe.Result?, String> {
+            val faces = ArrayList<Pair<List<DoubleArray>, Int>>(); fun p(j: Int, k: Int) = (2 * PI * (k + 0.5) / side).let { a -> val r = prof[j].second / (if (side < 9) cos(PI / side) else 1.0); doubleArrayOf(r * sin(a), prof[j].first, r * cos(a)) }
+            for (j in 0 until prof.size - 1) for (k in 0 until side) faces += listOf(p(j, k), p(j, k + 1), p(j + 1, k + 1), p(j + 1, k)) to 0x484C50
+            if (top) for (k in 0 until side) faces += listOf(p(prof.size - 1, k), p(prof.size - 1, k + 1), doubleArrayOf(0.0, 0.03, 0.0), doubleArrayOf(0.0, 0.03, 0.0)) to 0x707880
+            if (leaf) for (l in leaves) faces += l to 0x306020
+            val views = poses.map { o -> val px = IntArray(w * h) { 0xA8A090 }; val z = FloatArray(w * h) { 9f }
+                for ((c, rgb) in faces) { val v = c.map { o.toCam(it[0].toFloat(), it[1].toFloat(), it[2].toFloat(), q); floatArrayOf(q[0] / q[2] * f + w / 2, q[1] / q[2] * f + h / 2, q[2]) }; val mk = ScanEdgeHull.fillPoly(FloatArray(8) { v[it / 2][it % 2] }, w, h); val d = v.sumOf { it[2].toDouble() }.toFloat() / 4; for (i in mk.indices) if (mk[i].toInt() != 0 && d < z[i]) { z[i] = d; px[i] = rgb } }
+                ScanLathe.view(px, w, h, w) }
+            val log = StringBuilder(); return ScanLathe.vessel(views, poses, doubleArrayOf(f.toDouble(), f.toDouble(), w / 2.0, h / 2.0), floatArrayOf(0.01f, 0.13f, -0.008f), 0.28f, 0f, 2, log) to log.toString() }
+        val pot = (0..10).map { it * 0.005 to 0.044 + 0.012 * it / 10 }
+        val (v, l) = run(64, pot, true, true); println(l); assertNotNull(l, v); val s = v!!.solids[0]; assertEquals(l, 0.0, hypot(s.o[0], s.o[2]), 0.0015); assertEquals(l, 0.05, s.h.last(), 0.003); assertEquals(l, 0.050, s.radius(0.025), 0.0015); assertNotNull(v.inside)
+        run(4, pot, true, true).let { (a, m) -> println("四角い鉢 $m"); assertNull(m, a) }
+        run(64, (1..19).map { 0.04 * (1 - cos(PI * it / 20)) to 0.04 * sin(PI * it / 20) }, false, false).let { (a, m) -> println("球 $m"); assertNull(m, a) }
+    }
+
     /** v0.116.0：上の段と下の段が 24° 空いていれば知らせ、間の高さを撮れば消えるか */
     @Test fun gapBetweenTiersIsReported() {
         fun at(az: Double, el: Double) = floatArrayOf((0.5 * cos(Math.toRadians(el)) * sin(Math.toRadians(az))).toFloat(), (0.5 * sin(Math.toRadians(el))).toFloat(), (0.5 * cos(Math.toRadians(el)) * cos(Math.toRadians(az))).toFloat())
