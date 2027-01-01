@@ -570,6 +570,15 @@ class Scan3dTest {
         for (a in intArrayOf(28, 38)) c.mark(at(a.toDouble(), 8.0)); assertNull(c.gap(at(33.0, -4.0)))
     }
 
+    /** v0.131.0：上からの写真が無い 90° ごとに 1 枚を求め、その中のどの升で撮っても消えるか */
+    @Test fun topPhotosAreAskedPerQuadrant() {
+        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanParams.COVER_NEED[it / az] }
+        assertEquals(4, ScanGuide.topMissing(n)); assertEquals(4, ScanGuide.shortage(n).sum())
+        n[3 * az] = 1; n[3 * az + 5] = 1; assertEquals(2, ScanGuide.topMissing(n))
+        n[3 * az + 7] = 1; n[3 * az + 11] = 1; assertEquals(0, ScanGuide.shortage(n).sum())
+        n[az] = 3; assertEquals(2, ScanGuide.shortage(n)[az])
+    }
+
     /** v0.114.0：深度の荒れた同じ面（黒い板）を続けて見ても、面が重複して残らないか */
     @Test fun sameFaceKeptOnce() {
         val rnd = Random(5); val sf = ScanSurf(); val c = listOf(doubleArrayOf(-0.07, -0.09, 0.0), doubleArrayOf(0.07, -0.09, 0.0), doubleArrayOf(0.07, 0.09, 0.0), doubleArrayOf(-0.07, 0.09, 0.0))

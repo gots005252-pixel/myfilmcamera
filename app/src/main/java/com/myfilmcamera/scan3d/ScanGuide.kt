@@ -73,6 +73,23 @@ object ScanGuide {
      */
     const val LINK_DEG = 18f; const val LINK_AZ = 20f; const val LINK_TOP = 55f
 
+    /** 上からの写真の段（40〜60°）と、そこで 1 枚は欲しい方位の幅（升 3 つ＝90°） */
+    const val TOP_ROW = 3; const val TOP_SPAN = 3
+
+    /**
+     * 升目ごとの、あと何枚欲しいか。水平と斜めの段は COVER_NEED のとおり。
+     * v0.131.0：40〜60° は 90° ごとに 1 枚（足りない方位の真ん中の升に 1 を立てる）。35° より上の写真を抜いて仕上げ直すと、3 mm 超の面が
+     * マグ 5→45 %・リンゴ 1→11 %、4 方向 1 枚ずつ残すと 9・3 %（箱形のスピーカーは変わらない）。0° より下の写真は抜いても変わらない
+     */
+    fun shortage(counts: IntArray): IntArray {
+        val az = ScanParams.COVER_AZ
+        val s = IntArray(counts.size) { (ScanParams.COVER_NEED[it / az] - counts[it]).coerceAtLeast(0) }
+        for (a in 0 until az step TOP_SPAN) { val r = TOP_ROW * az + a; if ((r until r + TOP_SPAN).all { counts[it] == 0 }) s[r + TOP_SPAN / 2] = 1 }
+        return s
+    }
+    /** 上からの写真が無い方位の数（0〜4） */
+    fun topMissing(counts: IntArray) = shortage(counts).let { s -> (TOP_ROW * ScanParams.COVER_AZ until (TOP_ROW + 1) * ScanParams.COVER_AZ).sumOf { s[it] } }
+
     class Coverage(val center: FloatArray) {
         val cells = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
         /** 升目ごとの写真の枚数（v0.68.0：同じ向きばかり撮って上限に達し、回り込んだ向きが撮れなかった） */

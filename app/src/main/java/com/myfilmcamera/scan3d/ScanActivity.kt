@@ -344,8 +344,8 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
                 else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) gapHint(u) ?: domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
-                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
-                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
+                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ、最後に上 50° から 1 周。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
+                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ、最後に上 50° から 1 周。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
             ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"
@@ -421,7 +421,7 @@ class ScanActivity : ComponentActivity() {
                 ScanEngine.Phase.VIEW -> Btn("閉じる", true) { engine.closeView() }
                 ScanEngine.Phase.SCANNING -> {
                     // v0.76.1：誤タップで仕上げ・破棄が始まらないよう、3 秒以内にもう一度押したときだけ
-                    ConfirmBtn("停止して面を作る", "もう一度押すと面を作る") { engine.stop() }
+                    ConfirmBtn("停止して面を作る", ScanGuide.topMissing(u.coverCounts).let { if (it > 0) "上からの写真が ${it} 方向ありません。もう一度押すと面を作る" else "もう一度押すと面を作る" }) { engine.stop() }
                     ConfirmBtn("破棄", "もう一度押すと破棄") { engine.discard() }
                 }
                 ScanEngine.Phase.BUILDING -> Btn(if (engine.cancelling) "中止しています…" else "中止して撮影に戻る", !engine.cancelling) { engine.cancelBuild() }
@@ -463,7 +463,7 @@ class ScanActivity : ComponentActivity() {
 
     private fun domeHint(u: ScanUi): String? {
         val az = ScanParams.COVER_AZ
-        val short = IntArray(u.coverCounts.size) { (ScanParams.COVER_NEED[it / az] - u.coverCounts[it]).coerceAtLeast(0) }
+        val short = ScanGuide.shortage(u.coverCounts)
         val miss = short.indices.filter { short[it] > 0 }
         if (miss.isEmpty()) return null
         val left = short.sum()
@@ -474,6 +474,8 @@ class ScanActivity : ComponentActivity() {
         val lowShort = (az until 2 * az).sumOf { short[it] }
         if (c / az >= 2 && lowShort > 0) return "カメラを物の真ん中の高さまで下げ、ほぼ水平に見て撮ってください（水平の段であと ${lowShort} 枚）"
         val ca = c % az; val ce = c / az
+        // v0.131.0：水平と斜めがそろったら、上から 4 方向（くぼみの中・上の面はここからしか写らない）
+        if (miss.all { it / az == ScanGuide.TOP_ROW } && ce < ScanGuide.TOP_ROW) return "次は上から：カメラを約 50° の高さに上げ、見下ろして 1 周（あと ${left} 方向、写真 ${u.photos}）"
         val t = miss.minByOrNull { val da = Math.floorMod(it % az - ca + az / 2, az) - az / 2; da * da + (it / az - ce) * (it / az - ce) }!!
         val da = Math.floorMod(t % az - ca + az / 2, az) - az / 2; val de = t / az - ce
         val deg = 360 / az
@@ -485,12 +487,13 @@ class ScanActivity : ComponentActivity() {
 
     @androidx.compose.runtime.Composable
     private fun Coverage(counts: IntArray, m: Modifier) {
+        val short = ScanGuide.shortage(counts)
         Canvas(m) {
             val cw = size.width / ScanParams.COVER_AZ; val ch = size.height / ScanParams.COVER_EL
             for (e in 0 until ScanParams.COVER_EL) for (a in 0 until ScanParams.COVER_AZ) {
-                val n = counts[e * ScanParams.COVER_AZ + a]; val need = ScanParams.COVER_NEED[e]
-                drawRect(when { n >= maxOf(1, need) -> Color(0xFF3CC85A); n > 0 -> Color(0xFFD9B020)
-                    need > 0 -> Color(0xFF7A2626); else -> Color(0xFF333333) },
+                val n = counts[e * ScanParams.COVER_AZ + a]; val s = short[e * ScanParams.COVER_AZ + a]
+                drawRect(when { n > 0 && s == 0 -> Color(0xFF3CC85A); n > 0 -> Color(0xFFD9B020)
+                    s > 0 -> Color(0xFF7A2626); else -> Color(0xFF333333) },
                     Offset(a * cw + 1, size.height - (e + 1) * ch + 1), Size(cw - 2, ch - 2))
             }
         }
