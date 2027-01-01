@@ -16,8 +16,10 @@ ssim=SS.apply
 class Model:
     def __init__(s,d,sp,seed=0):
         rng=np.random.default_rng(seed);s.d=d;s.u=sp/.0012;ar=np.linalg.norm(np.cross(d.V[d.F[:,1]]-d.V[d.F[:,0]],d.V[d.F[:,2]]-d.V[d.F[:,0]]),axis=1).sum()/2;X,n=samp(d.V,d.F,int(ar/sp**2*4),rng)
-        if os.environ.get('INIT'): # 始めの位置：写真で測れた点（3 mm 以内に SU 個以上）のある所は探し直した面（loop）、無い所は今の面
-            q=np.load(os.environ['INIT']);V,F=q['V'].astype(float),q['F'].astype(np.int64);ar=np.linalg.norm(np.cross(V[F[:,1]]-V[F[:,0]],V[F[:,2]]-V[F[:,0]]),axis=1).sum()/2;X1,n1=samp(V,F,int(ar/sp**2*4),rng)
+        q=np.load(os.environ['INIT']) if os.environ.get('INIT') else None
+        if q is not None and 'A' in q and q['A'][1]<q['A'][0]-.05: print('探し直した面は写真に合わない（%.0f→%.0f %%）ので使わない'%tuple(100*q['A']));q=None   # 大きい物で崩れる
+        if q is not None: # 始めの位置：写真で測れた点（3 mm 以内に SU 個以上）のある所は探し直した面（loop）、無い所は今の面
+            V,F=q['V'].astype(float),q['F'].astype(np.int64);ar=np.linalg.norm(np.cross(V[F[:,1]]-V[F[:,0]],V[F[:,2]]-V[F[:,0]]),axis=1).sum()/2;X1,n1=samp(V,F,int(ar/sp**2*4),rng)
             k=np.isfinite(KT(q['P']).query(X1,E_('SU',5),distance_upper_bound=.003*s.u)[0][:,-1]);X1,n1=X1[k],n1[k];far=KT(X1).query(X)[0]>.003*s.u;X,n=np.r_[X1,X[far]],np.r_[n1,n[far]];print('始めの位置：測れた所 %.0f %%、今の面から %.0f %%'%(100*k.mean(),100*far.mean()),flush=True)
         k=thin(X,sp*.85);X,n=X[k],n[k]
         a,b=d.V.min(0)-.05*s.u,d.V.max(0)+.05*s.u;fs=.003*s.u;g=np.stack(np.meshgrid(np.arange(a[0],b[0],fs),np.arange(a[2],b[2],fs)),-1).reshape(-1,2);Fl=np.c_[g[:,0],np.full(len(g),d.fl),g[:,1]];s.nobj=len(X)

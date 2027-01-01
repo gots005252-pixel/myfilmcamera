@@ -3,7 +3,8 @@ print('---')
 vt=views(V,TF);print('正解の形そのもの：確かめ用の写真で一致 %.0f%%'%agree(*vt),flush=True)
 # 融合の上限：正解の奥行きを入れる
 def fus(Dm,al=.3,th=.4,ts=.0016,thin=True):
-    Ft=np.ones(n,np.float32);Wt=np.zeros(n,np.float32);fuse(Dm,R,t,k4,lo,n,vx,.003,Ft,Wt);Ft[Wt<3]=1;A3=np.zeros(n,np.float32);Fr=A3.copy();shell(Dm,R,t,k4,lo,n,vx,ts,.003,A3,Fr);P_=gaussian_filter(A3/(A3+al*Fr+1.),.5);v,f,_,_=marching_cubes(np.minimum(Ft*.5,th-P_) if thin else Ft,0.);return lo+(v+.5)*vx,clean(v,f)
+    ts=max(ts,1.33*vx);tau=max(.003,2.5*vx)   # 大きい物は升が粗い：厚みを升に合わせる（1.2 mm の升では変わらない）
+    Ft=np.ones(n,np.float32);Wt=np.zeros(n,np.float32);fuse(Dm,R,t,k4,lo,n,vx,tau,Ft,Wt);Ft[Wt<3]=1;A3=np.zeros(n,np.float32);Fr=A3.copy();shell(Dm,R,t,k4,lo,n,vx,ts,tau,A3,Fr);P_=gaussian_filter(A3/(A3+al*Fr+1.),.5);v,f,_,_=marching_cubes(np.minimum(Ft*.5,th-P_) if thin else Ft,0.);return lo+(v+.5)*vx,clean(v,f)
 Dt=vt[0].copy();Dt[hold]=0
 for a in (dict(),dict(al=1.),dict(thin=False)): v_,f_=fus(Dt,**a);M=samp(v_,f_,200000);rep('正解の奥行き→面 %s'%a,M[M[:,1]>fl+.006]);print('     すき間 %.0f 抜け %.0f'%gaps(v_,f_),flush=True)
 q=np.load('/tmp/loop_3.npz');ZR,NR,SF=views(q['V'],q['F']);tot=[]

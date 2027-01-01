@@ -34,11 +34,11 @@ def agree2(ZR,NR,ref): # 比べる画素を両方の形で共通にする
     return np.mean(r,0)
 def shade(V,F,i): z,d=rast((V-t[i])@R[i],F.astype(np.int64),*K[:4],W,H);nn=np.cross(V[F[:,1]]-V[F[:,0]],V[F[:,2]]-V[F[:,0]])@R[i];nn/=np.linalg.norm(nn,axis=1)[:,None]+1e-12;c=np.abs(nn@np.array([.4,-.5,-.77]));im=np.where(d>=0,60+190*c[np.maximum(d,0)],20);return cv2.merge([im.astype(np.uint8)]*3)
 v0_=views(V0,F0);ref=v0_[2];print('アプリの形：一致 %.0f%% 似方の平均 %.3f'%(100*agree2(*v0_[:2],ref)[0],agree2(*v0_[:2],ref)[1]),flush=True)
-V_,F_,vw,mem=V0,F0,v0_,{};
+V_,F_,vw,mem=V0,F0,v0_,{};AG=[agree2(*v0_[:2],ref)[0]]
 for r in range(NR_):
     V_,F_,PTS,bad,ex=rnd2(V_,F_,vw,mem);vw=views(V_,F_);a=agree2(*vw[:2],ref);d=KT(V_).query(V0)[0]*1e3;print('回 %d：一致 %.0f%% 似方 %.3f 前の形からの動き 中央 %.2f 9割 %.2f mm 三角形 %d %s'%(r+1,100*a[0],a[1],*np.percentile(d,[50,90]),len(F_),ex),flush=True)
 exec(open('gate.py').read())
-np.savez('/home/claude/run/loop_%s.npz'%os.path.basename(O),V=V_,F=F_,P=np.concatenate([lift(i,*PTS[i]) for i in PTS]))   # P＝2 枚以上で測れた点
+np.savez('/home/claude/run/loop_%s.npz'%os.path.basename(O),V=V_,F=F_,P=np.concatenate([lift(i,*PTS[i]) for i in PTS]),A=np.array([AG[0],a[0]]))   # P＝2 枚以上で測れた点
 V_,F_,w=merge_(V0,F0,v0_,PTS,vw,V_,F_);a=agree2(*views(V_,F_)[:2],ref);print('場所ごとの採否のあと：一致 %.0f%% 似方 %.3f'%(100*a[0],a[1]),flush=True)
 hs=np.nonzero(hold)[0];row=[]
 for i in hs[[1,len(hs)//2]]:
