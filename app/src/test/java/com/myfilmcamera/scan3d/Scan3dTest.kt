@@ -712,4 +712,29 @@ class Scan3dTest {
             ScanPeel.run(f, lo, n, v, -1f, imgs, 2, { ball(xyz(it)) }) { ScanField.writeField(t, f, lo, n); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) }
             val left = extra.count { f[it] > 0f } / extra.size.toFloat(); println("膜 $film 残り $left ${ScanPeel.lastLog}")
             assertTrue(f.indices.all { !ball(xyz(it)) || f[it] > 0f }); assertTrue("膜 $film 残り $left", if (film) left < 0.4f else left == 1f) } }
+
+    /** 島（本体と点を共有しない写真）は確かな点に合わせ直し、裏づけの無い島・本体は動かさない */
+    @Test fun islandJoinsSurePointsOnly() {
+        val rnd = Random(3); val f = 900.0; val nP = 300; val own = 60
+        fun des() = FloatArray(128) { rnd.nextGaussian().toFloat() }.let { v -> val l = sqrt(v.sumOf { (it * it).toDouble() }).toFloat(); FloatArray(128) { v[it] / l } }
+        val pts = List(nP + own) { FloatArray(3) { (rnd.nextGaussian() * 0.04).toFloat() } }; val ds = List(nP + own) { des() }
+        // 12 枚が本体、12・13 が島（自分だけの点 60 個でつながる）、14 は記述子がでたらめな島
+        val pose = List(15) { i -> val a = i * 0.12; val p = floatArrayOf((0.5 * Math.sin(a)).toFloat(), 0.02f, (-0.5 * Math.cos(a)).toFloat()); val c = Math.cos(a).toFloat(); val s = Math.sin(a).toFloat(); Pose(floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c), p) }
+        fun px(q: Pose, x: FloatArray): FloatArray { val c = FloatArray(3); q.toCam(x[0], x[1], x[2], c); return floatArrayOf((f * c[0] / c[2] + 640).toFloat(), (f * c[1] / c[2] + 360).toFloat()) }
+        val ids = List(15) { i -> if (i in 12..13) (0 until nP + own).toList() else (0 until nP).toList() }
+        val feats = List(15) { i -> ScanMatch.Features(FloatArray(ids[i].size * 2) { px(pose[i], pts[ids[i][it / 2]])[it % 2] + (rnd.nextGaussian() * 0.3).toFloat() }, if (i == 14) FloatArray(nP * 128).also { o -> for (j in 0 until nP) des().copyInto(o, j * 128) } else FloatArray(ids[i].size * 128) { ds[ids[i][it / 128]][it % 128] }, 1280, 720) }
+        fun shift(x: FloatArray) = floatArrayOf(x[0] + 0.006f, x[1] - 0.004f, x[2] + 0.01f)
+        val obs = List(15) { i -> when (i) { in 0..11 -> (0 until nP).flatMap { listOf(it.toFloat()) + pts[it].toList() }.toFloatArray(); 14 -> FloatArray(0); else -> (nP until nP + own).flatMap { listOf(it.toFloat()) + shift(pts[it]).toList() }.toFloatArray() } }
+        val at = pose.mapIndexed { i, q -> if (i >= 12) shift(q.t) else q.t }; val xyz = pts.flatMapIndexed { j, x -> (if (j < nP) x else shift(x)).toList() }.toFloatArray()
+        val ba = ScanBA.Result(pose.map { it.r }, at, f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP + own, "", xyz, obs, FloatArray(nP + own) { 0.001f })
+        assertEquals(listOf(12, 2, 1), ScanIsland.groups(obs).map { it.size })
+        val r = ScanIsland.join(feats, ba, 1); println(r.log)
+        fun off(a: FloatArray, b: FloatArray) = sqrt((0..2).sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() })
+        for (i in 12..13) assertTrue("${off(r.pos[i], pose[i].t)}", off(r.pos[i], pose[i].t) < 0.002)
+        for (i in (0..11) + 14) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
+        for (j in 0 until nP + own) assertTrue(off(FloatArray(3) { r.xyz[j * 3 + it] }, pts[j]) < (if (j < nP) 1e-9 else 0.002))
+        assertEquals(own * 4, r.obs3d[12].size); assertEquals(r.xyz[nP * 3], r.obs3d[13][1], 0f)
+        // 島が無ければ、同じ物を返す
+        assertTrue(ScanIsland.join(feats.take(12), ScanBA.Result(ba.rot.take(12), ba.pos.take(12), f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP, "", xyz, obs.take(12), ba.sigma).also { }, 1).let { it.log.isEmpty() })
+    }
 }
