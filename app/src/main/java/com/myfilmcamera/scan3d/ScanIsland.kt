@@ -35,8 +35,8 @@ object ScanIsland {
         return (0 until n).groupBy { root(it) }.values.sortedByDescending { it.size }
     }
 
-    /** 本体の点と島の写真の対応（島の写真 g、世界の点 x、歪みを除いた画素 uv） */
-    class Tie(val g: Int, val x: DoubleArray, val uv: DoubleArray)
+    /** 本体の点と島の写真の対応（島の写真 g、世界の点 x、歪みを除いた画素 uv、その写真の特徴点の番号 j） */
+    class Tie(val g: Int, val x: DoubleArray, val uv: DoubleArray, val j: Int = -1)
     class Cam(val r: DoubleArray, val p: DoubleArray)
 
     /** q＝回転ベクトル 3・移動 3。島の写真を中心 c のまわりに動かす */
@@ -76,19 +76,17 @@ object ScanIsland {
         val near = ts.indices.map { i -> ts.indices.filter { it != i && ts[it].g == ts[i].g }.sortedBy { j -> (at[i][0] - at[j][0]).let { it * it } + (at[i][1] - at[j][1]).let { it * it } }.take(12) }
         return (0 until 3).maxOf { val s = ts.indices.mapNotNull { i -> if (near[i].isEmpty()) null else Tie(ts[i].g, ts[near[i][rnd.nextInt(near[i].size)]].x, ts[i].uv) }; fit(s, cs, k, c, TRIES / 3, rnd)?.let { count(it, s, cs, k, c) } ?: 0 } }
 
-    fun join(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int): ScanBA.Result {
-        val gs = groups(ba.obs3d); val main = gs[0]; if (gs.size < 2 || main.size * 2 < feats.size) return ba
-        val t0 = System.nanoTime(); val log = StringBuilder("島：本体 ${main.size} 枚、離れた写真 ${feats.size - main.size} 枚\n"); val k = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy)
-        fun und(f: ScanMatch.Features?) = if (f == null) FloatArray(0) else ScanJointBA.undistort(f.kp, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2)
-        val weak = ScanJointBA.weakPoints(feats, ba, threads, StringBuilder())
-        val ux = feats.map { und(it) + und(it.weak) }; val cam = feats.indices.map { i -> Cam(DoubleArray(9) { ba.rot[i][it].toDouble() }, DoubleArray(3) { ba.pos[i][it].toDouble() }) }
-        fun des(i: Int, j: Int): Pair<FloatArray, Int> = feats[i].let { f -> if (j < f.count) f.des to j * 128 else f.weak!!.des to (j - f.count) * 128 }
-        fun d2(a: Pair<FloatArray, Int>, b: Pair<FloatArray, Int>, lim: Float): Float { var s = 0f; var i = 0; while (i < 128) { for (q in i until i + 8) { val d = a.first[a.second + q] - b.first[b.second + q]; s += d * d }; if (s >= lim) return s; i += 8 }; return s }
-        // 島の写真 i の対応：向きの近い本体の写真が使った点を、今の位置から RAD の範囲で探す。両方向で一番・比率の検査
-        fun ties(i: Int, g: Int): List<Tie> { val best = HashMap<Int, Pair<Float, DoubleArray>>(); val o = DoubleArray(3); val u = ux[i]; val cw = RAD.toInt(); val cells = HashMap<Int, ArrayList<Int>>(); fun cell(v: Double) = Math.floorDiv(v.toInt(), cw) + 8
+    /** 点と写真の対応を探す（weak＝弱い点の 3D、weakToo＝写真の側の弱い特徴点も使う） */
+    private class Look(val feats: List<ScanMatch.Features>, val ba: ScanBA.Result, val weak: ScanBA.Result?, weakToo: Boolean) { val k = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy)
+        private fun und(f: ScanMatch.Features?) = if (f == null) FloatArray(0) else ScanJointBA.undistort(f.kp, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2)
+        val ux = feats.map { und(it) + (if (weakToo) und(it.weak) else FloatArray(0)) }; val cam = feats.indices.map { i -> Cam(DoubleArray(9) { ba.rot[i][it].toDouble() }, DoubleArray(3) { ba.pos[i][it].toDouble() }) }
+        private fun des(i: Int, j: Int): Pair<FloatArray, Int> = feats[i].let { f -> if (j < f.count) f.des to j * 128 else f.weak!!.des to (j - f.count) * 128 }
+        private fun d2(a: Pair<FloatArray, Int>, b: Pair<FloatArray, Int>, lim: Float): Float { var s = 0f; var i = 0; while (i < 128) { for (q in i until i + 8) { val d = a.first[a.second + q] - b.first[b.second + q]; s += d * d }; if (s >= lim) return s; i += 8 }; return s }
+        /** 写真 i の対応：向きの近い写真（from のうち）が使った点を、今の位置から RAD の範囲で探す。両方向で一番・比率の検査。once＝もう探した点は飛ばす（速い） */
+        fun ties(i: Int, g: Int, from: List<Int>, once: Boolean = false): List<Tie> { val best = HashMap<Int, Pair<Float, DoubleArray>>(); val o = DoubleArray(3); val u = ux[i]; val cw = RAD.toInt(); val cells = HashMap<Int, ArrayList<Int>>(); val seen = HashSet<Triple<Int, Int, Int>>(); fun cell(v: Double) = Math.floorDiv(v.toInt(), cw) + 8
             for (j in 0 until u.size / 2) cells.getOrPut(cell(u[j * 2 + 1].toDouble()) * 4096 + cell(u[j * 2].toDouble())) { ArrayList() }.add(j)
-            for (s in main.sortedByDescending { s -> (0..2).sumOf { cam[i].r[it * 3 + 2] * cam[s].r[it * 3 + 2] } }.take(SOURCES)) {
-                val id = ArrayList<Int>(); val xs = ArrayList<DoubleArray>(); fun add(ob: FloatArray, off: Int) { for (j in 0 until ob.size / 4) { id += ob[j * 4].toInt() + off; xs += DoubleArray(3) { ob[j * 4 + 1 + it].toDouble() } } }
+            for (s in from.sortedByDescending { s -> (0..2).sumOf { cam[i].r[it * 3 + 2] * cam[s].r[it * 3 + 2] } }.take(SOURCES)) {
+                val id = ArrayList<Int>(); val xs = ArrayList<DoubleArray>(); fun add(ob: FloatArray, off: Int) { for (j in 0 until ob.size / 4) { if (once && !seen.add(key(ob, j * 4 + 1))) continue; id += ob[j * 4].toInt() + off; xs += DoubleArray(3) { ob[j * 4 + 1 + it].toDouble() } } }
                 add(ba.obs3d[s], 0); weak?.let { add(it.obs3d[s], feats[s].count) }
                 val pick = IntArray(id.size) { -1 }; val dist = FloatArray(id.size); val back = HashMap<Int, Int>()
                 for (m in id.indices) { project(cam[i], k, xs[m], o); if (o[2] < 0.05 || abs(o[0]) > 1e4 || abs(o[1]) > 1e4) continue; val px = o[0]; val py = o[1]; val da = des(s, id[m]); var b1 = 9f; var b2 = 9f; var bj = -1
@@ -96,8 +94,12 @@ object ScanIsland {
                         if (ex * ex + ey * ey <= RAD * RAD) { val d = d2(da, des(i, j), b2); if (d < b1) { b2 = b1; b1 = d; bj = j } else if (d < b2) b2 = d } }
                     if (bj < 0) continue; pick[m] = if (b1 < RATIO2 * b2 && b1 < MAX_D2) bj else -1; dist[m] = b1; if (bj !in back || dist[back[bj]!!] > b1) back[bj] = m }
                 for (m in id.indices) { val j = pick[m]; if (j >= 0 && back[j] == m && (best[j]?.first ?: 9f) > dist[m]) best[j] = dist[m] to xs[m] } }
-            return best.entries.sortedBy { it.key }.map { (j, v) -> Tie(g, v.second, doubleArrayOf(u[j * 2].toDouble(), u[j * 2 + 1].toDouble())) } }
+            return best.entries.sortedBy { it.key }.map { (j, v) -> Tie(g, v.second, doubleArrayOf(u[j * 2].toDouble(), u[j * 2 + 1].toDouble()), j) } } }
 
+    fun join(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int): ScanBA.Result {
+        val gs = groups(ba.obs3d); val main = gs[0]; if (gs.size < 2 || main.size * 2 < feats.size) return ba
+        val t0 = System.nanoTime(); val log = StringBuilder("島：本体 ${main.size} 枚、離れた写真 ${feats.size - main.size} 枚\n"); val k = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy)
+        val look = Look(feats, ba, ScanJointBA.weakPoints(feats, ba, threads, StringBuilder()), true); val cam = look.cam; fun ties(i: Int, g: Int) = look.ties(i, g, main)
         val out = cam.toMutableList(); val turn = HashMap<Int, Pair<DoubleArray, DoubleArray>>(); val rnd = Random(7)
         for (isl in gs.drop(1)) { if (Thread.interrupted()) throw InterruptedException()
             val cs = isl.map { cam[it] }; val ts = isl.flatMapIndexed { g, i -> ties(i, g) }; val name = "  写真 ${isl.joinToString(",")}：候補 ${ts.size}"
@@ -118,6 +120,39 @@ object ScanIsland {
         val xyz = ba.xyz.copyOf(); for (t in 0 until xyz.size / 3) { val kk = key(xyz, t * 3); val i = own[kk] ?: continue; if (kk !in fixed) go(ba.xyz, t * 3, i).copyInto(xyz, t * 3) }
         val obs = ba.obs3d.mapIndexed { i, a -> if (i !in turn) a else { val r = ArrayList<Float>(a.size); for (j in 0 until a.size / 4) { val kk = key(a, j * 4 + 1); if (kk in fixed || turn[own[kk]!!]!!.first !== turn[i]!!.first) continue; r += a[j * 4]; go(a, j * 4 + 1, own[kk]!!).forEach { r += it } }; r.toFloatArray() } }
         return ScanBA.Result(out.map { o -> FloatArray(9) { o.r[it].toFloat() } }, out.map { o -> FloatArray(3) { o.p[it].toFloat() } }, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2, ba.reproj, ba.points, ba.log + log, xyz, obs, ba.sigma)
+    }
+    const val NEAR = 0.5; const val NEAR_GAIN = 1.2; const val SIDE_TRIES = 600; const val REST_PX = 4.0
+
+    /**
+     * 撮影の途中で、まわりの物（新聞など）が机に対して動いたとき、動いた方に合ってしまった写真を、物の側に合わせ直す。
+     * マグの記録では新聞が約 5 mm 動き、新聞の点が多い写真がマグに対して 1〜3 mm ずれていた（残差には出ない。輪郭で確認）。
+     * 写真ごとに、今の位置に合わない残りの点だけで、もう 1 つの位置を探す。偶然より十分多く合い、物の近く（箱の大きさの NEAR 倍で重みをつけた数）で勝つときだけ替える
+     */
+    fun side(feats: List<ScanMatch.Features>, ba: ScanBA.Result, center: FloatArray, size: Float, threads: Int): ScanBA.Result {
+        val t0 = System.nanoTime(); val n = feats.size; val k = doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy); val look = Look(feats, ba, null, false); val s2 = (size * NEAR).let { it * it }; val log = StringBuilder()
+        class Fix(val cam: Cam, val good: List<Tie>, val text: String)
+        fun near(v: List<Tie>) = v.sumOf { t -> val dx = t.x[0] - center[0]; val dz = t.x[2] - center[2]; kotlin.math.exp(-(dx * dx + dz * dz) / s2) }
+        fun one(i: Int): Fix? { if (Thread.interrupted()) throw InterruptedException()
+            val cs = listOf(look.cam[i]); val ts = look.ties(i, 0, (0 until n).filter { it != i }, true); val o = DoubleArray(3); val e1 = ts.associateWith { err(it, cs, k, o) }; val rest = ts.filter { e1[it]!! > REST_PX }; if (rest.size < MIN_FIT) return null
+            val c0 = DoubleArray(3) { a -> rest.map { it.x[a] }.sorted()[rest.size / 2] }; val rnd = Random(7L + i); val q = fit(rest, cs, k, c0, SIDE_TRIES, rnd) ?: return null; val m = listOf(moved(q, cs[0], c0))
+            val good = ts.filter { err(it, m, k, o) < TH }; val ok = rest.filter { err(it, m, k, o) < TH }; val n1 = near(ts.filter { e1[it]!! < TH && err(it, m, k, o) >= TH }); val n2 = near(good.filter { e1[it]!! >= TH })
+            if (ok.size < MIN_FIT || n2 < NEAR_GAIN * n1) return null
+            val ch = chance(rest, cs, k, c0, rnd); if (ok.size < CHANCE * ch) return null
+            val h = ok.indices.groupBy { it % 2 }.values.map { v -> solve(q, v.map { ok[it] }, cs, k, c0, 5, true) ?: return null }; val cc = DoubleArray(3) { center[it].toDouble() }; val sp = apart(h[0], h[1], cs, k, c0, cc); if (sp > MAX_SPLIT_M) return null
+            return Fix(m[0], good, "  写真 $i：残り ${rest.size} のうち ${ok.size} が合う（偶然 $ch）、物の近く %.1f→%.1f、半分ずつの差 %.1f mm、合わせ直し %.1f mm\n".format(n1, n2, sp * 1000, apart(DoubleArray(6), q, cs, k, c0, cc) * 1000)) }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
+        val fix = try { (0 until n).map { i -> pool.submit<Fix?> { one(i) } }.map { it.get() } } finally { pool.shutdownNow() }
+        val moved = (0 until n).filter { fix[it] != null }; for (i in moved) log.append(fix[i]!!.text)
+        log.append("物の側に合わせ直した写真 ${moved.size} 枚 %.1f s\n".format((System.nanoTime() - t0) / 1e9))
+        if (moved.isEmpty()) return ScanBA.Result(ba.rot, ba.pos, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2, ba.reproj, ba.points, ba.log + log, ba.xyz, ba.obs3d, ba.sigma)
+        // 直した写真の観測は、新しい位置に合う点だけにする。写す写真が 1 枚以下になった点は外す
+        val obs = ba.obs3d.mapIndexed { i, a -> val f = fix[i]; if (f == null) a else f.good.filter { it.j < feats[i].count }.flatMap { listOf(it.j.toFloat(), it.x[0].toFloat(), it.x[1].toFloat(), it.x[2].toFloat()) }.toFloatArray() }
+        fun count(v: List<FloatArray>) = HashMap<Triple<Int, Int, Int>, Int>().also { h -> for (a in v) for (j in 0 until a.size / 4) h.merge(key(a, j * 4 + 1), 1, Int::plus) }
+        val was = count(ba.obs3d); val now = count(obs); val dead = was.keys.filter { was[it]!! > 1 && (now[it] ?: 0) < 2 }.toHashSet()
+        val keep = (0 until ba.xyz.size / 3).filter { key(ba.xyz, it * 3) !in dead }
+        return ScanBA.Result(ba.rot.mapIndexed { i, r -> fix[i]?.let { f -> FloatArray(9) { f.cam.r[it].toFloat() } } ?: r }, ba.pos.mapIndexed { i, p -> fix[i]?.let { f -> FloatArray(3) { f.cam.p[it].toFloat() } } ?: p },
+            ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2, ba.reproj, keep.size, ba.log + log, FloatArray(keep.size * 3) { ba.xyz[keep[it / 3] * 3 + it % 3] },
+            obs.map { a -> val r = ArrayList<Float>(a.size); for (j in 0 until a.size / 4) if (key(a, j * 4 + 1) !in dead) for (q in 0..3) r += a[j * 4 + q]; r.toFloatArray() }, FloatArray(keep.size) { ba.sigma[keep[it]] })
     }
     /** 回転の中心は c0 のまま、合った点の中央 c の見かけの差 */
     private fun apart(a: DoubleArray, b: DoubleArray, cs: List<Cam>, k: DoubleArray, c0: DoubleArray, c: DoubleArray): Double { val u = DoubleArray(3); val v = DoubleArray(3)
