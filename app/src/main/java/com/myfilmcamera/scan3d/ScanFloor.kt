@@ -58,6 +58,7 @@ object ScanFloor {
         return floatArrayOf(center[0], want + s2 / 2, center[2]) to s2
     }
 
+    const val FLOAT_M = 0.01f; const val FLOAT_TRIS = 60
     const val CUT_ABOVE_M = 0.004f   // 床の点の散らばり（±2 mm）より上で切る
 
     /**
@@ -74,9 +75,12 @@ object ScanFloor {
         val cnt = HashMap<Int, Int>()
         for (t in 0 until nt) if (keepT[t]) cnt.merge(root(idx[t * 3]), 1, Int::plus)
         val big = cnt.maxByOrNull { it.value }?.key ?: return m
+        // 床の切れ端は床の近くから始まる。床から FLOAT_M より上に浮いた塊は、茎の細い所で切れた花・葉なので残す
+        val low = HashMap<Int, Float>(); for (t in 0 until nt) if (keepT[t]) for (k in 0..2) low.merge(root(idx[t * 3]), pos[idx[t * 3 + k] * 3 + 1], ::minOf)
+        val keep = cnt.keys.filter { it == big || low[it]!! > y + FLOAT_M && cnt[it]!! >= FLOAT_TRIS }.toHashSet()
         val map = IntArray(nv) { -1 }; var nn = 0
         val outI = ArrayList<Int>()
-        for (t in 0 until nt) if (keepT[t] && root(idx[t * 3]) == big) for (k in 0..2) { val v = idx[t * 3 + k]; if (map[v] < 0) map[v] = nn++; outI += map[v] }
+        for (t in 0 until nt) if (keepT[t] && root(idx[t * 3]) in keep) for (k in 0..2) { val v = idx[t * 3 + k]; if (map[v] < 0) map[v] = nn++; outI += map[v] }
         val p2 = FloatArray(nn * 3); val n2 = FloatArray(nn * 3); val c2 = IntArray(nn); val w2 = FloatArray(nn)
         for (v in 0 until nv) { val q = map[v]; if (q < 0) continue
             for (a in 0..2) { p2[q * 3 + a] = pos[v * 3 + a]; n2[q * 3 + a] = m.normals[v * 3 + a] }; c2[q] = m.colors[v]; w2[q] = m.weights[v] }

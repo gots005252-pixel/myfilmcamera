@@ -144,9 +144,9 @@ object ScanRefine {
                     val st = ScanCap.stereo(mE, imgs, floorY, o.threads) { i, k -> progress("ステレオ", i, k) }
                     lap("stereo samples ${st.size} good ${(0 until st.size).count { st.good(it) }}")
                     System.getProperty("s3d.dumpst")?.let { fn -> java.io.File(fn).printWriter().use { w -> for (i in 0 until st.size) w.println("${st.v[i * 3]} ${st.v[i * 3 + 1]} ${st.v[i * 3 + 2]} ${st.nrm[i * 3]} ${st.nrm[i * 3 + 1]} ${st.nrm[i * 3 + 2]} ${st.d[i]} ${st.score[i]} ${st.second[i]} ${st.agree[i]} ${st.tex[i]}") } }
-                    ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY)
+                    ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY, imgs)
                     ScanField.writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
-                    o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
+                    o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY, imgs) }
                     fused = System.getProperty("s3d.fuse") != "0" && ScanField.fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
                     clearField(fe); ScanField.writeField(t, fe, lo, nn)
                     // v0.129.0：測れていない面のうち、写真どうしで色がそろわない所（葉・枝の間の膜）を外す
