@@ -35,7 +35,7 @@ object ScanJointBA {
     /** 直前の照合の組（記述子を残す点を決めるのに使う） */
     @Volatile var lastPairs: List<ScanBA.Pair> = emptyList()
 
-    private fun undistort(kp: FloatArray, fx: Double, fy: Double, cx: Double, cy: Double, k1: Double, k2: Double): FloatArray {
+    internal fun undistort(kp: FloatArray, fx: Double, fy: Double, cx: Double, cy: Double, k1: Double, k2: Double): FloatArray {
         val out = FloatArray(kp.size)
         var i = 0
         while (i < kp.size) {
@@ -89,7 +89,9 @@ object ScanJointBA {
             rep, st.K[0], st.K[1], st.K[2], st.K[3], st.K[4], st.K[5], st.moveMed() * 1000, st.moveMax() * 1000, (System.nanoTime() - t0) / 1e9))
         val r = st.result("", rep); val w = State(n, r); w.setTracks(weak.map { trackImg[it] }, weak.map { trackFeat[it] }, feats); w.triangulate(); w.prefilter(OUTLIER_PX); val e = w.result("", rep)
         log.append("joint: 後から交会した点 ${w.nP}/${weak.size}\n")
-        return ScanBA.Result(r.rot, r.pos, r.fx, r.fy, r.cx, r.cy, r.k1, r.k2, rep, r.points + e.points, init.log + log.toString(), r.xyz + e.xyz, List(n) { r.obs3d[it] + e.obs3d[it] }, r.sigma + e.sigma)
+        val res = ScanBA.Result(r.rot, r.pos, r.fx, r.fy, r.cx, r.cy, r.k1, r.k2, rep, r.points + e.points, init.log + log.toString(), r.xyz + e.xyz, List(n) { r.obs3d[it] + e.obs3d[it] }, r.sigma + e.sigma)
+        // v0.131.0：他の写真と点を共有しない写真（島）を、確かな点に合わせ直す。板のある撮影は板でつながっている
+        return if (given != null || board != null || System.getProperty("s3d.island") == "0") res else ScanIsland.join(feats, res, threads)
     }
 
     /** 組をつないで、同じ点の観測のまとまり（写真の番号, 特徴点の番号）にする */
@@ -130,7 +132,11 @@ object ScanJointBA {
      * 箱の輪郭との合いが 0.89→0.86 に悪化した：222515）。エピポーラ線の ±EPI_PX だけで照合 → 1 点ずつ交会（線形の 3×3）→ 外れを捨てる。
      * 誤りを防ぐため EXT_MIN_LEN 枚以上で合う点だけ。戻り値は点（x, y, z の並び）と、写真ごとの観測（番号は −1、x, y, z）
      */
-    fun extend(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int, log: StringBuilder): Triple<FloatArray, List<FloatArray>, FloatArray>? {
+    fun extend(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int, log: StringBuilder): Triple<FloatArray, List<FloatArray>, FloatArray>? =
+        weakPoints(feats, ba, threads, log)?.let { r -> Triple(r.xyz, r.obs3d.map { o -> FloatArray(o.size) { if (it % 4 == 0) -1f else o[it] } }, r.sigma) }
+
+    /** [extend] の中身。写真ごとの観測の番号は弱い点（Features.weak）の番号 */
+    internal fun weakPoints(feats: List<ScanMatch.Features>, ba: ScanBA.Result, threads: Int, log: StringBuilder): ScanBA.Result? {
         val t0 = System.nanoTime(); val n = feats.size; val wf = feats.map { it.weak ?: return null }
         val und = wf.map { f -> ScanMatch.Features(undistort(f.kp, ba.fx, ba.fy, ba.cx, ba.cy, ba.k1, ba.k2), f.des, f.width, f.height) }
         val cand = HashSet<kotlin.Pair<Int, Int>>(); val lo = cos(Math.toRadians(EXT_MAX_DEG)); val hi = cos(Math.toRadians(EXT_MIN_DEG))
@@ -138,7 +144,7 @@ object ScanJointBA {
         val pairs = matchAll(und, cand.toList(), ba.rot, ba.pos, doubleArrayOf(ba.fx, ba.fy, ba.cx, ba.cy), depths(und, ba, true), threads) { _, _ -> }
         val (ti, tf) = tracks(n, wf, pairs); val w = State(n, ba); w.setTracks(ti, tf, wf); w.triangulate(); w.prefilter(EXT_PX, EXT_MIN_LEN); val r = w.result("", 0.0)
         log.append("弱い点 ${wf.sumOf { it.count } / n}/枚 組 ${pairs.size}/${cand.size} まとまり ${ti.size} → 採用 ${w.nP} 点 %.1f s\n".format((System.nanoTime() - t0) / 1e9))
-        return Triple(r.xyz, r.obs3d.map { o -> FloatArray(o.size) { if (it % 4 == 0) -1f else o[it] } }, r.sigma)
+        return r
     }
 
     const val WIDE_PX = 24.0       // 比率の 2 番目を探す帯（狭い帯の外の似た点も競争相手にする）

@@ -785,4 +785,48 @@ class Scan3dTest {
         sheet(0f, 0f, 20); sheet(0.1f, 0.05f, 8); sheet(0.2f, 0.005f, 8); sheet(0.3f, 0.05f, 2); val nv = p.size / 3
         val m = ScanFloor.cut(Mesh(p.toFloatArray(), FloatArray(nv * 3), IntArray(nv), FloatArray(nv), f.toIntArray()), 0f)
         assertEquals((20 * 20 + 8 * 8) * 2, m.triangleCount) }
+    /** 島（本体と点を共有しない写真）は確かな点に合わせ直し、裏づけの無い島・本体は動かさない */
+    @Test fun islandJoinsSurePointsOnly() {
+        val rnd = Random(3); val f = 900.0; val nP = 300; val own = 60
+        fun des() = FloatArray(128) { rnd.nextGaussian().toFloat() }.let { v -> val l = sqrt(v.sumOf { (it * it).toDouble() }).toFloat(); FloatArray(128) { v[it] / l } }
+        val pts = List(nP + own) { FloatArray(3) { (rnd.nextGaussian() * 0.04).toFloat() } }; val ds = List(nP + own) { des() }
+        // 12 枚が本体、12・13 が島（自分だけの点 60 個でつながる）、14 は記述子がでたらめな島
+        val pose = List(15) { i -> val a = i * 0.12; val p = floatArrayOf((0.5 * Math.sin(a)).toFloat(), 0.02f, (-0.5 * Math.cos(a)).toFloat()); val c = Math.cos(a).toFloat(); val s = Math.sin(a).toFloat(); Pose(floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c), p) }
+        fun px(q: Pose, x: FloatArray): FloatArray { val c = FloatArray(3); q.toCam(x[0], x[1], x[2], c); return floatArrayOf((f * c[0] / c[2] + 640).toFloat(), (f * c[1] / c[2] + 360).toFloat()) }
+        val ids = List(15) { i -> if (i in 12..13) (0 until nP + own).toList() else (0 until nP).toList() }
+        val feats = List(15) { i -> ScanMatch.Features(FloatArray(ids[i].size * 2) { px(pose[i], pts[ids[i][it / 2]])[it % 2] + (rnd.nextGaussian() * 0.3).toFloat() }, if (i == 14) FloatArray(nP * 128).also { o -> for (j in 0 until nP) des().copyInto(o, j * 128) } else FloatArray(ids[i].size * 128) { ds[ids[i][it / 128]][it % 128] }, 1280, 720) }
+        fun shift(x: FloatArray) = floatArrayOf(x[0] + 0.006f, x[1] - 0.004f, x[2] + 0.01f)
+        val obs = List(15) { i -> when (i) { in 0..11 -> (0 until nP).flatMap { listOf(it.toFloat()) + pts[it].toList() }.toFloatArray(); 14 -> FloatArray(0); else -> (nP until nP + own).flatMap { listOf(it.toFloat()) + shift(pts[it]).toList() }.toFloatArray() } }
+        val at = pose.mapIndexed { i, q -> if (i >= 12) shift(q.t) else q.t }; val xyz = pts.flatMapIndexed { j, x -> (if (j < nP) x else shift(x)).toList() }.toFloatArray()
+        val ba = ScanBA.Result(pose.map { it.r }, at, f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP + own, "", xyz, obs, FloatArray(nP + own) { 0.001f })
+        assertEquals(listOf(12, 2, 1), ScanIsland.groups(obs).map { it.size })
+        val r = ScanIsland.join(feats, ba, 1); println(r.log)
+        fun off(a: FloatArray, b: FloatArray) = sqrt((0..2).sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() })
+        for (i in 12..13) assertTrue("${off(r.pos[i], pose[i].t)}", off(r.pos[i], pose[i].t) < 0.002)
+        for (i in (0..11) + 14) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
+        for (j in 0 until nP + own) assertTrue(off(FloatArray(3) { r.xyz[j * 3 + it] }, pts[j]) < (if (j < nP) 1e-9 else 0.002))
+        assertEquals(own * 4, r.obs3d[12].size); assertEquals(r.xyz[nP * 3], r.obs3d[13][1], 0f)
+        // 島が無ければ、同じ物を返す
+        assertTrue(ScanIsland.join(feats.take(12), ScanBA.Result(ba.rot.take(12), ba.pos.take(12), f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP, "", xyz, obs.take(12), ba.sigma).also { }, 1).let { it.log.isEmpty() })
+    }
+
+    /** まわりの物（新聞）が撮影の途中で動いたとき、新聞に合った写真だけを机と物の側に合わせ直す。動いていなければ何もしない */
+    @Test fun sideFollowsObjectNotMovedNewspaper() {
+        val rnd = Random(5); val f = 900.0; val nO = 80; val nN = 240; val nP = nO + nN
+        fun des() = FloatArray(128) { rnd.nextGaussian().toFloat() }.let { v -> val l = sqrt(v.sumOf { (it * it).toDouble() }).toFloat(); FloatArray(128) { v[it] / l } }
+        // 前の nO 個が物と机、残りが物から 20〜30 cm 離れた新聞
+        val pts = List(nP) { if (it < nO) floatArrayOf((rnd.nextGaussian() * 0.04).toFloat(), rnd.nextFloat() * 0.08f, (rnd.nextGaussian() * 0.04).toFloat()) else floatArrayOf(rnd.nextFloat() * 0.2f - 0.1f, rnd.nextFloat() * 0.004f, 0.2f + rnd.nextFloat() * 0.1f) }; val ds = List(nP) { des() }
+        val pose = List(12) { i -> val a = (i - 6) * 0.08; val t = Math.toRadians(40.0); val fw = doubleArrayOf(-Math.sin(a) * Math.cos(t), -Math.sin(t), Math.cos(a) * Math.cos(t)); val x = doubleArrayOf(Math.cos(a), 0.0, Math.sin(a)); val y = doubleArrayOf(fw[1] * x[2] - fw[2] * x[1], fw[2] * x[0] - fw[0] * x[2], fw[0] * x[1] - fw[1] * x[0])
+            Pose(FloatArray(9) { val v = when (it % 3) { 0 -> x; 1 -> y; else -> fw }; v[it / 3].toFloat() }, FloatArray(3) { (-0.6 * fw[it]).toFloat() + (if (it == 2) 0.1f else 0f) }) }
+        fun px(q: Pose, x: FloatArray): FloatArray { val c = FloatArray(3); q.toCam(x[0], x[1], x[2], c); return floatArrayOf((f * c[0] / c[2] + 640).toFloat(), (f * c[1] / c[2] + 360).toFloat()) }
+        fun off(a: FloatArray, b: FloatArray) = sqrt((0..2).sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() })
+        val xyz = pts.flatMap { it.toList() }.toFloatArray(); val all = (0 until nP).flatMap { listOf(it.toFloat()) + pts[it].toList() }.toFloatArray()
+        for (moved in listOf(true, false)) { val mv = if (moved) floatArrayOf(0.006f, 0f, 0.01f) else FloatArray(3)
+            // 11 枚目だけ新聞が mv 動いた後。その位置は新聞に合っている（カメラを −mv）。観測は新聞の点だけ
+            val feats = List(12) { i -> ScanMatch.Features(FloatArray(nP * 2) { k -> val j = k / 2; val x = pts[j].copyOf(); if (i == 11 && j >= nO) for (a in 0..2) x[a] += mv[a]; px(pose[i], x)[k % 2] + (rnd.nextGaussian() * 0.3).toFloat() }, FloatArray(nP * 128) { ds[it / 128][it % 128] }, 1280, 720) }
+            val at = pose.mapIndexed { i, q -> if (i == 11) FloatArray(3) { q.t[it] - mv[it] } else q.t }; val obs = List(12) { if (it == 11 && moved) all.copyOfRange(nO * 4, nP * 4) else all }
+            val r = ScanIsland.side(feats, ScanBA.Result(pose.map { it.r }, at, f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP, "", xyz, obs, FloatArray(nP) { 0.001f }), floatArrayOf(0f, 0.05f, 0f), 0.2f, 1); println(r.log)
+            for (i in 0..10) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
+            if (moved) { assertTrue("${off(r.pos[11], pose[11].t)}", off(r.pos[11], pose[11].t) < 0.003); assertTrue((0 until r.obs3d[11].size / 4).all { r.obs3d[11][it * 4] < nO }); assertEquals(nP, r.sigma.size) } else assertEquals(0.0, off(r.pos[11], at[11]), 0.0) }
+    }
 }
