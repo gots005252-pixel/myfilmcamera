@@ -20,14 +20,14 @@ object ScanPlate {
     private const val T0 = 2f; private const val T1 = 4f   // 食い違い（0〜255）：これ以下は重ねた模様、以上は元の 1 枚
     private const val S0 = 5f; private const val S1 = 10f   // 重ねた模様の強さ（0〜255）：これ以上はっきりしていれば元の 1 枚
     private const val FLAT = 0.5f                 // 重ねた模様を使える所がこの割合に満たない面は、元のまま
-    private const val MIN_PX = 4000
+    private const val MIN_PX = 20000   // これより小さい面は、写真を読む時間のわりに効かない
 
     /** w×h の絵の 1 画素ごとの世界の位置 x（on の所だけ）。own：いま貼ってある写真の番号 */
     class Job(val w: Int, val h: Int, val x: FloatArray, val on: BooleanArray, val own: Int, val n: FloatArray, /** 絵（0 は無し）と、面の外の画素に足す色 */ val put: (IntArray, (Int, Int, Int) -> Float) -> Unit) { val px = on.count { it } }
 
     /** all：仕事を 1 つずつ作る（画素ごとの位置は大きいので、まとめて持たない） */
     fun run(all: Sequence<Job>, imgs: List<ScanImg>, count: Int, hi: (Int) -> ScanImg?, depth: (ScanImg) -> FloatArray): String {
-        var done = 0; var few = 0; var rough = 0; val note = StringBuilder()
+        val t0 = System.nanoTime(); var done = 0; var few = 0; var rough = 0; val note = StringBuilder()
         for (j in all) { if (j.px < MIN_PX) continue
             val c = FloatArray(3); for (q in j.on.indices) if (j.on[q]) for (k in 0..2) c[k] += j.x[q * 3 + k] / j.px
             // 正面・近い写真から。いま貼ってある写真は必ず入れる
@@ -43,7 +43,7 @@ object ScanPlate {
                 shots += shot(j, hi(k) ?: if (k == j.own) break else continue, imgs[k], zb, g * g) }
             if (shots.size < MIN) { few++; continue }
             val (out, flat) = blend(j, shots); note.append(" %d:%.2f".format(java.util.Locale.US, shots.size, flat)); if (!out) rough++ else done++ }
-        return "plate $done few $few rough $rough$note\n"
+        return "plate $done few $few rough $rough %.1f s$note\n".format(java.util.Locale.US, (System.nanoTime() - t0) / 1e9)
     }
 
     private class Shot(val c: ByteArray, val ok: BooleanArray, val wt: Float)
