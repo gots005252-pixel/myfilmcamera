@@ -187,7 +187,7 @@ class ScanActivity : ComponentActivity() {
             // v0.75.0：写真を静止画で撮る（露出は物に合わせる）
             c.onStill = engine::onStill
             val stillOn = STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)] > 0
-            engine.stillTaker = if (stillOn) c::takeStill else null; c.meter = engine::onMeter
+            engine.stillTaker = if (stillOn) c::takeStill else null
             engine.stillBusy = { c.busy }
             engine.focusLock = { lock, mode -> c.afMode = mode; c.lockFocus(lock) }
             engine.lensFocalM = { c.lensFocalM }
@@ -344,8 +344,8 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
                 else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) gapHint(u) ?: domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
-                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 4 枚）、斜め上 30° で 1 周、上 50° で 1 周（各方向 2 枚）、最後にほぼ真上から 4 枚。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
-                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 4 枚）、斜め上 30° で 1 周、上 50° で 1 周（各方向 2 枚）、最後にほぼ真上から 4 枚。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
+                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
+                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
             ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"
@@ -375,7 +375,7 @@ class ScanActivity : ComponentActivity() {
         Column(m.background(Color(0xFF161616)).padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("3D スキャン（物体）", color = Color(0xFFF2EEE6), fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Coverage(u.coverCounts, u.coverShort, Modifier.fillMaxWidth().height(60.dp))
+                Coverage(u.coverCounts, Modifier.fillMaxWidth().height(60.dp))
                 u.distM?.let { d ->
                     val p = engine.params
                     val ok = d >= p.bestDistMinM && d <= p.bestDistMaxM
@@ -421,11 +421,7 @@ class ScanActivity : ComponentActivity() {
                 ScanEngine.Phase.VIEW -> Btn("閉じる", true) { engine.closeView() }
                 ScanEngine.Phase.SCANNING -> {
                     // v0.76.1：誤タップで仕上げ・破棄が始まらないよう、3 秒以内にもう一度押したときだけ
-                    // 壁や物陰で撮れない向きを案内から外す。外すのは、いま案内が指している升 1 つ
-                    val t = ScanGuide.target(u.coverShort, u.camCell)
-                    if (u.photos >= 8 && t >= 0) Btn("撮れない：" + toward(u.camCell, t).ifEmpty { "ここ" }, true) { engine.skipCell(t) }
-                    if (u.skipped > 0) Btn("外した ${u.skipped} 向きを戻す", true) { engine.unskip() }
-                    ConfirmBtn("停止して面を作る", ScanGuide.topMissing(u.coverShort).let { if (it > 0) "上からの写真が ${it} 方向ありません。もう一度押すと面を作る" else "もう一度押すと面を作る" }) { engine.stop() }
+                    ConfirmBtn("停止して面を作る", "もう一度押すと面を作る") { engine.stop() }
                     ConfirmBtn("破棄", "もう一度押すと破棄") { engine.discard() }
                 }
                 ScanEngine.Phase.BUILDING -> Btn(if (engine.cancelling) "中止しています…" else "中止して撮影に戻る", !engine.cancelling) { engine.cancelBuild() }
@@ -467,41 +463,34 @@ class ScanActivity : ComponentActivity() {
 
     private fun domeHint(u: ScanUi): String? {
         val az = ScanParams.COVER_AZ
-        val short = u.coverShort
+        val short = IntArray(u.coverCounts.size) { (ScanParams.COVER_NEED[it / az] - u.coverCounts[it]).coerceAtLeast(0) }
         val miss = short.indices.filter { short[it] > 0 }
         if (miss.isEmpty()) return null
         val left = short.sum()
         val c = u.camCell
         if (c < 0) return "赤い点の方向から物を撮ってください（あと ${left} 枚、写真 ${u.photos}）"
-        val t = ScanGuide.target(short, c)
-        if (t == c) return "ここであと ${short[c]} 枚。止まる→少し横へずらす（5〜10 cm）をくり返す（全体であと ${left} 枚）"
+        if (c in miss) return "ここであと ${short[c]} 枚。止まる→少し横へずらす（5〜10 cm）をくり返す（全体であと ${left} 枚）"
         // v0.86.0：正面寄り（0〜20°）が足りないのに上から撮っているときは、まず高さを下げてもらう（凹凸の視差は正面寄りの写真で取る）
         val lowShort = (az until 2 * az).sumOf { short[it] }
         if (c / az >= 2 && lowShort > 0) return "カメラを物の真ん中の高さまで下げ、ほぼ水平に見て撮ってください（水平の段であと ${lowShort} 枚）"
-        val ce = c / az
-        // v0.131.0：水平と斜めがそろったら上から（くぼみの中・上の面はここからしか写らない）
-        val top = ScanGuide.TOP_ROW
-        if (miss.all { it / az >= top - 1 } && ce < top - 1) return "次は上から：カメラを約 50° の高さに上げ、見下ろして 1 周（あと ${left} 枚、写真 ${u.photos}）"
-        if (miss.all { it / az == top } && ce < top) return "最後にほぼ真上から：約 70° の高さで 4 方向（あと ${left} 枚、写真 ${u.photos}）"
-        return "赤い点へ：${toward(c, t)}、止まって撮る（あと ${left} 枚、写真 ${u.photos}）"
-    }
-
-    /** 升 c から升 t への行き方（同じ升なら空） */
-    private fun toward(c: Int, t: Int): String {
-        val az = ScanParams.COVER_AZ; val da = ScanGuide.azStep(c, t); val de = t / az - c / az; val deg = 360 / az
+        val ca = c % az; val ce = c / az
+        val t = miss.minByOrNull { val da = Math.floorMod(it % az - ca + az / 2, az) - az / 2; da * da + (it / az - ce) * (it / az - ce) }!!
+        val da = Math.floorMod(t % az - ca + az / 2, az) - az / 2; val de = t / az - ce
+        val deg = 360 / az
         val turn = when { da > 0 -> "右へ ${da * deg}° 回り"; da < 0 -> "左へ ${-da * deg}° 回り"; else -> "" }
         val up = when { de > 0 -> "高く"; de < 0 -> "低く"; else -> "" }
-        return listOf(turn, up).filter { it.isNotEmpty() }.joinToString("、")
+        val how = listOf(turn, up).filter { it.isNotEmpty() }.joinToString("、")
+        return "赤い点へ：${how}、止まって撮る（あと ${left} 枚、写真 ${u.photos}）"
     }
 
     @androidx.compose.runtime.Composable
-    private fun Coverage(counts: IntArray, short: IntArray, m: Modifier) {
+    private fun Coverage(counts: IntArray, m: Modifier) {
         Canvas(m) {
             val cw = size.width / ScanParams.COVER_AZ; val ch = size.height / ScanParams.COVER_EL
             for (e in 0 until ScanParams.COVER_EL) for (a in 0 until ScanParams.COVER_AZ) {
-                val n = counts[e * ScanParams.COVER_AZ + a]; val s = short[e * ScanParams.COVER_AZ + a]
-                drawRect(when { n > 0 && s == 0 -> Color(0xFF3CC85A); n > 0 -> Color(0xFFD9B020)
-                    s > 0 -> Color(0xFF7A2626); else -> Color(0xFF333333) },
+                val n = counts[e * ScanParams.COVER_AZ + a]; val need = ScanParams.COVER_NEED[e]
+                drawRect(when { n >= maxOf(1, need) -> Color(0xFF3CC85A); n > 0 -> Color(0xFFD9B020)
+                    need > 0 -> Color(0xFF7A2626); else -> Color(0xFF333333) },
                     Offset(a * cw + 1, size.height - (e + 1) * ch + 1), Size(cw - 2, ch - 2))
             }
         }

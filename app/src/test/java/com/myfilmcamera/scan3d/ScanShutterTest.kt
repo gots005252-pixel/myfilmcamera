@@ -76,21 +76,4 @@ class ScanStillTest {
         assertEquals(1f, ScanStill.exposure(1f, 100f), 1e-3f)
         assertEquals(Math.pow(100.0 / 31, 2.2).toFloat(), ScanStill.exposure(1f, 31f), 1e-2f) // 今朝の物の明るさ 31 → 約 13 倍
     }
-    /** 測る範囲：箱より小さい物の範囲にすると、まわりの明るい机に引かれない */
-    @Test fun metersTheObjectNotTheBox() {
-        val w = 200; val h = 120; val y = ByteArray(w * h) { 200.toByte() }; for (v in 50 until 70) for (u in 90 until 110) y[v * w + u] = 30
-        val pose = Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), floatArrayOf(0f, 0f, 0f))
-        fun m(s: Float) = ScanStill.luma(y, w, h, ScanStill.rect(w, h, pose, 100f, 100f, 100f, 60f, floatArrayOf(-s, -s, .999f), floatArrayOf(s, s, 1f))!!, 0.5f, 0.5f)
-        assertEquals(200f, m(0.3f), 0f); assertEquals(30f, m(0.1f), 0f)
-        assertEquals(null, ScanStill.rect(w, h, pose, 100f, 100f, 100f, 60f, floatArrayOf(-1f, -1f, -1f), floatArrayOf(1f, 1f, 1f)))
-    }
-    /** 露出：ふだんのばらつきでは変えず、光が変わればついて行き、大きく外れる 1 枚だけ寄せる。プレビューの見積もりの偏りも直す */
-    @Test fun exposureHolds() {
-        val x = ScanExposure(); val r = java.util.Random(2); assertEquals(3f, x.next(3f), 0f)
-        fun shot(t: Float): Float { val w = t / 4; val e = x.next(w); x.seen(w, t); return e }   // プレビューは 2 段 少なく見積もる
-        fun one(m: Float) = shot(m * Math.pow(2.0, r.nextGaussian() * 0.3).toFloat())
-        one(8f); repeat(6) { one(8f) }; val a = List(30) { one(8f) }; assertEquals(1, a.toSet().size); assertEquals(8f, a[0], 3f)
-        assertEquals(8f * 16 / Math.pow(2.0, 1.5).toFloat(), x.next(8f * 16 / 4), 16f)
-        repeat(20) { one(1f) }; assertEquals(1f, one(1f), 0.7f); assertEquals(-1f, x.next(-1f), 0f)
-    }
 }
