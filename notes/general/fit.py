@@ -15,7 +15,10 @@ class SS(torch.autograd.Function): # 7x7 の SSIM（b は動かない）
 ssim=SS.apply
 class Model:
     def __init__(s,d,sp,seed=0):
-        rng=np.random.default_rng(seed);s.d=d;s.u=sp/.0012;ar=np.linalg.norm(np.cross(d.V[d.F[:,1]]-d.V[d.F[:,0]],d.V[d.F[:,2]]-d.V[d.F[:,0]]),axis=1).sum()/2;X,n=samp(d.V,d.F,int(ar/sp**2*4),rng);k=thin(X,sp*.85);X,n=X[k],n[k]
+        rng=np.random.default_rng(seed);s.d=d;s.u=sp/.0012;ar=np.linalg.norm(np.cross(d.V[d.F[:,1]]-d.V[d.F[:,0]],d.V[d.F[:,2]]-d.V[d.F[:,0]]),axis=1).sum()/2;X,n=samp(d.V,d.F,int(ar/sp**2*4),rng)
+        if os.environ.get('INIT'): # 探し直した面（loop）を始めの位置に。UN=1：今の面のうち 3 mm 以内に無い所も足す
+            q=np.load(os.environ['INIT']);V,F=q['V'].astype(float),q['F'].astype(np.int64);ar=np.linalg.norm(np.cross(V[F[:,1]]-V[F[:,0]],V[F[:,2]]-V[F[:,0]]),axis=1).sum()/2;X1,n1=samp(V,F,int(ar/sp**2*4),rng);far=KT(X1).query(X)[0]>.003*s.u;X,n=(np.r_[X1,X[far]],np.r_[n1,n[far]]) if E_('UN',0) else (X1,n1)
+        k=thin(X,sp*.85);X,n=X[k],n[k]
         a,b=d.V.min(0)-.05*s.u,d.V.max(0)+.05*s.u;fs=.003*s.u;g=np.stack(np.meshgrid(np.arange(a[0],b[0],fs),np.arange(a[2],b[2],fs)),-1).reshape(-1,2);Fl=np.c_[g[:,0],np.full(len(g),d.fl),g[:,1]];s.nobj=len(X)
         P=np.r_[X,Fl];n=np.r_[n,np.tile([0,1.,0],(len(Fl),1))];sz=np.r_[np.full(len(X),sp*.6),np.full(len(Fl),fs*.6)];T=lambda x:torch.tensor(np.asarray(x),dtype=torch.float32)
         s.p=dict(x=T(P),q=T(qfrom(n)),s=T(np.log(np.c_[sz,sz])),o=torch.full((len(P),),1.4),c=T(s.color(P,n)),v=torch.zeros(len(P),3));s.obj=torch.arange(len(P))<len(X);s.x0=s.p['x'].clone();s.pose=torch.zeros(d.N,6);s.gain=torch.zeros(d.N,3);s.off=torch.zeros(d.N,3);s.link();s.opt()
