@@ -416,6 +416,7 @@ class MainActivity : ComponentActivity() {
                 updateAudioMeter()
                 // タッチAFの位置で測光する（AF枠と連動）
                 renderer.meterPoint = live.afPoint
+                renderer.meterFace = live.mainFace
                 renderer.sensorIso = live.iso ?: 0
                 // ノイズリダクションの間隔は、要求した倍率ではなく映像に実際にかかっている倍率に合わせる
                 renderer.noiseScale = com.myfilmcamera.process.NoiseReduction.noiseScale(
@@ -708,6 +709,7 @@ class MainActivity : ComponentActivity() {
         renderer.tone = s.toneApplied
         renderer.userEv = s.userEv
         renderer.metering = s.metering
+        renderer.ispOnly = controller.heavyVideo(s)
         // 電子手ぶれ補正・高画素は流れのサイズが変わるので、カメラを開き直す
         if (!recording && controller.needsReopen(s)) maybeOpenCamera()
         glView.requestRender()
@@ -875,10 +877,16 @@ class MainActivity : ComponentActivity() {
 
         val left = buildList {
             // 動画
+            add(MenuEntry.Choice(Picto.VIDEO, "大きさ", item(listOf("FHD", "4K"), if (s.video4k) 1 else 0) { i ->
+                // 4K で流せないコマ数なら、流せる中でいちばん多いものにする
+                set { c -> c.copy(video4k = i == 1, videoFps = if (i == 0 || controller.supports4k(c.videoFps)) c.videoFps
+                    else fpsList.filter { controller.supports4k(it) }.maxOrNull() ?: c.videoFps) }
+            }, enabled = fpsList.any { controller.supports4k(it) }))
             add(MenuEntry.Choice(Picto.FPS, "コマ数", item(fpsList.map { "${it}p" }, fpsList.indexOf(s.videoFps).coerceAtLeast(0)) { i ->
-                set { it.copy(videoFps = fpsList[i]) }
+                if (s.video4k && !controller.supports4k(fpsList[i])) showMessage("4K では ${fpsList[i]}p を使えません")
+                else set { it.copy(videoFps = fpsList[i]) }
             }))
-            add(MenuEntry.Choice(Picto.QUALITY, "画質", item(mbps.map { "${it}M" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
+            add(MenuEntry.Choice(Picto.QUALITY, "画質", item(mbps.map { "${s.effectiveMbps(it)}M" }, mbps.indexOf(s.videoMbps).coerceAtLeast(0)) { i ->
                 set { it.copy(videoMbps = mbps[i]) }
             }))
             add(MenuEntry.Choice(Picto.CODEC, "圧縮", item(VideoCodec.entries.map { it.label }, s.videoCodec.ordinal) { i ->
@@ -922,6 +930,9 @@ class MainActivity : ComponentActivity() {
                     if (s.highRes && hr != null) 1 else 0) { i -> set { it.copy(highRes = i == 1) } },
                 enabled = hr != null,
             ))
+            add(MenuEntry.Choice(Picto.PORTRAIT, "顔優先", item(onOff, if (s.facePriority && controller.supportsFace) 0 else 1) { i ->
+                set { it.copy(facePriority = i == 0) }
+            }, enabled = controller.supportsFace))
             add(MenuEntry.Divider)
             add(MenuEntry.Divider)
             // 絵作りの確認：シャープネス（強さ・校正）、RAW テスト、ノイズ処理の比べ、停止の記録
@@ -1179,10 +1190,12 @@ class MainActivity : ComponentActivity() {
         val eng = if (audio) audioEngine ?: startAudioEngine() else null
         if (audio && eng == null) showMessage("マイクを開けません。音なしで録ります")
         val rec = VideoRecorder(this)
+        val size = controller.videoSize(s)
+        rec.onFull = { runOnUiThread { if (recorder === rec) { showMessage("ファイルの大きさの上限なので止めます"); stopRecording() } } }
         val surface = try {
             rec.start(VideoConfig(
-                width = VideoRecorder.WIDTH, height = VideoRecorder.HEIGHT, fps = s.videoFps,
-                bitrate = s.videoMbps * 1_000_000, codec = s.videoCodec,
+                width = size.width, height = size.height, fps = s.videoFps,
+                bitrate = s.effectiveMbps() * 1_000_000, codec = s.videoCodec,
                 orientationHint = videoOrientationHint(),
                 container = s.container,
                 audioOrientation = audioOrientation(),
@@ -1198,7 +1211,7 @@ class MainActivity : ComponentActivity() {
         recording = true
         recSeconds = 0
         recordCue(true)
-        renderer.attachEncoder(surface, VideoRecorder.WIDTH, VideoRecorder.HEIGHT) { ok ->
+        renderer.attachEncoder(surface, size.width, size.height) { ok ->
             if (!ok) runOnUiThread {
                 showMessage("録画用の描画を準備できません")
                 stopRecording()
@@ -1231,15 +1244,17 @@ class MainActivity : ComponentActivity() {
         audioFinishing++
         if (s.audio) showMessage("保存中（音を書き込んでいます）")
         lifecycleScope.launch {
+            var dropped = 0
             val result = withContext(Dispatchers.IO) {
                 latch.await(1, TimeUnit.SECONDS)
+                dropped = renderer.droppedFrames(s.videoFps)
                 finishRecording(rec, s)
             }
             audioFinishing--
             syncAudioEngine()
             showMessage(
                 if (result == null) "録画に失敗しました"
-                else "動画を保存しました" + (result.timecode?.let { "（TC $it）" } ?: "")
+                else "動画を保存しました" + (result.timecode?.let { "（TC $it）" } ?: "") + (if (dropped > 0) "・コマ落ち $dropped" else "")
             )
         }
         applySettings(settings.copy(video = false))   // 写真の設定に戻す
@@ -1486,6 +1501,13 @@ class MainActivity : ComponentActivity() {
         openJob?.cancel()
         openJob = lifecycleScope.launch {
             runCatching { controller.open(st) }
+                .recoverCatching { e ->
+                    // 4K・60p の流れを作れないとき：FHD・30p に下げて開き直す
+                    if (e is kotlinx.coroutines.CancellationException || !controller.heavyVideo(settings)) throw e
+                    showMessage("この大きさ・コマ数では撮れません。FHD 30p で撮ります")
+                    applySettings(settings.copy(video4k = false, videoFps = 30))
+                    controller.open(st)
+                }
                 .onSuccess {
                     val ps = controller.previewSize
                     texAspect = ps.width.toFloat() / ps.height
@@ -1506,6 +1528,7 @@ class MainActivity : ComponentActivity() {
         // SurfaceTexture の変換行列は、センサーの向きを補正して「端末の自然な向き（縦）」で正立する映像を返す。
         // 横向きの画面では、その上で画面の回転分だけ戻せばよい（センサーの向きは使わない）。
         renderer.rotationDegrees = (360 - displayDeg) % 360
+        controller.displayDeg = displayDeg
         glView.requestRender()
     }
 

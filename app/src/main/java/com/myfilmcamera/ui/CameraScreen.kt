@@ -312,9 +312,20 @@ private fun LcdArea(
 
         // AF枠：タッチAFの位置（センサー全体に対する割合 → 見えている範囲の座標へ）、なければ中央
         if (settings.disp != Disp.NONE) {
-            val (fx, fy) = live.afPoint ?: (0.5f to 0.5f)
-            val frameW = 64.dp
-            val frameH = 48.dp
+            // 顔：合わせている顔は AF 枠、ほかの顔は細い枠、瞳は小さな印
+            val face = if (live.afPoint == null) live.mainFace else null
+            if (face != null) Canvas(Modifier.fillMaxSize()) {
+                val gw = glW.toPx(); val gh = glH.toPx()
+                fun at(x: Float, y: Float) = Offset(x * gw - (gw - size.width) / 2, y * gh - (gh - size.height) / 2)
+                live.faces.filter { abs(it.cx - face.cx) > face.w / 2 || abs(it.cy - face.cy) > face.h / 2 }.forEach { f ->
+                    drawRect(Color(0x88FFFFFF), at(f.cx - f.w / 2, f.cy - f.h / 2), androidx.compose.ui.geometry.Size(f.w * gw, f.h * gh),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                }
+                face.eyes.forEach { (x, y) -> drawCircle(if (live.afLocked) Focus else Color(0xDDFFFFFF), 3.dp.toPx(), at(x, y), style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx())) }
+            }
+            val (fx, fy) = live.afPoint ?: face?.let { it.cx to it.cy } ?: (0.5f to 0.5f)
+            val frameW = if (face != null) glW * face.w else 64.dp
+            val frameH = if (face != null) glH * face.h else 48.dp
             Box(
                 Modifier
                     .offset(
@@ -333,7 +344,7 @@ private fun LcdArea(
 
         // 撮影情報：上に設定・タイムコード・動画、下に露出
         if (settings.disp != Disp.NONE || recording) {
-            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, audioMeter, micLabel, zoom, Modifier.align(Alignment.TopStart).fillMaxWidth(), onAudio)
+            TopInfo(settings, live.aeLocked, recording, recSeconds, timecode, audioMeter, micLabel, zoom, live.eisActive, Modifier.align(Alignment.TopStart).fillMaxWidth(), onAudio)
             BottomInfo(live, settings, aperture, dialTarget, wheelTarget, onDialTarget, Modifier.align(Alignment.BottomStart).fillMaxWidth())
         }
 
@@ -756,6 +767,7 @@ private fun TopInfo(
     meter: AudioMeterUi?,
     micLabel: String?,
     zoom: Float,
+    eisActive: Boolean,
     modifier: Modifier,
     onAudio: () -> Unit = {},
 ) {
@@ -790,7 +802,7 @@ private fun TopInfo(
             Box(Modifier.width(64.dp).clickable(onClick = onAudio).padding(vertical = 6.dp)) { StereoMeter(meter) }
             if (meter.flags.isNotEmpty()) Text(meter.flags, color = if (meter.warn) Rec else Ink, fontSize = 11.sp)
         }
-        InfoText("FHD ${s.videoFps}p" + if (!s.audio) " 音なし" else micLabel?.let { " $it" } ?: "")
+        InfoText((if (s.video4k) "4K" else "FHD") + " ${s.videoFps}p" + (if (recording && s.eis && !eisActive) " 手ぶれ補正なし" else "") + if (!s.audio) " 音なし" else micLabel?.let { " $it" } ?: "")
         if (timecode != null) InfoText("TC $timecode", mono = true)
     }
 }
