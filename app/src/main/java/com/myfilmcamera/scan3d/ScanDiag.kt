@@ -39,6 +39,10 @@ class ScanDiag {
     /** v0.90.0：ぼけで撮らなかった写真、AF が目安から外れた回数（v0.100.0：数えるだけで、レンズは動かさない） */
     /** 利用者が「撮れない」と外した升の数 */
     @Volatile var skipped = 0
+    /** v0.135.0：向きの中心を物へ移した回数と最後の移動 [mm]、そろえた露出を変えた回数、静止画の物の明るさ */
+    @Volatile var recentered = 0; @Volatile var centerMm = 0f; @Volatile var exposureMoves = 0
+    private val stillY = Stat()
+    fun stillLuma(y: Float) { if (y >= 0) synchronized(this) { stillY.add(y.toDouble()) } }
     @Volatile var unsharp = 0
     @Volatile var focusOff = 0; @Volatile var focusN = 0; @Volatile var focusInfo = ""
     // v0.100.0：詰まりの見張り。カメラのコマの間（100 ms 超＝映像が止まった）、GL の 1 コマの所要、部品の検出・曲面の当てはめの所要
@@ -71,7 +75,7 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); trackN = 0; trackUnsure = 0; trackMoves.clear(); unsharp = 0; skipped = 0; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        verdicts.fill(0); lostBy.clear(); recoveries.clear(); trackN = 0; trackUnsure = 0; trackMoves.clear(); unsharp = 0; skipped = 0; recentered = 0; centerMm = 0f; exposureMoves = 0; synchronized(this) { stillY.reset() }; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
         synchronized(this) { for (st in listOf(lag, blurS, grav, matchS, expo, isoS, motionS, trackS, trackGap, camGapS, glS, liveS, surfS)) st.reset() }
     }
 
@@ -102,6 +106,7 @@ class ScanDiag {
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
         if (skipped > 0) append("coverage skipped $skipped\n")
+        append("guide recentered $recentered last %.0f mm; still exposure moved $exposureMoves objLuma ${synchronized(this@ScanDiag) { stillY.toString() }}\n".format(centerMm))
         append("focus off $focusOff / $focusN frames; $focusInfo; unsharpSkipped $unsharp\n")
         append("camGapMs ${synchronized(this@ScanDiag) { camGapS.toString() }} over100ms $stalls\n")
         append("glMs ${synchronized(this@ScanDiag) { glS.toString() }}\nliveMs ${synchronized(this@ScanDiag) { liveS.toString() }}\nsurfMs ${synchronized(this@ScanDiag) { surfS.toString() }}\n")
