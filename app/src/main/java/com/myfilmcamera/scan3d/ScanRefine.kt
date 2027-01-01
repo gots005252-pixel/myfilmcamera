@@ -68,6 +68,7 @@ object ScanRefine {
         val dimg = if (!fine) imgs else { val two = Executors.newFixedThreadPool(min(2, max(1, o.threads))); val cut = java.util.concurrent.atomic.AtomicInteger(0)   // 元の大きさの写真を開くので同時に 2 枚まで
             try { imgs.indices.map { k -> two.submit<ScanImg> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() } } finally { two.shutdownNow() } }
         if (fine) lap("crop %.1f 万画素/枚".format(dimg.sumOf { it.w * it.h } / 1e4 / dimg.size))
+        val dhalf = if (fine && ScanDepth.BEHIND) dimg.map { ScanDepth.half(it) } else emptyList()
         val nbrs = if (fine) ScanDepth.neighbors(dimg, center) else ScanStereo.neighbors(imgs, o.neighbors)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
         // 確からしさは 0〜1 を 1 バイトに（メモリを減らす）
@@ -75,7 +76,7 @@ object ScanRefine {
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(dimg[k].w * dimg[k].h) to FloatArray(dimg[k].w * dimg[k].h)
-                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf, o.viewPoints?.getOrNull(k)) }
+                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf, o.viewPoints?.getOrNull(k)).let { d -> if (ScanDepth.BEHIND) ScanDepth.behind(d, dimg[k].w, dhalf[k], nb.map { dhalf[it] }, zf) else d } }
                 else { val (zl, zh) = ScanStereo.depthRange(imgs[k], center, size); ScanStereo.depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o, center, size) }
                 progress("深度", done.incrementAndGet(), imgs.size)
                 res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }

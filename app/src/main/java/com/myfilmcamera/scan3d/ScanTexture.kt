@@ -36,7 +36,8 @@ object ScanTexture {
     const val REGION_LUM_SCALE = 8.0
     const val BAND_SCALE = 1.5f
     const val REGION_MERGE_DEG = 30.0
-    const val REGION_COVER = 0.95       // 面の面積のこれ以上を写す写真があれば面全体を 1 枚に
+    const val REGION_COVER = 0.8       // 面の面積のこれ以上を写す写真があれば面全体を 1 枚に
+    const val LEVEL_TINT = 0.3
     const val REGION_MIN_TRIS = 8
     val DBG = System.getProperty("s3d.texdbg") == "1"
     const val SMALL_CHART = 3           // これ以下の三角形の切れ端は隣の写真へ寄せる（v0.83.0）
@@ -435,6 +436,7 @@ object ScanTexture {
                 for (ch in 0..2) if (so[ch] > 1f && sr[ch] > 1f) gain[ci][ch] = (sr[ch] / so[ch]).coerceIn(0.6f, 1.6f)
             }
         }
+        if (DBG) for ((ci, ts) in charts.withIndex().sortedByDescending { it.value.size }.take(25)) System.err.println("chart $ci tris ${ts.size} view ${label[ts[0]]} gain ${gain[ci].toList()}")
         val atlas = IntArray(size * size) { 0xFF808080.toInt() }
         var hiUsed = 0
         for ((k, rs) in rects.groupBy { it.k }) {
@@ -685,6 +687,8 @@ object ScanTexture {
             }
             for (i in 0 until nv) g[i * 3 + ch] = x[rep[i]]
         }
+        // 平らな面に足す色の色味は弱める：写真どうしの色味の違いは 3 % ほどしか無く、大きな色味の差は粗い模様の拾い方のぶれ（水飲み場の縁が青緑になった）
+        if (planeSeg != null) for (i in 0 until nv) { if (vch[i] < 0 || planeSeg[charts[vch[i]][0]] < 0) continue; val e = (g[i * 3] + g[i * 3 + 1] + g[i * 3 + 2]) / 3; for (ch in 0..2) g[i * 3 + ch] = e + LEVEL_TINT * (g[i * 3 + ch] - e) }
         var seamAfter = 0.0
         for (e in 0 until np) if (wt[e] == SEAM_W && e < seamPairs) { val a = ia[e]; val b = ib[e]; seamAfter += (0..2).sumOf { abs(f[a * 3 + it] + g[a * 3 + it] - f[b * 3 + it] - g[b * 3 + it]) } / 3 }
         // アトラスに足す：切れ端ごとに、三角形の中を重心座標で補間し、外側 4 画素へ広げる
