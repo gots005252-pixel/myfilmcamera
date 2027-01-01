@@ -187,7 +187,7 @@ class ScanActivity : ComponentActivity() {
             // v0.75.0：写真を静止画で撮る（露出は物に合わせる）
             c.onStill = engine::onStill
             val stillOn = STILL_TIERS[prefs.getInt(KEY_STILL_TIER, 0).coerceIn(0, STILL_TIERS.size - 1)] > 0
-            engine.stillTaker = if (stillOn) c::takeStill else null
+            engine.stillTaker = if (stillOn) c::takeStill else null; c.meter = engine::onMeter
             engine.stillBusy = { c.busy }
             engine.focusLock = { lock, mode -> c.afMode = mode; c.lockFocus(lock) }
             engine.lensFocalM = { c.lensFocalM }
@@ -344,8 +344,8 @@ class ScanActivity : ComponentActivity() {
                 ScanGuide.Verdict.BLUR -> "ゆっくり"
                 ScanGuide.Verdict.GRAVITY -> "追跡が乱れています。止まってください"
                 else -> if (u.fast) "ゆっくり（速いと追跡が切れます）" else if (u.photos >= 8) gapHint(u) ?: domeHint(u) ?: "まわりの点がすべて緑になりました。保存の前に、気になる所をもう一度（写真 ${u.photos}）"
-                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ、最後に上 50° から 1 周。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
-                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 5 枚）、斜め上 15° と 30° で 1 周ずつ、最後に上 50° から 1 周。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
+                    else if (fastShutter) "物の真ん中の高さでほぼ水平に 1 周（各方向 4 枚）、斜め上 30° で 1 周、上 50° で 1 周（各方向 2 枚）、最後にほぼ真上から 4 枚。物から 0.3〜0.4 m、窓を背にしない（写真 ${u.photos}、80〜100 枚が目安）"
+                    else "物の真ん中の高さでほぼ水平に 1 周（各方向 4 枚）、斜め上 30° で 1 周、上 50° で 1 周（各方向 2 枚）、最後にほぼ真上から 4 枚。物から 0.3〜0.4 m、ときどき止まると撮ります（写真 ${u.photos}、80〜100 枚が目安）"
             }
             ScanEngine.Phase.BUILDING -> u.message ?: "面を作っています…"
             ScanEngine.Phase.PREVIEW -> if (u.viewing) "1 本指で回す・ピンチで拡大。保存するか破棄してください" else "できました。保存するか破棄してください"
@@ -479,8 +479,10 @@ class ScanActivity : ComponentActivity() {
         val lowShort = (az until 2 * az).sumOf { short[it] }
         if (c / az >= 2 && lowShort > 0) return "カメラを物の真ん中の高さまで下げ、ほぼ水平に見て撮ってください（水平の段であと ${lowShort} 枚）"
         val ce = c / az
-        // v0.131.0：水平と斜めがそろったら、上から 4 方向（くぼみの中・上の面はここからしか写らない）
-        if (miss.all { it / az == ScanGuide.TOP_ROW } && ce < ScanGuide.TOP_ROW) return "次は上から：カメラを約 50° の高さに上げ、見下ろして 1 周（あと ${left} 方向、写真 ${u.photos}）"
+        // v0.131.0：水平と斜めがそろったら上から（くぼみの中・上の面はここからしか写らない）
+        val top = ScanGuide.TOP_ROW
+        if (miss.all { it / az >= top - 1 } && ce < top - 1) return "次は上から：カメラを約 50° の高さに上げ、見下ろして 1 周（あと ${left} 枚、写真 ${u.photos}）"
+        if (miss.all { it / az == top } && ce < top) return "最後にほぼ真上から：約 70° の高さで 4 方向（あと ${left} 枚、写真 ${u.photos}）"
         return "赤い点へ：${toward(c, t)}、止まって撮る（あと ${left} 枚、写真 ${u.photos}）"
     }
 

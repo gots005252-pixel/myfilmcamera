@@ -71,15 +71,23 @@ object ScanGuide {
      * 撮った方向の升目。方位は 12 区分（30°）、仰角は −30〜0・0〜20・20〜40・40〜60・60〜90° の 5 区分。
      * −30° より下（下からのぞき込む向き）は数えない。
      */
+    /**
+     * 物の範囲（机より上の点の、軸ごとに 2〜98 %）[lo, hi]。点が少なければ null（v0.135.0）。
+     * 箱は物よりずっと大きく（体積で 4〜14 倍）、置いた位置もずれるので、測光と向きの中心はこちらで決める
+     */
+    fun extent(p: FloatArray): Array<FloatArray>? { val n = p.size / 3; if (n < EXTENT_MIN) return null
+        val a = Array(3) { k -> FloatArray(n) { p[it * 3 + k] }.also { it.sort() } }
+        return arrayOf(FloatArray(3) { a[it][n / 50] }, FloatArray(3) { a[it][n - 1 - n / 50] }) }
+    const val EXTENT_MIN = 200
+
     const val LINK_DEG = 18f; const val LINK_AZ = 20f; const val LINK_TOP = 55f
 
-    /** 上からの写真の段（40〜60°）と、そこで 1 枚は欲しい方位の幅（升 3 つ＝90°） */
-    const val TOP_ROW = 3; const val TOP_SPAN = 3
+    /** ほぼ真上の段（60°〜）と、そこで 1 枚は欲しい方位の幅（升 3 つ＝90°） */
+    const val TOP_ROW = 4; const val TOP_SPAN = 3
 
     /**
-     * 升目ごとの、あと何枚欲しいか。水平と斜めの段は COVER_NEED のとおり。
-     * v0.131.0：40〜60° は 90° ごとに 1 枚（足りない方位の真ん中の升に 1 を立てる）。35° より上の写真を抜いて仕上げ直すと、3 mm 超の面が
-     * マグ 5→45 %・リンゴ 1→11 %、4 方向 1 枚ずつ残すと 9・3 %（箱形のスピーカーは変わらない）。0° より下の写真は抜いても変わらない。
+     * 升目ごとの、あと何枚欲しいか。水平・斜め・上の段は COVER_NEED のとおり、60° より上は 90° ごとに 1 枚（足りない方位の真ん中の升に 1 を立てる）。
+     * 35° より上の写真を抜いて仕上げ直すと、3 mm 超の面がマグ 5→45 %・リンゴ 1→11 %（箱形のスピーカーは変わらない）。0° より下の写真は抜いても変わらない。
      * skip：利用者が「撮れない」と外した升（壁・物陰）。求めない
      */
     fun shortage(counts: IntArray, skip: BooleanArray? = null): IntArray {
@@ -89,8 +97,9 @@ object ScanGuide {
         if (skip != null) for (i in s.indices) if (skip[i]) s[i] = 0
         return s
     }
-    /** 上からの写真が無い方位の数（0〜4）。short は shortage の戻り値 */
-    fun topMissing(short: IntArray) = (TOP_ROW * ScanParams.COVER_AZ until (TOP_ROW + 1) * ScanParams.COVER_AZ).sumOf { short[it] }
+    /** 上からの写真（40〜60°）が 1 枚も無い方位の数（90° ごと、0〜4）。short は shortage の戻り値 */
+    fun topMissing(short: IntArray): Int { val az = ScanParams.COVER_AZ; val r = TOP_ROW - 1
+        return (0 until az step TOP_SPAN).count { a -> (a until a + TOP_SPAN).all { short[r * az + it] >= ScanParams.COVER_NEED[r] } } }
 
     /**
      * 案内が次に指す升（なければ −1）。いまの升が足りなければそこ、上から撮っていて水平の段が足りなければ水平の段、ほかは近い順。

@@ -52,6 +52,8 @@ class ScanSharedCamera(
     class Still(val index: Int, val ts: Long, val file: File, val w: Int, val h: Int, val exposureS: Float, val iso: Int, val focusDiopter: Float)
 
     @Volatile var onStill: ((Still) -> Unit)? = null
+    /** 撮った静止画の明るさを測る（番号, Y, 幅, 高さ, 露出量）。保存用のスレッドで呼ぶ */
+    @Volatile var meter: ((Int, ByteArray, Int, Int, Float) -> Unit)? = null
 
     private val cm = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("scan3d-cam").apply { start() }
@@ -80,6 +82,7 @@ class ScanSharedCamera(
     @Volatile var stillsLensMoving = 0; private set
 
     // 撮った静止画：Image と結果はどちらが先に届くか決まっていないので、センサーの時刻で組にする
+    private var isp: com.myfilmcamera.camera.IspConfig? = null
     private class Meta(val index: Int, val exposureS: Float, val iso: Int, val focus: Float)
     private val metaByTs = ConcurrentHashMap<Long, Meta>()
     private val imageByTs = ConcurrentHashMap<Long, YuvCopy>()
@@ -97,7 +100,7 @@ class ScanSharedCamera(
         val head = "af video+center, still same focus (min %.1f D, %s, lensMm %.3f, moving %d)".format(minFocusD, focusCalib, lensFocalM * 1000f, stillsLensMoving) +
             "; "
         return head + "still yuv ${s?.width}x${s?.height} taken $stillsTaken saved $stillsSaved failed $stillsFailed" +
-            (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax"
+            (if (p != null) " last 1/%.0f s ISO %d".format(1f / p.timeS, p.iso) else "") + " iso $isoMin-$isoMax tone ${isp?.tonemapLabel}"
     }
 
     @SuppressLint("MissingPermission")
@@ -105,6 +108,7 @@ class ScanSharedCamera(
         closing = false
         try {
             val ch = cm.getCameraCharacteristics(cameraId)
+            isp = com.myfilmcamera.camera.IspConfig.from(ch)
             ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.let { isoMin = it.lower; isoMax = it.upper }
             ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)?.let { tMinDev = it.lower / 1e9f; tMaxDev = it.upper / 1e9f }
             // 最短の距離 [D] が 0 なら固定焦点の端末（ピントは動かせない）
@@ -233,6 +237,8 @@ class ScanSharedCamera(
                 b.set(CaptureRequest.SENSOR_FRAME_DURATION, kotlin.math.max(33_333_333L, (p.timeS * 1e9).toLong()))
                 // v0.79.1：写真（IspConfig）は輪郭強調を切って自前で仕上げる。スキャンは貼り付けの色・縁の位置が要るので輪郭強調は切る
                 // （縁の白い縁取りが輪郭・模様をずらす）。ノイズ除去は自前の処理が無いので ISP に任せたまま（写真とは用途が違う）
+                // v0.135.0：階調を決まった曲線（sRGB、写真と同じ IspConfig）にする。端末まかせだと絵ごとに変わり、露出を 1 段変えても明るさの log2 は 0.24 しか動かない
+                isp?.applyTo(b)
                 b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                 lastPlan = p
@@ -273,6 +279,7 @@ class ScanSharedCamera(
         try {
             val f = File(dir, "still_%04d.jpg".format(m.index))
             f.outputStream().buffered().use { b.jpeg(it) }
+            meter?.invoke(m.index, b.y, b.w, b.h, m.exposureS * m.iso)
             stillsSaved++
             onStill?.invoke(Still(m.index, ts, f, b.w, b.h, m.exposureS, m.iso, m.focus))
             onInfo("写真：静止画 1/%.0f s ISO %d".format(1f / m.exposureS, m.iso))

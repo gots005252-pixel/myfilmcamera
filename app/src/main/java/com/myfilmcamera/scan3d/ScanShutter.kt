@@ -61,46 +61,34 @@ object ScanStill {
     /** 静止画で白とびさせない明るさの上限（8 bit の Y） */
     const val HI_LUMA = 225f
 
-    /** 箱の 8 隅を写した範囲全体の Y の 90% 点（物と、そのまわりの床）。写っていなければ -1 */
-    fun boxHighLuma(y: ByteArray, w: Int, h: Int, pose: Pose, fx: Float, fy: Float, cx: Float, cy: Float, center: FloatArray, size: Float): Float {
+    /** 直方体 lo〜hi の 8 隅を写した範囲 [u0, v0, u1, v1]（画像の幅・高さに対する割合）。写っていなければ null */
+    fun rect(w: Int, h: Int, pose: Pose, fx: Float, fy: Float, cx: Float, cy: Float, lo: FloatArray, hi: FloatArray): FloatArray? {
         var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
-        val c = FloatArray(3); val hs = size / 2
+        val c = FloatArray(3)
         for (i in 0 until 8) {
-            pose.toCam(center[0] + if (i and 1 == 0) -hs else hs, center[1] + if (i and 2 == 0) -hs else hs, center[2] + if (i and 4 == 0) -hs else hs, c)
-            if (c[2] <= 0.05f) return -1f
+            pose.toCam(if (i and 1 == 0) lo[0] else hi[0], if (i and 2 == 0) lo[1] else hi[1], if (i and 4 == 0) lo[2] else hi[2], c)
+            if (c[2] <= 0.05f) return null
             val u = fx * c[0] / c[2] + cx; val v = fy * c[1] / c[2] + cy
             x0 = minOf(x0, u); x1 = maxOf(x1, u); y0 = minOf(y0, v); y1 = maxOf(y1, v)
         }
-        val ax = x0.toInt().coerceIn(0, w - 1); val bx = x1.toInt().coerceIn(0, w - 1)
-        val ay = y0.toInt().coerceIn(0, h - 1); val by = y1.toInt().coerceIn(0, h - 1)
+        return floatArrayOf(x0 / w, y0 / h, x1 / w, y1 / h)
+    }
+
+    /** 範囲 r のまん中 share（縦横とも）の Y の、明るさの順で q の所（0.5＝中央値）。狭すぎれば -1。y は w×h の Y（NV21 の先頭） */
+    fun luma(y: ByteArray, w: Int, h: Int, r: FloatArray, share: Float, q: Float): Float {
+        val dx = (r[2] - r[0]) * (1 - share) / 2; val dy = (r[3] - r[1]) * (1 - share) / 2
+        val ax = ((r[0] + dx) * w).toInt().coerceIn(0, w - 1); val bx = ((r[2] - dx) * w).toInt().coerceIn(0, w - 1)
+        val ay = ((r[1] + dy) * h).toInt().coerceIn(0, h - 1); val by = ((r[3] - dy) * h).toInt().coerceIn(0, h - 1)
         if (bx - ax < 4 || by - ay < 4) return -1f
         val hist = IntArray(256); var n = 0
-        var yy = ay; while (yy <= by) { var xx = ax; while (xx <= bx) { hist[y[yy * w + xx].toInt() and 255]++; n++; xx += 4 }; yy += 4 }
-        var acc = 0; for (i in 0 until 256) { acc += hist[i]; if (acc * 10 >= n * 9) return i.toFloat() }
+        for (yy in ay..by step 4) for (xx in ax..bx step 4) { hist[y[yy * w + xx].toInt() and 255]++; n++ }
+        var acc = 0; for (i in 0 until 256) { acc += hist[i]; if (acc >= n * q) return i.toFloat() }
         return -1f
     }
 
-    /**
-     * 物の明るさ：箱の 8 隅を写した範囲の、中央の半分（縦横とも）の Y の中央値。y は w×h の Y（NV21 の先頭）。
-     * 箱が写っていなければ -1
-     */
-    fun objectLuma(y: ByteArray, w: Int, h: Int, pose: Pose, fx: Float, fy: Float, cx: Float, cy: Float, center: FloatArray, size: Float): Float {
-        var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
-        val c = FloatArray(3); val hs = size / 2
-        for (i in 0 until 8) {
-            pose.toCam(center[0] + if (i and 1 == 0) -hs else hs, center[1] + if (i and 2 == 0) -hs else hs, center[2] + if (i and 4 == 0) -hs else hs, c)
-            if (c[2] <= 0.05f) return -1f
-            val u = fx * c[0] / c[2] + cx; val v = fy * c[1] / c[2] + cy
-            x0 = minOf(x0, u); x1 = maxOf(x1, u); y0 = minOf(y0, v); y1 = maxOf(y1, v)
-        }
-        val qx = (x1 - x0) / 4; val qy = (y1 - y0) / 4
-        val ax = (x0 + qx).toInt().coerceIn(0, w - 1); val bx = (x1 - qx).toInt().coerceIn(0, w - 1)
-        val ay = (y0 + qy).toInt().coerceIn(0, h - 1); val by = (y1 - qy).toInt().coerceIn(0, h - 1)
-        if (bx - ax < 4 || by - ay < 4) return -1f
-        val hist = IntArray(256); var n = 0
-        var yy = ay; while (yy <= by) { var xx = ax; while (xx <= bx) { hist[y[yy * w + xx].toInt() and 255]++; n++; xx += 4 }; yy += 4 }
-        var acc = 0; for (i in 0 until 256) { acc += hist[i]; if (acc * 2 >= n) return i.toFloat() }
-        return -1f
+    /** 範囲 r の物を、露出量 e で写した絵 y から、欲しい露出量（まん中の半分の中央値を TARGET_LUMA に、範囲全体の 90 % 点は HI_LUMA まで） */
+    fun want(y: ByteArray, w: Int, h: Int, r: FloatArray, e: Float): Float {
+        val m = luma(y, w, h, r, 0.5f, 0.5f); return if (m < 0) -1f else exposure(e, m, luma(y, w, h, r, 1f, 0.9f))
     }
 
     /**
@@ -118,4 +106,34 @@ object ScanStill {
         val t = FloatArray(3) { i -> m[i * 3] * d[0] + m[i * 3 + 1] * d[1] + m[i * 3 + 2] * d[2] + baC.t[i] }
         return Pose(r, t)
     }
+}
+
+/**
+ * 静止画の露出をそろえる（v0.135.0、Android に依存しない）。1 枚ずつ合わせると、黒いスピーカーで 1.1 段、岩で 0.85 段ばらつき、
+ * 同じ所の明るさが写真ごとに変わる。写し終えた静止画で測った「欲しい露出量」の直近 WINDOW 枚の中央値を、HOLD 段までは動かさずに使う
+ * （記録での見積もり：切り替え 1〜3 回、ばらつき 0.46・0.35 段）。大きく外れる 1 枚だけは、その写真の欲しい量に寄せる
+ */
+class ScanExposure {
+    private val want = ArrayDeque<Float>(); private val bias = ArrayDeque<Float>()   // log2
+    private var held = Float.NaN
+    var moved = 0; private set
+    private fun med(d: ArrayDeque<Float>) = d.sorted()[d.size / 2]
+    private fun log2(x: Float) = ln(x) / ln(2f)
+
+    /** 次の静止画の露出量。w：プレビューで見積もった欲しい量（プレビューの階調は端末まかせなので、静止画で測った分だけ直す） */
+    @Synchronized fun next(w: Float): Float {
+        if (!(w > 0f) || want.isEmpty()) return w
+        val m = med(want); if (held.isNaN() || kotlin.math.abs(m - held) > HOLD) { held = m; moved++ }
+        val g = log2(w) + med(bias)
+        return 2f.pow(held.coerceIn(g - DARK, g + BRIGHT))
+    }
+
+    /** 撮った静止画で測った欲しい露出量 t と、同じ写真をプレビューから見積もったときの量 w */
+    @Synchronized fun seen(w: Float, t: Float) {
+        if (!(w > 0f) || !(t > 0f)) return
+        want.addLast(log2(t)); bias.addLast(log2(t / w))
+        while (want.size > WINDOW) { want.removeFirst(); bias.removeFirst() }
+    }
+
+    companion object { const val WINDOW = 15; const val HOLD = 0.7f; const val DARK = 1.5f; const val BRIGHT = 1f }
 }

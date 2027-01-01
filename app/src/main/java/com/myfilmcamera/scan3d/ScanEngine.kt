@@ -174,7 +174,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // 撮影中（worker が持つ）
     @Volatile private var tsdf: Tsdf? = null
     private var selector = ScanGuide.KeyframeSelector(params)
-    private var coverage = ScanGuide.Coverage(floatArrayOf(0f, 0f, 0f))
+    @Volatile private var coverage = ScanGuide.Coverage(floatArrayOf(0f, 0f, 0f))
     private val frames = ArrayList<FrameRecord>()
     // 保存する写真（コマの番号と一時ファイル）。間隔を空けて選ぶ（多視点ステレオ・色を貼る用）
     private val jpegs = ArrayList<Pair<Int, File>>()
@@ -184,7 +184,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 静止画で撮るときのプレビューのぶれの緩め（v0.75.0） */
     private val STILL_BLUR_RELAX = 1.6f
     private val STILL_BLUR_MAX_FHD = 1.5f
-    @Volatile private var lastObjLuma = -1f
     private val photoCount = AtomicInteger(0)
     // v0.69.0：升目（−1〜59 を 0〜60 に）ごとの、残している写真の枚数と一番大きなぶれ。写真は worker で入れ替える
     private val photoCell = HashMap<Int, Int>()
@@ -318,7 +317,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
         lostSinceNs = 0L; resumeAtNs = 0L; lastThumb = null
         track = ScanTrack(center, size); trackLastNs = 0L; movedUntilMs = 0L
-        sharpHist.clear(); focus = ScanFocus(); focusPts = null; focusDist = null; unsharpUntilMs = 0L
+        sharpHist.clear(); exposure = ScanExposure(); extent = null; metered.clear(); focus = ScanFocus(); focusPts = null; focusDist = null; unsharpUntilMs = 0L
         newPoints = null; pointsChanged = true
         startRec()
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
@@ -466,6 +465,24 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 仕上げで使った写真の番号（静止画の書き出し用） */
     @Volatile private var usedIdx: List<Int> = emptyList()
     fun onStill(s: ScanSharedCamera.Still) { stillQueue.add(s) }
+    /** v0.135.0：静止画の露出。測る範囲は物の範囲（まだ無ければ箱）。撮る前に番号ごとの範囲と見積もりを控え、写った絵で測り直す */
+    @Volatile private var exposure = ScanExposure()
+    @Volatile private var extent: Array<FloatArray>? = null
+    private val metered = java.util.concurrent.ConcurrentHashMap<Int, Pair<FloatArray, Float>>()
+    fun onMeter(idx: Int, y: ByteArray, w: Int, h: Int, e: Float) { val (r, want) = metered.remove(idx) ?: return
+        exposure.seen(want, ScanStill.want(y, w, h, r, e)); diag.stillLuma(ScanStill.luma(y, w, h, r, 0.5f, 0.5f)) }
+    private fun meterBox(t: Tsdf): Array<FloatArray> = extent ?: arrayOf(FloatArray(3) { t.boxCenter[it] - t.boxSize / 2 }, FloatArray(3) { t.boxCenter[it] + t.boxSize / 2 })
+
+    /** worker で呼ぶ。向きの中心を箱の中心から物の中心へ移し、撮った写真の升目を数え直す（ずれが距離の RECENTER_SHARE を超えたときだけ） */
+    private fun recenter(e: Array<FloatArray>) {
+        val c = FloatArray(3) { (e[0][it] + e[1][it]) / 2 }; val o = coverage.center; val dx = c[0] - o[0]; val dy = c[1] - o[1]; val dz = c[2] - o[2]
+        val move = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz); if (move < RECENTER_SHARE * (distM ?: 0.45f)) return
+        val n = ScanGuide.Coverage(c); val az = ScanParams.COVER_AZ; val cnt = IntArray(cellCount.size); val worst = FloatArray(cellCount.size)
+        for (p in photos.sortedBy { it.index }) { val t = fixed(p.index, p.pose).t; val cell = n.cell(t); val bridge = cell >= 0 && n.bridges(t); n.mark(t)
+            val slot = if (bridge) n.cells.size + 1 + cell % az else cell + 1; photoCell[p.index] = slot; cnt[slot]++; worst[slot] = max(worst[slot], p.blurPx) }
+        for (i in cnt.indices) { cellCount[i] = cnt[i]; cellWorst[i] = worst[i] }
+        coverage = n; diag.recentered++; diag.centerMm = move * 1000
+    }
     private fun resolveStills(newest: Long) {
         while (true) {
             val s = stillQueue.peek() ?: return
@@ -1083,11 +1100,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val f = ii.focalLength; val pp = ii.principalPoint; val dims = ii.imageDimensions
             val nv = yuv.y; val w = yuv.w; val h = yuv.h
             val sx = w.toFloat() / dims[0]
-            val yObj = if (t != null) ScanStill.objectLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
-            val yHi = if (t != null) ScanStill.boxHighLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
-            val e = if (yObj > 0) ScanStill.exposure(exposureS * iso, yObj, yHi) else exposureS * iso
-            lastObjLuma = yObj
-            taker(idx, e)
+            val eNow = exposureS * iso
+            val r = t?.let { val (lo, hi) = meterBox(it); ScanStill.rect(w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, lo, hi) }
+            val want = r?.let { ScanStill.want(nv, w, h, it, eNow) } ?: -1f
+            if (r != null && want > 0f) metered[idx] = r to want
+            if (!taker(idx, if (want > 0f) exposure.next(want) else eNow)) metered.remove(idx)
+            diag.exposureMoves = exposure.moved
         }
         photoPending.incrementAndGet()
         worker.execute {
@@ -1212,7 +1230,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = out.copyOf(o); pointsChanged = true
         val obj = FloatList(); val fl = tableY + 3 * (tsdf?.voxel ?: 0.003f); val st = max(1, n / 3000)
         for (v in 0 until n step st) if (m.positions[v * 3 + 1] > fl) obj.add(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2])
-        focusPts = obj.toArray()
+        focusPts = obj.toArray().also { ScanGuide.extent(it)?.let { e -> extent = e; recenter(e) } }
     }
 
     /** 机より 3 ボクセル上の頂点で幅・奥行きを、机からの高さを測る [mm] */
@@ -1316,6 +1334,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val MAX_PHOTOS = 400 // 残す枚数の安全上限（升目 61 × 6 = 366 なので通常は届かない。1 枚約 0.3 MB）
         /** 向きの升目（12×5、−30° より下を 1 つ）ごとに残す写真（v0.69.0：上限で止めず、ぶれの小さい写真と入れ替える） */
         const val PHOTO_PER_CELL = 6
+        const val RECENTER_SHARE = 0.08f // 距離に対する中心のずれ。0.08 ≒ 4.6°（升は 20〜30°）
         /** v0.90.0：鮮明さの判定（203355：ぼけた 8 枚が 0.35 未満、鮮明な写真は外れない） */
         const val SHARP_MIN_RATIO = 0.35f
         const val SHARP_REF_RATIO = 0.8f

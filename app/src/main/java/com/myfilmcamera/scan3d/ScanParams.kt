@@ -69,8 +69,10 @@ data class ScanParams(
         /**
          * 仰角の段ごとに 1 升（30°）で欲しい写真の枚数（v0.86.0）。091358 は 73% が 20° 超の見下ろしで、前・背を正面寄りに写す写真が
          * 各 9 枚しかなく、凹凸の視差が取れなかった。0〜20° は 5 枚（1 つの面 90° に 15 枚）、20〜40° は 2 枚。0 は欲しい枚数なし
+         * v0.135.0：合計 88 枚のまま 5・2・0 → 4・1・2 に配り直した（60° より上は ScanGuide.TOP_ROW）。60° 以内の角度から 3 枚以上写る面の不足は
+         * マグ 27→5 %・リンゴ 3.8→4.2・岩 6.3→6.2・スピーカー 0→0（記録から向きを選び直した計算。notes/guide/plan.md）
          */
-        val COVER_NEED = intArrayOf(0, 5, 2, 0, 0)
+        val COVER_NEED = intArrayOf(0, 4, 1, 2, 0)
 
         val OBJECT = ScanParams(ScanTarget.OBJECT, boxMinM = 0.2f, boxMaxM = 1.5f, boxDefaultM = 0.6f,
             voxelMinM = 0.003f, voxelMaxM = 0.008f, depthMinM = 0.15f, depthMaxM = 2.5f,
