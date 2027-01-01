@@ -30,7 +30,8 @@ object ScanSift {
 
     /**
      * ガウスぼかし（縁は端の画素の繰り返し）。v0.113.0：左右対称の重みは 2 画素ずつ足してから掛ける（掛け算が半分）、
-     * 縁の判定は縁の画素だけ、縦の向きは行ごとにまとめて足す（メモリを順に読む）。値は同じ
+     * 縁の判定は縁の画素だけ、縦の向きは行ごとにまとめて足す（メモリを順に読む）。値は同じ。
+     * 横の向きも行ごとにまとめ、縦は重み 2 つずつ（足す順は同じなので丸めも同じ）
      */
     internal fun blur(src: FloatArray, w: Int, h: Int, sigma: Double, r: Int = max(1, ceil(3 * sigma).toInt())): FloatArray {
         val k = FloatArray(r + 1) { exp(-(it * it) / (2 * sigma * sigma)).toFloat() }
@@ -40,10 +41,16 @@ object ScanSift {
             val row = y * w; val a0 = min(r, w); val a1 = max(a0, w - r)
             for (x in 0 until w) { if (x in a0 until a1) continue
                 var a = k0 * src[row + x]; for (i in 1..r) a += k[i] * (src[row + max(0, x - i)] + src[row + min(w - 1, x + i)]); tmp[row + x] = a }
-            for (x in a0 until a1) { val p = row + x; var a = k0 * src[p]; for (i in 1..r) a += k[i] * (src[p - i] + src[p + i]); tmp[p] = a }
+            for (p in row + a0 until row + a1) tmp[p] = k0 * src[p]
+            var i = 1
+            while (i < r) { val c = k[i]; val c2 = k[i + 1]; for (p in row + a0 until row + a1) tmp[p] = tmp[p] + c * (src[p - i] + src[p + i]) + c2 * (src[p - i - 1] + src[p + i + 1]); i += 2 }
+            if (i == r) { val c = k[i]; for (p in row + a0 until row + a1) tmp[p] += c * (src[p - i] + src[p + i]) }
         }
         for (y in 0 until h) { val o = y * w; for (x in 0 until w) out[o + x] = k0 * tmp[o + x]
-            for (i in 1..r) { val a = max(0, y - i) * w; val b = min(h - 1, y + i) * w; val c = k[i]; for (x in 0 until w) out[o + x] += c * (tmp[a + x] + tmp[b + x]) } }
+            var i = 1
+            while (i < r) { val a = max(0, y - i) * w; val b = min(h - 1, y + i) * w; val c = k[i]; val a2 = max(0, y - i - 1) * w; val b2 = min(h - 1, y + i + 1) * w; val c2 = k[i + 1]
+                for (x in 0 until w) out[o + x] = out[o + x] + c * (tmp[a + x] + tmp[b + x]) + c2 * (tmp[a2 + x] + tmp[b2 + x]); i += 2 }
+            if (i == r) { val a = max(0, y - i) * w; val b = min(h - 1, y + i) * w; val c = k[i]; for (x in 0 until w) out[o + x] += c * (tmp[a + x] + tmp[b + x]) } }
         return out
     }
 
@@ -57,7 +64,7 @@ object ScanSift {
         for (o in 0 until nOct) {
             val g = Array(S + 3) { FloatArray(0) }; g[0] = base
             for (i in 1 until S + 3) g[i] = blur(g[i - 1], bw, bh, sqrt(sig[i] * sig[i] - sig[i - 1] * sig[i - 1]))
-            gauss += g; sizes += intArrayOf(bw, bh)
+            gauss += Array(S + 1) { if (it == 0) FloatArray(0) else g[it] }; sizes += intArrayOf(bw, bh)
             val d = Array(S + 2) { i -> FloatArray(bw * bh) { g[i + 1][it] - g[i][it] } }
             // roi の中（物の範囲）は弱い点も拾う。外は contrast 以上だけ
             val at = kps.size; findExtrema(d, bw, bh, o, kps, if (roi == null) contrast else min(contrast, contrastIn))
@@ -73,38 +80,44 @@ object ScanSift {
         val outKp = ArrayList<Float>(); val outDes = ArrayList<FloatArray>(); val outResp = ArrayList<Float>()
         // 記述子は選んだ点だけ作る（旧：全部作ってから強い順に捨てていた）。1 点に向きが複数あるので、最後にもう一度数をそろえる
         val sel = kps.sortedByDescending { it.resp }.take(maxFeatures)
-        for (k in sel) {
-            val g = gauss[k.oct][k.layer]; val ww = sizes[k.oct][0]; val hh = sizes[k.oct][1]
-            for (ang in orientations(g, ww, hh, k)) {
-                val des = descriptor(g, ww, hh, k, ang) ?: continue
-                outKp += k.ox; outKp += k.oy; outDes += des; outResp += k.resp
-            }
+        // 層ごとにまとめて計算し、近くの点どうしで画素の向き（atan2）を使い回す。並べるのは元の順（強い順）
+        val made = arrayOfNulls<List<FloatArray>>(sel.size)
+        for ((ol, idx) in sel.indices.groupBy { sel[it].oct * 8 + sel[it].layer }) {
+            val g = gauss[ol / 8][ol % 8]; val ww = sizes[ol / 8][0]; val hh = sizes[ol / 8][1]; val at = Angles(g, ww)
+            for (j in idx) made[j] = orientations(g, ww, hh, sel[j], at).mapNotNull { descriptor(g, ww, hh, sel[j], it, at) }
         }
+        for ((j, k) in sel.withIndex()) for (des in made[j]!!) { outKp += k.ox; outKp += k.oy; outDes += des; outResp += k.resp }
         val order = outResp.indices.sortedByDescending { outResp[it] }.take(maxFeatures)
         val kp = FloatArray(order.size * 2); val des = FloatArray(order.size * 128)
         for ((j, i) in order.withIndex()) { kp[j * 2] = outKp[i * 2]; kp[j * 2 + 1] = outKp[i * 2 + 1]; System.arraycopy(outDes[i], 0, des, j * 128, 128) }
         return Features(kp, des, order.count { outResp[it] * S >= contrast })
     }
 
+    /** 1 つの層の画素の向き（atan2f、−π〜π）。初めて使う画素だけ計算して控える */
+    private class Angles(private val g: FloatArray, private val w: Int) {
+        private val a = DoubleArray(g.size) { NONE }
+        fun at(p: Int): Double { var v = a[p]; if (v == NONE) { v = atan2f((g[p + w] - g[p - w]).toDouble(), (g[p + 1] - g[p - 1]).toDouble()); a[p] = v }; return v }
+        private companion object { const val NONE = 9.0 }
+    }
+
     private fun inside(r: FloatArray, k: Kp) = k.ox >= r[0] && k.oy >= r[1] && k.ox <= r[2] && k.oy <= r[3]
 
     private fun findExtrema(d: Array<FloatArray>, w: Int, h: Int, oct: Int, out: ArrayList<Kp>, contrast: Double) {
         val thr = (0.5 * contrast / S).toFloat()
-        for (i in 1..S) for (y in 5 until h - 5) for (x in 5 until w - 5) {
-            val v = d[i][y * w + x]
-            if (abs(v) <= thr) continue
-            var isMax = true; var isMin = true
-            loop@ for (di in -1..1) for (dy in -1..1) for (dx in -1..1) {
-                if (di == 0 && dy == 0 && dx == 0) continue
-                val u = d[i + di][(y + dy) * w + x + dx]
-                if (u >= v) isMax = false
-                if (u <= v) isMin = false
-                if (!isMax && !isMin) break@loop
-            }
-            if (!isMax && !isMin) continue
+        for (i in 1..S) { val m = d[i]; val lo = d[i - 1]; val hi = d[i + 1]; for (y in 5 until h - 5) for (x in 5 until w - 5) {
+            val p = y * w + x; val v = m[p]
+            if (v <= thr && v >= -thr) continue
+            // 左の画素で山か谷かを決め、あとは 1 つでも外れたらやめる（大半は右か上下で終わる）
+            val l = m[p - 1]
+            if (v > l) { if (!(v > m[p + 1] && v > m[p - w] && v > m[p + w] && v > lo[p] && v > hi[p] && v > m[p - w - 1] && v > m[p - w + 1] && v > m[p + w - 1] && v > m[p + w + 1] && above(lo, p, w, v) && above(hi, p, w, v))) continue }
+            else if (v < l) { if (!(v < m[p + 1] && v < m[p - w] && v < m[p + w] && v < lo[p] && v < hi[p] && v < m[p - w - 1] && v < m[p - w + 1] && v < m[p + w - 1] && v < m[p + w + 1] && below(lo, p, w, v) && below(hi, p, w, v))) continue }
+            else continue
             refine(d, w, h, oct, i, x, y, contrast)?.let { out += it }
-        }
+        } }
     }
+
+    private fun above(a: FloatArray, p: Int, w: Int, v: Float) = v > a[p - 1] && v > a[p + 1] && v > a[p - w - 1] && v > a[p - w] && v > a[p - w + 1] && v > a[p + w - 1] && v > a[p + w] && v > a[p + w + 1]
+    private fun below(a: FloatArray, p: Int, w: Int, v: Float) = v < a[p - 1] && v < a[p + 1] && v < a[p - w - 1] && v < a[p - w] && v < a[p - w + 1] && v < a[p + w - 1] && v < a[p + w] && v < a[p + w + 1]
 
     /** 2 次の当てはめで位置・層を細かく。コントラストとエッジで捨てる */
     private fun refine(d: Array<FloatArray>, w: Int, h: Int, oct: Int, i0: Int, x0: Int, y0: Int, contrast: Double): Kp? {
@@ -138,7 +151,7 @@ object ScanSift {
         return null
     }
 
-    private fun orientations(g: FloatArray, w: Int, h: Int, k: Kp): List<Float> {
+    private fun orientations(g: FloatArray, w: Int, h: Int, k: Kp, at: Angles): List<Float> {
         val n = 36; val hist = DoubleArray(n)
         val sw = 1.5 * k.sigma; val rad = (3 * sw).roundToInt()
         val cx = k.x.roundToInt(); val cy = k.y.roundToInt()
@@ -148,7 +161,7 @@ object ScanSift {
             if (x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1) continue
             val gx = g[y * w + x + 1] - g[y * w + x - 1]; val gy = g[(y + 1) * w + x] - g[(y - 1) * w + x]
             val wgt = we[abs(dx)] * we[abs(dy)]
-            var a = atan2f(gy.toDouble(), gx.toDouble()); if (a < 0) a += 2 * PI
+            var a = at.at(y * w + x); if (a < 0) a += 2 * PI
             val b = ((a * n / (2 * PI)).toInt()) % n
             hist[b] += wgt * sqrt((gx * gx + gy * gy).toDouble())
         }
@@ -167,41 +180,44 @@ object ScanSift {
         return out
     }
 
-    private fun descriptor(g: FloatArray, w: Int, h: Int, k: Kp, ang: Float): FloatArray? {
+    private fun descriptor(g: FloatArray, w: Int, h: Int, k: Kp, ang: Float, at: Angles): FloatArray? {
         val d = 4; val nb = 8
         val hw = 3.0 * k.sigma
         val rad = min((hw * sqrt(2.0) * (d + 1) * 0.5).roundToInt(), sqrt((w * w + h * h).toDouble()).toInt())
         val c = cos(ang.toDouble()) / hw; val s = sin(ang.toDouble()) / hw
-        val hist = DoubleArray(d * d * nb)
+        val pad = DoubleArray((d + 2) * (d + 2) * nb)   // まわりに 1 升ずつ余白（升の外への分は後で捨てる＝画素ごとの範囲の判定が要らない）
         val cx = k.x.roundToInt(); val cy = k.y.roundToInt()
         val expScale = -1.0 / (d * d * 0.5)
         val we = DoubleArray(rad + 1) { exp(it * it / (hw * hw) * expScale) }   // cRot² ＋ rRot² ＝ (dx² ＋ dy²) / hw²
-        for (dy in -rad..rad) for (dx in -rad..rad) {
-            val cRot = dx * c + dy * s; val rRot = -dx * s + dy * c
-            val rbin = rRot + d / 2 - 0.5; val cbin = cRot + d / 2 - 0.5
-            if (rbin <= -1 || rbin >= d || cbin <= -1 || cbin >= d) continue
-            val x = cx + dx; val y = cy + dy
-            if (x <= 0 || y <= 0 || x >= w - 1 || y >= h - 1) continue
-            val gx = (g[y * w + x + 1] - g[y * w + x - 1]).toDouble(); val gy = (g[(y + 1) * w + x] - g[(y - 1) * w + x]).toDouble()
-            var o = atan2f(gy, gx) - ang; while (o < 0) o += 2 * PI; while (o >= 2 * PI) o -= 2 * PI
-            val obin = o * nb / (2 * PI)
-            val mag = sqrt(gx * gx + gy * gy) * we[abs(dx)] * we[abs(dy)]
-            val r0 = floor(rbin).toInt(); val c0 = floor(cbin).toInt(); val o0 = floor(obin).toInt()
-            val fr = rbin - r0; val fc = cbin - c0; val fo = obin - o0
-            for (ri in 0..1) {
-                val rr = r0 + ri; if (rr < 0 || rr >= d) continue
-                val wr = if (ri == 0) 1 - fr else fr
-                for (ci in 0..1) {
-                    val cc = c0 + ci; if (cc < 0 || cc >= d) continue
-                    val wc = if (ci == 0) 1 - fc else fc
-                    for (oi in 0..1) {
-                        val oo = (o0 + oi) % nb
-                        val wo = if (oi == 0) 1 - fo else fo
-                        hist[(rr * d + cc) * nb + oo] += mag * wr * wc * wo
-                    }
-                }
+        val half = d / 2 + 0.5
+        for (dy in max(-rad, 1 - cy)..min(rad, h - 2 - cy)) {
+            // 回した四角に入る dx の範囲（外接の四角の半分は外）。両端は 1 画素広く取り、正確な判定は下の行
+            var xa = max(-rad, 1 - cx).toDouble(); var xb = min(rad, w - 2 - cx).toDouble()
+            if (abs(c) > 1e-9) { val m = -dy * s / c; val e = half / abs(c) + 1; xa = max(xa, m - e); xb = min(xb, m + e) }
+            if (abs(s) > 1e-9) { val m = dy * c / s; val e = half / abs(s) + 1; xa = max(xa, m - e); xb = min(xb, m + e) }
+            val row = (cy + dy) * w + cx; val wy = we[abs(dy)]; val dys = dy * s; val dyc = dy * c
+            for (dx in ceil(xa).toInt()..floor(xb).toInt()) {
+                val cRot = dx * c + dys; val rRot = -dx * s + dyc
+                val rbin = rRot + d / 2 - 0.5; val cbin = cRot + d / 2 - 0.5
+                if (rbin <= -1 || rbin >= d || cbin <= -1 || cbin >= d) continue
+                val p = row + dx
+                val gx = (g[p + 1] - g[p - 1]).toDouble(); val gy = (g[p + w] - g[p - w]).toDouble()
+                var o = at.at(p) - ang; while (o < 0) o += 2 * PI; while (o >= 2 * PI) o -= 2 * PI
+                val obin = o * nb / (2 * PI)
+                val mag = sqrt(gx * gx + gy * gy) * we[abs(dx)] * wy
+                var r0 = rbin.toInt(); if (rbin < r0) r0--
+                var c0 = cbin.toInt(); if (cbin < c0) c0--
+                val o0 = obin.toInt()
+                val fr = rbin - r0; val fc = cbin - c0; val fo = obin - o0; val go = 1 - fo
+                val q = ((r0 + 1) * (d + 2) + c0 + 1) * nb; val q2 = q + (d + 2) * nb; val oa = o0 and 7; val ob = (o0 + 1) and 7
+                val m0 = mag * (1 - fr); val m1 = mag * fr
+                val m00 = m0 * (1 - fc); val m01 = m0 * fc; val m10 = m1 * (1 - fc); val m11 = m1 * fc
+                pad[q + oa] += m00 * go; pad[q + ob] += m00 * fo; pad[q + nb + oa] += m01 * go; pad[q + nb + ob] += m01 * fo
+                pad[q2 + oa] += m10 * go; pad[q2 + ob] += m10 * fo; pad[q2 + nb + oa] += m11 * go; pad[q2 + nb + ob] += m11 * fo
             }
         }
+        val hist = DoubleArray(d * d * nb)
+        for (r in 0 until d) System.arraycopy(pad, ((r + 1) * (d + 2) + 1) * nb, hist, r * d * nb, d * nb)
         var norm = sqrt(hist.sumOf { it * it }); if (norm <= 1e-12) return null
         for (i in hist.indices) hist[i] = min(hist[i] / norm, 0.2)
         norm = sqrt(hist.sumOf { it * it })

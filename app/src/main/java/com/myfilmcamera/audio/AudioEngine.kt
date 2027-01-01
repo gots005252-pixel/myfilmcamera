@@ -697,6 +697,9 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
     private var monWritten = 0L
     private var monTarget = 0
     private var monGain = 1f
+    /** 録る側と鳴らす側の時計のずれを吸う読み直しと、たまり具合（ならした値） */
+    private val monDrift = com.myfilmcamera.audio.dsp.DriftResampler()
+    private var monFill = Float.NaN
     /** 開き方の段（0 = float・低遅延、1 = 16bit・低遅延、2 = 16bit・普通）。鳴らなければ次の段へ */
     private var monStage = 0
     private var monShort = false
@@ -783,6 +786,7 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
             monTarget = target
             monShort = short
             monDropped = 0; monFilled = 0
+            monDrift.reset(); monFill = Float.NaN
             // 頭に少し無音を入れてから鳴らす（鳴らし始めの途切れを防ぐ）
             monWritten = 0
             writeTrack(t, FloatArray(target * 2), target)
@@ -809,17 +813,24 @@ class AudioEngine(private val context: Context, params: AudioParams, private val
         if (w > 0) monWritten += w / 2
     }
 
-    /** イヤホンに書く（音量を掛け、たまり過ぎたら捨て、空になりそうなら無音を足して途切れを短くする） */
+    /**
+     * イヤホンに書く。時計のずれは、たまり具合を見ながら最大 0.4% だけ速さを変えて吸う（以前は捨てる・無音を足すだけで、
+     * ずれがたまるたびにプチッと鳴っていた）。大きく外れたときだけ、捨てる・無音を足す
+     */
     private fun writeMonitor(buf: FloatArray, frames: Int) {
         synchronized(monLock) {
             val t = monTrack ?: return
             val head = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
             val fill = monWritten - head
             if (fill > monTarget * 3) { monDropped++; return }       // 入力の時計が速い：この回は捨てる
-            if (fill < frames / 2) { monFilled++; writeTrack(t, FloatArray(frames * 2), frames) }   // 出力の時計が速い：無音で埋めてから
+            val empty = fill < frames / 2
+            if (empty) { monFilled++; writeTrack(t, FloatArray(frames * 2), frames) }   // 空になった：無音で埋めてから
+            monFill = if (monFill.isNaN() || empty) monTarget.toFloat() else monFill + (fill - monFill) * 0.02f
             val g = monGain
-            for (i in 0 until frames * 2) buf[i] = (buf[i] * g).coerceIn(-1f, 1f)
-            writeTrack(t, buf, frames)
+            // 無音のあとは、なめらかに戻す
+            for (i in 0 until frames * 2) buf[i] = (buf[i] * g * (if (empty) (i / 2).toFloat() / frames else 1f)).coerceIn(-1f, 1f)
+            val n = monDrift.process(buf, frames, 1.0 + (monFill - monTarget) / monTarget * com.myfilmcamera.audio.dsp.DriftResampler.MAX)
+            writeTrack(t, monDrift.out, n)
         }
     }
 

@@ -562,6 +562,26 @@ class Scan3dTest {
         for (n in intArrayOf(4, 6)) { val l2 = StringBuilder(); val e = ScanCylinder.find(views(n), DoubleArray(3), 0.4, -0.5, 2, l2).filter { it.ok }; println("$n 角柱\n$l2"); assertEquals("$n $l2", 0, e.size) }
     }
 
+    /** v0.135.0：葉の出た丸い器（高さ 50 mm、口の半径 56 mm）を見つけ、四角い鉢・球は器としないか */
+    @Test fun vesselUnderLeavesFound() {
+        val w = 960; val h = 540; val f = 700f; val q = FloatArray(3); val poses = (0 until 42).map { i -> val a = 2 * PI * i / 42; val y = doubleArrayOf(0.16, 0.3, 0.42)[i % 3]; Pose.lookAt(floatArrayOf((0.4 * sin(a)).toFloat(), y.toFloat(), (0.4 * cos(a)).toFloat()), floatArrayOf(0f, 0.08f, 0f)) }
+        val rnd = Random(4); val leaves = (0 until 60).map { val a = rnd.nextDouble() * 2 * PI; val r = rnd.nextDouble() * 0.09; val y = 0.075 + rnd.nextDouble() * 0.15; val x0 = r * sin(a); val z0 = r * cos(a); val b = rnd.nextDouble() * 2 * PI; val l = 0.03; val u = doubleArrayOf(l * sin(b), 0.3 * l, l * cos(b)); val v = doubleArrayOf(0.25 * l * cos(b), 0.1 * l, -0.25 * l * sin(b))
+            (0 until 4).map { c -> val g = if (c == 1 || c == 2) 1 else 0; val e = if (c >= 2) 1 else 0; DoubleArray(3) { d -> doubleArrayOf(x0, y, z0)[d] + g * u[d] + e * v[d] } } }
+        fun run(side: Int, prof: List<Pair<Double, Double>>, top: Boolean, leaf: Boolean): Pair<ScanLathe.Result?, String> {
+            val faces = ArrayList<Pair<List<DoubleArray>, Int>>(); fun p(j: Int, k: Int) = (2 * PI * (k + 0.5) / side).let { a -> val r = prof[j].second / (if (side < 9) cos(PI / side) else 1.0); doubleArrayOf(r * sin(a), prof[j].first, r * cos(a)) }
+            for (j in 0 until prof.size - 1) for (k in 0 until side) faces += listOf(p(j, k), p(j, k + 1), p(j + 1, k + 1), p(j + 1, k)) to 0x484C50
+            if (top) for (k in 0 until side) faces += listOf(p(prof.size - 1, k), p(prof.size - 1, k + 1), doubleArrayOf(0.0, 0.03, 0.0), doubleArrayOf(0.0, 0.03, 0.0)) to 0x707880
+            if (leaf) for (l in leaves) faces += l to 0x306020
+            val views = poses.map { o -> val px = IntArray(w * h) { 0xA8A090 }; val z = FloatArray(w * h) { 9f }
+                for ((c, rgb) in faces) { val v = c.map { o.toCam(it[0].toFloat(), it[1].toFloat(), it[2].toFloat(), q); floatArrayOf(q[0] / q[2] * f + w / 2, q[1] / q[2] * f + h / 2, q[2]) }; val mk = ScanEdgeHull.fillPoly(FloatArray(8) { v[it / 2][it % 2] }, w, h); val d = v.sumOf { it[2].toDouble() }.toFloat() / 4; for (i in mk.indices) if (mk[i].toInt() != 0 && d < z[i]) { z[i] = d; px[i] = rgb } }
+                ScanLathe.view(px, w, h, w) }
+            val log = StringBuilder(); return ScanLathe.vessel(views, poses, doubleArrayOf(f.toDouble(), f.toDouble(), w / 2.0, h / 2.0), floatArrayOf(0.01f, 0.13f, -0.008f), 0.28f, 0f, 2, log) to log.toString() }
+        val pot = (0..10).map { it * 0.005 to 0.044 + 0.012 * it / 10 }
+        val (v, l) = run(64, pot, true, true); println(l); assertNotNull(l, v); val s = v!!.solids[0]; assertEquals(l, 0.0, hypot(s.o[0], s.o[2]), 0.0015); assertEquals(l, 0.05, s.h.last(), 0.003); assertEquals(l, 0.050, s.radius(0.025), 0.0015); assertNotNull(v.inside)
+        run(4, pot, true, true).let { (a, m) -> println("四角い鉢 $m"); assertNull(m, a) }
+        run(64, (1..19).map { 0.04 * (1 - cos(PI * it / 20)) to 0.04 * sin(PI * it / 20) }, false, false).let { (a, m) -> println("球 $m"); assertNull(m, a) }
+    }
+
     /** v0.116.0：上の段と下の段が 24° 空いていれば知らせ、間の高さを撮れば消えるか */
     @Test fun gapBetweenTiersIsReported() {
         fun at(az: Double, el: Double) = floatArrayOf((0.5 * cos(Math.toRadians(el)) * sin(Math.toRadians(az))).toFloat(), (0.5 * sin(Math.toRadians(el))).toFloat(), (0.5 * cos(Math.toRadians(el)) * cos(Math.toRadians(az))).toFloat())
@@ -742,4 +762,101 @@ class Scan3dTest {
             ScanPeel.run(f, lo, n, v, -1f, imgs, 2, { ball(xyz(it)) }) { ScanField.writeField(t, f, lo, n); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) }
             val left = extra.count { f[it] > 0f } / extra.size.toFloat(); println("膜 $film 残り $left ${ScanPeel.lastLog}")
             assertTrue(f.indices.all { !ball(xyz(it)) || f[it] > 0f }); assertTrue("膜 $film 残り $left", if (film) left < 0.4f else left == 1f) } }
+
+    /** v0.131.0：輪郭の内側を空にする削り（球の上半分）は戻し、輪郭を変えない削り（横の浅い穴）は残す */
+    @Test fun silhouettesUndoOvercut() {
+        val vx = 0.002f; val n = intArrayOf(40, 40, 40); val lo = intArrayOf(-20, -20, -20); val r = 14
+        fun xyz(id: Int) = intArrayOf(id % 40 - 20, id / 40 % 40 - 20, id / 1600 - 20)
+        val ball = BooleanArray(64000) { val p = xyz(it); p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < r * r }; val before = FloatArray(64000) { if (ball[it]) 2f else -2f }
+        val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = ScanSurf.unit(DoubleArray(3) { -c[it] }); val x = ScanSurf.unit(ScanSurf.crossD(doubleArrayOf(0.0, -1.0, 0.0), z)); val y = ScanSurf.crossD(z, x)
+            ScanImg(320, 240, FloatArray(0), IntArray(320 * 240), Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), Pose(FloatArray(9) { q -> (if (q % 3 == 0) x else if (q % 3 == 1) y else z)[q / 3].toFloat() }, FloatArray(3) { c[it].toFloat() })) }
+        try { ScanSil.lastMasks = imgs.map { ScanSil.project(ball, 40, 40, 40, lo, vx, it) }; ScanSil.lastGood = imgs.indices.toList()
+            val half = FloatArray(64000) { if (xyz(it)[1] > 0) -2f else before[it] }; assertTrue(ScanSil.restore(before, half, n, lo, vx, imgs) > 0); assertTrue(half.contentEquals(before))
+            val pit = FloatArray(64000) { val p = xyz(it); if (p[0] > 9 && p[1] * p[1] + p[2] * p[2] < 16) -2f else before[it] }; val q = pit.copyOf(); assertTrue(!pit.contentEquals(before)); assertEquals(0, ScanSil.restore(before, pit, n, lo, vx, imgs)); assertTrue(pit.contentEquals(q))
+        } finally { ScanSil.lastMasks = null; ScanSil.lastGood = null } }
+
+    /** 球（半径 50 mm）か立方体の面 */
+    private fun blob(cube: Boolean): Mesh {
+        val na = 48; val nb = 24; val p = ArrayList<Float>(); val f = ArrayList<Int>()
+        if (cube) { val n = 12; for (s in 0 until 6) { val b = p.size / 3; val ax = s / 2; val sg = if (s % 2 == 0) 1f else -1f
+            for (i in 0..n) for (j in 0..n) { val q = FloatArray(3); q[ax] = 0.05f * sg; q[(ax + 1) % 3] = 0.1f * i / n - 0.05f; q[(ax + 2) % 3] = (0.1f * j / n - 0.05f) * sg; p += q.toList() }
+            for (i in 0 until n) for (j in 0 until n) { val a = b + i * (n + 1) + j; f += listOf(a, a + n + 1, a + n + 2, a, a + n + 2, a + 1) } } }
+        else { for (j in 0..nb) for (i in 0 until na) { val e = -Math.PI / 2 + Math.PI * j / nb; val a = 2 * Math.PI * i / na; val r = 0.05; p += (r * Math.cos(e) * Math.cos(a)).toFloat(); p += (r * Math.sin(e)).toFloat(); p += (r * Math.cos(e) * Math.sin(a)).toFloat() }
+            for (j in 0 until nb) for (i in 0 until na) { val a = j * na + i; val b = j * na + (i + 1) % na; f += listOf(a, a + na, b + na, a, b + na, b) } }
+        val nv = p.size / 3; return Mesh(p.toFloatArray(), FloatArray(nv * 3), IntArray(nv), FloatArray(nv) { 1f }, f.toIntArray()) }
+
+    /** v0.132.0：なめらかな曲面を平面の寄せ集めにしない。立方体の 6 面は平面のまま */
+    @Test fun smoothBallIsNotPlanes() {
+        val ball = blob(false); val r = ScanPlanes.run(ball); println(r.log); assertEquals(0, r.planes.size)
+        for (i in 0 until r.mesh.vertexCount) assertEquals(0.05, Math.sqrt((0..2).sumOf { (r.mesh.positions[i * 3 + it] * r.mesh.positions[i * 3 + it]).toDouble() }), 1e-4)
+        assertEquals(6, ScanPlanes.run(blob(true)).planes.size) }
+
+    /** v0.132.0：無地の面のならし。細かい波打ちが消え、どの頂点も上限より動かない */
+    @Test fun fairSmoothsWithinLimit() {
+        val n = 40; val p = FloatArray(n * n * 3); for (i in 0 until n) for (j in 0 until n) { val o = (i * n + j) * 3; p[o] = i * 0.002f; p[o + 1] = 0.0006f * sin(i * 0.9f) * cos(j * 0.9f); p[o + 2] = j * 0.002f }; val was = p.copyOf()
+        val m = Mesh(p, FloatArray(p.size), IntArray(n * n), FloatArray(n * n), IntArray(0)); val nb = Array(n * n) { v -> listOf(v / n - 1 to v % n, v / n + 1 to v % n, v / n to v % n - 1, v / n to v % n + 1).filter { it.first in 0 until n && it.second in 0 until n }.map { it.first * n + it.second }.toIntArray() }
+        ScanDetail.fair(m, nb, 0.002f); fun rough(q: FloatArray) = (0 until n * n).filter { it / n in 14..25 && it % n in 14..25 }.maxOf { abs(q[it * 3 + 1]) }
+        println("ならし ${rough(was)} → ${rough(p)}"); assertTrue(rough(p) < 0.1f * rough(was))
+        for (v in 0 until n * n) assertTrue(Math.sqrt((0..2).sumOf { c -> (p[v * 3 + c] - was[v * 3 + c]).toDouble().let { it * it } }) <= ScanDetail.FAIR_MAX * 0.002 + 1e-6) }
+
+    /** v0.133.0：茎が細くて切れた花（離れた塊）も、それぞれの凸包で残す。間の空きは埋めない。小さな切れ端は捨てる */
+    @Test fun sliceHullKeepsDetachedFlower() {
+        val n = 40; val b = BooleanArray(n * n * n)
+        fun at(x: Int, y: Int, z: Int): Int { return (z * n + y) * n + x }
+        fun shell(cx: Int, cy: Int, r: Int) { for (z in 0 until n) for (y in 0 until n) for (x in 0 until n) { val d = Math.sqrt(((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - 20) * (z - 20)).toDouble()); if (abs(d - r) < 0.9) b[at(x, y, z)] = true } }
+        shell(12, 10, 8); shell(31, 12, 4); b[at(20, 35, 20)] = true
+        val one = ScanField.sliceHull(b, n, n, n, 0); val all = ScanField.sliceHull(b, n, n, n, 0, ScanField.MIN_PART)
+        assertTrue(one[at(12, 10, 20)] && !one[at(31, 12, 20)]); assertTrue(all[at(12, 10, 20)] && all[at(31, 12, 20)]); assertTrue(!all[at(24, 12, 20)] && !all[at(20, 35, 20)]) }
+
+    /** v0.133.0：床で切ったあと、床から離れて浮いた塊（茎の切れた花）は残し、床の近くの切れ端は捨てる */
+    @Test fun floorCutKeepsFloatingFlower() {
+        val p = ArrayList<Float>(); val f = ArrayList<Int>()
+        fun sheet(x0: Float, y0: Float, n: Int) { val b = p.size / 3; for (i in 0..n) for (j in 0..n) p += listOf(x0 + i * 0.002f, y0 + j * 0.002f, 0f); for (i in 0 until n) for (j in 0 until n) { val a = b + i * (n + 1) + j; f += listOf(a, a + n + 1, a + n + 2, a, a + n + 2, a + 1) } }
+        sheet(0f, 0f, 20); sheet(0.1f, 0.05f, 8); sheet(0.2f, 0.005f, 8); sheet(0.3f, 0.05f, 2); val nv = p.size / 3
+        val m = ScanFloor.cut(Mesh(p.toFloatArray(), FloatArray(nv * 3), IntArray(nv), FloatArray(nv), f.toIntArray()), 0f)
+        assertEquals((20 * 20 + 8 * 8) * 2, m.triangleCount) }
+    /** 島（本体と点を共有しない写真）は確かな点に合わせ直し、裏づけの無い島・本体は動かさない */
+    @Test fun islandJoinsSurePointsOnly() {
+        val rnd = Random(3); val f = 900.0; val nP = 300; val own = 60
+        fun des() = FloatArray(128) { rnd.nextGaussian().toFloat() }.let { v -> val l = sqrt(v.sumOf { (it * it).toDouble() }).toFloat(); FloatArray(128) { v[it] / l } }
+        val pts = List(nP + own) { FloatArray(3) { (rnd.nextGaussian() * 0.04).toFloat() } }; val ds = List(nP + own) { des() }
+        // 12 枚が本体、12・13 が島（自分だけの点 60 個でつながる）、14 は記述子がでたらめな島
+        val pose = List(15) { i -> val a = i * 0.12; val p = floatArrayOf((0.5 * Math.sin(a)).toFloat(), 0.02f, (-0.5 * Math.cos(a)).toFloat()); val c = Math.cos(a).toFloat(); val s = Math.sin(a).toFloat(); Pose(floatArrayOf(c, 0f, -s, 0f, 1f, 0f, s, 0f, c), p) }
+        fun px(q: Pose, x: FloatArray): FloatArray { val c = FloatArray(3); q.toCam(x[0], x[1], x[2], c); return floatArrayOf((f * c[0] / c[2] + 640).toFloat(), (f * c[1] / c[2] + 360).toFloat()) }
+        val ids = List(15) { i -> if (i in 12..13) (0 until nP + own).toList() else (0 until nP).toList() }
+        val feats = List(15) { i -> ScanMatch.Features(FloatArray(ids[i].size * 2) { px(pose[i], pts[ids[i][it / 2]])[it % 2] + (rnd.nextGaussian() * 0.3).toFloat() }, if (i == 14) FloatArray(nP * 128).also { o -> for (j in 0 until nP) des().copyInto(o, j * 128) } else FloatArray(ids[i].size * 128) { ds[ids[i][it / 128]][it % 128] }, 1280, 720) }
+        fun shift(x: FloatArray) = floatArrayOf(x[0] + 0.006f, x[1] - 0.004f, x[2] + 0.01f)
+        val obs = List(15) { i -> when (i) { in 0..11 -> (0 until nP).flatMap { listOf(it.toFloat()) + pts[it].toList() }.toFloatArray(); 14 -> FloatArray(0); else -> (nP until nP + own).flatMap { listOf(it.toFloat()) + shift(pts[it]).toList() }.toFloatArray() } }
+        val at = pose.mapIndexed { i, q -> if (i >= 12) shift(q.t) else q.t }; val xyz = pts.flatMapIndexed { j, x -> (if (j < nP) x else shift(x)).toList() }.toFloatArray()
+        val ba = ScanBA.Result(pose.map { it.r }, at, f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP + own, "", xyz, obs, FloatArray(nP + own) { 0.001f })
+        assertEquals(listOf(12, 2, 1), ScanIsland.groups(obs).map { it.size })
+        val r = ScanIsland.join(feats, ba, 1); println(r.log)
+        fun off(a: FloatArray, b: FloatArray) = sqrt((0..2).sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() })
+        for (i in 12..13) assertTrue("${off(r.pos[i], pose[i].t)}", off(r.pos[i], pose[i].t) < 0.002)
+        for (i in (0..11) + 14) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
+        for (j in 0 until nP + own) assertTrue(off(FloatArray(3) { r.xyz[j * 3 + it] }, pts[j]) < (if (j < nP) 1e-9 else 0.002))
+        assertEquals(own * 4, r.obs3d[12].size); assertEquals(r.xyz[nP * 3], r.obs3d[13][1], 0f)
+        // 島が無ければ、同じ物を返す
+        assertTrue(ScanIsland.join(feats.take(12), ScanBA.Result(ba.rot.take(12), ba.pos.take(12), f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP, "", xyz, obs.take(12), ba.sigma).also { }, 1).let { it.log.isEmpty() })
+    }
+
+    /** まわりの物（新聞）が撮影の途中で動いたとき、新聞に合った写真だけを机と物の側に合わせ直す。動いていなければ何もしない */
+    @Test fun sideFollowsObjectNotMovedNewspaper() {
+        val rnd = Random(5); val f = 900.0; val nO = 80; val nN = 240; val nP = nO + nN
+        fun des() = FloatArray(128) { rnd.nextGaussian().toFloat() }.let { v -> val l = sqrt(v.sumOf { (it * it).toDouble() }).toFloat(); FloatArray(128) { v[it] / l } }
+        // 前の nO 個が物と机、残りが物から 20〜30 cm 離れた新聞
+        val pts = List(nP) { if (it < nO) floatArrayOf((rnd.nextGaussian() * 0.04).toFloat(), rnd.nextFloat() * 0.08f, (rnd.nextGaussian() * 0.04).toFloat()) else floatArrayOf(rnd.nextFloat() * 0.2f - 0.1f, rnd.nextFloat() * 0.004f, 0.2f + rnd.nextFloat() * 0.1f) }; val ds = List(nP) { des() }
+        val pose = List(12) { i -> val a = (i - 6) * 0.08; val t = Math.toRadians(40.0); val fw = doubleArrayOf(-Math.sin(a) * Math.cos(t), -Math.sin(t), Math.cos(a) * Math.cos(t)); val x = doubleArrayOf(Math.cos(a), 0.0, Math.sin(a)); val y = doubleArrayOf(fw[1] * x[2] - fw[2] * x[1], fw[2] * x[0] - fw[0] * x[2], fw[0] * x[1] - fw[1] * x[0])
+            Pose(FloatArray(9) { val v = when (it % 3) { 0 -> x; 1 -> y; else -> fw }; v[it / 3].toFloat() }, FloatArray(3) { (-0.6 * fw[it]).toFloat() + (if (it == 2) 0.1f else 0f) }) }
+        fun px(q: Pose, x: FloatArray): FloatArray { val c = FloatArray(3); q.toCam(x[0], x[1], x[2], c); return floatArrayOf((f * c[0] / c[2] + 640).toFloat(), (f * c[1] / c[2] + 360).toFloat()) }
+        fun off(a: FloatArray, b: FloatArray) = sqrt((0..2).sumOf { ((a[it] - b[it]) * (a[it] - b[it])).toDouble() })
+        val xyz = pts.flatMap { it.toList() }.toFloatArray(); val all = (0 until nP).flatMap { listOf(it.toFloat()) + pts[it].toList() }.toFloatArray()
+        for (moved in listOf(true, false)) { val mv = if (moved) floatArrayOf(0.006f, 0f, 0.01f) else FloatArray(3)
+            // 11 枚目だけ新聞が mv 動いた後。その位置は新聞に合っている（カメラを −mv）。観測は新聞の点だけ
+            val feats = List(12) { i -> ScanMatch.Features(FloatArray(nP * 2) { k -> val j = k / 2; val x = pts[j].copyOf(); if (i == 11 && j >= nO) for (a in 0..2) x[a] += mv[a]; px(pose[i], x)[k % 2] + (rnd.nextGaussian() * 0.3).toFloat() }, FloatArray(nP * 128) { ds[it / 128][it % 128] }, 1280, 720) }
+            val at = pose.mapIndexed { i, q -> if (i == 11) FloatArray(3) { q.t[it] - mv[it] } else q.t }; val obs = List(12) { if (it == 11 && moved) all.copyOfRange(nO * 4, nP * 4) else all }
+            val r = ScanIsland.side(feats, ScanBA.Result(pose.map { it.r }, at, f, f, 640.0, 360.0, 0.0, 0.0, 0.3, nP, "", xyz, obs, FloatArray(nP) { 0.001f }), floatArrayOf(0f, 0.05f, 0f), 0.2f, 1); println(r.log)
+            for (i in 0..10) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
+            if (moved) { assertTrue("${off(r.pos[11], pose[11].t)}", off(r.pos[11], pose[11].t) < 0.003); assertTrue((0 until r.obs3d[11].size / 4).all { r.obs3d[11][it * 4] < nO }); assertEquals(nP, r.sigma.size) } else assertEquals(0.0, off(r.pos[11], at[11]), 0.0) }
+    }
 }

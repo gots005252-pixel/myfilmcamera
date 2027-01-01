@@ -33,7 +33,7 @@ internal object ScanCylinder {
             m[0] * 1000, m[1] * 1000, m[2] * 1000, d[0], d[1], d[2], r * 1000, len * 1000, views, span, lift, beside, clear, conc, agree, if (buried) " 面に埋まる" else "") } }
 
     private const val MIN_LEN = 27.0; private const val MAX_SEG = 160; private const val PARALLEL_DEG = 4.0
-    private const val MIN_VOTES = 5; private const val MAX_CAND = 300; private const val NEST = 1.35; private const val MAX_CELL = 60; private const val CROWD = 10; private const val MAX_HYP = 140_000
+    private const val MIN_VOTES = 5; private const val MAX_CAND = 300; private const val NEST = 1.35; private const val MAX_CELL = 60; private const val CROWD = 10; private const val MAX_HYP = 140_000; private const val MAX_KIN = 60
     private const val SIDE = 1.02   // 見る範囲 [rad]：sin = 0.85
     /** 判定：偶然でもこれくらい合うという値との比、陰影の読める写真の割合、いちばん急な 12 % の幅に集まる明暗の変化、向きの範囲、並ぶ軸の数 */
     const val LIFT = 1.5; const val CLEAR = 0.55; const val CONC = 0.30; const val SPAN = 90.0; const val BESIDE = 4; const val MIN_VIEWS = 12
@@ -136,13 +136,24 @@ internal object ScanCylinder {
                 first += a; val m = ArrayList<Hyp>(); around(a) { b -> if (near(a, b)) m += b }; fun med(f: (Hyp) -> Double): Double { return m.map(f).sorted()[m.size / 2] }; cand0 += Cand(DoubleArray(3) { k -> med { it.x[k] } }, ScanSurf.unit(DoubleArray(3) { k -> med { it.d[k] * (if (dot(it.d, a.d) < 0) -1 else 1) } }), med { it.r }, -0.4 * size, 0.4 * size) }
             val t2 = System.nanoTime()
             // 3) 式で決め直す → 表で半径 → 陰影
-            val fit = par(cand0.size) { refine(cand0[it], sg, seen, C, size) }.filterNotNull()
+            val rough = cand0.map { Triple(it.x, it.r, it.d) }; val fit = (par(cand0.size) { refine(cand0[it], sg, seen, C, size) }.filterNotNull())
             fun beside(q: Cand) = fit.count { y -> val w = DoubleArray(3) { y.x[it] - q.x[it] }; val t = dot(w, q.d); val o = sqrt(max(0.0, dot(w, w) - t * t)); abs(dot(y.d, q.d)) > 0.99 && o > 0.7 * q.r && o < max(0.07 * size, 4 * q.r) && abs(t) < size / 3 }
-            val hope = fit.filter { hopeful(it, beside(it), floorY) }
-            val res = par(hope.size) { judge(hope[it], seen, C) }.filterNotNull()
-            val all = res.map { (q, j) -> val b = beside(q); val m = (q.lo + q.hi) / 2; val buried = q.x[1] + m * q.d[1] - floorY < 0.75 * q.r
-                Cyl(q.x, q.d, q.r, q.lo, q.hi, j[0].toInt(), j[1], j[2], b, j[3], j[4], j[5], buried) }
-                .sortedWith(compareBy<Cyl> { !it.ok }.thenByDescending { it.lift })
+            fun cyl(q: Cand, known: Double? = null): Cyl? { val (z, j) = judge(q, seen, C, known) ?: return null; val b = beside(z); val m = (z.lo + z.hi) / 2; val buried = z.x[1] + m * z.d[1] - floorY < 0.75 * z.r
+                return Cyl(z.x, z.d, z.r, z.lo, z.hi, j[0].toInt(), j[1], j[2], b, j[3], j[4], j[5], buried) }
+            /** 長さは仮の太さの輪郭で測っているので、太さが決まってから測り直す（v0.134.0）。延びた範囲でも円柱と言えるときだけ採る */
+            fun longer(c: Cyl): Cyl { if (!c.ok) return c; val e = extent(Cand(c.o, c.d, c.r, c.lo - 0.1 * size, c.hi + 0.1 * size), sg, seen, C, size) ?: return c; return if (e.hi - e.lo > 1.1 * c.len) cyl(e, c.r)?.takeIf { it.ok } ?: c else c }
+            fun check(l: List<Cand>, known: List<Double>? = null): List<Cyl> { val hope = l.indices.filter { hopeful(l[it], beside(l[it]), floorY) }; return par(hope.size) { cyl(l[hope[it]], known?.get(hope[it]))?.let(::longer) }.filterNotNull() }
+            val found = check(fit)
+            // 4) 仲間：確かな円柱が 1 本あれば、同じ太さの物をもう一度探す（v0.134.0）。撮影位置の誤差で票が割れた仮説と、片側の線を取り違えて太さを誤った候補を、その太さで当て直す。合否は同じ
+            val more = ArrayList<Pair<Cand, Double>>(); val radii = ArrayList<Double>(); for (c in found) if (c.ok && radii.none { abs(it - c.r) < 0.15 * it }) radii += c.r
+            for (r in radii) { val reps = ArrayList<Hyp>(); fun add(h: Hyp, m: Int) { if (reps.size < m && abs(h.r - r) < 0.15 * r && reps.none { near(it, h) }) reps += h }
+                for ((_, h) in votes) add(h, MAX_KIN / 2); for (h in hyps) if (abs(h.r - r) < 0.15 * r && found.any { it.ok && abs(dot(h.d, it.d)) > 0.999 }) add(h, MAX_KIN)
+                val from = reps.map { it.x to it.d } + cand0.indices.filter { rough[it].second > 0.5 * r && rough[it].second < 2.2 * r }.take(MAX_KIN).map { rough[it].first to rough[it].third }
+                // 位置は輪郭の画像から直に探す（太さが分かっていれば、軸の位置の 2 つだけでよい）→ 線分で決め直す
+                more += par(from.size) { val (x, d) = from[it]; judge(Cand(x, d, r, -0.1 * size, 0.1 * size), seen, C, r)?.let { (q, _) -> refine(Cand(q.x, q.d, r, -0.4 * size, 0.4 * size), sg, seen, C, size) } }.filterNotNull().map { it to r } }
+            // 同じ所に落ち着いた物は 1 つだけ調べる
+            val kin = ArrayList<Pair<Cand, Double>>(); for (z in more) if (kin.none { (y, r) -> r == z.second && abs(dot(y.d, z.first.d)) > 0.999 && DoubleArray(3) { k -> z.first.x[k] - y.x[k] }.let { w -> val t = dot(w, y.d); dot(w, w) - t * t < 9e-6 } }) kin += z
+            val all = (found + check(kin.map { it.first }, kin.map { it.second }).filter { it.ok }).sortedWith(compareBy<Cyl> { !it.ok }.thenByDescending { it.lift })
             // 金属の反射の境目でできた、内接する細い円柱は捨てる（輪郭は必ずいちばん外）
             fun inside(a: Cyl, b: Cyl): Boolean { if (b.r < 1.15 * a.r || abs(dot(a.d, b.d)) < 0.99) return false; val w = DoubleArray(3) { a.at((a.lo + a.hi) / 2)[it] - b.o[it] }; val t = dot(w, b.d); return t > b.lo && t < b.hi && sqrt(max(0.0, dot(w, w) - t * t)) < b.r - a.r + 0.3 * b.r }
             val keep = ArrayList<Cyl>(); for (z in all.filter { a -> all.none { it.ok && inside(a, it) } }) if (keep.none { y -> val w = DoubleArray(3) { z.at((z.lo + z.hi) / 2)[it] - y.at((y.lo + y.hi) / 2)[it] }; val t = dot(w, y.d); abs(dot(z.d, y.d)) > 0.98 && dot(w, w) - t * t < max(0.006, 0.6 * max(z.r, y.r)).let { it * it } && abs(t) < (z.len + y.len) / 2 }) keep += z
@@ -155,15 +166,7 @@ internal object ScanCylinder {
 
     /** 予想した左右の輪郭線の近くの線分から、軸（最小固有ベクトル）・位置と半径（一次式）・軸の上の範囲を決める */
     private fun refine(q: Cand, sg: List<Segs>, seen: List<ScanRound.Seen>, C: Array<DoubleArray>, size: Double): Cand? {
-        class Hit(val i: Int, val n: DoubleArray, val lo: Double, val hi: Double, val s: Int, val z: Double)
-        fun gather(tol: Double): List<Hit> { val o = ArrayList<Hit>()
-            for (i in sg.indices) { val f = seen[i].c.fx; var w = DoubleArray(3) { q.x[it] - C[i][it] }; val k = dot(w, q.d); val w0 = w; w = DoubleArray(3) { w0[it] - k * q.d[it] }; val D = sqrt(dot(w, w)); if (D < 1.3 * q.r) continue; val e = DoubleArray(3) { w[it] / D }; val t = ScanSurf.crossD(q.d, e); val sa = q.r / D; val ca = sqrt(1 - sa * sa)
-                for (s in intArrayOf(1, -1)) { val nn = DoubleArray(3) { ca * t[it] - s * sa * e[it] }   // 接平面の法線（t の側が +）
-                    for (g in sg[i].n.indices) { val ra = sg[i].a[g]; val rb = sg[i].b[g]; if (max(abs(dot(ra, nn)), abs(dot(rb, nn))) * f > tol) continue
-                        fun along(r: DoubleArray): Double { val b0 = dot(r, q.d); return (dot(r, w0) * b0 - k) / (1 - b0 * b0) }; val a = along(ra); val b = along(rb); val lo = min(a, b); val hi = max(a, b); if (hi - lo < 0.01 || hi < q.lo || lo > q.hi) continue
-                        val m = sg[i].n[g]; val sn = if (dot(m, nn) < 0) -1 else 1; o += Hit(i, DoubleArray(3) { sn * m[it] }, lo, hi, s, D) } } }
-            return o }
-        for (tol in doubleArrayOf(6.0, 4.0, 2.5, 2.5)) { val h = gather(tol); if (h.size < 8) return null
+        for (tol in doubleArrayOf(6.0, 4.0, 2.5, 2.5)) { val h = gather(q, sg, seen, C, tol); if (h.size < 8) return null
             val m = DoubleArray(9); for (z in h) { val w = z.hi - z.lo; for (a in 0..2) for (b in 0..2) m[a * 3 + b] += w * z.n[a] * z.n[b] }; var d = minEigen(m); if (dot(d, q.d) < 0) d = DoubleArray(3) { -d[it] }; if (dot(d, q.d) < 0.99) return null
             // n·(C − x) = s r（n は d に垂直にそろえる）：未知は x の d に垂直な 2 成分と r
             val u = ScanSurf.unit(ScanSurf.crossD(d, if (abs(d[1]) < 0.8) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0))); val v = ScanSurf.crossD(d, u); val H = DoubleArray(9); val g = DoubleArray(3)
@@ -171,15 +174,30 @@ internal object ScanCylinder {
                 for (a in 0..2) { g[a] += w * J[a] * e; for (b in 0..2) H[a * 3 + b] += w * J[a] * J[b] } }
             for (a in 0..2) H[a * 4] *= 1 + 1e-9; val s = ScanBA.solve(H, g, 3) ?: return null; if (s[2] < 0.002 || s[2] > 0.3 * size || hypot(s[0], s[1]) > max(0.02, 2 * q.r)) return null
             q.x = DoubleArray(3) { q.x[it] + s[0] * u[it] + s[1] * v[it] }; q.d = d; q.r = s[2] }
-        // 範囲：両側の線がそろう写真が重なる所
-        val N = 240; val step = 1.6 * size / N; val both = IntArray(N); for ((_, l) in gather(2.5).groupBy { it.i }) { val a = BooleanArray(N); val b = BooleanArray(N); for (z in l) for (k in max(0, ((z.lo + 0.8 * size) / step).toInt())..min(N - 1, ((z.hi + 0.8 * size) / step).toInt())) if (z.s > 0) a[k] = true else b[k] = true; for (k in 0 until N) if (a[k] && b[k]) both[k]++ }
+        return extent(q, sg, seen, C, size)
+    }
+
+    private class Hit(val i: Int, val n: DoubleArray, val lo: Double, val hi: Double, val s: Int, val z: Double)
+    /** 予想した左右の輪郭線から tol 画素以内の線分 */
+    private fun gather(q: Cand, sg: List<Segs>, seen: List<ScanRound.Seen>, C: Array<DoubleArray>, tol: Double): List<Hit> { val o = ArrayList<Hit>()
+        for (i in sg.indices) { val f = seen[i].c.fx; var w = DoubleArray(3) { q.x[it] - C[i][it] }; val k = dot(w, q.d); val w0 = w; w = DoubleArray(3) { w0[it] - k * q.d[it] }; val D = sqrt(dot(w, w)); if (D < 1.3 * q.r) continue; val e = DoubleArray(3) { w[it] / D }; val t = ScanSurf.crossD(q.d, e); val sa = q.r / D; val ca = sqrt(1 - sa * sa)
+            for (s in intArrayOf(1, -1)) { val nn = DoubleArray(3) { ca * t[it] - s * sa * e[it] }   // 接平面の法線（t の側が +）
+                for (g in sg[i].n.indices) { val ra = sg[i].a[g]; val rb = sg[i].b[g]; if (max(abs(dot(ra, nn)), abs(dot(rb, nn))) * f > tol) continue
+                    fun along(r: DoubleArray): Double { val b0 = dot(r, q.d); return (dot(r, w0) * b0 - k) / (1 - b0 * b0) }; val a = along(ra); val b = along(rb); val lo = min(a, b); val hi = max(a, b); if (hi - lo < 0.01 || hi < q.lo || lo > q.hi) continue
+                    val m = sg[i].n[g]; val sn = if (dot(m, nn) < 0) -1 else 1; o += Hit(i, DoubleArray(3) { sn * m[it] }, lo, hi, s, D) } } }
+        return o }
+
+    /** 範囲：両側の線がそろう写真が重なる所。短すぎれば null */
+    private fun extent(q: Cand, sg: List<Segs>, seen: List<ScanRound.Seen>, C: Array<DoubleArray>, size: Double): Cand? {
+        val N = 240; val step = 1.6 * size / N; val both = IntArray(N); for ((_, l) in gather(q, sg, seen, C, 2.5).groupBy { it.i }) { val a = BooleanArray(N); val b = BooleanArray(N); for (z in l) for (k in max(0, ((z.lo + 0.8 * size) / step).toInt())..min(N - 1, ((z.hi + 0.8 * size) / step).toInt())) if (z.s > 0) a[k] = true else b[k] = true; for (k in 0 until N) if (a[k] && b[k]) both[k]++ }
         val mx = both.max(); if (mx < 4) return null; val k0 = both.indexOfFirst { it == mx }; var a = k0; var b = k0; val need = max(3.0, 0.3 * mx); val gap = N / 16   // 影・汚れで途切れた所（大きさの 1 割まで）はつなぐ
         while (true) { val k = (1..gap).firstOrNull { a - it >= 0 && both[a - it] >= need } ?: break; a -= k }; while (true) { val k = (1..gap).firstOrNull { b + it < N && both[b + it] >= need } ?: break; b += k }
+        while (a > 0 && both[a - 1] >= 2) a--; while (b < N - 1 && both[b + 1] >= 2) b++   // 端は手前の物に隠れて見える写真が減る。途切れずに続くなら 2 枚でも延ばす
         q.lo = a * step - 0.8 * size; q.hi = (b + 1) * step - 0.8 * size; return if (q.hi - q.lo < max(0.03, 1.2 * q.r)) null else q
     }
 
     /** 半径・位置を表で決め直し、(写真の数, 向きの範囲, 偶然比, 陰影の読める割合, 変化の集まり, 陰影の向きの一致) を返す */
-    private fun judge(q: Cand, seen: List<ScanRound.Seen>, C: Array<DoubleArray>): Pair<Cand, DoubleArray>? {
+    private fun judge(q: Cand, seen: List<ScanRound.Seen>, C: Array<DoubleArray>, known: Double?): Pair<Cand, DoubleArray>? {
         val r0 = q.r; val hs = r0 / 24; val nh = 2 * (4.4 * r0 / hs).toInt() + 1; val mid = nh / 2; val NB = 4; val NT = 20; val L = q.hi - q.lo; val p = DoubleArray(3)
         val E = ArrayList<FloatArray>(); val nx = ArrayList<DoubleArray>(); val id = ArrayList<Int>(); val u0 = ScanSurf.unit(ScanSurf.crossD(q.d, if (abs(q.d[1]) < 0.8) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0))); val v0 = ScanSurf.crossD(q.d, u0)
         /** 写真 i で、軸 x から距離 h の接平面の線の上の点（長さ方向 t） */
@@ -197,8 +215,8 @@ internal object ScanCylinder {
         val m = E.size; if (m < 10) return null
         fun score(x: Double, y: Double, r: Double): Double { var s = 0.0; for (i in 0 until m) { val c = nx[i][0] * x + nx[i][1] * y; val a = ((c + r) / hs + mid + .5).toInt(); val b = ((c - r) / hs + mid + .5).toInt(); if (a in 0 until nh && b in 0 until nh) s += sqrt(E[i][a] * E[i][b]) }; return s / m }
         val pk = ArrayList<DoubleArray>(); var r = 0.4 * r0; while (r < 2.6 * r0) { var b = doubleArrayOf(-1.0, 0.0, 0.0, r); for (iy in -20..20) for (ix in -20..20) { val x = ix * 0.09 * r0; val y = iy * 0.09 * r0; val s = score(x, y, r); if (s > b[0]) b = doubleArrayOf(s, x, y, r) }; pk += b; r += 0.05 * r0 }
-        val chance = pk.map { it[0] }.sorted()[pk.size / 2]; var best = pk.maxByOrNull { it[0] }!!
-        for (z in pk.reversed()) if (z[3] > 1.15 * best[3] && hypot(z[1] - best[1], z[2] - best[2]) <= z[3] - best[3] + 0.18 * r0 && z[0] > 0.65 * best[0] && z[0] > NEST * chance && pk.none { abs(it[3] - z[3]) < 0.2 * r0 && it[0] > z[0] }) { best = z; break }
+        val chance = pk.map { it[0] }.sorted()[pk.size / 2]; var best = pk.filter { known == null || abs(it[3] - known) < 0.15 * known }.maxByOrNull { it[0] } ?: return null
+        if (known == null) for (z in pk.reversed()) if (z[3] > 1.15 * best[3] && hypot(z[1] - best[1], z[2] - best[2]) <= z[3] - best[3] + 0.18 * r0 && z[0] > 0.65 * best[0] && z[0] > NEST * chance && pk.none { abs(it[3] - z[3]) < 0.2 * r0 && it[0] > z[0] }) { best = z; break }
         for (st in doubleArrayOf(0.045 * r0, 0.02 * r0)) { var b = best; for (a in -3..3) for (c in -3..3) for (d in -3..3) { val s = score(best[1] + a * st, best[2] + c * st, best[3] + d * st); if (s > b[0]) b = doubleArrayOf(s, best[1] + a * st, best[2] + c * st, best[3] + d * st) }; best = b }
         val x = DoubleArray(3) { q.x[it] + best[1] * u0[it] + best[2] * v0[it] }; val R = best[3]; val az = ArrayList<Double>(); var hit = 0
         for (i in 0 until m) { val c = nx[i][0] * best[1] + nx[i][1] * best[2]; val a = ((c + R) / hs + mid + .5).toInt(); val b = ((c - R) / hs + mid + .5).toInt(); if (a in 0 until nh && b in 0 until nh && sqrt(E[i][a] * E[i][b]) > 0.3) { hit++; az += atan2(nx[i][1], nx[i][0]) } }

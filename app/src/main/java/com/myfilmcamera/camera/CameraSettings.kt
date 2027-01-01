@@ -74,6 +74,10 @@ data class CameraSettings(
     /** 録画中（画角は 16:9。露出のモードはそのまま効く）。撮影モードではなく、保存もしない */
     val video: Boolean = false,
     val videoFps: Int = 30,
+    /** 動画を 4K（3840×2160）で撮る。false = FHD */
+    val video4k: Boolean = false,
+    /** 顔・瞳を見つけて、露出（評価測光）とピントを合わせる */
+    val facePriority: Boolean = true,
     /** 動画に音を入れるか */
     val audio: Boolean = true,
     /** 動画のビットレート [Mbps] */
@@ -104,6 +108,9 @@ data class CameraSettings(
     /** 動画の1コマの長さ [ns] */
     val frameNs: Long get() = 1_000_000_000L / videoFps.coerceAtLeast(1)
 
+    /** 動画の実際のビットレート [Mbps]。videoMbps は FHD・30p までの値で、画素数とコマ数に合わせて増やす（倍にはしない：隣のコマ・画素と似ているため） */
+    fun effectiveMbps(base: Int = videoMbps): Int = (base * (if (video4k) 2.5f else 1f) * (if (videoFps > 30) 1.5f else 1f)).toInt()
+
     /** 実際に使うトーン（スタイルにネガ・モノクロを重ねたもの） */
     val toneApplied: ToneParams get() = tone.let { if (nega) it.nega() else it }.let { if (mono) it.mono() else it }
 
@@ -125,6 +132,8 @@ data class CameraSettings(
             .putBoolean("nega", nega)
             .putBoolean("mono", mono)
             .putInt("videoFps", videoFps)
+            .putBoolean("video4k", video4k)
+            .putBoolean("facePriority", facePriority)
             .putBoolean("audio", audio)
             .putInt("videoMbps", videoMbps)
             .putString("videoCodec", videoCodec.name)
@@ -192,6 +201,8 @@ data class CameraSettings(
                 mono = p.getBoolean("mono", p.getString("tone", null) in OLD_MONO),
                 video = false,   // 動画は録画中だけの状態（撮影モードではない）
                 videoFps = p.getInt("videoFps", d.videoFps),
+                video4k = p.getBoolean("video4k", d.video4k),
+                facePriority = p.getBoolean("facePriority", d.facePriority),
                 audio = p.getBoolean("audio", d.audio),
                 videoMbps = p.getInt("videoMbps", d.videoMbps),
                 videoCodec = pick(VideoCodec.entries.toTypedArray(), "videoCodec", d.videoCodec),

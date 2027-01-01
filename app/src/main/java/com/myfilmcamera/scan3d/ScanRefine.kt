@@ -68,6 +68,7 @@ object ScanRefine {
         val dimg = if (!fine) imgs else { val two = Executors.newFixedThreadPool(min(2, max(1, o.threads))); val cut = java.util.concurrent.atomic.AtomicInteger(0)   // 元の大きさの写真を開くので同時に 2 枚まで
             try { imgs.indices.map { k -> two.submit<ScanImg> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() } } finally { two.shutdownNow() } }
         if (fine) lap("crop %.1f 万画素/枚".format(dimg.sumOf { it.w * it.h } / 1e4 / dimg.size))
+        val dhalf = if (fine && ScanDepth.BEHIND) dimg.map { ScanDepth.half(it) } else emptyList()
         val nbrs = if (fine) ScanDepth.neighbors(dimg, center) else ScanStereo.neighbors(imgs, o.neighbors)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
         // 確からしさは 0〜1 を 1 バイトに（メモリを減らす）
@@ -75,7 +76,7 @@ object ScanRefine {
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(dimg[k].w * dimg[k].h) to FloatArray(dimg[k].w * dimg[k].h)
-                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf, o.viewPoints?.getOrNull(k)) }
+                else if (fine) { val (zn, zf) = ScanDepth.range(dimg[k], o.viewPoints?.getOrNull(k), center, size); ScanDepth.sweep(dimg[k], nb.map { dimg[it] }, zn, zf, o.viewPoints?.getOrNull(k)).let { d -> if (ScanDepth.BEHIND) ScanDepth.behind(d, dimg[k].w, dhalf[k], nb.map { dhalf[it] }, zf) else d } }
                 else { val (zl, zh) = ScanStereo.depthRange(imgs[k], center, size); ScanStereo.depthMap(imgs[k], nb.map { imgs[it] }, zl, zh, o, center, size) }
                 progress("深度", done.incrementAndGet(), imgs.size)
                 res.first to ByteArray(res.second.size) { (res.second[it].coerceIn(0f, 1f) * 255).toInt().toByte() }
@@ -144,9 +145,9 @@ object ScanRefine {
                     val st = ScanCap.stereo(mE, imgs, floorY, o.threads) { i, k -> progress("ステレオ", i, k) }
                     lap("stereo samples ${st.size} good ${(0 until st.size).count { st.good(it) }}")
                     System.getProperty("s3d.dumpst")?.let { fn -> java.io.File(fn).printWriter().use { w -> for (i in 0 until st.size) w.println("${st.v[i * 3]} ${st.v[i * 3 + 1]} ${st.v[i * 3 + 2]} ${st.nrm[i * 3]} ${st.nrm[i * 3 + 1]} ${st.nrm[i * 3 + 2]} ${st.d[i]} ${st.score[i]} ${st.second[i]} ${st.agree[i]} ${st.tex[i]}") } }
-                    ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY)
+                    ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY, imgs)
                     ScanField.writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
-                    o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY) }
+                    o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY, imgs) }
                     fused = System.getProperty("s3d.fuse") != "0" && ScanField.fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
                     clearField(fe); ScanField.writeField(t, fe, lo, nn)
                     // v0.129.0：測れていない面のうち、写真どうしで色がそろわない所（葉・枝の間の膜）を外す

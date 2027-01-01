@@ -77,6 +77,12 @@ data class LiveInfo(
     val zoomRatio: Float? = null,
     /** そのコマを撮っている物理カメラ（広角・超広角の切り替え）。単一のカメラなら null */
     val physicalId: String? = null,
+    /** 見つけた顔（映像全体に対する 0〜1）。ないときは空 */
+    val faces: List<FaceBox> = emptyList(),
+    /** 露出とピントを合わせている顔 */
+    val mainFace: FaceBox? = null,
+    /** 電子手ぶれ補正が実際に働いているか（頼んでも、サイズやコマ数によって本体が切ることがある） */
+    val eisActive: Boolean = false,
 )
 
 /**
@@ -112,6 +118,8 @@ class CameraController(private val context: Context) {
     private val photoPreviewSize: Size
     /** 電子手ぶれ補正（動画）で使う 16:9 のプレビュー。補正は 1080p 以下で効く */
     private val eisPreviewSize: Size?
+    /** 4K の動画で使うプレビュー（3840×2160）。端末が出していなければ null */
+    private val uhdPreviewSize: Size?
     private val standardCaptureSize: Size
     /** 標準より大きい静止画のサイズ（高画素出力。端末が出していれば） */
     val highResCaptureSize: Size?
@@ -142,8 +150,20 @@ class CameraController(private val context: Context) {
             field = v
             handler.post { updateRepeating() }
         }
+    /** サイズごとの、いちばん短いコマの間隔 [ns]（0 = 不明） */
+    private val minFrameNs: (Size) -> Long
     /** 動画で選べるフレームレート（AEの目標範囲として固定できるもの） */
     val videoFpsChoices: List<Int>
+    /** 顔検出の方式（端末の機能）。FULL は目の位置も出る。OFF = 使えない */
+    private val faceMode: Int
+    val supportsFace: Boolean get() = faceMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+    private val faceTracker = FaceTracker()
+    /** AF の範囲に使っている顔（センサーの座標） */
+    @Volatile private var afFace: FaceBox? = null
+    /** 画面の回転角 [度]（顔の位置を画面の座標に直すのに使う） */
+    @Volatile var displayDeg: Int = 90
+    /** 4K・60p で開いている（静止画の出力は付けない） */
+    private var openedHeavy = false
 
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
@@ -204,6 +224,7 @@ class CameraController(private val context: Context) {
         set(value) {
             val before = field
             field = value
+            if (!value.facePriority) handler.post { faceTracker.reset(); afFace = null }
             // 本体の自動露出からアプリの露出に切り替えたとき：いま本体が使っている露出から始める（明るさが跳ばない）
             if (!before.manualSensor && value.manualSensor) _live.value.let { l ->
                 val t = l.exposureTimeNs; val iso = l.iso
@@ -214,6 +235,18 @@ class CameraController(private val context: Context) {
                 val l = _live.value
                 val e = if (l.exposureTimeNs != null && l.iso != null) l.exposureTimeNs.toDouble() * l.iso else autoExposureNs.toDouble() * autoIso
                 handler.post { val r = programLine(e, value); autoExposureNs = r.first; autoIso = r.second }
+            }
+            // 録画の始め・終わりで、使えるシャッター速度の上限（1 コマの長さ）が変わる。切り詰められる分を ISO に移す
+            // （以前は測光が追いつくまで、暗い所の録画の頭が最大 2 EV 暗くなり、1 秒あまりかけて戻っていた）
+            if (value.manualSensor && before.manualSensor && value.mode == before.mode && (before.video != value.video || before.videoFps != value.videoFps)) {
+                handler.post {
+                    if (value.mode == ExposureMode.AUTO) {
+                        val r = programLine(autoExposureNs.toDouble() * autoIso, value); autoExposureNs = r.first; autoIso = r.second
+                    } else if (value.mode == ExposureMode.TV) {
+                        fun real(s: CameraSettings) = if (s.video) minOf(s.shutterNs, s.frameNs) else s.shutterNs
+                        autoIso = (autoIso.toDouble() * real(before) / real(value)).roundToInt().coerceIn(isoRange.lower, isoCap(value))
+                    }
+                }
             }
             handler.post { updateRepeating() }
         }
@@ -273,6 +306,7 @@ class CameraController(private val context: Context) {
         eisPreviewSize = previewSizes
             .filter { is16by9(it) && it.width <= 1920 && it.height <= 1080 }
             .maxByOrNull { it.width * it.height }
+        uhdPreviewSize = previewSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
         standardCaptureSize = map.getOutputSizes(ImageFormat.YUV_420_888)
             .filter { is4by3(it) }
             .maxByOrNull { it.width * it.height }
@@ -304,7 +338,14 @@ class CameraController(private val context: Context) {
         fpsRanges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
         zoomRange = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             ?: Range(1f, characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
-        videoFpsChoices = listOf(24, 30).filter { f -> fpsRanges.any { it.upper == f } }.ifEmpty { listOf(30) }
+        minFrameNs = { s -> runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, s) }.getOrDefault(0L) }
+        videoFpsChoices = listOf(24, 30, 60).filter { f -> fpsRanges.any { it.upper == f } && (f <= 30 || fits(eisPreviewSize, f)) }.ifEmpty { listOf(30) }
+        val fm = characteristics.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: IntArray(0)
+        faceMode = when {
+            CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL in fm -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL
+            CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE in fm -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE
+            else -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+        }
 
         fun mp(sz: Size) = String.format(java.util.Locale.US, "%d×%d・%.1fMP", sz.width, sz.height, sz.width * sz.height / 1e6)
         val pixelArray = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
@@ -317,6 +358,12 @@ class CameraController(private val context: Context) {
             "高画素出力" to (highResCaptureSize?.let { mp(it) } ?: "なし"),
             "光学手ぶれ補正" to (if (hasOis) "あり・常にオン" else "なし"),
             "電子手ぶれ補正" to (if (supportsEis) "動画のみ・画角が少し狭まる" else "なし"),
+            "顔検出" to when (faceMode) {
+                CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL -> "顔と瞳"
+                CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE -> "顔だけ"
+                else -> "なし"
+            },
+            "4K 動画" to listOf(24, 30, 60).filter { supports4k(it) }.joinToString("・") { "${it}p" }.ifEmpty { "なし" },
         ) + physicalSensorInfo() + capabilityInfo(caps)
     }
 
@@ -399,13 +446,33 @@ class CameraController(private val context: Context) {
 
     /** 設定に合うプレビュー・撮影のサイズ */
     private fun sizesFor(s: CameraSettings): Pair<Size, Size> {
-        val preview = if (s.video && s.eis && supportsEis) eisPreviewSize!! else photoPreviewSize
+        val preview = when {
+            s.video && s.video4k && supports4k(s.videoFps) -> uhdPreviewSize!!
+            s.video && s.videoFps > 30 && eisPreviewSize != null -> eisPreviewSize
+            s.video && s.eis && supportsEis -> eisPreviewSize!!
+            else -> photoPreviewSize
+        }
         val capture = if (!s.video && s.highRes && highResCaptureSize != null) highResCaptureSize else standardCaptureSize
         return preview to capture
     }
 
-    /** 設定を変えたらカメラを開き直す必要があるか（サイズが変わるとき） */
-    fun needsReopen(s: CameraSettings): Boolean = session != null && sizesFor(s) != (previewSize to captureSize)
+    /** そのサイズをそのコマ数で流せるか */
+    private fun fits(size: Size?, fps: Int): Boolean = size != null && minFrameNs(size) <= 1_000_000_000L / fps + 100_000L
+
+    fun supports4k(fps: Int): Boolean = fits(uhdPreviewSize, fps) && fpsRanges.any { it.upper == fps }
+
+    /** 録画の大きさ */
+    fun videoSize(s: CameraSettings): Size = if (s.video4k && supports4k(s.videoFps)) uhdPreviewSize!! else Size(1920, 1080)
+
+    /**
+     * 画素数×コマ数が、これまで動いている量（1920×1440・30p）を超える録画か。アプリのノイズ処理・シャープネスは
+     * 映像と同じ大きさの浮動小数の画像を何枚も使い、4K では時間も記憶も足りないので、本体の処理に任せる
+     */
+    fun heavyVideo(s: CameraSettings): Boolean = s.video && (videoSize(s).width > 1920 || s.videoFps > 30)
+
+    /** 設定を変えたらカメラを開き直す必要があるか（サイズ・出力の数が変わるとき） */
+    fun needsReopen(s: CameraSettings): Boolean =
+        session != null && (sizesFor(s) != (previewSize to captureSize) || heavyVideo(s) != openedHeavy)
 
     /** 動画のフレームレート f に合うAEの目標範囲（下限が高いほどコマ落ちしにくい） */
     private fun videoFpsRange(f: Int): Range<Int>? = fpsRanges.filter { it.upper == f }.maxByOrNull { it.lower }
@@ -419,15 +486,18 @@ class CameraController(private val context: Context) {
     @SuppressLint("MissingPermission")
     suspend fun open(st: SurfaceTexture) {
         close()
-        val (ps, cs) = sizesFor(settings)
+        val set = settings
+        val (ps, cs) = sizesFor(set)
+        openedHeavy = heavyVideo(set)
         previewSize = ps
         captureSize = cs
         st.setDefaultBufferSize(previewSize.width, previewSize.height)
         val surface = Surface(st)
         previewSurface = surface
 
-        val r = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 2)
-        r.setOnImageAvailableListener({ ir ->
+        // 4K・60p は映像の出力だけにする（全画素の静止画の出力と一緒に流せる保証がない。録画中は写真を撮らない）
+        val r = if (openedHeavy) null else ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 2)
+        r?.setOnImageAvailableListener({ ir ->
             val img = ir.acquireNextImage() ?: return@setOnImageAvailableListener
             if (!images.trySend(img).isSuccess) img.close()
         }, handler)
@@ -446,14 +516,17 @@ class CameraController(private val context: Context) {
         device = dev
 
         session = suspendCancellableCoroutine<CameraCaptureSession> { cont ->
-            val outputs = listOf(OutputConfiguration(surface), OutputConfiguration(r.surface))
-            dev.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor,
+            val outputs = listOfNotNull(surface, r?.surface).map { OutputConfiguration(it) }
+            val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) { if (cont.isActive) cont.resume(s) }
                     override fun onConfigureFailed(s: CameraCaptureSession) {
                         if (cont.isActive) cont.resumeWithException(IllegalStateException("セッションの構成に失敗"))
                     }
-                }))
+                })
+            // 動画：手ぶれ補正とコマ数を始めから伝える（後から変えると、本体が流れを作り直して頭のコマが抜けることがある）
+            if (set.video) runCatching { config.sessionParameters = dev.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply { applyCommon(this) }.build() }
+            dev.createCaptureSession(config)
         }
         updateRepeating()
     }
@@ -465,6 +538,7 @@ class CameraController(private val context: Context) {
         previewSurface?.release()
         session = null; device = null; reader = null; previewSurface = null
         aeLocked = false; afHeld = false
+        handler.post { faceTracker.reset(); afFace = null }
         while (true) { images.tryReceive().getOrNull()?.close() ?: break }
     }
 
@@ -656,7 +730,11 @@ class CameraController(private val context: Context) {
         b.set(CaptureRequest.CONTROL_AWB_MODE,
             if (s.wb.awbMode in awbModes) s.wb.awbMode else CameraMetadata.CONTROL_AWB_MODE_AUTO)
 
+        if (supportsFace) b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE,
+            if (s.facePriority) faceMode else CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF)
+
         val region = afRegion
+        val face = afFace
         if (region != null && maxAfRegions > 0) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
             b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
@@ -667,7 +745,8 @@ class CameraController(private val context: Context) {
                 if (continuous in afModes) continuous else CameraMetadata.CONTROL_AF_MODE_AUTO)
             // ズームで拡大しているときは、ピントを測る範囲を見えている所の中央に絞る。
             // 指定しないと画角の外（切り取られて見えない所）の被写体にも合わせにいき、迷う
-            if (maxAfRegions > 0 && zoomRatio >= AF_CENTER_ZOOM) {
+            if (maxAfRegions > 0 && face != null) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(faceRegion(face)))
+            else if (maxAfRegions > 0 && zoomRatio >= AF_CENTER_ZOOM) {
                 val rw = (activeArray.width() * AF_CENTER_FRAC).toInt()
                 val rh = (activeArray.height() * AF_CENTER_FRAC).toInt()
                 b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(MeteringRectangle(
@@ -684,7 +763,39 @@ class CameraController(private val context: Context) {
         )
         // 周辺減光の補正の倍率を結果に載せてもらう（暗部の偽色を、場所ごとに直すのに使う）
         if (supportsShadingMap) b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-        isp.applyTo(b, ispNrOn, still)
+        isp.applyTo(b, ispNrOn || heavyVideo(s), still)
+        // アプリのシャープネスを使わない 4K・60p は、本体の輪郭の処理に任せる
+        if (heavyVideo(s)) b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+    }
+
+    /** 顔に合わせる AF の範囲：目が分かれば両目の所、なければ顔の中央 */
+    private fun faceRegion(f: FaceBox): MeteringRectangle {
+        val eyes = f.eyes
+        val cx = if (eyes.isEmpty()) f.cx else eyes.map { it.first }.average().toFloat()
+        val cy = if (eyes.isEmpty()) f.cy else eyes.map { it.second }.average().toFloat()
+        // センサーの座標では横持ち・縦持ちで目の並ぶ向きが変わるので、正方形にする
+        val side = maxOf(0.6f * minOf(f.w * activeArray.width(), f.h * activeArray.height()), 0.03f * activeArray.width()).toInt()
+        val left = (activeArray.left + cx * activeArray.width() - side / 2).toInt().coerceIn(activeArray.left, activeArray.right - side)
+        val top = (activeArray.top + cy * activeArray.height() - side / 2).toInt().coerceIn(activeArray.top, activeArray.bottom - side)
+        return MeteringRectangle(left, top, side, side, MeteringRectangle.METERING_WEIGHT_MAX)
+    }
+
+    /** 顔検出の結果から主な顔を決め、動いていれば AF の範囲を送り直す（カメラのスレッド） */
+    private fun updateFaces(result: CaptureResult) {
+        if (!supportsFace || !settings.facePriority) return
+        // ズーム（CONTROL_ZOOM_RATIO）後の画角に対する座標で届く。AF の範囲と同じ
+        val aw = activeArray.width().toFloat(); val ah = activeArray.height().toFloat()
+        fun nx(x: Int) = (x - activeArray.left) / aw
+        fun ny(y: Int) = (y - activeArray.top) / ah
+        val found = result.get(CaptureResult.STATISTICS_FACES).orEmpty().filter { it.score >= FACE_SCORE_MIN && it.bounds.width() > 0 && it.bounds.height() > 0 }.map { f ->
+            FaceBox(nx(f.bounds.centerX()), ny(f.bounds.centerY()), f.bounds.width() / aw, f.bounds.height() / ah,
+                listOfNotNull(f.leftEyePosition, f.rightEyePosition).map { nx(it.x) to ny(it.y) })
+        }
+        faceTracker.update(found, android.os.SystemClock.elapsedRealtime())
+        // 半押し・撮影で止めている間と、タッチ AF の間は動かさない
+        if (afHeld || aeLocked || afRegion != null) return
+        val m = faceTracker.main
+        if (FaceTracker.moved(afFace, m)) { afFace = m; updateRepeating() }
     }
 
     /** 1コマを読み出す時間（ローリングシャッター）[ns]。ジャイロの記録に書く */
@@ -710,6 +821,9 @@ class CameraController(private val context: Context) {
             }
             result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)?.let { rollingShutterNs = it }
             updateShading(result)
+            updateFaces(result)
+            val rel = (sensorOrientation - displayDeg + 360) % 360
+            val k = (activeArray.width().toFloat() / activeArray.height()) / (previewSize.width.toFloat() / previewSize.height)
             val afState = result.get(CaptureResult.CONTROL_AF_STATE)
             _live.value = LiveInfo(
                 exposureTimeNs = exposure,
@@ -719,6 +833,9 @@ class CameraController(private val context: Context) {
                 afPoint = afPointView,
                 zoomRatio = result.get(CaptureResult.CONTROL_ZOOM_RATIO),
                 physicalId = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID),
+                faces = faceTracker.faces.map { FaceTracker.toView(it, rel, k) },
+                mainFace = faceTracker.main?.let { FaceTracker.toView(it, rel, k) },
+                eisActive = (result.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE) ?: 0) != CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
             )
         }
     }
@@ -1018,6 +1135,8 @@ class CameraController(private val context: Context) {
          */
         fun effectiveIso(iso: Int, appGainEv: Float): Float = iso * 2f.pow(appGainEv - HEADROOM_EV)
         private const val ISP_NR_ON_ISO = 400
+        /** これより自信のない顔は使わない（1〜100） */
+        private const val FACE_SCORE_MIN = 50
         private const val ISP_NR_OFF_ISO = 280
         /** AEの補正：これより小さいずれは動かさない [EV]、1回に戻す割合 */
         private const val AE_DEADBAND_EV = 0.3f
