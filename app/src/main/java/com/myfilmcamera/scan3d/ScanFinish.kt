@@ -246,6 +246,8 @@ object ScanFinish {
             if (inp.isCancel(e) || (e.cause?.let(inp.isCancel) == true)) throw e
             ba0
         }
+        // 撮影中に動いたまわりの物に合ってしまった写真を、物の側に合わせ直す（ScanIsland.side）。板のある撮影は板が基準
+        if (ba1 !== ba0 && System.getProperty("s3d.side") != "0" && boardObs(src, used) == null) try { ba1 = ScanIsland.side(feats, ba1, inp.boxCenter, inp.boxSize, threads) } catch (e: OutOfMemoryError) { System.gc() }
         if (System.getProperty("s3d.baonly") == "1") throw BaOnly(used, ba1, "features ${feats.sumOf { it.count } / feats.size}/img ${sec(t0, tF)} s match ${sec(tF, tM)} s BA ${sec(tM, System.nanoTime())} s")
         val shapeLog = StringBuilder(netLog); val latheLog = StringBuilder(); val tS = System.nanoTime()
         // v0.124.0：机の面が傾いていれば、撮影位置と点をまとめて回し、水平にする
