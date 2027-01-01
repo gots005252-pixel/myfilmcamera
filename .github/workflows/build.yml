@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [r7-ci-check]
   workflow_dispatch:
     inputs:
       bad:
@@ -116,6 +116,7 @@ jobs:
 
       # スマホからダウンロードしやすいよう、毎回「最新デバッグ版」リリースにAPKを置き直す
       - name: Publish to "debug-latest" release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
