@@ -71,6 +71,7 @@ object ScanDepth {
         for (y in 0 until th) for (x in 0 until tw) { var a = 1e9f; var b = -1e9f; var c = 0; for (dy in -1..1) for (dx in -1..1) { val i = x + dx; val j = y + dy; if (i < 0 || j < 0 || i >= tw || j >= th) continue; val t = j * tw + i; a = min(a, lo[t]); b = max(b, hi[t]); c += cn[t] }
             if (c < ZONE_POINTS) continue; val m = ZONE_PAD * P; pa[y * tw + x] = max(0, (a - m).toInt()); pb[y * tw + x] = min(P - 1, (b + m + 1).toInt()) } }
 
+    const val DOUBT = 0.8f; const val BETTER = 0.15f
     val BEHIND = System.getProperty("s3d.behind") != "0"
     /** 縦横半分（2×2 の平均）。物より奥の背景を探す用 */
     fun half(im: ScanImg): ScanImg { val w = im.w / 2; val h = im.h / 2; if (w < 12 || h < 12) return empty(im.pose); val rgb = IntArray(w * h); val gray = FloatArray(w * h); val k = im.k
@@ -82,9 +83,10 @@ object ScanDepth {
      * （張り出しの下・すき間の膜）。背景は細かさが要らないので、半分の写真なら手前の探索の 1〜2 割の時間で済む
      */
     fun behind(near: Pair<FloatArray, FloatArray>, w: Int, ref: ScanImg, nbs: List<ScanImg>, zf: Float): Pair<FloatArray, FloatArray> { if (ref.w <= 1 || nbs.size < 2) return near
-        val (d, c) = near; val todo = BooleanArray(ref.w * ref.h); for (i in d.indices) if (d[i] == 0f && c[i] < NCC) { val x = i % w / 2; val y = i / w / 2; if (x < ref.w && y < ref.h) todo[y * ref.w + x] = true }
+        val (d, c) = near; val todo = BooleanArray(ref.w * ref.h); for (i in d.indices) if (c[i] < DOUBT) { val x = i % w / 2; val y = i / w / 2; if (x < ref.w && y < ref.h) todo[y * ref.w + x] = true }
         val (fd, fc) = sweep(ref, nbs, zf * 0.98f, 1000f, null, todo)
-        for (i in d.indices) { if (d[i] != 0f || c[i] >= NCC) continue; val x = i % w / 2; val y = i / w / 2; if (x >= ref.w || y >= ref.h) continue; val j = y * ref.w + x; if (fd[j] != 0f) { d[i] = fd[j]; c[i] = fc[j] } }
+        // 手前でも合った画素は、奥のほうがはっきりよく合うときだけ替える（細かい模様は、違う奥行きでもたまたま合う）
+        for (i in d.indices) { if (c[i] >= DOUBT) continue; val x = i % w / 2; val y = i / w / 2; if (x >= ref.w || y >= ref.h) continue; val j = y * ref.w + x; if (fd[j] != 0f && (c[i] < NCC || fc[j] > c[i] + BETTER)) { d[i] = fd[j]; c[i] = fc[j] } }
         return near }
 
     /** 画素ごとの奥行き [m]（0：決まらない、ScanStereo.FAR：探した範囲より奥）と、相関 */

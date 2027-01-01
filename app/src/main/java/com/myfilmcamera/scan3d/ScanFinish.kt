@@ -337,14 +337,14 @@ object ScanFinish {
             val img = flat(pv, ba, posed(i), width = refW)
             progress("歪み取り・静止画の補正", doneU.incrementAndGet(), recs.size)
             img to col
-        }
+        }.toMutableList()
         val undistortLog = "undistort+stillfix %.1f s (threads %d)\n".format((System.nanoTime() - tB) / 1e9, min(threads, STILL_THREADS))
         val fixLog = if (useStill) ScanStillFix.log(fixes.filterNotNull()) else ""
         fun stillOk(i: Int) = useStill && fixes[i]?.pose != null
         fun poseOf(i: Int): Pose = if (stillOk(i)) fixes[i]!!.pose!! else Pose(ba.rot[i], ba.pos[i])
         // 写真ごとの明るさ・色をそろえる（v0.68.0）
         val gains = ScanPhoto.gains(recs.size, pairs, pairsU.map { it.second })
-        val imgs = pairsU.indices.map { ScanPhoto.apply(pairsU[it].first, gains, it) }
+        val imgs = pairsU.indices.map { ScanPhoto.apply(pairsU[it].first, gains, it) }; pairsU.clear()   // 明るさを直す前の写真（約 60 MB）を抱えたままにしない
 
         // 5) 床（調整の点から。ARCore の平面は黒い物のまわりで数 cm 浮く）と物のおおよその形（箱を物が入る大きさに）
         val (bc0, bs0) = ScanFloor.grownBox(inp.boxCenter, inp.boxSize, floorY, FLOOR_MARGIN_M)

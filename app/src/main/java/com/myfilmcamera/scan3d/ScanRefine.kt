@@ -66,13 +66,13 @@ object ScanRefine {
         // v0.125.0：深度は、物の上の 1 画素の大きさをそろえて切り抜いた写真 dimg で求める（ScanDepth）。元の写真が無ければ従来どおり imgs で
         val fine = texPaint != null && System.getProperty("s3d.fine") != "0"
         val dimg = if (!fine) imgs else { val two = Executors.newFixedThreadPool(min(2, max(1, o.threads))); val cut = java.util.concurrent.atomic.AtomicInteger(0)   // 元の大きさの写真を開くので同時に 2 枚まで
-            try { imgs.indices.map { k -> two.submit<ScanImg> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() } } finally { two.shutdownNow() } }
+            try { imgs.indices.map { k -> two.submit<ScanImg> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() }.toMutableList() } finally { two.shutdownNow() } }
         if (fine) lap("crop %.1f 万画素/枚".format(dimg.sumOf { it.w * it.h } / 1e4 / dimg.size))
-        val dhalf = if (fine && ScanDepth.BEHIND) dimg.map { ScanDepth.half(it) } else emptyList()
+        val dhalf = if (fine && ScanDepth.BEHIND) dimg.map { ScanDepth.half(it) }.toMutableList() else mutableListOf()
         val nbrs = if (fine) ScanDepth.neighbors(dimg, center) else ScanStereo.neighbors(imgs, o.neighbors)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
         // 確からしさは 0〜1 を 1 バイトに（メモリを減らす）
-        val futs: List<Future<Pair<FloatArray, ByteArray>>> = imgs.indices.map { k ->
+        val futs: MutableList<Future<Pair<FloatArray, ByteArray>>> = imgs.indices.mapTo(ArrayList()) { k ->
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(dimg[k].w * dimg[k].h) to FloatArray(dimg[k].w * dimg[k].h)
@@ -83,7 +83,7 @@ object ScanRefine {
             }
         }
         // v0.79.1：中止・例外のとき残りの仕事を捨てる（旧：shutdown のみで、深度 90 枚が走り切るまで中止が効かなかった）
-        val raw = try { futs.map { it.get() } } finally { pool.shutdownNow() }
+        val raw = try { futs.map { it.get() }.toMutableList() } finally { pool.shutdownNow() }; dhalf.clear()
         lap("depth ${imgs.size} imgs" + if (fine) "" else " ${imgs[0].w}x${imgs[0].h} planes ${o.planes}")
         progress("一致検査", 0, 1)
         val (depths, keptRatio) = ScanStereo.consistency(dimg, raw.map { it.first }, nbrs, o)
@@ -162,6 +162,8 @@ object ScanRefine {
                 }
             } catch (e: OutOfMemoryError) { log.append("edge hull failed: out of memory\n") }
         }
+        // v0.138.0：深度の写真・奥行きはここまで。貼り付けのためにメモリを空ける（岩を 512 MB で流すと、貼り付けで足りなくなった）
+        raw.clear(); futs.clear(); if (fine) { (dimg as MutableList).clear(); (depths as MutableList).clear() }
         // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
         var m = ScanFloor.cut(m0, floorY + if (ScanField.lastHull) -0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")
