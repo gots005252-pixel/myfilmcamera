@@ -573,10 +573,22 @@ class Scan3dTest {
     /** v0.131.0：上からの写真が無い 90° ごとに 1 枚を求め、その中のどの升で撮っても消えるか */
     @Test fun topPhotosAreAskedPerQuadrant() {
         val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanParams.COVER_NEED[it / az] }
-        assertEquals(4, ScanGuide.topMissing(n)); assertEquals(4, ScanGuide.shortage(n).sum())
-        n[3 * az] = 1; n[3 * az + 5] = 1; assertEquals(2, ScanGuide.topMissing(n))
+        assertEquals(4, ScanGuide.topMissing(ScanGuide.shortage(n))); assertEquals(4, ScanGuide.shortage(n).sum())
+        n[3 * az] = 1; n[3 * az + 5] = 1; assertEquals(2, ScanGuide.topMissing(ScanGuide.shortage(n)))
         n[3 * az + 7] = 1; n[3 * az + 11] = 1; assertEquals(0, ScanGuide.shortage(n).sum())
         n[az] = 3; assertEquals(2, ScanGuide.shortage(n)[az])
+    }
+
+    /** 壁で水平に撮れない向きを外すと、次は同じ方位の斜め上を求め、それも外すと求めなくなるか。上からの段も 90° ごとに外せるか */
+    @Test fun skippedCellsAreNotAsked() {
+        val az = ScanParams.COVER_AZ; val n = IntArray(az * ScanParams.COVER_EL) { ScanParams.COVER_NEED[it / az] }; n[3 * az] = 1; n[3 * az + 4] = 1; n[3 * az + 7] = 1
+        n[az + 11] = 0; n[2 * az + 11] = 0
+        val skip = BooleanArray(n.size); val asked = ArrayList<Int>()
+        while (true) { val t = ScanGuide.target(ScanGuide.shortage(n, skip), az); if (t < 0) break; asked += t; skip[t] = true }
+        assertEquals(listOf(az + 11, 2 * az + 11, 3 * az + 10), asked)
+        assertEquals(-1, ScanGuide.azStep(az, az + 11)); assertEquals(-1, ScanGuide.target(ScanGuide.shortage(n), -1))
+        // 斜め上にいても、足りない水平の段を先に
+        assertEquals(az + 11, ScanGuide.target(ScanGuide.shortage(n), 2 * az + 5))
     }
 
     /** v0.114.0：深度の荒れた同じ面（黒い板）を続けて見ても、面が重複して残らないか */
