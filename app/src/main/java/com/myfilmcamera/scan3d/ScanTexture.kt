@@ -105,11 +105,8 @@ object ScanTexture {
             tn[t * 3] = nx; tn[t * 3 + 1] = ny; tn[t * 3 + 2] = nz
             for (k in 0..2) tc[t * 3 + k] = (p[a * 3 + k] + p[b * 3 + k] + p[c * 3 + k]) / 3
         }
-        // 面の向きが外向きか（重心から見て法線が外を向くか）。SurfaceNets の向きに依らないよう、全体の重心で決める
-        val cx = (0 until nt).map { tc[it * 3] }.average().toFloat(); val cy = (0 until nt).map { tc[it * 3 + 1] }.average().toFloat(); val cz = (0 until nt).map { tc[it * 3 + 2] }.average().toFloat()
-        var outward = 0
-        for (t in 0 until nt) if ((tc[t * 3] - cx) * tn[t * 3] + (tc[t * 3 + 1] - cy) * tn[t * 3 + 1] + (tc[t * 3 + 2] - cz) * tn[t * 3 + 2] > 0) outward++
-        val sgn = if (outward * 2 >= nt) 1f else -1f
+        // 面はどれも外向き（SurfaceNets・式の部品とも）。重心からの多数決だと、くぼんだ面が半分を超える形（器の中だけ残った面）で表裏が逆になる
+        val sgn = 1f
 
         // 1)・2) 写真ごとの得点
         val score = FloatArray(nt * ni)
@@ -469,6 +466,8 @@ object ScanTexture {
             }
             }
         }
+        // 平らな面は、多くの写真を重ねた絵に置き換える（ScanPlate）。メモリが足りなければ 1 枚の写真のまま
+        val plateLog = if (planeSeg == null || hi == null || System.getProperty("s3d.plate") == "0") "" else try { ScanPlate.run(rects.asSequence().mapNotNull { plate(it.k, it.x0, it.y0, it.w, it.h, it.ax, it.ay, it.rot, charts[it.c], scale, planeSeg, min(nt, cardFrom), sign0, imgs, F, p, tn, tc, uvPx, m.vertexCount, sgn, atlas, size, gain[it.c]) }, imgs, sign0, hi) { depthBuffer(p, F, nt, it) } } catch (e: OutOfMemoryError) { "plate failed: out of memory\n" }
         // 灰色の場所（右下の 4×4）
         var gr = 0L; var gg = 0L; var gb = 0L; var gn = 0
         for (t in noTex) for (j in 0..2) { val c = m.colors[F[t * 3 + j]]; gr += (c shr 16) and 255; gg += (c shr 8) and 255; gb += c and 255; gn++ }
@@ -509,8 +508,30 @@ object ScanTexture {
         // アプリの中で見る用の頂点色（貼った色の、その頂点の位置の値）
         val col = IntArray(nv) { v -> val x = (UV[v * 2] * size).toInt().coerceIn(0, size - 1); val y = (UV[v * 2 + 1] * size).toInt().coerceIn(0, size - 1); atlas[y * size + x] and 0xFFFFFF }
         val log = "texture tris $nt charts ${charts.size} regions $nReg single $regOne (area %.2f) grown $grown filled $filled merged $merged untextured ${noTex.size} colorDemoted $demoted atlas $size scale %.2f hi $hiUsed verts $nv $fillLog\n".format(regOneArea / max(1e-9, regArea), scale) +
-            "texture $levelLog\n"
+            "texture $levelLog\n" + plateLog
         return Result(P, mesh.normals, UV, col, shown, atlas, size, log)
+    }
+
+    /** 平らな面の切れ端 1 枚を ScanPlate の仕事にする（仕事にならなければ null） */
+    private fun plate(k: Int, x0: Int, y0: Int, rw: Int, rh: Int, ax: Int, ay: Int, rot: Boolean, ts: IntArray, scale: Float, planeSeg: IntArray, nt: Int, sign0: Int, imgs: List<ScanImg>, F: IntArray, p: FloatArray, tn: FloatArray, tc: FloatArray, uvPx: FloatArray, nv: Int, sgn: Float, atlas: IntArray, size: Int, gain: FloatArray): ScanPlate.Job? {
+        if (k >= sign0 || planeSeg[ts[0]] < 0 || ts.any { it >= nt || planeSeg[it] != planeSeg[ts[0]] }) return null
+        val w = max(1, (rw * scale).toInt() + 1); val h = max(1, (rh * scale).toInt() + 1); val off = k * nv * 2; val im = imgs[k]
+        // 面：写真の上でいちばん広い三角形の面。丸めた縁・凹凸で 1 mm 以上離れた三角形は除く
+        fun sz(t: Int): Float { val a = F[t * 3] * 2 + off; val b = F[t * 3 + 1] * 2 + off; val c = F[t * 3 + 2] * 2 + off; return abs((uvPx[b] - uvPx[a]) * (uvPx[c + 1] - uvPx[a + 1]) - (uvPx[c] - uvPx[a]) * (uvPx[b + 1] - uvPx[a + 1])) }
+        val o = ts.maxByOrNull { sz(it) }!!; val n = FloatArray(3) { tn[o * 3 + it] }; val d = (0..2).sumOf { (n[it] * tc[o * 3 + it]).toDouble() }.toFloat()
+        val fl = ts.filter { t -> (0..2).all { j -> val v = F[t * 3 + j]; abs(n[0] * p[v * 3] + n[1] * p[v * 3 + 1] + n[2] * p[v * 3 + 2] - d) < 0.001f } }
+        if (DBG && w * h > 9000) System.err.println("plate plane ${planeSeg[ts[0]]} view $k tris ${fl.size}/${ts.size} share ${fl.sumOf { sz(it).toDouble() } / ts.sumOf { sz(it).toDouble() }} px ${w}x$h n ${n.toList()}")
+        val on = BooleanArray(w * h); val q = FloatArray(6)
+        for (t in fl) { for (j in 0..2) { val v = F[t * 3 + j]; q[j * 2] = (uvPx[off + v * 2] - x0) * scale; q[j * 2 + 1] = (uvPx[off + v * 2 + 1] - y0) * scale }; raster(q, 0, 0, 1, 2, w, h) { x, y, _, _, _ -> on[y * w + x] = true } }
+        // 縁の外へ 2 画素広げる（補間で外の色を拾わないように）
+        repeat(2) { val a = on.copyOf(); for (y in 0 until h) for (x in 0 until w) if (a[y * w + x]) for (e in 0..3) { val xx = x + intArrayOf(1, -1, 0, 0)[e]; val yy = y + intArrayOf(0, 0, 1, -1)[e]; if (xx in 0 until w && yy in 0 until h) on[yy * w + xx] = true } }
+        // 画素の視線と面の交わり
+        val X = FloatArray(w * h * 3); val r = FloatArray(3); val C = im.pose.t; val e = d - (n[0] * C[0] + n[1] * C[1] + n[2] * C[2])
+        for (y in 0 until h) for (x in 0 until w) { val i = y * w + x; if (!on[i]) continue; im.pose.toWorld((x0 + x / scale - im.k.cx + im.k.centerOffset) / im.k.fx, (y0 + y / scale - im.k.cy + im.k.centerOffset) / im.k.fy, 1f, r)
+            val g = n[0] * (r[0] - C[0]) + n[1] * (r[1] - C[1]) + n[2] * (r[2] - C[2]); if (abs(g) < 1e-4f) { on[i] = false; continue }; for (a in 0..2) X[i * 3 + a] = C[a] + (r[a] - C[a]) * e / g }
+        return ScanPlate.Job(w, h, X, on, k, FloatArray(3) { n[it] * sgn }) { out, add -> for (y in 0 until h) for (x in 0 until w) { val i = if (rot) (ay + x) * size + ax + y else (ay + y) * size + ax + x; val c = out[y * w + x]
+            // 丸めた縁など、面の外の画素：写真の色の倍率を戻し、面と同じ差を足して段を出さない
+            atlas[i] = if (c != 0) c else (0..2).fold(0xFF) { a, e -> (a shl 8) or (((atlas[i] shr (16 - 8 * e)) and 255) / gain[e] + add(x, y, e) + 0.5f).toInt().coerceIn(0, 255) } } }
     }
 
     private fun regionChart(ts: IntArray, nt: Int): IntArray = IntArray(nt) { -1 }.also { a -> for (t in ts) a[t] = 0 }
