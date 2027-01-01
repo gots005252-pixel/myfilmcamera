@@ -472,10 +472,10 @@ object ScanLathe {
     /** 回転体の面に置き換える所の、元の面を取り除く：中と、外へ SKIN までで外を向く面・上下の縁の張り出し。横へ出る部品（注ぎ口など）の壁は残す */
     fun strip(m: Mesh, res: Result): Mesh { val pos = m.positions; val idx = m.indices; val f = IntList()
         for (t in 0 until idx.size / 3) { val e = Array(3) { k -> DoubleArray(3) { pos[idx[t * 3 + k] * 3 + it].toDouble() } }; val c = DoubleArray(3) { (e[0][it] + e[1][it] + e[2][it]) / 3 }; val nn = ScanSurf.unit(ScanSurf.crossD(sub(e[1], e[0]), sub(e[2], e[0])))
-            val gone = res.bars.any { gap(c, it) < SKIN * 0.6 } || res.solids.any { s -> val g = gap(c, s); g < 0.001 && !held(res, s, c) || g < SKIN && run { val w = sub(c, s.o); val h = dot(w, s.d); val q = ScanSurf.unit(DoubleArray(3) { w[it] - h * s.d[it] }); dot(nn, q) > 0.4 || (h < s.h[0] + SKIN || h > s.h.last() - SKIN) && abs(dot(nn, s.d)) > 0.4 } }
+            val gone = res.bars.any { gap(c, it) < SKIN * 0.6 } || res.solids.any { s -> val g = gap(c, s); !held(res, s, c) && (g < 0.001 || g < SKIN && run { val w = sub(c, s.o); val h = dot(w, s.d); val q = ScanSurf.unit(DoubleArray(3) { w[it] - h * s.d[it] }); dot(nn, q) > 0.4 || (h < s.h[0] + SKIN || h > s.h.last() - SKIN) && abs(dot(nn, s.d)) > 0.4 }) }
             if (!gone) f.add(idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]) }
         return Mesh(pos, m.normals, m.colors, m.weights, f.toArray()) }
-    /** 器の中に残す面（土・水・茎）か */
+    /** 器の中と口の真上に残す面（土・水・茎・葉）か */
     private fun held(res: Result, s: Solid, c: DoubleArray): Boolean { val i = res.inside ?: return false; val w = sub(c, s.o); val h = dot(w, s.d); val r = sqrt(max(0.0, dot(w, w) - h * h)); return h > max(i.bed, s.h[0]) + 0.002 && r < s.radius(h) - i.wall - 0.001 }
     const val SKIN = 0.008
 
