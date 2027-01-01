@@ -184,7 +184,7 @@ object ScanPlanes {
             }
         }
         // 2c) 点との照合（v0.122.0）：岩のような物では、10〜15 mm の段まで平面に入れて起伏を消していた（点とのずれ 1.2 → 2.8 mm）
-        val bumpy = check(p, F, seg, planes, ta, points) + curved(p, F, seg, planes, ta)
+        val bumpy = check(p, F, seg, planes, ta, points)
         if (bumpy.isNotEmpty()) { val map = IntArray(planes.size) { -1 }; var n = 0; val alive = planes.indices.filter { it !in bumpy }; for (i in alive) map[i] = n++; val keepP = alive.map { planes[it] }; planes.clear(); planes.addAll(keepP); for (t in 0 until nt) if (seg[t] >= 0) seg[t] = map[seg[t]] }
         // 3) 頂点を動かす
         val vp = Array(nv) { LinkedHashSet<Int>(2) }
@@ -327,7 +327,7 @@ object ScanPlanes {
         val inPlane = (0 until nt).filter { seg[it] >= 0 }.sumOf { ta[it] } / maxOf(1e-12, ta.sum())
         val log = "planes %d area %.2f absorbed %d merged $mergedPl flattened $flattened islands $islands snapped %d move avg %.1f max %.1f mm reverted %d clipped $clipped dents $dents dropped $dropped\n".format(
             planes.size, inPlane, absorbed, moved, if (moved > 0) sumMove / moved * 1000 else 0.0, maxMove * 1000, reverted)
-        return Result(out, seg2, (if (points.isEmpty()) "" else lastCheck) + lastCurved + log, planes.map { it.copyOf() })
+        return Result(out, seg2, (if (points.isEmpty()) "" else lastCheck) + log, planes.map { it.copyOf() })
     }
 
     const val CHECK_MIN = 8; const val CHECK_M = 0.001; const val CHECK_NEAR = 0.012
@@ -350,32 +350,6 @@ object ScanPlanes {
         return bad
     }
     private var lastCheck = ""
-    const val CORE_COS = 0.9962; const val CORE_MIN = 0.3   // cos 5°
-    const val BOW_MIN = 0.5
-    /** v0.132.0：平面に集めた範囲が、実は曲面か。本当の平面には向きのそろった芯がある（水飲み場の大きな面・置物の底で 5° 以内が 55〜98 %）が、なめらかな曲面は向きが一様に散る（合成の置物 4〜17 %）。
-     *  平らな面が測り方で波打つときも散るので、芯のない範囲の全体で、平面からのずれの BOW_MIN 以上が 2 次曲面で説明できるとき（一方向に曲がっているとき）だけ曲面とする（置物 0.7、波打ち 0） */
-    private fun curved(p: FloatArray, F: IntArray, seg: IntArray, planes: List<DoubleArray>, ta: DoubleArray): Set<Int> {
-        val all = DoubleArray(planes.size); val core = DoubleArray(planes.size)
-        for (t in seg.indices) { val i = seg[t]; if (i < 0) continue; all[i] += ta[t]
-            val v = Array(3) { j -> DoubleArray(3) { p[F[t * 3 + j] * 3 + it].toDouble() } }; val n = ScanSurf.crossD(sub(v[1], v[0]), sub(v[2], v[0])); if (dot(n, planes[i]) > CORE_COS * sqrt(dot(n, n))) core[i] += ta[t] }
-        val cand = planes.indices.filter { core[it] < CORE_MIN * all[it] }; val out = if (cand.sumOf { all[it] * bow(it, p, F, seg, planes[it], ta) } < BOW_MIN * cand.sumOf { all[it] }) emptySet() else cand.toSet()
-        // 大半が曲面の物では、残った平面（底など）が取り込んだ曲面の縁を返す（平面へ引き伸ばされて、とげになる）
-        if (out.sumOf { all[it] } > 0.5 * all.sum()) for (t in seg.indices) { val i = seg[t]; if (i < 0 || i in out) continue; val pl = planes[i]
-            val v = Array(3) { j -> DoubleArray(3) { p[F[t * 3 + j] * 3 + it].toDouble() } }; val n = ScanSurf.crossD(sub(v[1], v[0]), sub(v[2], v[0])); if (dot(n, pl) < Math.cos(Math.toRadians(GROW_DEG)) * sqrt(dot(n, n)) || v.any { abs(dot(it, pl) + pl[3]) > GROW_DIST }) seg[t] = -3 }
-        lastCurved = if (out.isEmpty()) "" else "曲面とみなして外した平面 ${out.size}/${planes.size}\n"
-        return out
-    }
-    private var lastCurved = ""
-    /** 平面 i に集めた範囲の、平面からのずれのうち 2 次曲面で説明できる割合（0〜1） */
-    private fun bow(i: Int, p: FloatArray, F: IntArray, seg: IntArray, pl: DoubleArray, ta: DoubleArray): Double {
-        val n = doubleArrayOf(pl[0], pl[1], pl[2]); val e = if (abs(n[1]) < 0.9) doubleArrayOf(-n[2], 0.0, n[0]) else doubleArrayOf(0.0, n[2], -n[1]); val l = sqrt(dot(e, e)); for (k in 0..2) e[k] /= l; val g = ScanSurf.crossD(n, e)
-        val ts = seg.indices.filter { seg[it] == i }; val c = DoubleArray(3); var w = 0.0; for (t in ts) for (j in 0..2) { w += ta[t]; for (k in 0..2) c[k] += ta[t] * p[F[t * 3 + j] * 3 + k] }; if (w <= 0) return 0.0; for (k in 0..2) c[k] /= w
-        val r = sqrt(w / 3); val A = DoubleArray(36); val b = DoubleArray(6); var s2 = 0.0
-        for (t in ts) for (j in 0..2) { val x = DoubleArray(3) { p[F[t * 3 + j] * 3 + it] - c[it] }; val u = dot(x, e) / r; val v = dot(x, g) / r; val h = dot(x, n) / r; val q = doubleArrayOf(1.0, u, v, u * u, u * v, v * v)
-            s2 += ta[t] / w * h * h; for (y in 0..5) { b[y] += ta[t] / w * q[y] * h; for (z in 0..5) A[y * 6 + z] += ta[t] / w * q[y] * q[z] } }
-        fun left(m: Int): Double { val x = ScanBA.solve(DoubleArray(m * m) { A[it / m * 6 + it % m] + if (it / m == it % m) 1e-9 else 0.0 }, b.copyOf(m), m) ?: return s2; return s2 - (0 until m).sumOf { x[it] * b[it] } }   // m = 3：平面、6：2 次曲面
-        val flat = left(3); return if (flat < 1e-12) 0.0 else (1 - left(6) / flat).coerceIn(0.0, 1.0)
-    }
     /** 点 x と三角形（頂点の位置の番号 a, b, c）の距離の 2 乗 */
     internal fun triDist2(x: DoubleArray, p: FloatArray, a: Int, b: Int, c: Int): Double {
         fun v(i: Int) = DoubleArray(3) { p[i + it].toDouble() }

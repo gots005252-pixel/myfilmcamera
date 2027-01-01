@@ -59,8 +59,12 @@ data class ScanUi(
     val camCell: Int = -1,
     /** 追跡が外れている（または戻って落ち着くのを待っている）ときの、最後の写真（戻る目印） */
     val lostThumb: android.graphics.Bitmap? = null,
-    /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 COVER_NEED と比べる） */
+    /** 升目ごとに残っている写真の枚数（v0.86.0：欲しい枚数 ScanGuide.NEED と比べる） */
     val coverCounts: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
+    /** 升目ごとの、あと何枚欲しいか（ScanGuide.shortage。「撮れない」と外した升は 0） */
+    val coverShort: IntArray = IntArray(ScanParams.COVER_AZ * ScanParams.COVER_EL),
+    /** 「撮れない」と外した升の数 */
+    val skipped: Int = 0,
     /** 戻って、落ち着くのを待っている */
     val settling: Boolean = false,
     /** v0.111.0：位置が違うおそれがある（確かめている途中） */
@@ -170,7 +174,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     // 撮影中（worker が持つ）
     @Volatile private var tsdf: Tsdf? = null
     private var selector = ScanGuide.KeyframeSelector(params)
-    private var coverage = ScanGuide.Coverage(floatArrayOf(0f, 0f, 0f))
+    @Volatile private var coverage = ScanGuide.Coverage(floatArrayOf(0f, 0f, 0f))
     private val frames = ArrayList<FrameRecord>()
     // 保存する写真（コマの番号と一時ファイル）。間隔を空けて選ぶ（多視点ステレオ・色を貼る用）
     private val jpegs = ArrayList<Pair<Int, File>>()
@@ -180,7 +184,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 静止画で撮るときのプレビューのぶれの緩め（v0.75.0） */
     private val STILL_BLUR_RELAX = 1.6f
     private val STILL_BLUR_MAX_FHD = 1.5f
-    @Volatile private var lastObjLuma = -1f
     private val photoCount = AtomicInteger(0)
     // v0.69.0：升目（−1〜59 を 0〜60 に）ごとの、残している写真の枚数と一番大きなぶれ。写真は worker で入れ替える
     private val photoCell = HashMap<Int, Int>()
@@ -188,6 +191,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private val cellCount = IntArray(ScanParams.COVER_AZ * (ScanParams.COVER_EL + 1) + 1)
     private val cellWorst = FloatArray(ScanParams.COVER_AZ * (ScanParams.COVER_EL + 1) + 1)
     @Volatile private var camGap: FloatArray? = null
+    /** 利用者が「撮れない」と外した升（壁・物陰）。差し替えるだけで中は書き換えない */
+    @Volatile private var skip = BooleanArray(ScanParams.COVER_AZ * ScanParams.COVER_EL)
+    fun skipCell(i: Int) { if (phase == Phase.SCANNING && i in skip.indices) { skip = skip.copyOf().also { it[i] = true }; diag.skipped = skip.count { it }; push(true) } }
+    fun unskip() { skip = BooleanArray(skip.size); diag.skipped = 0; push(true) }
+    private fun coverCounts() = IntArray(coverage.cells.size) { cellCount[it + 1] }
     @Volatile private var replaced = 0
 
     /** worker で呼ぶ。升目の写真が PHOTO_PER_CELL 枚を超えたら、一番ぶれた 1 枚を消す */
@@ -305,10 +313,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         message = null
         // v0.79.1：先に全部を初期化し、最後に SCANNING にする（旧：先に SCANNING にしたため、GL スレッドが古い selector・coverage や
         // 消している途中の seen を使い、diag も書き込み中に 0 に戻していた）
+        skip = BooleanArray(skip.size)
         diag.reset(); seen.clear(); lastDepthTs = 0L; lastPhoto = null; photoCount.set(0); shutterAtStop = null
         lostSinceNs = 0L; resumeAtNs = 0L; lastThumb = null
         track = ScanTrack(center, size); trackLastNs = 0L; movedUntilMs = 0L
-        sharpHist.clear(); focus = ScanFocus(); focusPts = null; focusDist = null; unsharpUntilMs = 0L
+        sharpHist.clear(); exposure = ScanExposure(); extent = null; metered.clear(); focus = ScanFocus(); focusPts = null; focusDist = null; unsharpUntilMs = 0L
         newPoints = null; pointsChanged = true
         startRec()
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
@@ -456,6 +465,24 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     /** 仕上げで使った写真の番号（静止画の書き出し用） */
     @Volatile private var usedIdx: List<Int> = emptyList()
     fun onStill(s: ScanSharedCamera.Still) { stillQueue.add(s) }
+    /** v0.135.0：静止画の露出。測る範囲は物の範囲（まだ無ければ箱）。撮る前に番号ごとの範囲と見積もりを控え、写った絵で測り直す */
+    @Volatile private var exposure = ScanExposure()
+    @Volatile private var extent: Array<FloatArray>? = null
+    private val metered = java.util.concurrent.ConcurrentHashMap<Int, Pair<FloatArray, Float>>()
+    fun onMeter(idx: Int, y: ByteArray, w: Int, h: Int, e: Float) { val (r, want) = metered.remove(idx) ?: return
+        exposure.seen(want, ScanStill.want(y, w, h, r, e)); diag.stillLuma(ScanStill.luma(y, w, h, r, 0.5f, 0.5f)) }
+    private fun meterBox(t: Tsdf): Array<FloatArray> = extent ?: arrayOf(FloatArray(3) { t.boxCenter[it] - t.boxSize / 2 }, FloatArray(3) { t.boxCenter[it] + t.boxSize / 2 })
+
+    /** worker で呼ぶ。向きの中心を箱の中心から物の中心へ移し、撮った写真の升目を数え直す（ずれが距離の RECENTER_SHARE を超えたときだけ） */
+    private fun recenter(e: Array<FloatArray>) {
+        val c = FloatArray(3) { (e[0][it] + e[1][it]) / 2 }; val o = coverage.center; val dx = c[0] - o[0]; val dy = c[1] - o[1]; val dz = c[2] - o[2]
+        val move = kotlin.math.sqrt(dx * dx + dy * dy + dz * dz); if (move < RECENTER_SHARE * (distM ?: 0.45f)) return
+        val n = ScanGuide.Coverage(c); val az = ScanParams.COVER_AZ; val cnt = IntArray(cellCount.size); val worst = FloatArray(cellCount.size)
+        for (p in photos.sortedBy { it.index }) { val t = fixed(p.index, p.pose).t; val cell = n.cell(t); val bridge = cell >= 0 && n.bridges(t); n.mark(t)
+            val slot = if (bridge) n.cells.size + 1 + cell % az else cell + 1; photoCell[p.index] = slot; cnt[slot]++; worst[slot] = max(worst[slot], p.blurPx) }
+        for (i in cnt.indices) { cellCount[i] = cnt[i]; cellWorst[i] = worst[i] }
+        coverage = n; diag.recentered++; diag.centerMm = move * 1000
+    }
     private fun resolveStills(newest: Long) {
         while (true) {
             val s = stillQueue.peek() ?: return
@@ -800,7 +827,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                     if (fresh) { recFrame(frame, cam, raw); liveFrame(frame, it, rel) }
                     drawLive(rel)
                     camCell = coverage.cell(floatArrayOf(rel.tx(), rel.ty(), rel.tz())); camGap = coverage.gap(floatArrayOf(rel.tx(), rel.ty(), rel.tz()))
-                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, IntArray(coverage.cells.size) { cellCount[it + 1] }, camCell, 22f)
+                    val counts = coverCounts()
+                    gl.drawDome(mvp, coverage.center, boxSize * 1.1f, counts, ScanGuide.shortage(counts, skip), camCell, 22f)
                 }
             }
             if (fresh && phase == Phase.SCANNING && watchTracking()) try { processFrame(frame, cam, rel, raw) } catch (e: Throwable) { diag.error(e) }
@@ -1072,11 +1100,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             val f = ii.focalLength; val pp = ii.principalPoint; val dims = ii.imageDimensions
             val nv = yuv.y; val w = yuv.w; val h = yuv.h
             val sx = w.toFloat() / dims[0]
-            val yObj = if (t != null) ScanStill.objectLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
-            val yHi = if (t != null) ScanStill.boxHighLuma(nv, w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, t.boxCenter, t.boxSize) else -1f
-            val e = if (yObj > 0) ScanStill.exposure(exposureS * iso, yObj, yHi) else exposureS * iso
-            lastObjLuma = yObj
-            taker(idx, e)
+            val eNow = exposureS * iso
+            val r = t?.let { val (lo, hi) = meterBox(it); ScanStill.rect(w, h, pose, f[0] * sx, f[1] * sx, pp[0] * sx, pp[1] * sx, lo, hi) }
+            val want = r?.let { ScanStill.want(nv, w, h, it, eNow) } ?: -1f
+            if (r != null && want > 0f) metered[idx] = r to want
+            if (!taker(idx, if (want > 0f) exposure.next(want) else eNow)) metered.remove(idx)
+            diag.exposureMoves = exposure.moved
         }
         photoPending.incrementAndGet()
         worker.execute {
@@ -1201,7 +1230,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = out.copyOf(o); pointsChanged = true
         val obj = FloatList(); val fl = tableY + 3 * (tsdf?.voxel ?: 0.003f); val st = max(1, n / 3000)
         for (v in 0 until n step st) if (m.positions[v * 3 + 1] > fl) obj.add(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2])
-        focusPts = obj.toArray()
+        focusPts = obj.toArray().also { ScanGuide.extent(it)?.let { e -> extent = e; recenter(e) } }
     }
 
     /** 机より 3 ボクセル上の頂点で幅・奥行きを、机からの高さを測る [mm] */
@@ -1285,12 +1314,13 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (!force && now - lastUiMs < 250) return
         if (phase == Phase.BUILDING) message?.let { ScanWorkService.progress(context, it) }
         lastUiMs = now
+        val counts = coverCounts(); val skip = skip
         val ui = ScanUi(phase, boxSize, tracking, verdict, selector.accepted, coverage.cells.copyOf(),
             tsdf?.voxelCount ?: 0, tsdf?.full ?: false, dims, triangles, message, lost,
             if (boxBottom != null && (phase == Phase.READY || phase == Phase.SCANNING)) distM else null, fast, viewing, photos.size, diag.line(), camCell = if (phase == Phase.SCANNING) camCell else -1,
             lostThumb = if (phase == Phase.SCANNING && lostSinceNs != 0L) lastThumb else null,
             settling = phase == Phase.SCANNING && lostSinceNs == 0L && System.nanoTime() < resumeAtNs,
-            coverCounts = IntArray(coverage.cells.size) { cellCount[it + 1] },
+            coverCounts = counts, coverShort = ScanGuide.shortage(counts, skip), skipped = skip.count { it },
             trouble = phase == Phase.SCANNING && track?.trouble == true, movedMm = if (phase == Phase.SCANNING && now < movedUntilMs) movedMm else null,
             unsharp = phase == Phase.SCANNING && now < unsharpUntilMs, gap = if (phase == Phase.SCANNING) camGap else null)
         main.post { onUi(ui) }
@@ -1304,6 +1334,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         const val MAX_PHOTOS = 400 // 残す枚数の安全上限（升目 61 × 6 = 366 なので通常は届かない。1 枚約 0.3 MB）
         /** 向きの升目（12×5、−30° より下を 1 つ）ごとに残す写真（v0.69.0：上限で止めず、ぶれの小さい写真と入れ替える） */
         const val PHOTO_PER_CELL = 6
+        const val RECENTER_SHARE = 0.08f // 距離に対する中心のずれ。0.08 ≒ 4.6°（升は 20〜30°）
         /** v0.90.0：鮮明さの判定（203355：ぼけた 8 枚が 0.35 未満、鮮明な写真は外れない） */
         const val SHARP_MIN_RATIO = 0.35f
         const val SHARP_REF_RATIO = 0.8f

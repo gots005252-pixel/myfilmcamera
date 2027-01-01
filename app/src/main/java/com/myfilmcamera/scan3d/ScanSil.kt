@@ -188,11 +188,6 @@ object ScanSil {
     const val HULL_MAX_GAP = 90.0; const val HULL_MAX_ODD = 0.25
     /** 向き [°] を 1 周に並べたときの、いちばん広い空き */
     fun widestGap(az: List<Double>): Double { if (az.isEmpty()) return 360.0; val a = az.sorted(); return a.indices.maxOf { if (it + 1 < a.size) a[it + 1] - a[it] else a[0] + 360 - a[it] } }
-    /**
-     * v0.131.0：切り抜きどうしが合っていれば、どの切り抜きも交わりを写した形とほぼ重なる。はみ出しが SPILL_OK を超えたら、手がかりが物の一部しか覆わず、
-     * 残りを背景と決めた写真が交わりを縮めている（無地でなめらかな物）。写った写真の RECUT_IN より多くが物とした升を「物かもしれない範囲」に足し、切り直す
-     */
-    const val SPILL_OK = 0.10f; const val RECUT = 4; const val RECUT_IN = 0.4f
     const val ROBUST_VOTES = 3
     const val ROBUST_FRAC = 0.15f
     const val GROW_TRIES = 6 // 確かな背景の帯を広げ直す最大の回数（1＝広げない）
@@ -268,12 +263,14 @@ object ScanSil {
     fun hull(init: BooleanArray, nx: Int, ny: Int, nz: Int, lo: IntArray, voxel: Float, imgs: List<ScanImg>, yMin: Int, threads: Int, extra: BooleanArray? = null): BooleanArray? {
         val pool = java.util.concurrent.Executors.newFixedThreadPool(max(1, threads))
         val prior = columnFill(init, nx, ny, nz, max(0, yMin)).also { pr -> extra?.let { e -> for (i in pr.indices) if (e[i]) pr[i] = true } }
-        fun cut() = imgs.map { im -> pool.submit<ByteArray?> { cutMask(im, project(init, nx, ny, nz, lo, voxel, im), project(prior, nx, ny, nz, lo, voxel, im)) } }.map { it.get() }
-        try {
-        var masks = cut()
+        val masks = try {
+            imgs.map { im -> pool.submit<ByteArray?> {
+                cutMask(im, project(init, nx, ny, nz, lo, voxel, im), project(prior, nx, ny, nz, lo, voxel, im))
+            } }.map { it.get() }
+        } finally { pool.shutdown() }
         // 手元の検証用（Harness が設定）：写真ごとの手がかり・範囲・切り抜き
         dumpHook?.let { hk -> for (k in imgs.indices) hk(k, imgs[k], project(init, nx, ny, nz, lo, voxel, imgs[k]), project(prior, nx, ny, nz, lo, voxel, imgs[k]), masks[k]) }
-        var full = imgs.indices.filter { masks[it] != null }
+        val full = imgs.indices.filter { masks[it] != null }
         if (full.size < MIN_FULL) { lastLog = "hull: full views ${full.size} < $MIN_FULL, not used"; return null }
         fun votes(use: List<Int>): Pair<ByteArray, ByteArray> {
         val out = ByteArray(nx * ny * nz); val inImg = ByteArray(nx * ny * nz)
@@ -292,21 +289,8 @@ object ScanSil {
         return out to inImg
         }
         // 1) 強めた条件の交わり 2) それと合わない切り抜きを外す 3) 残りで作り直す
-        fun core(v: Pair<ByteArray, ByteArray>) = BooleanArray(v.first.size) { (it / nx) % ny >= yMin && v.second[it] >= MIN_FULL && (v.first[it] < ROBUST_VOTES || v.first[it] < ROBUST_FRAC * v.second[it]) }
-        /** 切り抜きのうち、交わりを写した形からはみ出す割合（写真の中央値）。切り抜きどうしが合っていれば小さい */
-        fun spill(b: BooleanArray): Float = full.map { k -> val pr = project(b, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]!!; var a = 0; var o = 0; for (i in m.indices) if (m[i].toInt() == 1) { a++; if (pr[i].toInt() == 0) o++ }; if (a == 0) 1f else o.toFloat() / a }.sorted().let { it[it.size / 2] }
-        var v1 = votes(full); var robust = core(v1); var sp = spill(robust); var again = "spill %.3f".format(sp)
-        for (r in 0 until RECUT) {
-            if (sp <= SPILL_OK) break
-            for (i in prior.indices) if ((i / nx) % ny >= yMin && v1.second[i] >= MIN_FULL && v1.first[i] < (1 - RECUT_IN) * v1.second[i]) prior[i] = true
-            val m0 = masks; val f0 = full; val v0 = v1; val r0 = robust
-            masks = cut(); full = imgs.indices.filter { masks[it] != null }; if (full.size < MIN_FULL) { masks = m0; full = f0; break }
-            v1 = votes(full); robust = core(v1); val s1 = spill(robust); again += " -> %.3f".format(s1)
-            if (s1 >= sp) { masks = m0; full = f0; v1 = v0; robust = r0; break }
-            sp = s1
-        }
-        dumpHook?.let { hk -> if ("->" in again) for (k in imgs.indices) hk(k, imgs[k], project(init, nx, ny, nz, lo, voxel, imgs[k]), project(prior, nx, ny, nz, lo, voxel, imgs[k]), masks[k]) }
-        val (o1, i1) = v1
+        val (o1, i1) = votes(full)
+        val robust = BooleanArray(o1.size) { (it / nx) % ny >= yMin && i1[it] >= MIN_FULL && (o1[it] < ROBUST_VOTES || o1[it] < ROBUST_FRAC * i1[it]) }
         val good = full.filter { k ->
             val pr = project(robust, nx, ny, nz, lo, voxel, imgs[k]); val m = masks[k]!!
             var a = 0; var both = 0
@@ -320,34 +304,10 @@ object ScanSil {
         if (good.size < MIN_FULL) { lastLog = "hull: good views ${good.size} < $MIN_FULL, not used"; return null }
         val (out, inImg) = if (good.size == full.size) o1 to i1 else votes(good)
         val keep = BooleanArray(out.size) { (it / nx) % ny >= yMin && out[it] < VOTES && inImg[it] >= MIN_FULL }
-        lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }} $again"
+        lastLog = "hull: full views ${full.size} rejected ${full.size - good.size} init ${init.count { it }} kept ${keep.count { it }}"
         lastMasks = masks; lastGood = good
         return keep
-        } finally { pool.shutdown() }
     }
-
-    /**
-     * v0.131.0：削り過ぎを戻す。輪郭は上限だが、切り抜きの内側の画素には必ず物があるので下限にもなる。
-     * 場を before から f に削った升のうち、削ると RESTORE_VOTES 枚以上の写真で切り抜きの内側（縁 RESTORE_EDGE 画素を除く）が空になる升を before に戻す。戻した数を返す
-     */
-    fun restore(before: FloatArray, f: FloatArray, nn: IntArray, lo: IntArray, voxel: Float, imgs: List<ScanImg>): Int {
-        val masks = lastMasks ?: return 0; val good = lastGood ?: return 0; val nx = nn[0]; val ny = nn[1]
-        val cut = f.indices.filter { before[it] > 0f && f[it] <= 0f }.toIntArray(); if (cut.isEmpty() || masks.size != imgs.size) return 0
-        val solid = BooleanArray(f.size) { f[it] > 0f }; val votes = java.util.concurrent.atomic.AtomicIntegerArray(cut.size)
-        good.parallelStream().forEach { k -> val im = imgs[k]; val pr = project(solid, nx, ny, nn[2], lo, voxel, im); val m = morph(masks[k]!!, im.w, im.h, -RESTORE_EDGE); val c = FloatArray(3)
-            for ((j, id) in cut.withIndex()) { im.pose.toCam((id % nx + lo[0]) * voxel, (id / nx % ny + lo[1]) * voxel, (id / (nx * ny) + lo[2]) * voxel, c); if (c[2] <= 0.05f) continue
-                val u = Math.round(im.k.fx * c[0] / c[2] + im.k.cx - im.k.centerOffset); val v = Math.round(im.k.fy * c[1] / c[2] + im.k.cy - im.k.centerOffset)
-                if (u in 0 until im.w && v in 0 until im.h && m[v * im.w + u].toInt() == 1 && pr[v * im.w + u].toInt() == 0) votes.incrementAndGet(j) } }
-        // つながった塊ごとに決める：食い違う升が RESTORE_SHARE を超えれば、削った根拠（測った点）が誤りなので塊ごと戻す。少なければその升だけ
-        val at = java.util.HashMap<Int, Int>(cut.size * 2); for ((j, id) in cut.withIndex()) at[id] = j
-        val done = BooleanArray(cut.size); val q = IntArray(cut.size); var n = 0; val step = intArrayOf(1, -1, nx, -nx, nx * ny, -nx * ny)
-        for (s in cut.indices) { if (done[s]) continue; var head = 0; var tail = 0; q[tail++] = s; done[s] = true; var bad = 0
-            while (head < tail) { val j = q[head++]; if (votes[j] >= RESTORE_VOTES) bad++; for (d in step) at[cut[j] + d]?.let { if (!done[it]) { done[it] = true; q[tail++] = it } } }
-            if (bad == 0) continue; val all = bad > RESTORE_SHARE * tail
-            for (i in 0 until tail) if (all || votes[q[i]] >= RESTORE_VOTES) { f[cut[q[i]]] = before[cut[q[i]]]; n++ } }
-        return n
-    }
-    const val RESTORE_VOTES = 3; const val RESTORE_EDGE = 3; const val RESTORE_SHARE = 0.1f
 
     @Volatile var lastMasks: List<ByteArray?>? = null
     @Volatile var lastGood: List<Int>? = null

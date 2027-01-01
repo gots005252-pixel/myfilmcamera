@@ -48,7 +48,6 @@ object ScanCap {
     const val PC_MAXCUT_M = 0.012f
     const val PC_ANCHOR_MIN_M = 0.015f
     const val BA_MIN_ANGLE_DEG = 5.0
-    const val PLAIN_SHARE = 0.10f
     @Volatile var lastLog = ""
 
     /** 調整の 3D 点（2 枚以上で見え、視線の交わる角度が minAng 以上）。x, y, z の並び */
@@ -71,8 +70,6 @@ object ScanCap {
     class Samples(val v: FloatArray, val nrm: FloatArray, val d: FloatArray, val score: FloatArray, val second: FloatArray, val agree: IntArray, val tex: FloatArray) {
         val size get() = d.size
         fun good(i: Int) = score[i] > SCORE_MIN && agree[i] >= AGREE_MIN && score[i] - second[i] > MARGIN_MIN && tex[i] > TEX_MIN && !d[i].isNaN()
-        /** v0.132.0：無地の物。確かに見える点がごく一部だけのとき、その点は偶然の一致が多い（合成の置物：3 %、誤差の中央は点 1.7 mm・輪郭の形 0.5 mm）ので、削る根拠にしない。実物はリンゴ 64 %・岩 28 % */
-        val plain by lazy { (0 until size).count { good(it) } < PLAIN_SHARE * size }
         /** 確かな点の位置（面から d だけ内側） */
         fun point(i: Int, out: FloatArray) { for (c in 0..2) out[c] = v[i * 3 + c] - d[i] * nrm[i * 3 + c] }
     }
@@ -270,8 +267,7 @@ object ScanCap {
     }
 
     /** 上向きの面の高さの場で削る。戻り値：削った柱の数 */
-    fun heightCap(fl: FloatArray, lo: IntArray, nn: IntArray, voxel: Float, m: Mesh, st: Samples, floorY: Float, imgs: List<ScanImg>): Int {
-        if (st.plain) { lastLog += "plain: 実測で削らない\n"; return 0 }
+    fun heightCap(fl: FloatArray, lo: IntArray, nn: IntArray, voxel: Float, m: Mesh, st: Samples, floorY: Float): Int {
         val nx = nn[0]; val ny = nn[1]; val nz = nn[2]; val p = m.positions; val nrm = vertexNormals(m)
         val roof = (0 until m.vertexCount).filter { nrm[it * 3 + 1] > UP && p[it * 3 + 1] > floorY + 0.02f }
         if (roof.isEmpty()) return 0
@@ -289,7 +285,7 @@ object ScanCap {
         if (nq < 4) { lastLog += "roof: points $nq\n"; return 0 }
         val cell = ROOF_R_M; val grid = HashMap<Long, ArrayList<Int>>()
         for (i in 0 until nq) grid.getOrPut((floor(Q[i * 3] / cell).toLong() shl 32) or (floor(Q[i * 3 + 2] / cell).toLong() and 0xFFFFFFFFL)) { ArrayList() } += i
-        val before = fl.copyOf(); var capped = 0; val near = ArrayList<Int>()
+        var capped = 0; val near = ArrayList<Int>()
         for (iz in 0 until nz) for (ix in 0 until nx) {
             val x = (ix + lo[0]) * voxel; val z = (iz + lo[2]) * voxel
             roofAt(x, z) ?: continue
@@ -315,13 +311,12 @@ object ScanCap {
             for (iy in 0 until ny) { val y = (iy + lo[1]) * voxel; val cap = ((cc - y) * 1000 + CAP_MARGIN_MM).toFloat(); val id = (iz * ny + iy) * nx + ix; if (cap < fl[id]) { fl[id] = cap; any = true } }
             if (any) capped++
         }
-        lastLog += "roof: verts ${roof.size} points $nq columns capped $capped restored ${ScanSil.restore(before, fl, nn, lo, voxel, imgs)}\n"
+        lastLog += "roof: verts ${roof.size} points $nq columns capped $capped\n"
         return capped
     }
 
     /** 局所の平面で削る。pts：調整の 3D 点（x, y, z）。戻り値：使った平面の数 */
-    fun pointCap(fl: FloatArray, lo: IntArray, nn: IntArray, voxel: Float, m: Mesh, ba: FloatArray, st: Samples?, floorY: Float, imgs: List<ScanImg>): Int {
-        if (st?.plain == true) return 0
+    fun pointCap(fl: FloatArray, lo: IntArray, nn: IntArray, voxel: Float, m: Mesh, ba: FloatArray, st: Samples?, floorY: Float): Int {
         val nx = nn[0]; val ny = nn[1]; val nz = nn[2]; val p = m.positions; val nrm = vertexNormals(m); val nv = m.vertexCount
         val all = ArrayList<Float>(); val tmp = FloatArray(3)
         for (i in 0 until ba.size / 3) if (ba[i * 3 + 1] > floorY + 0.004f) { all += ba[i * 3]; all += ba[i * 3 + 1]; all += ba[i * 3 + 2] }
@@ -378,9 +373,9 @@ object ScanCap {
                 wsum[id] = (wsum[id] ?: 0f) + w; csum[id] = (csum[id] ?: 0f) + w * (-s * 1000 + CAP_MARGIN_MM)
             }
         }
-        val before = fl.copyOf(); var cut = 0
+        var cut = 0
         for ((id, w) in wsum) { if (w < 0.3f) continue; val cap = csum[id]!! / w; if (cap < fl[id]) { fl[id] = cap; cut++ } }
-        lastLog += "planes: points ${keep.size} anchors ${anchors.size} planes $planes voxels $cut restored ${ScanSil.restore(before, fl, nn, lo, voxel, imgs)}\n"
+        lastLog += "planes: points ${keep.size} anchors ${anchors.size} planes $planes voxels $cut\n"
         return planes
     }
 }

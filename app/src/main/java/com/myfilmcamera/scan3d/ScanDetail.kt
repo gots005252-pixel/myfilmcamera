@@ -20,10 +20,6 @@ object ScanDetail {
     var ROUNDS = listOf(doubleArrayOf(2.4, 3.0, 0.8), doubleArrayOf(1.2, 2.0, 0.4), doubleArrayOf(0.6, 1.4, 0.4))
     const val MAX_TRIS = 80000   // これより多ければ分けない（スマホのメモリと時間）
 
-    /** v0.132.0：1 回目に測れた頂点がこれより少なければ無地とみなし、測り直しをやめて fair でならす（合成の置物 0 %、実物はリンゴ・岩・水飲み場 55〜74 %） */
-    const val PLAIN = 0.05f
-    const val FAIR_KEEP = 1e-3; const val FAIR_MAX = 0.6f   // 元の形に留める強さ（小さいほど広くならす）、動かす上限 [格子]
-
     class View(val g: ByteArray, val w: Int, val h: Int, val k: Intrinsics, val pose: Pose)
     fun view(im: ScanImg) = View(ByteArray(im.gray.size) { im.gray[it].coerceIn(0f, 255f).toInt().toByte() }, im.w, im.h, im.k, im.pose)
 
@@ -39,19 +35,6 @@ object ScanDetail {
         val f = IntArray(F.size * 4); for (t in 0 until F.size / 3) { val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]; val x = mid(a, b); val y = mid(b, c); val z = mid(c, a); intArrayOf(a, x, z, x, b, y, z, y, c, x, y, z).copyInto(f, t * 12) }
         val n = nv + add.size; val p = m.positions.copyOf(n * 3); for ((i, k) in add.withIndex()) { val a = (k shr 32).toInt(); val b = (k and 0xFFFFFFFFL).toInt(); for (c in 0..2) p[(nv + i) * 3 + c] = (p[a * 3 + c] + p[b * 3 + c]) / 2 }
         return Mesh(p, FloatArray(n * 3), IntArray(n) { if (it < nv) m.colors[it] else m.colors[(add[it - nv] shr 32).toInt()] }, FloatArray(n) { if (it < nv) m.weights[it] else m.weights[(add[it - nv] shr 32).toInt()] }, f) }
-
-    /** 無地の面の連続面：曲がり方の変化が一番小さい面（薄板）を、元の形から FAIR_MAX 格子以内で当てる。|L x|² + FAIR_KEEP |x − 元|² の最小（共役勾配法） */
-    fun fair(m: Mesh, nb: Array<IntArray>, step: Float) {
-        val p = m.positions; val nv = m.vertexCount; val deg = DoubleArray(nv) { max(1, nb[it].size).toDouble() }; val y = DoubleArray(nv)
-        fun mul(x: DoubleArray, o: DoubleArray) { for (v in 0 until nv) { var s = 0.0; for (q in nb[v]) s += x[q]; y[v] = s / deg[v] - x[v] }   // y = L x、o = Lᵀ y + FAIR_KEEP x
-            for (v in 0 until nv) { var s = 0.0; for (q in nb[v]) s += y[q] / deg[q]; o[v] = s - y[v] + FAIR_KEEP * x[v] } }
-        val d = Array(3) { DoubleArray(nv) }; val r = DoubleArray(nv); val z = DoubleArray(nv); val a = DoubleArray(nv)
-        for (c in 0..2) { val x = d[c]   // 動きを未知数にする：A d = −LᵀL 元
-            for (v in 0 until nv) z[v] = p[v * 3 + c].toDouble(); mul(z, r); for (v in 0 until nv) { r[v] = FAIR_KEEP * z[v] - r[v]; z[v] = r[v] }
-            var rr = r.sumOf { it * it }; val end = rr * 1e-8; var it = 0
-            while (rr > end && it++ < 500) { mul(z, a); var za = 0.0; for (v in 0 until nv) za += z[v] * a[v]; val al = rr / za; var r2 = 0.0; for (v in 0 until nv) { x[v] += al * z[v]; r[v] -= al * a[v]; r2 += r[v] * r[v] }; val be = r2 / rr; rr = r2; for (v in 0 until nv) z[v] = r[v] + be * z[v] } }
-        for (v in 0 until nv) { val l = sqrt(d[0][v] * d[0][v] + d[1][v] * d[1][v] + d[2][v] * d[2][v]); val s = min(1.0, FAIR_MAX * step / max(l, 1e-12)); for (c in 0..2) p[v * 3 + c] += (d[c][v] * s).toFloat() }
-    }
 
     /** m の頂点を動かした面を返す（m 自身も動く）。step は格子の大きさ [m]、low は隠れの判定に使う小さな写真（views と同じ順） */
     fun run(m0: Mesh, views: List<View>, low: List<ScanImg>, step: Float, threads: Int, log: StringBuilder, progress: (Int, Int) -> Unit = { _, _ -> }): Mesh {
@@ -99,7 +82,6 @@ object ScanDetail {
                     val den = sc[b - 1] - 2 * sc[b] + sc[b + 1]; meas[v] = -half + (b + if (den < -1e-6f) (0.5f * (sc[b - 1] - sc[b + 1]) / den).coerceIn(-0.5f, 0.5f) else 0f) * ds
                     wt[v] = (sc[b] - 0.5f) * 2 }
                 progress(ri * 100 + min(99, done.addAndGet(ch) * 100 / nv), ROUNDS.size * 100) } }.forEach { it.get() }
-            if (ri == 0) { val n = wt.count { it > 0 }; if (n < PLAIN * nv) { fair(m, nb, step); log.append("無地：測れた頂点 %.1f%% → 測り直さず連続面でならす\n".format(100.0 * n / nv)); break } }
             // まわりの測定値の中央から大きく外れた値を捨てる
             val w2 = wt.copyOf(); for (v in 0 until nv) { if (wt[v] <= 0f) continue; val o = nb[v].filter { wt[it] > 0f }.map { meas[it] }.sorted(); if (o.size < 3 || abs(meas[v] - o[o.size / 2]) > 0.35f * half) w2[v] = 0f }
             val d = FloatArray(nv); val lam = rd[2].toFloat()

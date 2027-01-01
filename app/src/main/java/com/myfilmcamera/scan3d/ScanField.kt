@@ -134,8 +134,8 @@ object ScanField {
      * 高さの層ごとに（上下 3 層の点で）水平の凸包を作って、その内側を印す。黒い面のように深度の取れない面も、
      * 縁が取れていれば凸包の内側として穴埋めできる。背景の切れ端は物とつながらないので凸包を広げない
      */
-    fun sliceHull(seeds: BooleanArray, nx: Int, ny: Int, nz: Int, y0: Int, /** v0.133.0：一番大きな塊だけでなく、これ以上の升の塊をそれぞれ別の凸包で残す（0＝一番大きな塊だけ） */ minPart: Int = 0): BooleanArray {
-        val lab = IntArray(seeds.size); val queue = IntArray(seeds.size); var best = 0; var bestSize = 0; var next = 0; val parts = ArrayList<IntArray>()
+    fun sliceHull(seeds: BooleanArray, nx: Int, ny: Int, nz: Int, y0: Int): BooleanArray {
+        val lab = IntArray(seeds.size); val queue = IntArray(seeds.size); var best = 0; var bestSize = 0; var next = 0
         for (s0 in seeds.indices) {
             if (!seeds[s0] || lab[s0] != 0 || (s0 / nx) % ny < y0) continue
             next++; var head = 0; var tail = 0; queue[tail++] = s0; lab[s0] = next
@@ -148,15 +148,12 @@ object ScanField {
                     if (seeds[q] && lab[q] == 0) { lab[q] = next; queue[tail++] = q }
                 }
             }
-            if (minPart > 0 && tail >= minPart) parts += queue.copyOf(tail)
             if (tail > bestSize) { bestSize = tail; best = next }
         }
         val out = BooleanArray(seeds.size)
         if (best == 0) return out
-        if (minPart == 0) parts += seeds.indices.filter { lab[it] == best }.toIntArray()
-        for (part in parts) {
         val layers = Array(ny) { ArrayList<Long>() }
-        for (id in part) { val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny); layers[y] += (x.toLong() shl 32) or z.toLong() }
+        for (id in seeds.indices) if (lab[id] == best) { val x = id % nx; val y = (id / nx) % ny; val z = id / (nx * ny); layers[y] += (x.toLong() shl 32) or z.toLong() }
         for (y in y0 until ny) {
             val pts = ArrayList<Long>()
             for (yy in max(y0, y - 3)..min(ny - 1, y + 3)) pts += layers[yy]
@@ -180,12 +177,9 @@ object ScanField {
                 }
                 if (inside) out[(z * ny + y) * nx + x] = true
             }
-        } }
+        }
         return out
     }
-
-    /** 物の選び出し（[ScanObject]）が済んでいるときに残す塊の大きさ [升]。細い茎でつながりの切れた花を捨てない */
-    const val MIN_PART = 30
 
     /** 輪郭の内側で空とみなす、深度の取れた視線で空いた割合 [%]（10 と 50 を比べ、10 の方がウーファーのくぼみが残り、床の板も出なかった） */
     const val FREE_HULL_PCT = 10
@@ -282,7 +276,7 @@ object ScanField {
             val l = t.local(i, j, kk)
             if (blk.weight[l] >= ScanParams.EXTRACT_MIN_WEIGHT && abs(blk.dist[l]) < 0.5f) seeds0[(z * ny + y) * nx + x] = true
         }
-        val hull = sliceHull(seeds0, nx, ny, nz, max(0, ((floorY + 0.008f) / t.voxel).toInt() - lo[1]), if (body == null) 0 else MIN_PART)
+        val hull = sliceHull(seeds0, nx, ny, nz, max(0, ((floorY + 0.008f) / t.voxel).toInt() - lo[1]))
         // 中身は輪郭の内側だけ。外の「見通せなかった空間」は物ではない（そこを中身にすると、その縁が幕になる）
         val solid0 = BooleanArray(occ.size) { hull[it] && occ[it].toInt() != 0 }
         // v0.64.0：静止画の輪郭で削る（物が全部写った写真が足りなければ使わない）
@@ -304,10 +298,7 @@ object ScanField {
                 return writeSolid(t, vh, lo, n)
             }
         }
-        val why = ScanSil.lastLog
-        // v0.133.0：手がかりには測れた面も入れる。床につながる中身だけだと、宙に浮いた花が「物の外」の背景になり、写真の輪郭で全部消えていた
-        val solid = ScanSil.carve(if (body == null) solid0 else BooleanArray(occ.size) { solid0[it] || seenObj[it] }, seenObj, nx, ny, nz, lo, t.voxel, imgs, threads)?.let { k -> BooleanArray(k.size) { k[it] && solid0[it] } } ?: solid0
-        ScanSil.lastLog = why + "\n" + ScanSil.lastLog
+        val solid = ScanSil.carve(solid0, seenObj, nx, ny, nz, lo, t.voxel, imgs, threads) ?: solid0
         // 輪郭の外の、確かめた面（背景の切れ端・飛び出した雑音・物の根元に付いた床）を消す。床そのもの（floorY + 3 mm より下）は残す
         ScanSil.lastVotes?.let { votes ->
             val yMin = ((floorY + 0.003f) / t.voxel).toInt() - lo[1]
