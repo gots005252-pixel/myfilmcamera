@@ -82,7 +82,7 @@ internal object ScanGround {
         fun flat(i: Int) = tot[i] >= 400 && hit[i] > MIN_AGREE * tot[i]
         /** カメラ t から点 x を通る視線が地面に着く区画。着かなければ −1 */
         fun beyond(t: FloatArray, x: DoubleArray): Int { val dx = x[0] - t[0]; val dy = x[1] - t[1]; val dz = x[2] - t[2]; val den = dy - pl[0] * dx - pl[1] * dz; if (den > -1e-6) return -1; val k = -(t[1] - pl[0] * t[0] - pl[1] * t[2] - pl[2]) / den; return if (k < 1) -1 else id(t[0] + k * dx, t[2] + k * dz) } }
-    private class Look(val w: Int, val h: Int, val k: Intrinsics, val pose: Pose) { val near = java.util.BitSet(w * h); val sure = java.util.BitSet(w * h); val tex = java.util.BitSet(w * h); var hue: java.util.BitSet? = null
+    private class Look(val w: Int, val h: Int, val k: Intrinsics, val pose: Pose) { val near = java.util.BitSet(w * h); val sure = java.util.BitSet(w * h); val tex = java.util.BitSet(w * h); var hue: ScanHue.Mask? = null
         /** 点の写る画素。写らなければ −1 */
         fun px(x: Float, y: Float, z: Float, c: FloatArray): Int { pose.toCam(x, y, z, c); if (c[2] < 0.05f) return -1; val u = Math.round(k.fx * c[0] / c[2] + k.cx - k.centerOffset); val v = Math.round(k.fy * c[1] / c[2] + k.cy - k.centerOffset); return if (u < 0 || v < 0 || u >= w || v >= h) -1 else v * w + u } }
 
@@ -90,7 +90,7 @@ internal object ScanGround {
      * 地面の証拠。v0.120.0：1 回だけ作り、すき間を空ける処理と、回転体の検査（against・leftover）の両方で使う。
      * 同じ証拠で決めるので、片方が空けた所をもう片方が埋めることがない
      */
-    class Seen private constructor(private val looks: List<Look?>, private val floor: Floor, private val threads: Int, val log: String) {
+    class Seen private constructor(private val looks: List<Look?>, private val floor: Floor, private val threads: Int, private val hueNeed: Double, val log: String) {
         companion object {
             /** load：歪みを除いた写真（960 幅前後） */
             fun of(count: Int, load: (Int) -> ScanImg?, pl: DoubleArray, center: FloatArray, threads: Int, obs: List<FloatArray>? = null, size: Float = 0f, rise: Float = 0f): Seen = pool(threads) { par ->
@@ -103,9 +103,9 @@ internal object ScanGround {
                         o[v * g + u] = bi(im.gray, im.w, a, b).toInt().coerceIn(1, 255).toByte() } }; o }.map { it as ByteArray }
                 val ref = FloatArray(g * g); val h = IntArray(lay.size); for (q in ref.indices) { var m = 0; for (l in lay) { val v = l[q].toInt() and 255; if (v > 0) h[m++] = v }; if (m >= MIN_SAMPLES) { java.util.Arrays.sort(h, 0, m); ref[q] = h[m / 2].toFloat() } }
                 // 2) 写真ごとに地面の画素を決める
-                val hue = if (obs == null || System.getProperty("s3d.hue") == "0") null else ScanHue.of(par(obs.indices.toList()) { i -> load(i as Int)?.let { ScanHue.sample(it, obs[i], center, size, pl, rise) } }.map { it as ScanHue.Sample? })
-                val fl = Floor(x0, z0, pl); val looks = par((0 until count).toList()) { i -> load(i as Int)?.let { im -> look(im, ref, g, x0, z0, pl, fl).also { l -> hue?.let { l.hue = it.back(i, im) } } } }.map { it as Look? }
-                Seen(looks, fl, threads, "地面の見える視線：見本 %.2f 平らな区画 %.2f 地面の画素 %.0f/枚\n".format(ref.count { it > 0 }.toFloat() / ref.size, fl.tot.indices.count { fl.flat(it) }.toFloat() / max(1, fl.tot.count { it >= 400 }), looks.sumOf { (it?.near?.cardinality() ?: 0).toDouble() } / max(1, count)) + (hue?.log ?: "")) }
+                val hue = if (obs == null || System.getProperty("s3d.hue") == "0") null else ScanHue.Model(obs, center, size, pl, rise).takeIf { it.build({ l, f -> par(l) { i -> f(i as Int) } }) { i -> load(i) } }
+                val fl = Floor(x0, z0, pl); val looks = par((0 until count).toList()) { i -> load(i as Int)?.let { im -> look(im, ref, g, x0, z0, pl, fl).also { l -> hue?.let { l.hue = it.mask(i, im) } } } }.map { it as Look? }
+                Seen(looks, fl, threads, if (hue == null || hue.wrong > ScanHue.MAX_WRONG) 9.0 else (System.getProperty("s3d.hshare")?.toDouble() ?: max(ScanHue.SHARE, hue.wrong - ScanHue.STRAY)), "地面の見える視線：見本 %.2f 平らな区画 %.2f 地面の画素 %.0f/枚\n".format(ref.count { it > 0 }.toFloat() / ref.size, fl.tot.indices.count { fl.flat(it) }.toFloat() / max(1, fl.tot.count { it >= 400 }), looks.sumOf { (it?.near?.cardinality() ?: 0).toDouble() } / max(1, count)) + (if (hue == null) "" else "床の色の見分け：床の画素 %.0f/枚 物の点の誤り %.0f%%%s\n".format(looks.sumOf { (it?.hue?.see?.cardinality() ?: 0).toDouble() } / max(1, count), 100 * hue.wrong, if (hue.wrong > ScanHue.MAX_WRONG) " → 使わない" else ""))) }
             private fun <T> pool(threads: Int, f: ((List<Any>, (Any) -> Any?) -> List<Any?>) -> T): T { val p = Executors.newFixedThreadPool(max(1, threads)); try { return f { l, g -> l.map { i -> p.submit(Callable { g(i) }) }.map { it.get() } } } finally { p.shutdownNow() } }
         }
 
@@ -121,10 +121,10 @@ internal object ScanGround {
             val votes = ByteArray(ids.size); val seen = ByteArray(ids.size); val hv = ByteArray(ids.size); val hs = ByteArray(ids.size)   // 地面が見えた写真と、地面かどうか判定できた写真の数
             par(looks.filterNotNull()) { l -> val im = l as Look; val c = FloatArray(3); val hit = IntArrayList(); val can = IntArrayList(); val hh = IntArrayList(); val hc = IntArrayList(); val ex = cover(im, cyls)
                 for (q in ids.indices) { val id = ids[q]; if (zone[q].toInt() == 2) continue; val i = im.px((id % nx + lo[0]) * voxel, (id / nx % ny + lo[1]) * voxel, (id / (nx * ny) + lo[2]) * voxel, c); if (i < 0 || ex != null && ex[i]) continue
-                    im.hue?.let { hc.add(q); if (it[i]) hh.add(q) }
+                    im.hue?.let { if (it.can[i]) { hc.add(q); if (it.see[i]) hh.add(q) } }
                     if (im.tex[i]) can.add(q); if (if (zone[q].toInt() == 1) im.near[i] else im.sure[i]) hit.add(q) }
                 synchronized(votes) { for (k in 0 until can.size) if (seen[can[k]] < 100) seen[can[k]]++; for (k in 0 until hit.size) if (votes[hit[k]] < 100) votes[hit[k]]++; for (k in 0 until hc.size) if (hs[hc[k]] < 100) hs[hc[k]]++; for (k in 0 until hh.size) if (hv[hh[k]] < 100) hv[hh[k]]++ } }
-            val cut = IntArrayList(); var near = 0; for (q in ids.indices) if (votes[q] >= VOTES && (zone[q].toInt() == 1 || votes[q] >= SHARE * seen[q]) || hv[q] >= ScanHue.VOTES && hv[q] >= ScanHue.SHARE * hs[q]) { occ[ids[q]] = 0; cut.add(ids[q]); if (zone[q].toInt() == 1) near++ }
+            val cut = IntArrayList(); var near = 0; for (q in ids.indices) if (votes[q] >= VOTES && (zone[q].toInt() == 1 || votes[q] >= SHARE * seen[q]) || hv[q] >= ScanHue.VOTES && hv[q] >= hueNeed * hs[q]) { occ[ids[q]] = 0; cut.add(ids[q]); if (zone[q].toInt() == 1) near++ }
             out.append("空けた升 ${cut.size}（円柱のまわり $near）/ ${ids.size}\n"); IntArray(cut.size) { cut[it] } }
 
         /** 積み上げの面の内側のうち、空いていると分かった升を外側にする（輪郭の交わりを使わないとき。枝・葉の間に張った床の色の膜を外す） */

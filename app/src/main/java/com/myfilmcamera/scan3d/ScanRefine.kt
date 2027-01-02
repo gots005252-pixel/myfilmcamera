@@ -35,7 +35,7 @@ object ScanRefine {
         /** v0.125.0：写真ごとの、見えている特徴点（x, y, z の並び）。奥行きを探す範囲に使う（[ScanDepth]） */
         val viewPoints: List<FloatArray>? = null,
         /** v0.125.0：利用者が囲った箱の中心と一辺。この真ん中の物だけを残す（[ScanObject]） */
-        val focus: FloatArray? = null, val focusSize: Float = 0f,
+        val focus: FloatArray? = null, val focusSize: Float = 0f, /** 床のでこぼこ・敷物の高さ（これより下は物の根元だけ残す）。0 なら点から決める */ val rise: Float = 0f,
         val planes: Int = 64,
         val radius: Int = 3,
         val neighbors: Int = 4,
@@ -116,7 +116,7 @@ object ScanRefine {
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         // v0.125.0：囲った箱の真ん中の物だけを残す。まわりの砂利・看板は、ここで面・中身・「物かもしれない範囲」から外す
-        val only = if (o.focus == null || System.getProperty("s3d.object") == "0") null else ScanObject.mask(t, t.lo, n, o.focus, o.focusSize, floorY, ScanObject.rough(o.capPoints, floorY), log)
+        val only = if (o.focus == null || System.getProperty("s3d.object") == "0") null else ScanObject.mask(t, t.lo, n, o.focus, o.focusSize, floorY, if (o.rise > 0) o.rise else ScanObject.rough(o.capPoints, floorY), log)
         val others = only?.others(t, t.lo, n)
         only?.let { k -> for (i in k.surf.indices) if (!k.surf[i]) { val x = i % n[0] + t.lo[0]; val y = i / n[0] % n[1] + t.lo[1]; val z = i / (n[0] * n[1]) + t.lo[2]; t.find(x, y, z)?.let { b -> b.weight[t.local(x, y, z)] = 0f } } }
         val seenSurface = ScanField.measured(t, t.lo, n)
@@ -150,7 +150,10 @@ object ScanRefine {
                     ScanField.writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY, imgs) }
                     fused = System.getProperty("s3d.fuse") != "0" && ScanField.fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
-                    clearField(fe); ScanField.writeField(t, fe, lo, nn)
+                    clearField(fe)
+                    // 実測で足した面にも、床の見える所を反映する（枝の間の膜は測った奥行きのにじみで戻ってくる）
+                    if (fused && ground != null && System.getProperty("s3d.hue") != "0") { ground.clear(ByteArray(fe.size) { if (fe[it] > 0f) 1 else 0 }, lo, nn, t.voxel, cyls, keep, log).forEach { fe[it] = min(fe[it], -0.7f * t.voxel * 1000f) }; lap("ground fused") }
+                    ScanField.writeField(t, fe, lo, nn)
                     // v0.129.0：測れていない面のうち、写真どうしで色がそろわない所（葉・枝の間の膜）を外す
                     if (fused && System.getProperty("s3d.peel") != "0" && ScanPeel.run(fe, lo, nn, t.voxel, floorY, imgs, o.threads, { seenSurface.w[it] >= 15 && seenSurface.dist[it] < 100 }, others, if (!fine || System.getProperty("s3d.thru") == "0") null else ScanPeel.Through(dimg, depths, floorY, center)) { ScanField.writeField(t, fe, lo, nn); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) } > 0) ScanField.writeField(t, fe, lo, nn)
                     if (fused) lap(ScanPeel.lastLog)

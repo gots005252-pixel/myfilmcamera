@@ -280,7 +280,7 @@ object ScanFinish {
 
         // 3.4) 床と、写真の輪郭（960 幅。空きが少なければ 640）。外形・部品・回転体の検出で同じ物を使い回す
         val fl = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY, sigma)
-        var floorY = fl?.y ?: inp.tableY; val layer = fl?.layer ?: 0f; val rise = ScanObject.rough(xyz, floorY)
+        var floorY = fl?.y ?: inp.tableY; val layer = fl?.layer ?: 0f; val rise = if (layer > 0) layer + ScanFloor.CUT_ABOVE_M else ScanObject.rough(xyz, floorY)   // 敷物の点が多いと、でこぼこが 30 mm と出て器の下が切れた
         shapeLog.append("点の等級：1 級 ${sigma.count { it <= ScanGrade.G1_M }} 2 級 ${sigma.count { it > ScanGrade.G1_M && it <= ScanGrade.G2_M }} 3 級 ${sigma.count { it > ScanGrade.G2_M }}\n")
         // 3.5) 親を先に：外形が直方体なら式で決める（v0.114.0）。深度・積み上げ・輪郭の交わりと、静止画の補正は要らなくなる
         val outer = if (seen == null || System.getProperty("s3d.outer") == "0") null else try { ScanOuter.find(xyz, inp.boxCenter, inp.boxSize, floorY, seen, shapeLog)?.let { ScanBox.of(it) } } catch (e: OutOfMemoryError) { System.gc(); null }
@@ -366,7 +366,7 @@ object ScanFinish {
         val texPaint: (Int) -> ScanImg? = { i -> load(i, false, 1) }
         val r = if (outer != null) ScanRefine.runBox(outer, seen!!, imgs, bc, bs, ck.width.toFloat() / refW, texPaint, { i -> load(i, false, 2) }, min(threads, 4), progress)
             else if (lathe != null && !mixed) ScanRefine.paint(lathe!!.mesh, lathe!!.patches, lathe!!.clear, imgs, inp.boxCenter, inp.boxSize, ck.width.toFloat() / refW, texPaint, min(threads, 4), progress) else ScanRefine.run(imgs, bc, bs, floorY,
-            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanGrade.upper(xyz, sigma, inp.boxSize), surePoints = ScanGrade.sure(xyz, sigma), viewPoints = obs3d.map { o -> FloatArray(o.size / 4 * 3) { o[it / 3 * 4 + 1 + it % 3] } }, focus = inp.boxCenter, focusSize = inp.boxSize),
+            ScanRefine.Options(prior = shape, threads = min(threads, 4), capPoints = ScanGrade.upper(xyz, sigma, inp.boxSize), surePoints = ScanGrade.sure(xyz, sigma), viewPoints = obs3d.map { o -> FloatArray(o.size / 4 * 3) { o[it / 3 * 4 + 1 + it % 3] } }, focus = inp.boxCenter, rise = if (layer > 0) rise else 0f, focusSize = inp.boxSize),
             hiW.toFloat() / refW, texHi, ScanKrig.controlPoints(obs3d, ba.pos, ba.fx), progress, texPaint,
             { i -> if (stillOk(i)) load(i, true, 2 * stillSample(i)) else load(i, false, 2) }, { i -> load(i, false, 2) }, cyls, ground, lathe)
         val segCounts = inp.photos.groupingBy { it.segment }.eachCount().toSortedMap()
