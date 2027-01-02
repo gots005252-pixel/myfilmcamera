@@ -10,7 +10,9 @@ import android.os.Looper
 import android.provider.MediaStore
 import com.google.ar.core.Anchor
 import com.google.ar.core.Camera
+import com.google.ar.core.DepthPoint
 import com.google.ar.core.Plane
+import com.google.ar.core.Point
 import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.ImageMetadata
@@ -97,7 +99,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun refreshUi() = push(true)
 
     fun attachSession(s: Session) {
-        if (session !== s) { anchor = null; session = s }
+        // 箱はアンカーと組。アンカーを捨てるなら箱も捨てる（残すと「開始」できるのに何も撮れない）
+        if (session !== s) { anchor = null; boxBottom = null; if (phase == Phase.READY) phase = Phase.AIM; session = s }
     }
 
     val params = ScanParams.OBJECT
@@ -277,13 +280,15 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     /** 保存したスキャンを開いて見る */
     fun openSaved(uri: android.net.Uri) {
-        if (phase != Phase.AIM && phase != Phase.READY) return
+        if ((phase != Phase.AIM && phase != Phase.READY) || starting) return
+        starting = true // 読み込みの途中で「開始」すると、撮影中に表示の画面へ切り替わる
         worker.execute {
             try {
                 val (m, tex) = ScanLibrary.load(context, uri)
                 showModel(m, tex); viewing = true; phase = Phase.VIEW
                 dims = null; triangles = m.triangleCount; message = null
             } catch (e: Throwable) { message = "開けませんでした：${e.message}" }
+            starting = false
             push(true)
         }
     }
@@ -291,7 +296,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun closeView() {
         if (phase != Phase.VIEW) return
         viewing = false; showModel(null); triangles = 0
-        phase = if (boxBottom != null) Phase.READY else Phase.AIM
+        phase = idle()
         push(true)
     }
 
@@ -299,17 +304,19 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         if (viewing) { zoom = (zoom * f).coerceIn(0.3f, 6f); return }
         if (phase != Phase.AIM && phase != Phase.READY) return
         boxSize = params.clampBox(boxSize * f)
-        boxBottom?.let { boxBottom = floatArrayOf(it[0], tableY - margin(), it[2]) }
+        boxBottom?.let { boxBottom = floatArrayOf(it[0], -margin(), it[2]) } // 机はアンカーの高さ（tableY は前の仕上げの値が残る）
         push(true)
     }
 
     @Volatile private var starting = false
+    private fun idle() = if (boxBottom != null) Phase.READY else Phase.AIM
     fun start() {
         val b = boxBottom ?: run { say("対象を置いた面をタップして、範囲の箱を置いてください"); return }
         if (phase != Phase.READY || starting) return
         val size = boxSize
         val center = floatArrayOf(b[0], b[1] + size / 2, b[2])
         message = null
+        tableY = 0f // 前の仕上げで見つけた床を次の撮影へ持ち越さない
         // v0.79.1：先に全部を初期化し、最後に SCANNING にする（旧：先に SCANNING にしたため、GL スレッドが古い selector・coverage や
         // 消している途中の seen を使い、diag も書き込み中に 0 に戻していた）
         skip = BooleanArray(skip.size)
@@ -320,7 +327,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         newPoints = null; pointsChanged = true
         startRec()
         liveView = null; live = null; liveExec.execute { liveMap.reset() }
-        surfDraw = null; surfText = ""; surfExec.execute { surf.reset() }
+        surfDraw = null; surfText = ""; surfExec.execute { surf.reset(); surfHist.clear(); surfHistAt = 0 }
         forms.reset(); formShow = null; formRound++
         starting = true
         worker.execute {
@@ -378,7 +385,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 // 撮影に戻る。TSDF と写真は仕上げで置き換わる前のまま（置き換えは仕上げが成功したときだけ）
                 cancelBuild = false
                 viewing = false; showModel(null); textured = null
-                phase = Phase.SCANNING; message = "仕上げを中止しました。続けて撮れます"
+                phase = Phase.SCANNING
+                message = if (anchor != null) "仕上げを中止しました。続けて撮れます" else "仕上げを中止しました。画面を開き直したので撮り足せません（停止して作り直すか、破棄）"
                 push(true)
                 ScanWorkService.finish(context, "", false)
                 marker().delete()
@@ -389,9 +397,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             cancelBuild = false // 仕上げ後に押された中止は無視（形はもう置き換わっている）
             if (!visible) {
                 // 裏で仕上がったときは自動で保存する（v0.63.3）。保存前の仕上がりをメモリに置いたままだと、アプリが終了されたときに失われる
-                val msg = try { "裏で仕上げたので自動で保存しました：" + store() } catch (e: Throwable) { diag.error(e); "自動の保存に失敗しました：${e.message}" }
-                resetOnWorker(); viewing = false; showModel(null)
-                phase = Phase.READY; message = msg
+                var saved = true
+                val msg = try { "裏で仕上げたので自動で保存しました：" + store() } catch (e: Throwable) { saved = false; diag.error(e); "自動の保存に失敗しました：${e.message}" }
+                // 保存できなかったら写真と形は捨てない（PREVIEW に残して、もう一度保存できる）
+                if (saved) { resetOnWorker(); viewing = false; showModel(null) }
+                phase = if (saved) idle() else Phase.PREVIEW; message = msg
                 push(true)
                 ScanWorkService.finish(context, msg + "（「保存したものを見る」で開けます）", true)
             } else {
@@ -423,11 +433,11 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         ScanWorkService.start(context, "3D モデルを保存しています")
         ScanWorkService.clearResult(context)
         worker.execute {
-            val msg = try { "保存しました：" + store() } catch (e: Throwable) { diag.error(e); "保存できませんでした：${e.message}" }
-            ScanWorkService.finish(context, msg, false)
-            resetOnWorker()
-            viewing = false; showModel(null)
-            phase = Phase.READY
+            var saved = true
+            val msg = try { "保存しました：" + store() } catch (e: Throwable) { saved = false; diag.error(e); "保存できませんでした（もう一度保存できます）：${e.message}" }
+            ScanWorkService.finish(context, msg, !saved && !visible)
+            if (saved) { resetOnWorker(); viewing = false; showModel(null) }
+            phase = if (saved) idle() else Phase.PREVIEW
             message = msg
             push(true)
         }
@@ -436,7 +446,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     fun discard() {
         if (phase != Phase.PREVIEW && phase != Phase.SCANNING) return
         stopRec()
-        worker.execute { resetOnWorker(); viewing = false; showModel(null); phase = Phase.READY; message = "破棄しました"; push(true) }
+        worker.execute { resetOnWorker(); viewing = false; showModel(null); phase = idle(); message = "破棄しました"; push(true) }
     }
 
     /**
@@ -568,6 +578,12 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private class SurfDraw(val seg: FloatArray, val curved: BooleanArray)
     @Volatile private var surfDraw: SurfDraw? = null
     @Volatile private var surfText = ""
+    private val surfHist = ArrayList<String>(); private var surfHistAt = 0   // surfExec だけが触る
+
+    /** 撮影中に見いだした面・形の記録（live.json）。曲面を持つ surfExec で作る。何も無ければ null */
+    private fun liveJson(): String? = try {
+        surfExec.submit(java.util.concurrent.Callable { ScanLiveDump.json(surf.surfs, surf.confirmed(), surf.spines, live, formShow?.forms, surfHist, tableY) }).get()
+    } catch (e: Exception) { diag.error(e); null }
 
     private fun fitSurfaces(m: Mesh, t: Tsdf) {
         if (!surfBusy.compareAndSet(false, true)) return
@@ -581,6 +597,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
                 val seg = FloatArray(good.sumOf { it.grid.size }); val cv = BooleanArray(seg.size / 9); var o = 0
                 for (g in good) { g.grid.copyInto(seg, o); cv.fill(g.type != ScanSurf.Type.PLANE, o / 9, (o + g.grid.size) / 9); o += g.grid.size }
                 if (phase == Phase.SCANNING) surfDraw = SurfDraw(seg, cv)
+                // 途中の様子（写真 HIST_STEP 枚ごと）。次の向きを決める案を手元で試すため
+                val n = photoCount.get()
+                if (n >= surfHistAt && surfHist.size < HIST_MAX) { surfHistAt = n + HIST_STEP; surfHist += ScanLiveDump.snapshot(n, surf.confirmed(), lv, formShow?.forms) }
                 val took = (System.nanoTime() - t0) / 1_000_000; diag.surf(took)
                 surfText = "# surf 所要 $took ms（種類 点数 回数 残り[mm] 原点 軸 係数）\n" + surf.surfs.joinToString("\n") { g ->
                     "surf ${g.type}${if (g.face) "*" else ""} ${g.n} ${g.hits} %.2f ".format(java.util.Locale.US, g.rms * 1000) + (g.o + g.ez + g.c).joinToString(" ") { "%.5f".format(java.util.Locale.US, it) } }
@@ -834,7 +853,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         } else if (phase == Phase.SCANNING) {
             if (lostSinceNs == 0L) lostSinceNs = System.nanoTime(); freeFocus(frame.timestamp / 1_000_000)
             verdict = ScanGuide.Verdict.NOT_TRACKING
-            diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
+            if (fresh) diag.verdict(ScanGuide.Verdict.NOT_TRACKING)
+            if (fresh && tracking) diag.lost("ANCHOR_" + (a?.trackingState?.name ?: "NONE")) // カメラは追えているのに箱が追えないコマ
         }
         if (phase == Phase.SCANNING) diag.gl((System.nanoTime() - t0) / 1e6) else freeFocus(frame.timestamp / 1_000_000)
         push(false)
@@ -866,14 +886,22 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
             ?: hits.firstOrNull() ?: run { say("面が見つかりません。端末を少し動かしてからタップしてください"); return }
         val p = hit.hitPose
         val s = session ?: return
+        val onPlane = hit.trackable is Plane
+        // 物をタップすると、視線の先の机の点は物の裏になる（背が高く、浅い角度ほど遠い）。手前の面より TAP_BEHIND_M を超えて奥には置かない
+        var x0 = p.tx(); var z0 = p.tz(); diag.tapPulledMm = 0f
+        val near = hits[0]
+        if (onPlane && (near.trackable is DepthPoint || near.trackable is Point) && near.hitPose.ty() - p.ty() > TAP_ABOVE_M) {
+            val dx = x0 - near.hitPose.tx(); val dz = z0 - near.hitPose.tz(); val d = kotlin.math.sqrt(dx * dx + dz * dz)
+            if (d > TAP_BEHIND_M) { x0 = near.hitPose.tx() + dx * TAP_BEHIND_M / d; z0 = near.hitPose.tz() + dz * TAP_BEHIND_M / d; diag.tapPulledMm = (d - TAP_BEHIND_M) * 1000 }
+        }
         anchor?.detach()
         // 向きは世界の軸のまま（+Y＝重力の逆）。位置だけアンカーに結びつける
-        anchor = s.createAnchor(com.google.ar.core.Pose.makeTranslation(p.tx(), p.ty(), p.tz()))
+        anchor = s.createAnchor(com.google.ar.core.Pose.makeTranslation(x0, p.ty(), z0))
         tableY = 0f
         // 机の面も箱に入れる（底を 2 ボクセル下げる）。大きさは机より上で測る
         boxBottom = floatArrayOf(0f, -margin(), 0f)
         phase = Phase.READY
-        message = null
+        message = if (onPlane) null else "机の面をまだ確かめられません。端末を少し動かして、タップし直すと確実です"
         push(true)
     }
 
@@ -1261,6 +1289,7 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         val parts = surfText + (formShow?.forms?.let { f -> "\n# 形 ${forms.times}\n閉じた輪 ${f.curves.count { it.closed }} 曲線 ${f.curves.count { !it.closed }}\n" + (f.bodies + f.bars).joinToString("") { "$it\n" } } ?: "") + (live?.let { l -> "\n# 面 ${l.faces.size}（面積 cm2・向き・角 mm）\n" + l.faces.joinToString("\n") { f -> "face %.0f %s ".format(java.util.Locale.US, f.area * 1e4, f.n.joinToString(",") { "%.3f".format(java.util.Locale.US, it) }) + f.pts.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } } } +
             "\n# 軸 ${l.axes.size}\n" + l.axes.joinToString("\n") { "axis $it" } + "\n" + (l.bends.map { "bend $it" } + surf.spines.map { "spine $it" }).joinToString("") { "$it\n" } } ?: "")
         if (parts.isNotEmpty()) write(dir, "surfaces.txt", "text/plain") { it.write(parts.toByteArray(Charsets.UTF_8)) } // v0.96.0：撮影中に見いだした曲面
+        liveJson()?.let { js -> write(dir, "live.json", "application/json") { it.write(js.toByteArray(Charsets.UTF_8)) } }
         if (t == null) return dir
         // 床の高さを y = 0 にする（v0.65.0。以前は箱の底＝床より 2 ボクセル下）
         val origin = t.origin().also { it[1] = tableY }
@@ -1327,6 +1356,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
 
     companion object {
         const val AXIS_OUT = 0.015 // 軸の線を立体の外へ延ばす長さ [m]
+        /** 箱を置くとき：手前の当たりが机よりこれだけ高ければ物、その面からこれより奥には置かない [m]（最小の箱 0.2 m で直径 18 cm まで入る） */
+        const val TAP_ABOVE_M = 0.02f
+        const val TAP_BEHIND_M = 0.08f
         /** v0.76.7：静止画の姿勢の補間で許す前後のコマの間（撮る間プレビューが抜ける）と、片側だけのときに許すずれ */
         const val STILL_MAX_GAP_NS = 1_500_000_000L
         const val STILL_EDGE_NS = 60_000_000L
@@ -1354,6 +1386,9 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         /** 積み上げの色は CPU 画像を横 480 画素前後に間引いて使う（640 → 1 画素おき、1920 → 4 画素おき） */
         /** 撮影中の部品の検出の間隔の下限 [ms] */
         private const val LIVE_MS = 600L
+        /** 面の途中の記録：写真この枚数ごと、最大この回数 */
+        private const val HIST_STEP = 8
+        private const val HIST_MAX = 30
         /** 位置が怪しい間に確かめる間隔 [ms] */
         private const val TRACK_MS = 400L
         fun colorStep(width: Int) = max(1, width / 480)

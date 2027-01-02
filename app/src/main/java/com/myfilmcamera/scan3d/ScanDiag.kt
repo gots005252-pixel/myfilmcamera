@@ -60,6 +60,8 @@ class ScanDiag {
         synchronized(this) { trackS.add(ms.toDouble()); if (r.gapMm >= 0 && !r.moved) trackGap.add(r.gapMm.toDouble()) }
         if (r.moved && trackMoves.size < 40) trackMoves += "photo $idx $r"
     }
+    /** 箱を置くとき、物の裏の机の点から手前へ寄せた長さ [mm]（撮影の前に決まるので reset しない） */
+    @Volatile var tapPulledMm = 0f
     val verdicts = IntArray(ScanGuide.Verdict.entries.size)
     private val lag = Stat(); private val matchS = Stat(); private val blurS = Stat(); private val grav = Stat(); private val expo = Stat()
     private val isoS = Stat(); private val motionS = Stat()
@@ -75,7 +77,7 @@ class ScanDiag {
     fun reset() {
         glFrames = 0; tracking = 0; noDepth = 0; sameDepth = 0; depth = 0; noPose = 0; busy = 0; used = 0
         integrateMsSum = 0; integrateMsMax = 0; previewMs = 0; buildMs = 0; lastError = null; errors = 0
-        verdicts.fill(0); lostBy.clear(); recoveries.clear(); trackN = 0; trackUnsure = 0; trackMoves.clear(); unsharp = 0; skipped = 0; recentered = 0; centerMm = 0f; exposureMoves = 0; synchronized(this) { stillY.reset() }; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
+        verdicts.fill(0); refineLog = "-"; lostBy.clear(); recoveries.clear(); trackN = 0; trackUnsure = 0; trackMoves.clear(); unsharp = 0; skipped = 0; recentered = 0; centerMm = 0f; exposureMoves = 0; synchronized(this) { stillY.reset() }; focusOff = 0; focusN = 0; focusInfo = ""; stalls = 0; depthBase = "-"; photos = 0; photoMsSum = 0; photoSize = "-"
         synchronized(this) { for (st in listOf(lag, blurS, grav, matchS, expo, isoS, motionS, trackS, trackGap, camGapS, glS, liveS, surfS)) st.reset() }
     }
 
@@ -106,6 +108,7 @@ class ScanDiag {
         append("glFrames $glFrames tracking $tracking lost $lostBy\n")
         if (recoveries.isNotEmpty()) append("recovered:\n  " + recoveries.joinToString("\n  ") + "\n")
         if (skipped > 0) append("coverage skipped $skipped\n")
+        append("box tap pulled %.0f mm\n".format(tapPulledMm))
         append("guide recentered $recentered last %.0f mm; still exposure moved $exposureMoves objLuma ${synchronized(this@ScanDiag) { stillY.toString() }}\n".format(centerMm))
         append("focus off $focusOff / $focusN frames; $focusInfo; unsharpSkipped $unsharp\n")
         append("camGapMs ${synchronized(this@ScanDiag) { camGapS.toString() }} over100ms $stalls\n")
