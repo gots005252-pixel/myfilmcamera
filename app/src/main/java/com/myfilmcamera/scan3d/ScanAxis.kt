@@ -25,7 +25,6 @@ object ScanAxis {
 
     private const val MIN_W = 3.0   // 円の重み（回数×見つかる割合、面に載っていれば 2 倍）の下限
 
-    private fun len(a: DoubleArray) = sqrt(dot(a, a))
 
     fun find(segs: List<ScanFace.Seg>, faces: List<ScanFace.Face>, circles: List<Circle>): List<Axis> = prisms(segs, faces) + pyramids(faces) + revolved(faces, circles)
 
@@ -34,17 +33,17 @@ object ScanAxis {
     private fun prisms(segs: List<ScanFace.Seg>, faces: List<ScanFace.Face>): List<Axis> {
         val out = ArrayList<Axis>()
         val cand = ArrayList<DoubleArray>()
-        for (i in faces.indices) for (j in i + 1 until faces.size) { val c = ScanSurf.crossD(faces[i].n, faces[j].n); if (len(c) > 0.35) cand += ScanSurf.unit(c) }
+        for (i in faces.indices) for (j in i + 1 until faces.size) { val c = cross(faces[i].n, faces[j].n); if (len(c) > 0.35) cand += unit(c) }
         // 面が閉じていない細い物（鉛筆など）：平行な稜の向き。長い順に少しだけ
         val sd = segs.sortedByDescending { len(sub(it.q, it.p)) }.take(12)
-        for (s in sd) cand += ScanSurf.unit(sub(s.q, s.p))
+        for (s in sd) cand += unit(sub(s.q, s.p))
         for (d0 in cand) {
             if (out.any { abs(dot(it.d, d0)) > 0.98 }) continue
             // 同じ向きの稜で向きを決め直す（長いほど確か）
             val par = segs.filter { val u = sub(it.q, it.p); val l = len(u); l > 0.015 && abs(dot(u, d0)) > 0.995 * l }
             if (par.isEmpty()) continue
             val s = DoubleArray(3); for (p in par) { val u = sub(p.q, p.p); val g = if (dot(u, d0) < 0) -1 else 1; for (k in 0..2) s[k] += g * u[k] }
-            val d = ScanSurf.unit(s)
+            val d = unit(s)
             val side = faces.filter { abs(dot(it.n, d)) < 0.1 }; val cap = faces.filter { abs(dot(it.n, d)) > 0.98 }
             // 側面でも端の面でもない面が多ければ、等断面体ではない（角錐の底の辺の向きなど）
             if (faces.sumOf { it.area } > 1.3 * (side + cap).sumOf { it.area }) continue
@@ -62,8 +61,8 @@ object ScanAxis {
                 pts = far.flatMap { listOf(it.p, it.q) }; n = feet.size
             }
             // 断面の外接長方形の真ん中を軸が通る（重心は、片側だけ稜が多いと偏る）
-            val a = side.maxByOrNull { it.area }?.n?.let { v -> val k = dot(v, d); ScanSurf.unit(DoubleArray(3) { v[it] - k * d[it] }) } ?: ScanSurf.unit(ScanSurf.crossD(d, if (abs(d[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0)))
-            val b = ScanSurf.crossD(d, a); val o = pts[0]
+            val a = side.maxByOrNull { it.area }?.n?.let { v -> val k = dot(v, d); unit(DoubleArray(3) { v[it] - k * d[it] }) } ?: unit(cross(d, if (abs(d[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0)))
+            val b = cross(d, a); val o = pts[0]
             fun mid(v: DoubleArray): Double { val t = pts.map { dot(sub(it, o), v) }; return (t.min() + t.max()) / 2 }
             val ma = mid(a); val mb = mid(b); val md = mid(d); val c = DoubleArray(3) { o[it] + ma * a[it] + mb * b[it] + md * d[it] }
             val half = pts.maxOf { abs(dot(sub(it, c), d)) }
@@ -76,7 +75,7 @@ object ScanAxis {
     private fun foot(p: DoubleArray, d: DoubleArray): DoubleArray { val k = dot(p, d); return DoubleArray(3) { p[it] - k * d[it] } }
     private fun solid(feet: List<DoubleArray>, d: DoubleArray, width: Double): Boolean {
         val i = feet.indices.maxByOrNull { a -> feet.maxOf { len(sub(feet[a], it)) } } ?: return false; val j = feet.indices.maxByOrNull { len(sub(feet[i], feet[it])) }!!
-        val n = ScanSurf.crossD(ScanSurf.unit(sub(feet[j], feet[i])), d); return feet.any { abs(dot(sub(it, feet[i]), n)) > max(0.002, 0.15 * width) }
+        val n = cross(unit(sub(feet[j], feet[i])), d); return feet.any { abs(dot(sub(it, feet[i]), n)) > max(0.002, 0.15 * width) }
     }
 
     // ---------------------------------------------------------------- 角錐
@@ -89,7 +88,7 @@ object ScanAxis {
             if (m == 3) for (k in 0..2) lat += Lat(f, f.pts[k], listOf(f.pts[(k + 1) % 3], f.pts[(k + 2) % 3]))
             if (m == 4) for (k in 0..1) { // 辺 k と k+2 が側稜
                 val a = f.pts[k]; val b = f.pts[k + 1]; val c = f.pts[k + 2]; val e = f.pts[(k + 3) % 4]
-                val u = ScanSurf.unit(sub(b, a)); val v = ScanSurf.unit(sub(c, e)); val g = dot(u, v); if (g > 0.99 || g < 0.2) continue // 8°〜78°
+                val u = unit(sub(b, a)); val v = unit(sub(c, e)); val g = dot(u, v); if (g > 0.99 || g < 0.2) continue // 8°〜78°
                 val w = sub(e, a); val den = 1 - g * g; val s = (dot(w, u) - g * dot(w, v)) / den
                 val x = DoubleArray(3) { a[it] + s * u[it] }
                 lat += if (s > 0) Lat(f, x, listOf(a, e)) else Lat(f, x, listOf(b, c))
@@ -108,7 +107,7 @@ object ScanAxis {
             faces.filter { f -> g.none { it.f === f } && corners.count { p -> abs(f.dist(p[0], p[1], p[2])) < 0.01 } >= corners.size - 1 && abs(f.dist(apex[0], apex[1], apex[2])) > 0.3 * h }.maxByOrNull { it.area }?.let { c = it.o }
             val d = sub(apex, c); val hh = len(d); if (hh < 0.01) continue
             used += g.map { it.f }
-            out += Axis(Kind.PYRAMID, c, ScanSurf.unit(d), 0.0, hh, emptyList(), g.size, g.sumOf { it.f.area } * 1e4)
+            out += Axis(Kind.PYRAMID, c, unit(d), 0.0, hh, emptyList(), g.size, g.sumOf { it.f.area } * 1e4)
         }
         return out.take(3)
     }
@@ -127,15 +126,15 @@ object ScanAxis {
             val s = left[0]; var o = s.c; var d = s.n; var g = listOf(s)
             fun on(o: DoubleArray, d: DoubleArray) = left.filter { c -> val v = sub(c.c, o); val k = dot(v, d); abs(dot(c.n, d)) > 0.94 && sqrt(max(0.0, dot(v, v) - k * k)) < max(0.004, 0.25 * min(c.r, s.r)) }
             // 面に載っていない円（缶・びん・円錐の縁）は、離れた円の中心を結ぶ向きも試し、いちばん多く並ぶ向きを取る
-            if (!s.onFace) (left.filter { !it.onFace && len(sub(it.c, s.c)) > max(0.01, 0.5 * max(it.r, s.r)) }.map { ScanSurf.unit(sub(it.c, s.c)) }.filter { abs(dot(it, s.n)) > 0.96 } + s.n).maxByOrNull { on(o, it).sumOf { c -> c.w } }?.let { d = it }
+            if (!s.onFace) (left.filter { !it.onFace && len(sub(it.c, s.c)) > max(0.01, 0.5 * max(it.r, s.r)) }.map { unit(sub(it.c, s.c)) }.filter { abs(dot(it, s.n)) > 0.96 } + s.n).maxByOrNull { on(o, it).sumOf { c -> c.w } }?.let { d = it }
             repeat(3) {
                 g = on(o, d)
                 if (g.isEmpty()) g = listOf(s)
                 val w = g.sumOf { it.w }; o = DoubleArray(3) { k -> g.sumOf { it.w * it.c[k] } / w }
-                val m = DoubleArray(3); for (c in g) { val sg = if (dot(c.n, d) < 0) -1 else 1; for (k in 0..2) m[k] += sg * c.w * c.n[k] }; d = ScanSurf.unit(m)
+                val m = DoubleArray(3); for (c in g) { val sg = if (dot(c.n, d) < 0) -1 else 1; for (k in 0..2) m[k] += sg * c.w * c.n[k] }; d = unit(m)
                 // 円が軸に沿って離れていれば、中心を結ぶ向きの方が確か
                 val a = g.minByOrNull { dot(sub(it.c, o), d) }!!; val b = g.maxByOrNull { dot(sub(it.c, o), d) }!!; val v = sub(b.c, a.c)
-                if (len(v) > 2 * max(a.r, b.r) && abs(dot(ScanSurf.unit(v), d)) > 0.94) d = ScanSurf.unit(v)
+                if (len(v) > 2 * max(a.r, b.r) && abs(dot(unit(v), d)) > 0.94) d = unit(v)
             }
             left.removeAll(g.toSet()); left.remove(s)
             // 大きさ・位置の近い円は 1 つの輪に

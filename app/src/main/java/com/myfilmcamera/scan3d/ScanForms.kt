@@ -33,7 +33,7 @@ class ScanForms {
     }
     /** 回転面。軸の上の位置 h0〜h1、半径 r0→r1、ふくらみ q（真ん中で q [m]） */
     class Body(val o: DoubleArray, val d: DoubleArray, val h0: Double, val h1: Double, val r0: Double, val r1: Double, val q: Double, val score: Double) {
-        val ex = ScanSurf.unit(ScanSurf.crossD(if (abs(d[1]) < 0.7) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0), d)); val ey = ScanSurf.crossD(d, ex)
+        val ex = unit(cross(if (abs(d[1]) < 0.7) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0), d)); val ey = cross(d, ex)
         fun r(h: Double): Double { val u = (h - h0) / (h1 - h0); return r0 + (r1 - r0) * u + 4 * q * u * (1 - u) }
         fun slope(h: Double) = (r(h + 1e-4) - r(h - 1e-4)) / 2e-4
         fun at(h: Double, a: Double, rad: Double = r(h)) = DoubleArray(3) { o[it] + h * d[it] + rad * (cos(a) * ex[it] + sin(a) * ey[it]) }
@@ -42,7 +42,7 @@ class ScanForms {
     /** 曲がった棒。path：芯、a：芯の面の中の半幅、b：それに垂直な半幅、n：芯の面の向き */
     class Bar(val path: List<DoubleArray>, val n: DoubleArray, val a: Double, val b: Double, val score: Double) {
         /** i 番目の断面の、角 g の点 */
-        fun at(i: Int, g: Double): DoubleArray { val t = ScanSurf.unit(sub(path[min(i + 1, path.size - 1)], path[max(i - 1, 0)])); val m = ScanSurf.crossD(n, t); return DoubleArray(3) { path[i][it] + a * cos(g) * m[it] + b * sin(g) * n[it] } }
+        fun at(i: Int, g: Double): DoubleArray { val t = unit(sub(path[min(i + 1, path.size - 1)], path[max(i - 1, 0)])); val m = cross(n, t); return DoubleArray(3) { path[i][it] + a * cos(g) * m[it] + b * sin(g) * n[it] } }
         override fun toString() = "曲がった棒 長さ %.0f mm 太さ %.1f×%.1f 一致 %.2f 芯 %s".format(java.util.Locale.US, (1 until path.size).sumOf { len(sub(path[it], path[it - 1])) } * 1000, a * 2000, b * 2000, score,
             path.filterIndexed { i, _ -> i % 4 == 0 }.joinToString(" / ") { p -> p.joinToString(",") { "%.0f".format(it * 1000) } })
     }
@@ -180,19 +180,19 @@ class ScanForms {
         while (out.size < 3 && left.size >= 4) {
             var best = 0.0; var bo = left[0].p; var bn = doubleArrayOf(0.0, 1.0, 0.0); val m = min(40, left.size)
             for (i in 0 until m) for (j in i + 1 until m) {
-                val u = ScanSurf.unit(sub(left[i].q, left[i].p)); val v = ScanSurf.unit(sub(left[j].q, left[j].p)); if (abs(dot(u, v)) > 0.8) continue
-                val n = ScanSurf.unit(ScanSurf.crossD(u, v)); if (off(left[j], left[i].p, n) > FLAT) continue
+                val u = unit(sub(left[i].q, left[i].p)); val v = unit(sub(left[j].q, left[j].p)); if (abs(dot(u, v)) > 0.8) continue
+                val n = unit(cross(u, v)); if (off(left[j], left[i].p, n) > FLAT) continue
                 val s = left.sumOf { if (off(it, left[i].p, n) < FLAT) len(sub(it.q, it.p)) else 0.0 }; if (s > best) { best = s; bo = left[i].p; bn = n }
             }
             var g = left.filter { off(it, bo, bn) < FLAT }; if (best < 0.08 || g.size < 4) break
             repeat(2) {
                 val p = g.flatMap { listOf(it.p, it.q) }; val o = DoubleArray(3) { k -> p.sumOf { it[k] } / p.size }; val c = DoubleArray(9)
                 for (x in p) { val d = sub(x, o); for (a in 0..2) for (b in 0..2) c[a * 3 + b] += d[a] * d[b] }
-                val (e, v) = ScanBA.jacobiEigen(c, 3); val k = (0..2).minByOrNull { e[it] }!!; bo = o; bn = ScanSurf.unit(DoubleArray(3) { v[it * 3 + k] })
+                bo = o; bn = unit(ScanBA.minEigen(c))
                 g = left.filter { off(it, bo, bn) < FLAT }
             }
             left.removeAll(g.toSet()); if (g.size < 4) continue
-            val l = g.maxByOrNull { len(sub(it.q, it.p)) }!!; val ex = ScanSurf.unit(sub(l.q, l.p).let { d -> val k = dot(d, bn); DoubleArray(3) { d[it] - k * bn[it] } }); val ey = ScanSurf.crossD(bn, ex)
+            val l = g.maxByOrNull { len(sub(it.q, it.p)) }!!; val ex = unit(sub(l.q, l.p).let { d -> val k = dot(d, bn); DoubleArray(3) { d[it] - k * bn[it] } }); val ey = cross(bn, ex)
             val u = g.flatMap { listOf(dot(sub(it.p, bo), ex), dot(sub(it.q, bo), ex)) }; val v = g.flatMap { listOf(dot(sub(it.p, bo), ey), dot(sub(it.q, bo), ey)) }
             val m0 = 0.006; val w = u.max() - u.min() + 2 * m0; val h = v.max() - v.min() + 2 * m0; if (max(w, h) > 0.35) continue
             out += Plane(DoubleArray(3) { bo[it] + (u.min() - m0) * ex[it] + (v.min() - m0) * ey[it] }, ex, ey, bn, w, h)
@@ -200,7 +200,7 @@ class ScanForms {
         return out
     }
 
-    private fun face(k: Key, m: DoubleArray, n: DoubleArray) = abs(dot(ScanSurf.unit(sub(m, k.o)), n))
+    private fun face(k: Key, m: DoubleArray, n: DoubleArray) = abs(dot(unit(sub(m, k.o)), n))
 
     /** 面から lift だけ浮いた格子に輪郭を写して、見えたコマのうち何割で縁があったか */
     private class Vote(val w: Int, val h: Int, val r: FloatArray)
@@ -286,7 +286,7 @@ class ScanForms {
             if (x0 == 0 || y0 == 0 || x1 == w - 1 || y1 == h - 1 || min(x1 - x0, y1 - y0) * c < 0.0035 || max(x1 - x0, y1 - y0) * c < 0.005) continue
             val b = border(lab, id, first, w, h); if (b.size < 16) continue
             val a = area(b); val per = b.indices.sumOf { val q = b[(it + 1) % b.size]; hypot(q[0] - b[it][0], q[1] - b[it][1]) }
-            val sol = a / area(hull(b)); if (sol < 0.88 || a / (per * per) < 0.02) continue   // へこんだ形（文字で割れたキー、キーの間のすき間）は採らない
+            val sol = a / area(convexHull(b)); if (sol < 0.88 || a / (per * per) < 0.02) continue   // へこんだ形（文字で割れたキー、キーの間のすき間）は採らない
             var q = resample(b, max(24, (per * c / 0.0008).toInt()), true); q = smooth(q, 2, true)
             // 外向きに、縁の山まで動かす
             q = q.indices.map { i -> val e = q[(i + 2) % q.size]; val f = q[(i - 2 + q.size) % q.size]; val l = hypot(e[0] - f[0], e[1] - f[1]) + 1e-9; var nx = (e[1] - f[1]) / l; var ny = -(e[0] - f[0]) / l
@@ -347,8 +347,6 @@ class ScanForms {
     private fun signed(p: List<DoubleArray>) = p.indices.sumOf { val q = p[(it + 1) % p.size]; p[it][0] * q[1] - q[0] * p[it][1] } / 2
     private fun area(p: List<DoubleArray>) = abs(signed(p))
     private fun insidePoly(p: List<DoubleArray>, x: DoubleArray): Boolean { var c = false; var j = p.size - 1; for (i in p.indices) { if ((p[i][1] > x[1]) != (p[j][1] > x[1]) && x[0] < (p[j][0] - p[i][0]) * (x[1] - p[i][1]) / (p[j][1] - p[i][1]) + p[i][0]) c = !c; j = i }; return c }
-    private fun hull(p: List<DoubleArray>): List<DoubleArray> { val q = p.sortedWith(compareBy({ it[0] }, { it[1] })); val o = ArrayList<DoubleArray>()
-        for (pass in 0..1) { val b = o.size; for (x in (if (pass == 0) q else q.reversed())) { while (o.size >= b + 2 && (o[o.size - 1][0] - o[o.size - 2][0]) * (x[1] - o[o.size - 2][1]) - (o[o.size - 1][1] - o[o.size - 2][1]) * (x[0] - o[o.size - 2][0]) <= 0) o.removeAt(o.size - 1); o += x }; o.removeAt(o.size - 1) }; return o }
     /** 一部だけ重なる（入れ子でも離れてもいない）輪 */
     private fun overlap(a: List<DoubleArray>, b: List<DoubleArray>): Boolean { val m = b.count { insidePoly(a, it) } / b.size.toDouble(); val n = a.count { insidePoly(b, it) } / a.size.toDouble(); return m in 0.15..0.85 || n in 0.15..0.85 }
     private fun smooth(p: List<DoubleArray>, k: Int, closed: Boolean) = p.indices.map { i -> var x = 0.0; var y = 0.0; var s = 0.0; for (d in -k..k) { val j = if (closed) (i + d + p.size) % p.size else (i + d).coerceIn(0, p.size - 1); val w = (k + 1 - abs(d)).toDouble(); x += w * p[j][0]; y += w * p[j][1]; s += w }; doubleArrayOf(x / s, y / s) }
@@ -415,7 +413,7 @@ class ScanForms {
     private fun fitBar(b: Body, v: DoubleArray, ks: List<Key>, sig: Double, n: Int): Double {
         val m = barOf(b, v, n); val side = DoubleArray(2); var c = 0; val t0 = DoubleArray(2); val t1 = DoubleArray(2); val ed = Array(2) { Array(n + 1) { DoubleArray(3) } }; var fr = 0
         for (k in ks) {
-            for (i in 0..n) { val p = m.path[i]; val t = sub(m.path[min(i + 1, n)], m.path[max(i - 1, 0)]); val nn = ScanSurf.unit(ScanSurf.crossD(m.n, t)); val e = sub(p, k.o); val vn = dot(e, nn); val vb = dot(e, m.n); val l = hypot(vn, vb) + 1e-9
+            for (i in 0..n) { val p = m.path[i]; val t = sub(m.path[min(i + 1, n)], m.path[max(i - 1, 0)]); val nn = unit(cross(m.n, t)); val e = sub(p, k.o); val vn = dot(e, nn); val vb = dot(e, m.n); val l = hypot(vn, vb) + 1e-9
                 val wn = -vb / l; val wb = vn / l; val d = sqrt(m.a * m.a * wn * wn + m.b * m.b * wb * wb) + 1e-9; val g = if (-dot(e, m.n) < 0) 1 else -1
                 for (s in 0..1) { val f = if (s == 0) 1 else -1; for (x in 0..2) ed[s][i][x] = p[x] + f * g * (m.a * m.a * wn * nn[x] + m.b * m.b * wb * m.n[x]) / d } }
             var got = 0
@@ -436,7 +434,7 @@ class ScanForms {
     /** 本体の像の外形（凸包、画素） */
     private fun shade(b: Body, k: Key): List<DoubleArray> { val o = DoubleArray(2); val p = ArrayList<DoubleArray>()
         for (h in 0..4) for (a in 0 until 24) { val x = b.at(b.h0 + (b.h1 - b.h0) * h / 4, a * PI / 12); if (k.proj(x[0], x[1], x[2], o, false)) p += doubleArrayOf(o[0] + k.dx, o[1] + k.dy) }
-        return if (p.size < 10) emptyList() else hull(p) }
+        return if (p.size < 10) emptyList() else convexHull(p) }
 
     private fun bar(b: Body, ks: List<Key>): Bar? {
         // 本体の像の内側の輪郭（縁・液面・映り込み・模様）は、取っ手の証拠にしない。取っ手も、像の外へ出ている部分だけで確かめる
@@ -483,7 +481,6 @@ class ScanForms {
         fun wire(b: Bar): List<Pair<DoubleArray, DoubleArray>> { val out = ArrayList<Pair<DoubleArray, DoubleArray>>(); val n = b.path.size
             for (i in 0 until n) for (j in 0 until 12) { if (i % 2 == 0) out += b.at(i, j * PI / 6) to b.at(i, (j + 1) * PI / 6); if (i < n - 1 && j % 2 == 0) out += b.at(i, j * PI / 6) to b.at(i + 1, j * PI / 6) }; return out }
 
-        private fun len(a: DoubleArray) = sqrt(dot(a, a))
         private fun toSeg(x: DoubleArray, a: DoubleArray, b: DoubleArray): Double { val d = sub(b, a); val t = (dot(sub(x, a), d) / (dot(d, d) + 1e-12)).coerceIn(0.0, 1.0); return len(DoubleArray(3) { x[it] - a[it] - t * d[it] }) }
 
         /** 向きごと（隣の向きも含む）の距離の画像。3-4 の近似 */

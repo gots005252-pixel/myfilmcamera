@@ -29,7 +29,6 @@ object ScanSpine {
     const val MIN_WRAP = 140.0       // 芯のまわりに面が見えている角度 [°]
     private const val SEP = 0.34     // sin(20°)：球に触れる 2 点が中心から見て 40° 以上離れていること（近くの雑音で球がつぶれない）
 
-    private fun len(a: DoubleArray) = sqrt(dot(a, a))
 
     /** p・q：表面の点と外向きの面の向き（3 つずつ）、use：使う点か */
     fun find(p: FloatArray, q: FloatArray, voxel: Double, use: (Int) -> Boolean = { true }): List<Spine> {
@@ -70,7 +69,7 @@ object ScanSpine {
                 val m = DoubleArray(3) { k -> nb.sumOf { src[it * 3 + k] } / nb.size }; val (t, l1, l2) = major(src, nb, m)
                 if (l2 > 0.16 * l1 || l1 < 0.06 * h * h) continue // 幅が長さの 0.4 倍まで
                 // 芯に沿った向きの面（端のふた）は除き、芯のまわりの見えている角度
-                val e = ScanSurf.unit(ScanSurf.crossD(t, if (abs(t[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0))); val f = ScanSurf.crossD(t, e); var mask = 0; var side = 0
+                val e = unit(cross(t, if (abs(t[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0))); val f = cross(t, e); var mask = 0; var side = 0
                 for (j in nb) { val u = DoubleArray(3) { N[j * 3 + it] }; if (abs(dot(u, t)) > 0.45) continue; side++; mask = mask or (1 shl ((atan2(dot(u, f), dot(u, e)) / (2 * PI) + 0.5) * 18).toInt().coerceIn(0, 17)) }
                 if (side < 0.6 * nb.size || Integer.bitCount(mask) * 20 < MIN_WRAP) continue
                 good[i] = true; val s = nb.map { R[it] }.sorted(); rad[i] = s[s.size / 2]
@@ -87,7 +86,7 @@ object ScanSpine {
                 val nb = id.filter { left[it] && rad[it] in 0.5 * r0..2.0 * r0 && (0..2).sumOf { k -> (M[it * 3 + k] - x[k]).let { v -> v * v } } < near * near }; if (nb.size < 4) return null
                 val m = DoubleArray(3) { k -> nb.sumOf { M[it * 3 + k] } / nb.size }; val u = DoubleArray(3)
                 for (j in nb) { val g = if ((0..2).sumOf { T[j * 3 + it] * t[it] } < 0) -1 else 1; for (k in 0..2) u[k] += g * T[j * 3 + k] }
-                got += nb; val w = ScanSurf.unit(u); val g = sub(m, x); val a = dot(g, w); return DoubleArray(3) { x[it] + g[it] - a * w[it] } to w
+                got += nb; val w = unit(u); val g = sub(m, x); val a = dot(g, w); return DoubleArray(3) { x[it] + g[it] - a * w[it] } to w
             }
             val t0 = DoubleArray(3) { T[s * 3 + it] }; val o = at(DoubleArray(3) { M[s * 3 + it] }, t0); val path = ArrayDeque<DoubleArray>(); var closed = false
             if (o != null) { path += o.first
@@ -115,7 +114,7 @@ object ScanSpine {
         fun top(ex: DoubleArray?): Pair<DoubleArray, Double> {
             var v = doubleArrayOf(0.61, 0.53, 0.59); var l = 0.0
             repeat(30) { if (ex != null) { val g = dot(v, ex); for (k in 0..2) v[k] -= g * ex[k] }
-                val w = doubleArrayOf(s[0] * v[0] + s[1] * v[1] + s[2] * v[2], s[1] * v[0] + s[3] * v[1] + s[4] * v[2], s[2] * v[0] + s[4] * v[1] + s[5] * v[2]); l = len(w); if (l < 1e-15) return v to 0.0; v = ScanSurf.unit(w) }
+                val w = doubleArrayOf(s[0] * v[0] + s[1] * v[1] + s[2] * v[2], s[1] * v[0] + s[3] * v[1] + s[4] * v[2], s[2] * v[0] + s[4] * v[1] + s[5] * v[2]); l = len(w); if (l < 1e-15) return v to 0.0; v = unit(w) }
             return v to l / id.size }
         val (t, l1) = top(null); return Triple(t, l1, top(t).second)
     }
@@ -128,7 +127,7 @@ object ScanSpine {
         val (e1, _, l2) = major(flat, x.indices.toList(), m); if (l2 < 1e-10) return null
         // 2 番目の向き：e1 に垂直な残りの主な向き
         val rest = DoubleArray(x.size * 3); for (i in x.indices) { val g = sub(x[i], m); val a = dot(g, e1); for (k in 0..2) rest[i * 3 + k] = g[k] - a * e1[k] }
-        val e2 = major(rest, x.indices.toList(), DoubleArray(3)).first; val nn = ScanSurf.unit(ScanSurf.crossD(e1, e2))
+        val e2 = major(rest, x.indices.toList(), DoubleArray(3)).first; val nn = unit(cross(e1, e2))
         var su = 0.0; var sv = 0.0; var suu = 0.0; var suv = 0.0; var svv = 0.0; var a1 = 0.0; var a2 = 0.0; var s0 = 0.0
         for (g in x) { val d = sub(g, m); val u = dot(d, e1); val v = dot(d, e2); val w = u * u + v * v; su += u; sv += v; suu += u * u; suv += u * v; svv += v * v; a1 += u * w; a2 += v * w; s0 += w }
         val det = suu * svv - suv * suv; if (abs(det) < 1e-20) return null // u・v の平均は 0
@@ -155,7 +154,7 @@ object ScanSpine {
 
     /** 点の列が通る向きに、円の上を 5° ずつ */
     internal fun arc(c: DoubleArray, n: DoubleArray, R: Double, path: List<DoubleArray>, closed: Boolean, r: Double, support: Int, dev: Double): Spine {
-        val ex = ScanSurf.unit(sub(path[0], c).let { g -> val h = dot(g, n); DoubleArray(3) { g[it] - h * n[it] } }); val ey = ScanSurf.crossD(n, ex); var sum = 0.0; var last = 0.0
+        val ex = unit(sub(path[0], c).let { g -> val h = dot(g, n); DoubleArray(3) { g[it] - h * n[it] } }); val ey = cross(n, ex); var sum = 0.0; var last = 0.0
         for (g in path) { val d = sub(g, c); var w = atan2(dot(d, ey), dot(d, ex)) - last; w -= 2 * PI * Math.round(w / (2 * PI)); sum += w; last += w }
         if (closed) sum = if (sum < 0) -2 * PI else 2 * PI
         val m = max(2, (abs(sum) / Math.toRadians(5.0)).toInt() + 1)
@@ -175,7 +174,7 @@ object ScanSpine {
             val g = sub(y.c, x.c); val h = dot(g, x.n); val off = sqrt(max(0.0, dot(g, g) - h * h)); val big = max(x.r, y.r); val gap = sqrt((x.r - y.r) * (x.r - y.r) + h * h)
             if (off > 0.08 * big || gap < 0.003 || gap > 0.5 * big) continue
             // 同じ角度の範囲に見えていること
-            fun inside(p: DoubleArray, o: ArcEdge): Boolean { val u = ScanSurf.unit(sub(p, o.c)); return o.seen.any { dot(ScanSurf.unit(sub(it, o.c)), u) > 0.96 } }
+            fun inside(p: DoubleArray, o: ArcEdge): Boolean { val u = unit(sub(p, o.c)); return o.seen.any { dot(unit(sub(it, o.c)), u) > 0.96 } }
             if (x.seen.count { inside(it, y) } < 0.7 * x.seen.size || y.seen.count { inside(it, x) } < 0.7 * y.seen.size) continue
             used += x; used += y; val c = DoubleArray(3) { (x.c[it] + y.c[it]) / 2 }; val s = order(x.seen, x.c, x.n); if (s.size < 5) continue
             out += arc(c, x.n, (x.r + y.r) / 2, s, false, gap / 2, 2, off)
@@ -185,7 +184,7 @@ object ScanSpine {
 
     /** 円の上の点を、いちばん広い切れ目から順に並べる */
     private fun order(p: List<DoubleArray>, c: DoubleArray, n: DoubleArray): List<DoubleArray> {
-        val ex = ScanSurf.unit(sub(p[0], c)); val ey = ScanSurf.crossD(n, ex); val g = p.map { val d = sub(it, c); atan2(dot(d, ey), dot(d, ex)) to it }.sortedBy { it.first }
+        val ex = unit(sub(p[0], c)); val ey = cross(n, ex); val g = p.map { val d = sub(it, c); atan2(dot(d, ey), dot(d, ex)) to it }.sortedBy { it.first }
         val k = g.indices.maxByOrNull { i -> if (i == 0) g[0].first + 2 * PI - g.last().first else g[i].first - g[i - 1].first } ?: 0
         return g.drop(k).plus(g.take(k)).map { it.second }
     }

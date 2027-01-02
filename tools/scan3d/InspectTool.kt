@@ -42,7 +42,7 @@ private fun report(nm: String, kp: List<FloatArray>, free: List<ScanBA.Pair>, R:
         fun wr(M: FloatArray, v: DoubleArray) = DoubleArray(3) { M[it * 3] * v[0] + M[it * 3 + 1] * v[1] + M[it * 3 + 2] * v[2] }
         val all = ArrayList<Double>(); val two = ArrayList<Double>()
         for (j in 0 until q.m.size / 2) { val x = norm(q.a, q.m[j * 2]); val y = norm(q.b, q.m[j * 2 + 1])
-            val la = toB(ScanSurf.crossD(d, wr(A, x))); val lb = toA(ScanSurf.crossD(d, wr(B, y))); val e = (0..2).sumOf { la[it] * y[it] }
+            val la = toB(cross(d, wr(A, x))); val lb = toA(cross(d, wr(B, y))); val e = (0..2).sumOf { la[it] * y[it] }
             val px = Math.abs(e) / Math.sqrt(la[0] * la[0] + la[1] * la[1] + lb[0] * lb[0] + lb[1] * lb[1]) * K[0]; all += px   // Sampson
             if (q.m[j * 2] !in long[q.a] && q.m[j * 2 + 1] !in long[q.b]) two += px }
         E(q.a, q.b, all.size, med(all), if (two.size >= 8) med(two) else Double.NaN, two.size) }

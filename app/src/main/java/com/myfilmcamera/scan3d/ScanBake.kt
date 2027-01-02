@@ -95,9 +95,9 @@ object ScanBake {
     private fun normal(g: Patch, i: Int, j: Int): DoubleArray { val n = DoubleArray(3)
         fun jj(x: Int) = if (g.wrap) (x + g.cols) % g.cols else x.coerceIn(0, g.cols - 1)
         // 端の行は 1 つ内側の差分で（つぶれた中心の行では隣の行の輪で決まる）
-        for (r in listOf(i, i - 1, i + 1)) { if (r !in 0 until g.rows) continue; val a = max(0, r - 1); val b = min(g.rows - 1, r + 1); val du = DoubleArray(3) { g.at(r, jj(j + 1), it) - g.at(r, jj(j - 1), it) }; val dv = DoubleArray(3) { g.at(b, jj(j), it) - g.at(a, jj(j), it) }; val c = ScanSurf.crossD(dv, du); val l = sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]); if (l > 1e-10) { for (k in 0..2) n[k] = c[k] / l; return n } }
+        for (r in listOf(i, i - 1, i + 1)) { if (r !in 0 until g.rows) continue; val a = max(0, r - 1); val b = min(g.rows - 1, r + 1); val du = DoubleArray(3) { g.at(r, jj(j + 1), it) - g.at(r, jj(j - 1), it) }; val dv = DoubleArray(3) { g.at(b, jj(j), it) - g.at(a, jj(j), it) }; val c = cross(dv, du); val l = sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]); if (l > 1e-10) { for (k in 0..2) n[k] = c[k] / l; return n } }
         // 中心の点：いちばん近い、つぶれていない行の法線の平均
-        val r = if (i == 0) 1 else g.rows - 2; for (q in 0 until g.cols) { val a = max(0, r - 1); val b = min(g.rows - 1, r + 1); val du = DoubleArray(3) { g.at(r, jj(q + 1), it) - g.at(r, jj(q - 1), it) }; val dv = DoubleArray(3) { g.at(b, q, it) - g.at(a, q, it) }; val c = ScanSurf.crossD(dv, du); for (k in 0..2) n[k] += c[k] }
+        val r = if (i == 0) 1 else g.rows - 2; for (q in 0 until g.cols) { val a = max(0, r - 1); val b = min(g.rows - 1, r + 1); val du = DoubleArray(3) { g.at(r, jj(q + 1), it) - g.at(r, jj(q - 1), it) }; val dv = DoubleArray(3) { g.at(b, q, it) - g.at(a, q, it) }; val c = cross(dv, du); for (k in 0..2) n[k] += c[k] }
         val l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-15; return DoubleArray(3) { n[it] / l } }
     /** 色の決まらない頂点を、格子の隣から埋める */
     private fun spread(m: FloatArray, b: Int, rows: Int, cols: Int) { repeat(rows + cols) { var left = 0; val add = ArrayList<Pair<Int, FloatArray>>(); for (i in 0 until rows) for (j in 0 until cols) { val o = (b + i * cols + j) * 4; if (m[o + 3] > 0f) continue; val s = FloatArray(3); var n = 0

@@ -79,13 +79,12 @@ class ScanLiveMap {
     private fun world(v: View, x: Double, y: Double, z: Double): DoubleArray {
         v.pose.toWorld(((x - v.k.cx) / v.k.fx * z).toFloat(), ((y - v.k.cy) / v.k.fy * z).toFloat(), z.toFloat(), f3); return DoubleArray(3) { f3[it].toDouble() }
     }
-    private fun ray(v: View, x: Double, y: Double): DoubleArray { val w = world(v, x, y, 1.0); return ScanSurf.unit(DoubleArray(3) { w[it] - v.pose.t[it] }) }
+    private fun ray(v: View, x: Double, y: Double): DoubleArray { val w = world(v, x, y, 1.0); return unit(DoubleArray(3) { w[it] - v.pose.t[it] }) }
     /** 画素 x・y と奥行き z。カメラの後ろなら null */
     private fun proj(v: View, c: DoubleArray): DoubleArray? {
         v.pose.toCam(c[0].toFloat(), c[1].toFloat(), c[2].toFloat(), f3); if (f3[2] < 0.05f) return null
         return doubleArrayOf((f3[0] / f3[2] * v.k.fx + v.k.cx).toDouble(), (f3[1] / f3[2] * v.k.fy + v.k.cy).toDouble(), f3[2].toDouble())
     }
-    private fun dist(a: DoubleArray, b: DoubleArray) = sqrt((0..2).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
 
     /** 範囲の箱（底の中心 bottom、一辺 size）の中か（背景を捨てる。余裕 1 cm。まだ粗い位置のうちは 4 cm） */
     private fun inside(p: DoubleArray, bottom: FloatArray, size: Float, m: Double): Boolean {
@@ -115,12 +114,12 @@ class ScanLiveMap {
         if (!t.solved) { val a = proj(v, t.p); val b = proj(v, t.q); if (a != null && b != null) {
             val same = (b[0] - a[0]) * (x1 - x0) + (b[1] - a[1]) * (y1 - y0) >= 0
             world(v, x0, y0, (if (same) a else b)[2]).copyInto(t.p); world(v, x1, y1, (if (same) b else a)[2]).copyInto(t.q); for (i in 0..2) t.c[i] = (t.p[i] + t.q[i]) / 2 } }
-        val r0 = ray(v, x0, y0); val r1 = ray(v, x1, y1); val n = ScanSurf.unit(ScanSurf.crossD(r0, r1))
+        val r0 = ray(v, x0, y0); val r1 = ray(v, x1, y1); val n = unit(cross(r0, r1))
         val o = DoubleArray(3) { v.pose.t[it].toDouble() }; val d = dot(n, o)
         t.decay(); for (r in 0..2) { for (c in 0..2) t.nn[r * 3 + c] += n[r] * n[c]; t.b[r] += n[r] * d }; t.s += d * d; t.w += 1.0
         val (e, ev) = ScanBA.jacobiEigen(t.nn, 3); val ord = (0..2).sortedBy { e[it] }
         if (e[ord[1]] / t.w < MIN_SPREAD) return   // 視面がまだほぼ 1 枚
-        val dir = ScanSurf.unit(DoubleArray(3) { ev[it * 3 + ord[0]] })
+        val dir = unit(DoubleArray(3) { ev[it * 3 + ord[0]] })
         // 向き dir に垂直な位置だけ交会で決める（dir の方向は今の中点のまま）
         val a = t.nn.copyOf(); val b = t.b.copyOf(); val k = dot(dir, t.c)
         for (r in 0..2) { for (c in 0..2) a[r * 3 + c] += t.w * dir[r] * dir[c]; b[r] += t.w * dir[r] * k }
@@ -177,14 +176,14 @@ class ScanLiveMap {
         val rad = a * z / v.k.fx; if (!t.refined) t.radius += (rad - t.radius) / min(t.hits + 1, 20)
         // 円の向き：長軸のまわりに ±acos(短/長) 傾けた 2 通り
         val m0 = world(v, cx, cy, 1.0); val m1 = world(v, cx + 100 * cos(th), cy + 100 * sin(th), 1.0)
-        val mj = DoubleArray(3) { m1[it] - m0[it] }.let { d -> val k = dot(d, r); ScanSurf.unit(DoubleArray(3) { d[it] - k * r[it] }) }
-        val mi = ScanSurf.crossD(r, mj); val tilt = acos((b / a).coerceIn(0.0, 1.0))
-        val cand = Array(2) { s -> val g = if (s == 0) tilt else -tilt; ScanSurf.unit(DoubleArray(3) { -cos(g) * r[it] + sin(g) * mi[it] }) }
+        val mj = DoubleArray(3) { m1[it] - m0[it] }.let { d -> val k = dot(d, r); unit(DoubleArray(3) { d[it] - k * r[it] }) }
+        val mi = cross(r, mj); val tilt = acos((b / a).coerceIn(0.0, 1.0))
+        val cand = Array(2) { s -> val g = if (s == 0) tilt else -tilt; unit(DoubleArray(3) { -cos(g) * r[it] + sin(g) * mi[it] }) }
         if (!t.refined) for (h in 0..1) {
             if (t.hits == 0) { cand[h].copyInto(t.hyp[h]); continue }
             val d = cand.maxByOrNull { dot(it, t.hyp[h]) }!!; val ang = Math.toDegrees(acos(dot(d, t.hyp[h]).coerceIn(-1.0, 1.0)))
             val w = 1.0 / min(t.hits + 1, 20)
-            t.bad[h] += w * (ang - t.bad[h]); ScanSurf.unit(DoubleArray(3) { t.hyp[h][it] + w * (d[it] - t.hyp[h][it]) }).copyInto(t.hyp[h])
+            t.bad[h] += w * (ang - t.bad[h]); unit(DoubleArray(3) { t.hyp[h][it] + w * (d[it] - t.hyp[h][it]) }).copyInto(t.hyp[h])
         }
         if (t.solved && t.hits >= 4 && t.hits % 2 == 0) refine(t, v.k.fx * 1920.0 / v.k.width)
         // 見えた弧を円の面に写して、見えた範囲に足す
@@ -231,7 +230,7 @@ class ScanLiveMap {
                 for (x in 0..5) a[x * 7] = a[x * 7] * 1.001 + 1e-9
                 val x = ScanBA.solve(a, b, 6) ?: break
                 val lim = min(1.0, 0.3 * r / (sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) + 1e-9))
-                c = DoubleArray(3) { c[it] + lim * x[it] }; n = ScanSurf.unit(DoubleArray(3) { n[it] + (x[3].coerceIn(-0.3, 0.3)) * ex[it] + (x[4].coerceIn(-0.3, 0.3)) * ey[it] }); r = (r + x[5].coerceIn(-0.3 * r, 0.3 * r))
+                c = DoubleArray(3) { c[it] + lim * x[it] }; n = unit(DoubleArray(3) { n[it] + (x[3].coerceIn(-0.3, 0.3)) * ex[it] + (x[4].coerceIn(-0.3, 0.3)) * ey[it] }); r = (r + x[5].coerceIn(-0.3 * r, 0.3 * r))
             }
             val s = err(c, n, r); if (r > 0.001 && s < bs) { bs = s; bc = c; bn = n; br = r }
         }
@@ -255,7 +254,7 @@ class ScanLiveMap {
 
     private fun basis(n: DoubleArray): Pair<DoubleArray, DoubleArray> {
         val t = if (abs(n[1]) < 0.7) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0)
-        val ex = ScanSurf.unit(ScanSurf.crossD(t, n)); return ex to ScanSurf.crossD(n, ex)
+        val ex = unit(cross(t, n)); return ex to cross(n, ex)
     }
 
     fun add(r: Result, v: View, bottom: FloatArray, size: Float) {
@@ -383,7 +382,7 @@ class ScanLiveMap {
         val used = faces.flatMap { it.segs }.map { all[it] }.toHashSet()
         // v0.101.0：床の模様の線は出さない（物の下の縁のように、面の辺になっているものは出す）
         val ls = pick(lines.filter { it in used || !onFloor(it) }, MAX_SHOWN, { it.hits * it.rate + (if (it in used) 1e6 else 0.0) }) { a, b ->
-            val d = ScanSurf.unit(DoubleArray(3) { a.q[it] - a.p[it] }); val e = ScanSurf.unit(DoubleArray(3) { b.q[it] - b.p[it] })
+            val d = unit(DoubleArray(3) { a.q[it] - a.p[it] }); val e = unit(DoubleArray(3) { b.q[it] - b.p[it] })
             val g = DoubleArray(3) { b.c[it] - a.c[it] }; val s = dot(g, d)
             (a.apart[b] ?: 0) < 3 && abs(dot(d, e)) > 0.99 && abs(s) < dist(a.p, a.q) / 2 && sqrt(max(0.0, dot(g, g) - s * s)) < 0.006
         }

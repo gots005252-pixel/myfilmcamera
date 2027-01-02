@@ -89,6 +89,9 @@ object ScanBA {
         return DoubleArray(n) { a[it * n + it] } to v
     }
 
+    /** 3×3 対称行列のいちばん小さい固有値の向き（平面の法線・軸の向き。長さは 1 とは限らない） */
+    fun minEigen(m: DoubleArray): DoubleArray { val (e, v) = jacobiEigen(m, 3); var k = 0; for (i in 1..2) if (e[i] < e[k]) k = i; return doubleArrayOf(v[k], v[3 + k], v[6 + k]) }
+
     /** A x = b をガウスの消去法で（n は小さい）。枢軸が eps より小さければ解けないとして null */
     fun solve(A0: DoubleArray, b0: DoubleArray, n: Int, eps: Double = 1e-18): DoubleArray? {
         val A = A0.copyOf(); val b = b0.copyOf()

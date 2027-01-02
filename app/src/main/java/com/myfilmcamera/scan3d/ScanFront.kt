@@ -44,7 +44,7 @@ object ScanFront {
 
     private fun face(m: Mesh, plane: IntArray, id: Int, p: DoubleArray, poses: List<Pose>, seen: (Int) -> ScanRound.Seen?): F? {
         val n = doubleArrayOf(p[0], p[1], p[2]); if (abs(n[1]) > 0.8) return null   // 天面・底面は対象外
-        val ex = ScanSurf.unit(ScanSurf.crossD(doubleArrayOf(0.0, 1.0, 0.0), n)); val ey = ScanSurf.crossD(n, ex); var u0 = 1e9; var u1 = -1e9; var v0 = 1e9; var v1 = -1e9; val q = m.positions
+        val ex = unit(cross(doubleArrayOf(0.0, 1.0, 0.0), n)); val ey = cross(n, ex); var u0 = 1e9; var u1 = -1e9; var v0 = 1e9; var v1 = -1e9; val q = m.positions
         for (t in 0 until m.triangleCount) if (plane[t] == id) for (j in 0..2) { val a = m.indices[t * 3 + j] * 3; val u = q[a] * ex[0] + q[a + 1] * ex[1] + q[a + 2] * ex[2]; val v = q[a] * ey[0] + q[a + 1] * ey[1] + q[a + 2] * ey[2]; u0 = min(u0, u); u1 = max(u1, u); v0 = min(v0, v); v1 = max(v1, v) }
         if (u1 - u0 < 0.05 || v1 - v0 < 0.05) return null; val cu = (u0 + u1) / 2; val cv = (v0 + v1) / 2; val o = DoubleArray(3) { cu * ex[it] + cv * ey[it] - p[3] * n[it] }
         val el = poses.indices.map { k -> val g = DoubleArray(3) { poses[k].t[it] - o[it] }; k to dot(g, n) / len(g) }.filter { it.second > 0.45 }.sortedByDescending { it.second }; if (el.size < 8) return null
@@ -152,19 +152,18 @@ object ScanFront {
         val pos = FloatList(); for (x in m.positions) pos.add(x); var n = m.vertexCount; val idx = IntList(); for (x in m.indices) idx.add(x); val np = IntList(); for (x in plane) np.add(x); var id = (plane.maxOrNull() ?: -1) + 1
         for ((g, dir) in ps) { for (x in g.p) pos.add(x.toFloat()); val c = if (g.wrap) g.cols else g.cols - 1
             fun at(i: Int) = DoubleArray(3) { g.p[i * 3 + it] }
-            var s = 0.0; for (i in 0 until g.rows - 1) for (j in 0 until c) { val a = at(i * g.cols + j); val b = at((i + 1) * g.cols + (j + 1) % g.cols); val x = at((i + 1) * g.cols + j); val y = at(i * g.cols + (j + 1) % g.cols); s += dot(ScanSurf.crossD(DoubleArray(3) { b[it] - a[it] }, DoubleArray(3) { y[it] - x[it] }), dir) }
+            var s = 0.0; for (i in 0 until g.rows - 1) for (j in 0 until c) { val a = at(i * g.cols + j); val b = at((i + 1) * g.cols + (j + 1) % g.cols); val x = at((i + 1) * g.cols + j); val y = at(i * g.cols + (j + 1) % g.cols); s += dot(cross(DoubleArray(3) { b[it] - a[it] }, DoubleArray(3) { y[it] - x[it] }), dir) }
             val flip = s * sg < 0
             for (i in 0 until g.rows - 1) for (j in 0 until c) { val a = n + i * g.cols + j; val b = n + i * g.cols + (j + 1) % g.cols; if (flip) { idx.add(a, b, a + g.cols); idx.add(b, b + g.cols, a + g.cols) } else { idx.add(a, a + g.cols, b); idx.add(b, a + g.cols, b + g.cols) }; np.add(id); np.add(id) }; n += g.rows * g.cols; id++ }
         val r = Mesh(pos.toArray(), FloatArray(n * 3), m.colors.copyOf(n), m.weights.copyOf(n), idx.toArray()); ScanSimplify.vertexNormals(r); return r to np.toArray() }
 
     /** 格子の法線（ScanBake と同じ 行×列）が dir を向くように、列の順をそろえる */
     private fun outward(g: ScanBake.Patch, dir: DoubleArray): ScanBake.Patch { var s = 0.0
-        for (i in 0 until g.rows - 1) for (j in 0 until g.cols - 1) s += dot(ScanSurf.crossD(DoubleArray(3) { g.at(i + 1, j, it) - g.at(i, j, it) }, DoubleArray(3) { g.at(i, j + 1, it) - g.at(i, j, it) }), dir)
+        for (i in 0 until g.rows - 1) for (j in 0 until g.cols - 1) s += dot(cross(DoubleArray(3) { g.at(i + 1, j, it) - g.at(i, j, it) }, DoubleArray(3) { g.at(i, j + 1, it) - g.at(i, j, it) }), dir)
         return if (s >= 0) g else ScanBake.Patch(g.rows, g.cols, DoubleArray(g.p.size) { val q = it / 3; g.p[(q / g.cols * g.cols + g.cols - 1 - q % g.cols) * 3 + it % 3] }, g.wrap, g.soft) }
 
     /** 面の三角形の向きが n と同じなら 1、逆なら −1（箱の面の作りに合わせる） */
-    private fun facing(m: Mesh, plane: IntArray, id: Int, n: DoubleArray): Double { var s = 0.0; val p = m.positions; for (t in 0 until m.triangleCount) if (plane[t] == id) { val a = m.indices[t * 3] * 3; val b = m.indices[t * 3 + 1] * 3; val c = m.indices[t * 3 + 2] * 3; s += dot(ScanSurf.crossD(DoubleArray(3) { (p[b + it] - p[a + it]).toDouble() }, DoubleArray(3) { (p[c + it] - p[a + it]).toDouble() }), n) }; return if (s >= 0) 1.0 else -1.0 }
+    private fun facing(m: Mesh, plane: IntArray, id: Int, n: DoubleArray): Double { var s = 0.0; val p = m.positions; for (t in 0 until m.triangleCount) if (plane[t] == id) { val a = m.indices[t * 3] * 3; val b = m.indices[t * 3 + 1] * 3; val c = m.indices[t * 3 + 2] * 3; s += dot(cross(DoubleArray(3) { (p[b + it] - p[a + it]).toDouble() }, DoubleArray(3) { (p[c + it] - p[a + it]).toDouble() }), n) }; return if (s >= 0) 1.0 else -1.0 }
 
-    private fun len(a: DoubleArray) = sqrt(dot(a, a))
     private const val SEG = 72
 }
