@@ -39,6 +39,7 @@ object ScanTexture {
     const val REGION_COVER = 0.8       // 面の面積のこれ以上を写す写真があれば面全体を 1 枚に
     const val LEVEL_TINT = 0.3
     const val REGION_MIN_TRIS = 8
+    const val REGION_WORST = 0.05
     val DBG = System.getProperty("s3d.texdbg") == "1"
     const val SMALL_CHART = 3           // これ以下の三角形の切れ端は隣の写真へ寄せる（v0.83.0）
     const val LUM_SIGMA = 15f           // 明るさの多数決：中央値からのずれ（0〜255）の幅（v0.83.0）
@@ -268,12 +269,18 @@ object ScanTexture {
                     if (DBG) System.err.println("  band cand$dbg -> $best")
                     if (best >= 0) bk = best
                 }
+                // 1 枚にする写真が、三角形ごとの一番よい写真に比べてずっと悪い（画素 × 向きの cos² の和）なら、面をまとめない。
+                //  札の下など、どの写真からも隠れる所があると上から見た写真が候補に残らず、面を横から見た 1 枚が選ばれて天面がぼけた（水飲み場）
+                if (bk >= 0) { var got = 0.0; var top = 0.0; for (t in ts) if (score[t * ni + bk] > 0f) { got += score[t * ni + bk]; var m1 = 0f; for (k in 0 until ni) m1 = max(m1, score[t * ni + k]); top += m1 }
+                    if (got < top * REGION_WORST) return false }
                 // 面の中で写真 bk の判定から落ちた細い三角形も、bk に写る所にあり表を向いていれば bk で（側面の黒い破片）
                 if (bk >= 0) { val im = imgs[bk]; val off = bk * m.vertexCount * 2; val C = im.pose.t
                     for (t in ts) { if (score[t * ni + bk] > 0f) continue
                         val inside = (0..2).all { val v = F[t * 3 + it]; val u = uvPx[off + v * 2]; val vv = uvPx[off + v * 2 + 1]; u >= 0 && vv >= 0 && u <= im.w - 1 && vv <= im.h - 1 }
                         val face = (C[0] - tc[t * 3]) * tn[t * 3] + (C[1] - tc[t * 3 + 1]) * tn[t * 3 + 1] + (C[2] - tc[t * 3 + 2]) * tn[t * 3 + 2]
-                        if (inside && sgn * face > 0) score[t * ni + bk] = 1e-6f } }
+                        val far = sqrt((C[0] - tc[t * 3]) * (C[0] - tc[t * 3]) + (C[1] - tc[t * 3 + 1]) * (C[1] - tc[t * 3 + 1]) + (C[2] - tc[t * 3 + 2]) * (C[2] - tc[t * 3 + 2]))
+                        // ほぼ真横の面は数画素が引き伸ばされて白い板になる（水飲み場の札の後ろ）ので、向きの条件は外さない
+                        if (inside && sgn * face > MIN_COS * far) score[t * ni + bk] = 1e-6f } }
                 if (bk >= 0) { for (t in ts) if (score[t * ni + bk] > 0f && (!outlier[t * ni + bk] || flat)) { label[t] = bk; locked[t] = true }; regOne++; regOneArea += A }
 
                 if (DBG && A > 0.002) { var bc = 0.0; for (k in 0 until ni) { var c = 0.0; for (t in ts) if (score[t * ni + k] > 0f) c += ta[t]; bc = max(bc, c / A) }
