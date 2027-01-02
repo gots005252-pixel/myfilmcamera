@@ -2,6 +2,7 @@ package com.myfilmcamera.record
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.io.RandomAccessFile
@@ -55,6 +56,32 @@ class Mp4AudioTest {
             assertEquals(base + 2, Mp4Timecode.audioTrackCount(io))
         }
         assertEquals(listOf(true, false), enabledFlags(out).takeLast(2))
+    }
+
+    /** 空き容量が足りずに書き足しが途中で失敗しても、元の動画が残る */
+    @Test
+    fun failedAppendKeepsTheVideo() {
+        for (name in listOf("moov_end", "moov_front")) {
+            val src = javaClass.getResourceAsStream("/tc/$name.mp4")!!.readBytes()
+            val out = File.createTempFile("full", ".mp4").apply { writeBytes(src); deleteOnExit() }
+            RandomAccessFile(out, "rw").use { f ->
+                val io = FileIo(f)
+                // 元の大きさより 1000 バイト先までしか書けない
+                val full = object : Mp4Timecode.Io by io {
+                    override fun write(pos: Long, data: ByteArray) {
+                        val room = (src.size + 1000L - pos).toInt()
+                        if (data.size > room) { io.write(pos, data.copyOf(maxOf(0, room))); error("空きがない") }
+                        io.write(pos, data)
+                    }
+                }
+                val before = Mp4Timecode.audioTrackCount(io)
+                assertTrue(runCatching { Mp4Timecode.appendLpcm(full, 48000, 2, 48000L) { _, n -> ByteArray(n * 6) } }.isFailure)
+                assertTrue(runCatching { Mp4Timecode.appendAac(full, 48000, 2, byteArrayOf(0x11, 0x90.toByte()), IntArray(40) { 300 }, 256000, true) { _, n -> ByteArray(n) } }.isFailure)
+                assertEquals(before, Mp4Timecode.audioTrackCount(io))
+                // 書き直したあとも、続きの書き足しができる
+                assertNotNull(Mp4Timecode.write(io, 0L, 30))
+            }
+        }
     }
 
     private var base = 0

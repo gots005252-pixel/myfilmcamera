@@ -167,7 +167,6 @@ class ScanActivity : ComponentActivity() {
     /** v0.76.2：カメラの誤りのすぐ後は ARCore が FatalException になることがあるので、少し待って 3 回まで開き直す */
     private fun startCamera() {
         if (!resumed) return
-        if (restarting) { recreate(); return } // 作り直しを待つ間に画面を離れると、予約が消えて黒い画面のままになる
         if (session == null && !openSession()) {
             if (lastSessionFatal && sessionTries < 3) {
                 sessionTries++
@@ -194,10 +193,9 @@ class ScanActivity : ComponentActivity() {
             engine.lensFocalM = { c.lensFocalM }
             c.open()
             // v0.76.3：誤りが出ずにコマが来ない（静止画の流れでカメラが止まり、ファインダーが黒い）ことがあるので、5 s 見張る
-            // モデルを見ている間は ARCore を進めないので、コマが来なくて当たり前
-            val n0 = engine.camFrames; val v0 = engine.viewing
+            val n0 = engine.camFrames
             uiHandler.postDelayed({
-                if (resumed && fastShutter && !v0 && !engine.viewing && engine.camFrames - n0 < 10) fallBack("5 秒たってもカメラのコマが来ない")
+                if (resumed && fastShutter && engine.camFrames - n0 < 10) fallBack("5 秒たってもカメラのコマが来ない")
             }, 5000)
         } else {
             try { s.resume() } catch (e: Exception) { error = "カメラを開けません：${e.message}"; return }
