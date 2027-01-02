@@ -69,7 +69,7 @@ class ScanSurf {
 
     private fun frame(o: DoubleArray, ez: DoubleArray): Array<DoubleArray> {
         val t = if (abs(ez[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0)
-        val ex = unit(crossD(t, ez)); return arrayOf(o, ex, crossD(ez, ex), ez)
+        val ex = unit(cross(t, ez)); return arrayOf(o, ex, cross(ez, ex), ez)
     }
 
     private fun mean(id: IntArray): DoubleArray {
@@ -123,7 +123,7 @@ class ScanSurf {
         val m = mean(id); val mm = DoubleArray(9); val ma = DoubleArray(9); val aa = DoubleArray(9)
         for (i in id) {
             val x = doubleArrayOf(20 * (p[i * 3] - m[0]), 20 * (p[i * 3 + 1] - m[1]), 20 * (p[i * 3 + 2] - m[2]))
-            val nn = doubleArrayOf(q[i * 3].toDouble(), q[i * 3 + 1].toDouble(), q[i * 3 + 2].toDouble()); val t = crossD(x, nn)
+            val nn = doubleArrayOf(q[i * 3].toDouble(), q[i * 3 + 1].toDouble(), q[i * 3 + 2].toDouble()); val t = cross(x, nn)
             for (r in 0..2) for (c in 0..2) { mm[r * 3 + c] += nn[r] * nn[c]; ma[r * 3 + c] += nn[r] * t[c]; aa[r * 3 + c] += t[r] * t[c] }
         }
         for (k in 0..2) mm[k * 4] += 1e-3 * id.size
@@ -135,7 +135,7 @@ class ScanSurf {
         for (r in 0..2) for (c in 0..2) { s[r * 3 + c] = aa[r * 3 + c]; for (k in 0..2) s[r * 3 + c] -= ma[k * 3 + r] * g[k * 3 + c] }
         val a = smallest(s) ?: return null
         val mo = DoubleArray(3); for (r in 0..2) for (c in 0..2) mo[r] -= g[r * 3 + c] * a[c]
-        val c = crossD(a, mo)
+        val c = cross(a, mo)
         return frame(doubleArrayOf(m[0] + c[0] / 20, m[1] + c[1] / 20, m[2] + c[2] / 20), a)
     }
 
@@ -378,7 +378,7 @@ class ScanSurf {
         // 面の向き（裏を向いた線を描かないため）：点の向きの平均と同じ側にそろえる
         var side = 0.0
         fun normal(i: Double, j: Double): DoubleArray { val c = at(i, j); val e = at(i + 0.05, j); val g = at(i, j + 0.05)
-            return unit(crossD(DoubleArray(3) { e[it] - c[it] }, DoubleArray(3) { g[it] - c[it] })) }
+            return unit(cross(DoubleArray(3) { e[it] - c[it] }, DoubleArray(3) { g[it] - c[it] })) }
         for (k in id.indices step max(1, id.size / 60)) { val m = normal((a[k] - a0) / da, (b[k] - b0) / db); val i = id[k]; side += m[0] * q[i * 3] + m[1] * q[i * 3 + 1] + m[2] * q[i * 3 + 2] }
         val sg = if (side < 0) -1f else 1f
         fun seg(i0: Int, j0: Int, i1: Int, j1: Int) {
@@ -448,12 +448,7 @@ class ScanSurf {
         const val MERGE = 0.85      // 当てはめ直しがこの割合の点を説明できれば統合
         private const val NG = 8
 
-        internal fun crossD(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-        internal fun unit(a: DoubleArray): DoubleArray { val l = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); return if (l > 0) DoubleArray(3) { a[it] / l } else a }
         /** 3×3 対称行列のいちばん小さい固有値の向き */
-        internal fun smallest(a: DoubleArray): DoubleArray? {
-            val (w, v) = ScanBA.jacobiEigen(a, 3); val k = (0..2).minByOrNull { w[it] } ?: return null
-            return DoubleArray(3) { v[it * 3 + k] }.takeIf { x -> x.all { it.isFinite() } }?.let { unit(it) }
-        }
+        internal fun smallest(a: DoubleArray): DoubleArray? = ScanBA.minEigen(a).takeIf { x -> x.all { it.isFinite() } }?.let { unit(it) }
     }
 }

@@ -37,7 +37,7 @@ object ScanCard {
             while (q > 0) { val i = st[--q]; val x = i % w; val y = i / w; n++; if (x < 3 || y < 3 || x > w - 4 || y > h - 4) { edge = true }; if (x < lo[y]) lo[y] = x; if (x > hi[y]) hi[y] = x
                 if (x > 0 && a[i - 1] && lab[i - 1] == 0) { lab[i - 1] = id; st[q++] = i - 1 }; if (x < w - 1 && a[i + 1] && lab[i + 1] == 0) { lab[i + 1] = id; st[q++] = i + 1 }; if (y > 0 && a[i - w] && lab[i - w] == 0) { lab[i - w] = id; st[q++] = i - w }; if (y < h - 1 && a[i + w] && lab[i + w] == 0) { lab[i + w] = id; st[q++] = i + w } }
             if (edge || n < 500 || n > w * h / 6) continue
-            val hull = ScanFloorHull.of((0 until h).filter { hi[it] >= 0 }.flatMap { y -> listOf(doubleArrayOf(lo[y].toDouble(), y.toDouble()), doubleArrayOf(hi[y].toDouble(), y.toDouble())) }); val ha = area(hull); if (n < 0.62 * ha) continue
+            val hull = convexHull((0 until h).filter { hi[it] >= 0 }.flatMap { y -> listOf(doubleArrayOf(lo[y].toDouble(), y.toDouble()), doubleArrayOf(hi[y].toDouble(), y.toDouble())) }); val ha = area(hull); if (n < 0.62 * ha) continue
             val quad = four(hull) ?: continue; if (ha < 0.86 * area(quad)) continue
             if ((0..3).any { hypot(quad[it][0] - quad[(it + 1) % 4][0], quad[it][1] - quad[(it + 1) % 4][1]) < 14 }) continue
             val cw = if (signed(quad) > 0) quad else quad.reversed(); out += DoubleArray(8) { cw[it / 2][it % 2] } }
@@ -61,7 +61,7 @@ object ScanCard {
     private fun signed(p: List<DoubleArray>) = p.indices.sumOf { val q = p[(it + 1) % p.size]; p[it][0] * q[1] - q[0] * p[it][1] } / 2
     private fun area(p: List<DoubleArray>) = abs(signed(p))
 
-    private fun ray(q: Quads, x: Double, y: Double): DoubleArray { val a = (x + q.k.centerOffset - q.k.cx) / q.k.fx; val b = (y + q.k.centerOffset - q.k.cy) / q.k.fy; val r = q.pose.r; return ScanSurf.unit(DoubleArray(3) { r[it * 3] * a + r[it * 3 + 1] * b + r[it * 3 + 2] }) }
+    private fun ray(q: Quads, x: Double, y: Double): DoubleArray { val a = (x + q.k.centerOffset - q.k.cx) / q.k.fx; val b = (y + q.k.centerOffset - q.k.cy) / q.k.fy; val r = q.pose.r; return unit(DoubleArray(3) { r[it * 3] * a + r[it * 3 + 1] * b + r[it * 3 + 2] }) }
     private val tmp = FloatArray(3)
     private fun proj(q: Quads, p: DoubleArray): DoubleArray? { q.pose.toCam(p[0].toFloat(), p[1].toFloat(), p[2].toFloat(), tmp); if (tmp[2] < 0.05f) return null; return doubleArrayOf((q.k.fx * tmp[0] / tmp[2] + q.k.cx - q.k.centerOffset).toDouble(), (q.k.fy * tmp[1] / tmp[2] + q.k.cy - q.k.centerOffset).toDouble()) }
     private class Use(val q: Quads, val c: DoubleArray, val s: Int)
@@ -85,12 +85,12 @@ object ScanCard {
             if (best.size < MIN_VIEWS) break; var p = solve(best) ?: break; repeat(3) { val k = best.filter { err(it.q, it.c, it.s, p) < 1.6 * TOL }; if (k.size >= MIN_VIEWS) { best = k; p = solve(k) ?: p } }
             used += best.map { it.c }
             // 見る向きの広がり（平行な写真だけでは位置が決まらない）
-            val f = best.map { u -> ScanSurf.unit(DoubleArray(3) { u.q.pose.t[it] - p[0][it] }) }; val spread = f.maxOf { a -> f.minOf { b -> (0..2).sumOf { a[it] * b[it] } } .let { Math.toDegrees(kotlin.math.acos(it.coerceIn(-1.0, 1.0))) } }
+            val f = best.map { u -> unit(DoubleArray(3) { u.q.pose.t[it] - p[0][it] }) }; val spread = f.maxOf { a -> f.minOf { b -> (0..2).sumOf { a[it] * b[it] } } .let { Math.toDegrees(kotlin.math.acos(it.coerceIn(-1.0, 1.0))) } }
             val e = best.map { err(it.q, it.c, it.s, p) }.average(); if (!shape(p, center, size, floorY) || spread < 15) continue
             // 札は風で少し動くので、同じ札が少しずれてもう一度見つかる。写真の多い方だけにする
             val mid = DoubleArray(3) { k -> p.sumOf { it[k] } / 4 }; if (out.any { o -> len(DoubleArray(3) { k -> o.p.sumOf { it[k] } / 4 - mid[k] }) < 0.5 * len(sub(p[2], p[0])) }) continue
             // 表の向き：写真で時計回りに見える側
-            val n0 = ScanSurf.unit(ScanSurf.crossD(sub(p[2], p[0]), sub(p[3], p[1]))); val n = if ((0..2).sumOf { n0[it] * f[0][it] } > 0) n0 else DoubleArray(3) { -n0[it] }
+            val n0 = unit(cross(sub(p[2], p[0]), sub(p[3], p[1]))); val n = if ((0..2).sumOf { n0[it] * f[0][it] } > 0) n0 else DoubleArray(3) { -n0[it] }
             out += Card(p, n, best.size, e); log.append("板 %.0f×%.0f mm 写真 %d 枚 残り %.1f px 向きの広がり %.0f° 中心 %s\n".format(java.util.Locale.US, len(sub(p[1], p[0])) * 1000, len(sub(p[2], p[1])) * 1000, best.size, e, spread, (0..2).joinToString(",") { k -> "%.0f".format(java.util.Locale.US, p.sumOf { it[k] } / 4 * 1000) })) }
         return out
     }
@@ -101,7 +101,7 @@ object ScanCard {
         fun off(a: Double, b: Double): Double { return abs(a - b) / max(a, b) }
         if (off(e[0], e[2]) > 0.15 || off(e[1], e[3]) > 0.15 || off(len(sub(p[2], p[0])), len(sub(p[3], p[1]))) > 0.12) return false
         if (p.any { q -> (0..2).any { abs(q[it] - c[it]) > 0.6 * size } } || p.maxOf { it[1] } < floorY + 0.06 * size) return false
-        val n = ScanSurf.unit(ScanSurf.crossD(sub(p[1], p[0]), sub(p[2], p[0]))); return abs((0..2).sumOf { n[it] * (p[3][it] - p[0][it]) }) < 0.12 * e.min() }
+        val n = unit(cross(sub(p[1], p[0]), sub(p[2], p[0]))); return abs((0..2).sumOf { n[it] * (p[3][it] - p[0][it]) }) < 0.12 * e.min() }
 
     /**
      * 面 m に板を足す（厚み 2 mm、表・裏）。板の手前に出ている面（板の像が溶け込んだ凸凹）は、板の 4 mm 後ろへ押し込む。
@@ -119,7 +119,7 @@ object ScanCard {
             // 2 分割ずつの格子（写真を貼る三角形が大きくなりすぎないように）
             val g = 4; for (side in 0..1) { val b = next; for (y in 0..g) for (x in 0..g) { val s = x / g.toDouble(); val t = y / g.toDouble()
                 add += FloatArray(3) { k -> ((1 - t) * ((1 - s) * c.p[0][k] + s * c.p[1][k]) + t * ((1 - s) * c.p[3][k] + s * c.p[2][k]) + (if (side == 0) 0.001 else -0.001) * c.n[k]).toFloat() }; next++ }
-                val flip = ((dot(ScanSurf.crossD(u, v), c.n) > 0) != (side == 0)) == outward
+                val flip = ((dot(cross(u, v), c.n) > 0) != (side == 0)) == outward
                 for (y in 0 until g) for (x in 0 until g) { val a = b + y * (g + 1) + x; val q = intArrayOf(a, a + 1, a + g + 2, a, a + g + 2, a + g + 1); if (flip) for (t in 0..1) { val z = q[t * 3 + 1]; q[t * 3 + 1] = q[t * 3 + 2]; q[t * 3 + 2] = z }; f += q.toList() } }
             log.append("板を足した（押し込んだ頂点 $push）\n") }
         val np = pos.copyOf(next * 3); add.forEachIndexed { i, a -> a.copyInto(np, m.positions.size + i * 3) }; val ni = idx + f.toIntArray(); val nv = np.size / 3
@@ -128,5 +128,4 @@ object ScanCard {
         pl?.let { o -> val mx = (o.maxOrNull() ?: -1) + 1; val per = f.size / 3 / (cards.size * 2); pl = o + IntArray(f.size / 3) { mx + it / per } }
         return r to pl
     }
-    private fun len(a: DoubleArray) = sqrt(dot(a, a))
 }

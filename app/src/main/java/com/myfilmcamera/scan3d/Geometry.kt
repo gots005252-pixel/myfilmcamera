@@ -69,6 +69,21 @@ internal fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[
 internal fun cross(a: FloatArray, b: FloatArray) =
     floatArrayOf(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
 internal fun len(a: FloatArray) = sqrt(dot(a, a))
+internal fun len(a: DoubleArray) = sqrt(dot(a, a))
 internal fun norm(a: FloatArray): FloatArray {
     val l = len(a); return if (l > 0f) floatArrayOf(a[0] / l, a[1] / l, a[2] / l) else a.copyOf()
+}
+internal fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+internal fun unit(a: DoubleArray): DoubleArray { val l = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); return if (l > 0) DoubleArray(3) { a[it] / l } else a }
+internal fun dist(a: DoubleArray, b: DoubleArray) = sqrt((0..2).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
+
+/** 2 次元の点の凸包（反時計回り、Andrew の方法） */
+internal fun convexHull(p: List<DoubleArray>): List<DoubleArray> { val q = p.sortedWith(compareBy({ it[0] }, { it[1] })); if (q.isEmpty()) return q; val o = ArrayList<DoubleArray>()
+    for (pass in 0..1) { val b = o.size; for (x in (if (pass == 0) q else q.asReversed())) { while (o.size >= b + 2 && (o[o.size - 1][0] - o[o.size - 2][0]) * (x[1] - o[o.size - 2][1]) - (o[o.size - 1][1] - o[o.size - 2][1]) * (x[0] - o[o.size - 2][0]) <= 0) o.removeAt(o.size - 1); o += x }; o.removeAt(o.size - 1) }; return o }
+
+/** 画像 a（w×h）の (x, y) の値（まわり 4 画素の補間。外は縁の値） */
+internal fun bil(a: FloatArray, w: Int, h: Int, x: Float, y: Float): Float {
+    val xx = x.coerceIn(0f, w - 1.001f); val yy = y.coerceIn(0f, h - 1.001f)
+    val x0 = xx.toInt(); val y0 = yy.toInt(); val fx = xx - x0; val fy = yy - y0; val i = y0 * w + x0
+    return (a[i] * (1 - fx) + a[i + 1] * fx) * (1 - fy) + (a[i + w] * (1 - fx) + a[i + w + 1] * fx) * fy
 }

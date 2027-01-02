@@ -33,10 +33,10 @@ object NetTool {
         repeat(25) { e = fit(); val s = maxOf(5.0, e.sorted()[n / 2]); for (i in 0 until n) w[i] = 1 / (1 + (e[i] / s) * (e[i] / s)).let { it * it } }; return e }
     /** 前提の確認：基準の姿勢での食い違いを、距離ごとに mm と画素で */
     private fun stat(kp: List<FloatArray>, fr: List<ScanBA.Pair>, R: List<FloatArray>, P: List<FloatArray>, K: List<Double>, r0: List<FloatArray>, p0: List<FloatArray>) {
-        fun ray(i: Int, f: Int): DoubleArray { val x = (kp[i][f * 2] - K[2]) / K[0]; val y = (kp[i][f * 2 + 1] - K[3]) / K[1]; var u = x; var v = y; repeat(8) { val q = u * u + v * v; val d = 1 + K[4] * q + K[5] * q * q; u = x / d; v = y / d }; return ScanSurf.unit(DoubleArray(3) { R[i][it * 3] * u + R[i][it * 3 + 1] * v + R[i][it * 3 + 2] }) }
+        fun ray(i: Int, f: Int): DoubleArray { val x = (kp[i][f * 2] - K[2]) / K[0]; val y = (kp[i][f * 2 + 1] - K[3]) / K[1]; var u = x; var v = y; repeat(8) { val q = u * u + v * v; val d = 1 + K[4] * q + K[5] * q * q; u = x / d; v = y / d }; return unit(DoubleArray(3) { R[i][it * 3] * u + R[i][it * 3 + 1] * v + R[i][it * 3 + 2] }) }
         val b = Array(8) { ArrayList<Double>() }; val g = Array(8) { ArrayList<Double>() }; val lim = doubleArrayOf(0.4, 0.6, 0.8, 1.1, 1.5, 2.2, 3.5, 99.0)
-        for (p in fr) for (q in 0 until p.m.size / 2) { val a = ray(p.a, p.m[q * 2]); val c = ray(p.b, p.m[q * 2 + 1]); val d = DoubleArray(3) { (P[p.b][it] - P[p.a][it]).toDouble() }; val nn = ScanSurf.crossD(a, c); val l2 = nn.sumOf { it * it }; if (l2 < 2.5e-3) continue
-            val x = ScanSurf.crossD(d, c); val y = ScanSurf.crossD(d, a); val za = (0..2).sumOf { x[it] * nn[it] } / l2; val zb = (0..2).sumOf { y[it] * nn[it] } / l2; if (za < 0.1 || zb < 0.1) continue
+        for (p in fr) for (q in 0 until p.m.size / 2) { val a = ray(p.a, p.m[q * 2]); val c = ray(p.b, p.m[q * 2 + 1]); val d = DoubleArray(3) { (P[p.b][it] - P[p.a][it]).toDouble() }; val nn = cross(a, c); val l2 = nn.sumOf { it * it }; if (l2 < 2.5e-3) continue
+            val x = cross(d, c); val y = cross(d, a); val za = (0..2).sumOf { x[it] * nn[it] } / l2; val zb = (0..2).sumOf { y[it] * nn[it] } / l2; if (za < 0.1 || zb < 0.1) continue
             val e = Math.abs((0..2).sumOf { d[it] * nn[it] }) / Math.sqrt(l2); val z = Math.sqrt(za * za + zb * zb); val px = e / z * K[0]; if (px > 12) continue; val h = lim.indexOfFirst { z / Math.sqrt(2.0) < it }; b[h] += e * 1000; g[h] += px }
         for (h in b.indices) if (b[h].size > 50) { b[h].sort(); g[h].sort(); println("  距離 〜%.1f m：%6d 本 食い違い 中央 %.2f mm（%.2f 画素）".format(lim[h], b[h].size, b[h][b[h].size / 2], g[h][g[h].size / 2])) }
     }

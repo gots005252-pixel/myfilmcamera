@@ -31,7 +31,7 @@ internal object ScanNet {
         val es = pairs.map { p -> val m = p.m.size / 2; val st = max(1, m / MAX_RAYS); val id = (0 until m step st).toList(); val ra = Array(id.size) { ray(p.a, p.m[id[it] * 2]) }; val rb = Array(id.size) { ray(p.b, p.m[id[it] * 2 + 1]) }
             val c = DoubleArray(3) { (pos[p.b][it] - pos[p.a][it]).toDouble() }
             // 視線 b と、a の視線・2 つのカメラを含む平面の角度 → 画素
-            val e = id.indices.map { q -> val nn = ScanSurf.crossD(c, ra[q]); val l = sqrt(dot(nn, nn)); if (l < 1e-6) 0.0 else abs(dot(nn, rb[q])) / l * k[0] }.sorted(); E(p.a, p.b, ra, rb, e[e.size / 2] > BAD_PX) }
+            val e = id.indices.map { q -> val nn = cross(c, ra[q]); val l = sqrt(dot(nn, nn)); if (l < 1e-6) 0.0 else abs(dot(nn, rb[q])) / l * k[0] }.sorted(); E(p.a, p.b, ra, rb, e[e.size / 2] > BAD_PX) }
         val nBad = es.count { it.bad }; log.append("網：位置に頼らない辺 ${es.size} ARCore の位置と合わない辺 $nBad\n"); if (nBad < MIN_BAD) return null
         // 区間 [s, e) の中に残る合わない辺の数（2 次元の累積）
         val cnt = Array(n + 1) { IntArray(n + 1) }; for (e in es) if (e.bad) cnt[min(e.a, e.b)][max(e.a, e.b)]++
@@ -80,11 +80,11 @@ internal object ScanNet {
             for (m in ms) { val c = DoubleArray(3) { C[m.b][it] - C[m.a][it] }
                 fun un(x: Double, y: Double): Double { val q = x * x + y * y; return 1 - kd[0] * q - kd[1] * q * q }
                 val fa = un(m.xa, m.ya); val fb = un(m.xb, m.yb); val la = sqrt(m.xa * m.xa * fa * fa + m.ya * m.ya * fa * fa + 1); val lb = sqrt(m.xb * m.xb * fb * fb + m.yb * m.yb * fb * fb + 1)
-                val ra = turn(m.a, doubleArrayOf(m.xa * fa / la, m.ya * fa / la, 1 / la)); val rb = turn(m.b, doubleArrayOf(m.xb * fb / lb, m.yb * fb / lb, 1 / lb)); val nn = ScanSurf.crossD(ra, rb); val l2 = dot(nn, nn); if (l2 < 9e-4) continue
+                val ra = turn(m.a, doubleArrayOf(m.xa * fa / la, m.ya * fa / la, 1 / la)); val rb = turn(m.b, doubleArrayOf(m.xb * fb / lb, m.yb * fb / lb, 1 / lb)); val nn = cross(ra, rb); val l2 = dot(nn, nn); if (l2 < 9e-4) continue
                 // 食い違いを角度で測る（Sampson）：c·(ra×rb) / √(|c×ra|²+|c×rb|²)。距離で割ったのと同じで、しかも全体を縮めても値が変わらない
                 val ca = dot(c, ra); val cb = dot(c, rb); val D2 = 2 * dot(c, c) - ca * ca - cb * cb; if (D2 < 1e-6) continue; val D = sqrt(D2); val sg = SIG_PX / k[0]; val r = dot(c, nn) / D; all.add(abs(r) / sg)
                 for (q in 0..2) { ix[q] = m.a * 4 + q; ix[4 + q] = m.b * 4 + q; val v = (nn[q] / D - r / D2 * (2 * c[q] - ca * ra[q] - cb * rb[q])) / sg; J[q] = -v; J[4 + q] = v }
-                fun d(da: DoubleArray?, db: DoubleArray?): Double { var v = 0.0; if (da != null) v += dot(c, ScanSurf.crossD(da, rb)); if (db != null) v += dot(c, ScanSurf.crossD(ra, db)); return v / D / sg }
+                fun d(da: DoubleArray?, db: DoubleArray?): Double { var v = 0.0; if (da != null) v += dot(c, cross(da, rb)); if (db != null) v += dot(c, cross(ra, db)); return v / D / sg }
                 ix[3] = m.a * 4 + 3; ix[7] = m.b * 4 + 3; J[3] = d(doubleArrayOf(ra[2], 0.0, -ra[0]), null); J[7] = d(null, doubleArrayOf(rb[2], 0.0, -rb[0]))
                 val qa = m.xa * m.xa + m.ya * m.ya; val qb = m.xb * m.xb + m.yb * m.yb; val va = turn(m.a, doubleArrayOf(-qa * m.xa / la, -qa * m.ya / la, 0.0)); val vb = turn(m.b, doubleArrayOf(-qb * m.xb / lb, -qb * m.yb / lb, 0.0)); ix[8] = 4 * n; ix[9] = 4 * n + 1; J[8] = d(va, vb); J[9] = d(DoubleArray(3) { va[it] * qa }, DoubleArray(3) { vb[it] * qb }); 
                 val e = r / sg / sc; add(10, r / sg, 1 / (1 + e * e).let { it * it }) }
@@ -117,7 +117,7 @@ internal object ScanNet {
             if (qs.size < MIN_RAYS) return null
             /** 向き yaw [rad] での移動 t（mid からの位置）と、合う視線の割合 */
             fun solve(yaw: Double): Pair<DoubleArray, Double>? { val c = cos(yaw); val s = sin(yaw); fun rt(v: DoubleArray) = doubleArrayOf(c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2])
-                val A = ArrayList<DoubleArray>(); for (q in qs) { val rb = rt(q.rm); val nn = ScanSurf.crossD(q.r, rb); val l = sqrt(dot(nn, nn)); if (l < 0.03) continue; val cb = rt(q.cm); val u = DoubleArray(3) { nn[it] / l }; A += doubleArrayOf(u[0], u[1], u[2], dot(u, DoubleArray(3) { q.c[it] - cb[it] })) }
+                val A = ArrayList<DoubleArray>(); for (q in qs) { val rb = rt(q.rm); val nn = cross(q.r, rb); val l = sqrt(dot(nn, nn)); if (l < 0.03) continue; val cb = rt(q.cm); val u = DoubleArray(3) { nn[it] / l }; A += doubleArrayOf(u[0], u[1], u[2], dot(u, DoubleArray(3) { q.c[it] - cb[it] })) }
                 if (A.size < MIN_RAYS) return null; var t = DoubleArray(3) { mid[it] }; var sc = 0.3
                 repeat(14) { val H = DoubleArray(9); val b = DoubleArray(3); for (a in A) { val e = dot(a, t) - a[3]; val w = 1 / (1 + (e / sc) * (e / sc)).let { it * it }; for (i in 0..2) { b[i] += w * a[i] * a[3]; for (j in 0..2) H[i * 3 + j] += w * a[i] * a[j] } }; t = ScanBA.solve(H, b, 3) ?: return null; sc = max(SOFT_M, sc * 0.6) }
                 return t to A.sumOf { a -> val e = (dot(a, t) - a[3]) / SOFT_M; 1 / (1 + e * e) } / A.size }

@@ -377,7 +377,7 @@ class Scan3dTest {
             return (t[j][i] * (1 - p) + t[j][i + 1] * p) * (1 - q) + (t[j + 1][i] * (1 - p) + t[j + 1][i + 1] * p) * q }
         val w = 640; val h = 640; val k = Intrinsics(1250f, 1250f, 320f, 320f, w, h, 0f)
         val imgs = (0 until 10).map { q -> val az = (q % 5 - 2) * 0.17; val el = if (q < 5) 0.12 else 0.38
-            val z = doubleArrayOf(-sin(az) * cos(el), -sin(el), -cos(az) * cos(el)); val c = DoubleArray(3) { -0.45 * z[it] }; val x = ScanSurf.unit(ScanSurf.crossD(z, doubleArrayOf(0.0, 1.0, 0.0))); val y = ScanSurf.crossD(z, x)
+            val z = doubleArrayOf(-sin(az) * cos(el), -sin(el), -cos(az) * cos(el)); val c = DoubleArray(3) { -0.45 * z[it] }; val x = unit(cross(z, doubleArrayOf(0.0, 1.0, 0.0))); val y = cross(z, x)
             val rgb = IntArray(w * h) { i -> val a = (i % w - 320) / 1250.0; val b = (i / w - 320) / 1250.0; val d = DoubleArray(3) { a * x[it] + b * y[it] + z[it] }
                 fun hit(e: Double): Pair<Double, Double> { val t = (e - c[2]) / d[2]; return (c[0] + t * d[0]) to (c[1] + t * d[1]) }
                 val (u, v) = hit(0.027); val g = if (!grille) smooth(fine, u, v) else { val m = u * u + v * v < 0.045 * 0.045; val s = 0.004; val r = 0.0006
@@ -625,7 +625,7 @@ class Scan3dTest {
         val rnd = Random(5); val sf = ScanSurf(); val c = listOf(doubleArrayOf(-0.07, -0.09, 0.0), doubleArrayOf(0.07, -0.09, 0.0), doubleArrayOf(0.07, 0.09, 0.0), doubleArrayOf(-0.07, 0.09, 0.0))
         for (r in 0 until 6) { val n = 1200; val p = FloatArray(n * 3); val q = FloatArray(n * 3)
             for (i in 0 until n) { p[i * 3] = ((rnd.nextDouble() - 0.5) * 0.13).toFloat(); p[i * 3 + 1] = ((rnd.nextDouble() - 0.5) * 0.17).toFloat(); p[i * 3 + 2] = (rnd.nextGaussian() * 0.005).toFloat()
-                val v = ScanSurf.unit(doubleArrayOf(rnd.nextGaussian() * 0.5, rnd.nextGaussian() * 0.5, 1.0)); for (k in 0..2) q[i * 3 + k] = v[k].toFloat() }
+                val v = unit(doubleArrayOf(rnd.nextGaussian() * 0.5, rnd.nextGaussian() * 0.5, 1.0)); for (k in 0..2) q[i * 3 + k] = v[k].toFloat() }
             val f = ScanFace.Face(doubleArrayOf(0.001 * (r % 2), 0.0, 0.001 * (r % 3)), doubleArrayOf(0.0, 0.0, 1.0), c.map { doubleArrayOf(it[0], it[1], 0.001 * (r % 3)) }, 0.0252, listOf(0, 1, 2, 3))
             sf.update(Mesh(p, q, IntArray(n), FloatArray(n) { 9f }, IntArray(0)), -1f, 0.003f, listOf(f))
             assertEquals("$r", 1, sf.surfs.count { it.face }) }
@@ -741,8 +741,8 @@ class Scan3dTest {
         val c = ScanCylinder.Cyl(doubleArrayOf(0.0, 0.0, 0.0), doubleArrayOf(1.0, 0.0, 0.0), 0.0165, -0.08, 0.08, 40, 300.0, 2.0, 0, 0.8, 0.2, 0.8, false); val R = c.r; val ap = R / Math.sqrt(6 * Math.sin(Math.PI / 3) / (2 * Math.PI)) * Math.cos(Math.PI / 6)
         for (six in listOf(false, true)) { val o = ArrayList<Double>(); val d = ArrayList<Double>(); val I = ArrayList<Float>(); val f = ArrayList<Int>()
             for (k in 0 until 40) { val t = 2 * Math.PI * k / 40 * 2.6; val e = 0.35 + 0.8 * k / 40; val p = doubleArrayOf(0.5 * Math.cos(t) * Math.cos(e), 0.5 * Math.sin(e), 0.5 * Math.sin(t) * Math.cos(e))
-                for (a in -4..4) for (b in -4..4) { val q = doubleArrayOf(a * 0.015, 0.0, 0.0); val side = ScanSurf.unit(ScanSurf.crossD(c.d, DoubleArray(3) { q[it] - p[it] })); val v = ScanSurf.unit(DoubleArray(3) { q[it] + side[it] * b * 0.003 - p[it] }); var n = DoubleArray(3)
-                    if (!six) { val A = v[1] * v[1] + v[2] * v[2]; val B = p[1] * v[1] + p[2] * v[2]; val s = (-B - Math.sqrt(Math.max(0.0, B * B - A * (p[1] * p[1] + p[2] * p[2] - R * R)))) / A; n = ScanSurf.unit(doubleArrayOf(0.0, p[1] + s * v[1], p[2] + s * v[2])) }
+                for (a in -4..4) for (b in -4..4) { val q = doubleArrayOf(a * 0.015, 0.0, 0.0); val side = unit(cross(c.d, DoubleArray(3) { q[it] - p[it] })); val v = unit(DoubleArray(3) { q[it] + side[it] * b * 0.003 - p[it] }); var n = DoubleArray(3)
+                    if (!six) { val A = v[1] * v[1] + v[2] * v[2]; val B = p[1] * v[1] + p[2] * v[2]; val s = (-B - Math.sqrt(Math.max(0.0, B * B - A * (p[1] * p[1] + p[2] * p[2] - R * R)))) / A; n = unit(doubleArrayOf(0.0, p[1] + s * v[1], p[2] + s * v[2])) }
                     else { var en = -9e9; for (m in 0..5) { val h = 0.2 + m * Math.PI / 3; val dn = v[1] * Math.cos(h) + v[2] * Math.sin(h); if (dn >= -1e-9) continue; val s = (ap - p[1] * Math.cos(h) - p[2] * Math.sin(h)) / dn; if (s > en) { en = s; n = doubleArrayOf(0.0, Math.cos(h), Math.sin(h)) } } }
                     val w = 2 * (0..2).sumOf { v[it] * n[it] }; val l = light(v[0] - w * n[0], v[1] - w * n[1], v[2] - w * n[2]).toFloat(); for (j in 0..2) { o += p[j]; d += v[j]; I += l }; f += k % 4 } }
             val (round, flat, _) = ScanGloss.section(c, ScanGloss.Rays(o.toDoubleArray(), d.toDoubleArray(), I.toFloatArray(), f.toIntArray())); org.junit.Assert.assertTrue("六角 $six 丸 $round 角 $flat", if (six) flat < round - 1.5 else round < flat - 1.5) } }
@@ -754,7 +754,7 @@ class Scan3dTest {
         fun ball(p: IntArray) = p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < r * r
         fun slab(p: IntArray) = p[0] in 8..34 && Math.abs(p[1]) < 8 && Math.abs(p[2]) < 4
         for (film in listOf(true, false)) {
-            val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = ScanSurf.unit(DoubleArray(3) { -c[it] }); val x = ScanSurf.unit(ScanSurf.crossD(z, doubleArrayOf(0.0, -1.0, 0.0)).let { q -> DoubleArray(3) { -q[it] } }); val y = ScanSurf.crossD(z, x)
+            val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = unit(DoubleArray(3) { -c[it] }); val x = unit(cross(z, doubleArrayOf(0.0, -1.0, 0.0)).let { q -> DoubleArray(3) { -q[it] } }); val y = cross(z, x)
                 val pose = Pose(FloatArray(9) { q -> (if (q % 3 == 0) x else if (q % 3 == 1) y else z)[q / 3].toFloat() }, FloatArray(3) { c[it].toFloat() }); val back = if (film) (i * 97 % 200 + 20) * 0x10000 + (i * 53 % 200 + 20) * 0x100 + (i * 31 % 200 + 20) else 0x646464
                 val rad = 320 * r * v / Math.sqrt(0.4 * 0.4 + 0.15 * 0.15); val rgb = IntArray(320 * 240) { val dx = it % 320 - 160.0; val dy = it / 320 - 120.0; if (dx * dx + dy * dy < rad * rad) 0x646464 else back }
                 ScanImg(320, 240, FloatArray(320 * 240), rgb, Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), pose) }
@@ -768,7 +768,7 @@ class Scan3dTest {
         val vx = 0.002f; val n = intArrayOf(40, 40, 40); val lo = intArrayOf(-20, -20, -20); val r = 14
         fun xyz(id: Int) = intArrayOf(id % 40 - 20, id / 40 % 40 - 20, id / 1600 - 20)
         val ball = BooleanArray(64000) { val p = xyz(it); p[0] * p[0] + p[1] * p[1] + p[2] * p[2] < r * r }; val before = FloatArray(64000) { if (ball[it]) 2f else -2f }
-        val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = ScanSurf.unit(DoubleArray(3) { -c[it] }); val x = ScanSurf.unit(ScanSurf.crossD(doubleArrayOf(0.0, -1.0, 0.0), z)); val y = ScanSurf.crossD(z, x)
+        val imgs = List(12) { i -> val a = 2 * Math.PI * i / 12; val c = doubleArrayOf(0.4 * Math.cos(a), 0.15, 0.4 * Math.sin(a)); val z = unit(DoubleArray(3) { -c[it] }); val x = unit(cross(doubleArrayOf(0.0, -1.0, 0.0), z)); val y = cross(z, x)
             ScanImg(320, 240, FloatArray(0), IntArray(320 * 240), Intrinsics(320f, 320f, 160f, 120f, 320, 240, 0f), Pose(FloatArray(9) { q -> (if (q % 3 == 0) x else if (q % 3 == 1) y else z)[q / 3].toFloat() }, FloatArray(3) { c[it].toFloat() })) }
         try { ScanSil.lastMasks = imgs.map { ScanSil.project(ball, 40, 40, 40, lo, vx, it) }; ScanSil.lastGood = imgs.indices.toList()
             val half = FloatArray(64000) { if (xyz(it)[1] > 0) -2f else before[it] }; assertTrue(ScanSil.restore(before, half, n, lo, vx, imgs) > 0); assertTrue(half.contentEquals(before))

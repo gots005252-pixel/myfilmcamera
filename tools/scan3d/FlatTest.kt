@@ -5,11 +5,11 @@ fun main() {
     val vox = 0.003f; val hx = 0.068; val hy = 0.19; val hz = 0.057
     fun mesh(seed: Int, dent: Double, real: Boolean): Mesh {
         val rnd = java.util.Random(seed.toLong()); val P = ArrayList<Float>(); val N = ArrayList<Float>()
-        fun put(p: DoubleArray, n: DoubleArray) { for (k in 0..2) P += (p[k] + rnd.nextGaussian() * 0.0005).toFloat(); val m = ScanSurf.unit(DoubleArray(3) { n[it] + rnd.nextGaussian() * 0.12 }); for (k in 0..2) N += m[k].toFloat() }
+        fun put(p: DoubleArray, n: DoubleArray) { for (k in 0..2) P += (p[k] + rnd.nextGaussian() * 0.0005).toFloat(); val m = unit(DoubleArray(3) { n[it] + rnd.nextGaussian() * 0.12 }); for (k in 0..2) N += m[k].toFloat() }
         for (f in 0 until 5) {
             val o = arrayOf(doubleArrayOf(0.0, hy / 2, hz), doubleArrayOf(0.0, hy / 2, -hz), doubleArrayOf(hx, hy / 2, 0.0), doubleArrayOf(-hx, hy / 2, 0.0), doubleArrayOf(0.0, hy, 0.0))[f]
             val u = if (f == 2 || f == 3) doubleArrayOf(0.0, 0.0, 1.0) else doubleArrayOf(1.0, 0.0, 0.0); val v = if (f == 4) doubleArrayOf(0.0, 0.0, 1.0) else doubleArrayOf(0.0, 1.0, 0.0)
-            val n = ScanSurf.unit(DoubleArray(3) { o[it] - doubleArrayOf(0.0, hy / 2, 0.0)[it] }); val a = if (f == 2 || f == 3) hz else hx; val b = if (f == 4) hz else hy / 2
+            val n = unit(DoubleArray(3) { o[it] - doubleArrayOf(0.0, hy / 2, 0.0)[it] }); val a = if (f == 2 || f == 3) hz else hx; val b = if (f == 4) hz else hy / 2
             val g = List(3) { doubleArrayOf((rnd.nextDouble() * 2 - 1) * a, (rnd.nextDouble() * 2 - 1) * b, (0.5 + rnd.nextDouble() / 2) * dent * (if (rnd.nextBoolean()) 1 else -1), 0.02 + 0.02 * rnd.nextDouble()) }
             var s = -a + 0.003; while (s < a - 0.003) { var t = -b + 0.003; while (t < b - 0.003) { var h = 0.0; var gs = 0.0; var gt = 0.0
                 for (e in g) { val z = e[2] * exp(-((s - e[0]).pow(2) + (t - e[1]).pow(2)) / 2 / e[3].pow(2)); h += z; gs -= z * (s - e[0]) / e[3].pow(2); gt -= z * (t - e[1]) / e[3].pow(2) }
@@ -39,7 +39,7 @@ object BlobTest {
             val rnd = java.util.Random(seed.toLong()); val P = ArrayList<Float>(); val N = ArrayList<Float>(); val e = 4.0
             for (i in 1 until 60) for (j in 0 until 120) { val th = PI * i / 60; val ph = 2 * PI * j / 120
                 val d = doubleArrayOf(sin(th) * cos(ph), cos(th), sin(th) * sin(ph)); val r = (abs(d[0] / hx).pow(e) + abs(d[1] / hy).pow(e) + abs(d[2] / hz).pow(e)).pow(-1 / e)
-                val p = DoubleArray(3) { d[it] * r }; val n = ScanSurf.unit(DoubleArray(3) { val h = doubleArrayOf(hx, hy, hz)[it]; sign(p[it]) * abs(p[it] / h).pow(e - 1) / h + rnd.nextGaussian() })
+                val p = DoubleArray(3) { d[it] * r }; val n = unit(DoubleArray(3) { val h = doubleArrayOf(hx, hy, hz)[it]; sign(p[it]) * abs(p[it] / h).pow(e - 1) / h + rnd.nextGaussian() })
                 for (k in 0..2) P += (p[k] + (if (k == 1) hy else 0.0) + rnd.nextGaussian() * 0.001).toFloat(); for (k in 0..2) N += n[k].toFloat() }
             for (i in 0 until 60) for (j in 0..8) { val g = 2 * PI * i / 60; P += (0.03 * cos(g)).toFloat(); P += (0.07 + 0.03 * sin(g)).toFloat(); P += (hz + 0.003 * j).toFloat(); N += cos(g).toFloat(); N += sin(g).toFloat(); N += 0f }
             val c = P.size / 3; return Mesh(P.toFloatArray(), N.toFloatArray(), IntArray(c), FloatArray(c) { 10f }, IntArray(0))
