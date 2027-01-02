@@ -1013,7 +1013,8 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
         // v0.107.0：水道の記録（箱 0.9 m、写真 420 枚）でメモリ不足になり、仕上げが丸ごと無くなっていた。落ちたら写真と幅を減らしてやり直す
         try { trackExec.submit {}.get() } catch (x: Exception) { diag.error(x) } // 最後の写真の位置の確認を待つ
         forms.reset()   // 代表コマの輪郭・深度を手放す（見いだした形 formShow は残る）
-        for ((k, cap) in intArrayOf(ScanFinish.MAX_PHOTOS, 60, 45).withIndex()) { val r = refine(t, cap, if (k == 0) null else if (k == 1) 448 else 400); if (r != null || !refineOom) return r; System.gc() }
+        // 2 回目は枚数を保って幅だけ減らす（モミは 90 枚・幅 520 で落ち、幅 448 なら通る）
+        for ((cap, width) in listOf(ScanFinish.MAX_PHOTOS to null, ScanFinish.MAX_PHOTOS to 448, 60 to 448, 45 to 400)) { val r = refine(t, cap, width); if (r != null || !refineOom) return r; System.gc() }
         return null
     }
     private var refineOom = false
