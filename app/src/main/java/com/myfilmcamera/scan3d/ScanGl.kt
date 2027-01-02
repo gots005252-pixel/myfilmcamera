@@ -5,6 +5,7 @@ import android.opengl.GLES20
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import kotlin.math.min
 
 /**
  * 3D スキャン画面の描画（GL スレッドだけで使う）。
@@ -43,6 +44,8 @@ internal class ScanGl {
         pointVbo = 0; pointCount = 0; meshTex = 0 // GL の文脈を作り直したら、前のテクスチャは無い
     }
 
+    private val TEX_ROWS = 64   // 1 度に送る行（4096 幅で 1 MB）
+
     /** 見る画面のメッシュを差し替える（null で消す） */
     fun setMesh(m: Mesh?, tex: ViewTex? = null) {
         if (meshTex != 0) { GLES20.glDeleteTextures(1, intArrayOf(meshTex), 0); meshTex = 0 }
@@ -57,13 +60,18 @@ internal class ScanGl {
             if (uv != null) { d[i * 11 + 9] = uv[i * 2]; d[i * 11 + 10] = uv[i * 2 + 1] }
         }
         if (uv != null && tex.w > 0 && tex.h > 0 && tex.rgb.size >= tex.w * tex.h) {
-            val px = ByteBuffer.allocateDirect(tex.w * tex.h * 4)
-            for (c in tex.rgb) { px.put((c shr 16).toByte()); px.put((c shr 8).toByte()); px.put(c.toByte()); px.put(if (c ushr 24 == ScanVeil.HOLE) 0 else -1) }
-            px.position(0)
             val t = IntArray(1); GLES20.glGenTextures(1, t, 0); meshTex = t[0]
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, meshTex)
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
-            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, tex.w, tex.h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
+            GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, tex.w, tex.h, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null)
+            // 帯に分けて送る：4096 角を 1 度に送ると、つながった 64 MB が取れずに落ちた（空きは 408 MB あった。v0.138.0 の実機）
+            val px = ByteBuffer.allocateDirect(tex.w * min(tex.h, TEX_ROWS) * 4)
+            for (y in 0 until tex.h step TEX_ROWS) {
+                val rows = min(TEX_ROWS, tex.h - y); px.clear()
+                for (i in y * tex.w until (y + rows) * tex.w) { val c = tex.rgb[i]; px.put((c shr 16).toByte()); px.put((c shr 8).toByte()); px.put(c.toByte()); px.put(if (c ushr 24 == ScanVeil.HOLE) 0 else -1) }
+                px.position(0)
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, y, tex.w, rows, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, px)
+            }
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)

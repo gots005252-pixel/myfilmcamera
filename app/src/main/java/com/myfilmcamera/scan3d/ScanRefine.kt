@@ -35,7 +35,7 @@ object ScanRefine {
         /** v0.125.0：写真ごとの、見えている特徴点（x, y, z の並び）。奥行きを探す範囲に使う（[ScanDepth]） */
         val viewPoints: List<FloatArray>? = null,
         /** v0.125.0：利用者が囲った箱の中心と一辺。この真ん中の物だけを残す（[ScanObject]） */
-        val focus: FloatArray? = null, val focusSize: Float = 0f,
+        val focus: FloatArray? = null, val focusSize: Float = 0f, /** 床のでこぼこ・敷物の高さ（これより下は物の根元だけ残す）。0 なら点から決める */ val rise: Float = 0f,
         val planes: Int = 64,
         val radius: Int = 3,
         val neighbors: Int = 4,
@@ -66,13 +66,13 @@ object ScanRefine {
         // v0.125.0：深度は、物の上の 1 画素の大きさをそろえて切り抜いた写真 dimg で求める（ScanDepth）。元の写真が無ければ従来どおり imgs で
         val fine = texPaint != null && System.getProperty("s3d.fine") != "0"
         val dimg = if (!fine) imgs else { val two = Executors.newFixedThreadPool(min(2, max(1, o.threads))); val cut = java.util.concurrent.atomic.AtomicInteger(0)   // 元の大きさの写真を開くので同時に 2 枚まで
-            try { imgs.indices.map { k -> two.submit<ScanImg> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() } } finally { two.shutdownNow() } }
+            try { imgs.indices.map { k -> two.submit<ScanImg> { (texPaint!!(k)?.let { ScanDepth.crop(it, center, size) } ?: ScanDepth.empty(imgs[k].pose)).also { progress("切り抜き", cut.incrementAndGet(), imgs.size) } } }.map { it.get() }.toMutableList() } finally { two.shutdownNow() } }
         if (fine) lap("crop %.1f 万画素/枚".format(dimg.sumOf { it.w * it.h } / 1e4 / dimg.size))
-        val dhalf = if (fine && ScanDepth.BEHIND) dimg.map { ScanDepth.half(it) } else emptyList()
+        val dhalf = if (fine && ScanDepth.BEHIND) dimg.map { ScanDepth.half(it) }.toMutableList() else mutableListOf()
         val nbrs = if (fine) ScanDepth.neighbors(dimg, center) else ScanStereo.neighbors(imgs, o.neighbors)
         val done = java.util.concurrent.atomic.AtomicInteger(0)
         // 確からしさは 0〜1 を 1 バイトに（メモリを減らす）
-        val futs: List<Future<Pair<FloatArray, ByteArray>>> = imgs.indices.map { k ->
+        val futs: MutableList<Future<Pair<FloatArray, ByteArray>>> = imgs.indices.mapTo(ArrayList()) { k ->
             pool.submit<Pair<FloatArray, ByteArray>> {
                 val nb = nbrs[k]
                 val res = if (nb.size < 2) FloatArray(dimg[k].w * dimg[k].h) to FloatArray(dimg[k].w * dimg[k].h)
@@ -83,7 +83,7 @@ object ScanRefine {
             }
         }
         // v0.79.1：中止・例外のとき残りの仕事を捨てる（旧：shutdown のみで、深度 90 枚が走り切るまで中止が効かなかった）
-        val raw = try { futs.map { it.get() } } finally { pool.shutdownNow() }
+        val raw = try { futs.map { it.get() }.toMutableList() } finally { pool.shutdownNow() }; dhalf.clear()
         lap("depth ${imgs.size} imgs" + if (fine) "" else " ${imgs[0].w}x${imgs[0].h} planes ${o.planes}")
         progress("一致検査", 0, 1)
         val (depths, keptRatio) = ScanStereo.consistency(dimg, raw.map { it.first }, nbrs, o)
@@ -116,7 +116,7 @@ object ScanRefine {
         progress("穴埋め", 0, 1)
         val n = IntArray(3) { t.hi[it] - t.lo[it] + 1 }
         // v0.125.0：囲った箱の真ん中の物だけを残す。まわりの砂利・看板は、ここで面・中身・「物かもしれない範囲」から外す
-        val only = if (o.focus == null || System.getProperty("s3d.object") == "0") null else ScanObject.mask(t, t.lo, n, o.focus, o.focusSize, floorY, ScanObject.rough(o.capPoints, floorY), log)
+        val only = if (o.focus == null || System.getProperty("s3d.object") == "0") null else ScanObject.mask(t, t.lo, n, o.focus, o.focusSize, floorY, if (o.rise > 0) o.rise else ScanObject.rough(o.capPoints, floorY), log)
         val others = only?.others(t, t.lo, n)
         only?.let { k -> for (i in k.surf.indices) if (!k.surf[i]) { val x = i % n[0] + t.lo[0]; val y = i / n[0] % n[1] + t.lo[1]; val z = i / (n[0] * n[1]) + t.lo[2]; t.find(x, y, z)?.let { b -> b.weight[t.local(x, y, z)] = 0f } } }
         val seenSurface = ScanField.measured(t, t.lo, n)
@@ -129,6 +129,7 @@ object ScanRefine {
         val open = if (ground == null || !ScanField.lastHull) null else ScanField.lastField?.let { f -> ground.clear(ByteArray(f.size) { if (f[it] > 0f) 1 else 0 }, ScanField.lastFieldLo, ScanField.lastFieldN, t.voxel, cyls, keep, log) }
         fun clearField(f: FloatArray) { open?.forEach { f[it] = min(f[it], -0.7f * t.voxel * 1000f) } }
         if (open != null && open.isNotEmpty()) { clearField(ScanField.lastField!!); ScanField.writeField(t, ScanField.lastField!!, ScanField.lastFieldLo, ScanField.lastFieldN); lap("ground hull ${open.size}") }
+        if (!ScanField.lastHull && System.getProperty("s3d.hue") != "0") ground?.let { it.clear(t, cyls, keep, log); lap("ground surface") }
         progress("面", 0, 1)
         var m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         // v0.80.0：高い解像度の輪郭で交わりを作り直し、輪郭で決まらない面を実測で削る
@@ -142,16 +143,19 @@ object ScanRefine {
                 if (fe != null) {
                     ScanField.writeField(t, fe, lo, nn); val mE = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     ScanCap.lastLog = ""
-                    val st = ScanCap.stereo(mE, imgs, floorY, o.threads) { i, k -> progress("ステレオ", i, k) }
+                    val st = ScanCap.stereo(mE, imgs, floorY, o.threads, t.voxel) { i, k -> progress("ステレオ", i, k) }
                     lap("stereo samples ${st.size} good ${(0 until st.size).count { st.good(it) }}")
                     System.getProperty("s3d.dumpst")?.let { fn -> java.io.File(fn).printWriter().use { w -> for (i in 0 until st.size) w.println("${st.v[i * 3]} ${st.v[i * 3 + 1]} ${st.v[i * 3 + 2]} ${st.nrm[i * 3]} ${st.nrm[i * 3 + 1]} ${st.nrm[i * 3 + 2]} ${st.d[i]} ${st.score[i]} ${st.second[i]} ${st.agree[i]} ${st.tex[i]}") } }
                     ScanCap.heightCap(fe, lo, nn, t.voxel, mE, st, floorY, imgs)
                     ScanField.writeField(t, fe, lo, nn); val mH = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     o.capPoints?.let { ScanCap.pointCap(fe, lo, nn, t.voxel, mH, it, st, floorY, imgs) }
                     fused = System.getProperty("s3d.fuse") != "0" && ScanField.fuse(fe, seenSurface, lo, nn, t.voxel, floorY, log)
-                    clearField(fe); ScanField.writeField(t, fe, lo, nn)
+                    clearField(fe)
+                    // 実測で足した面にも、床の見える所を反映する（枝の間の膜は測った奥行きのにじみで戻ってくる）
+                    if (fused && ground != null && System.getProperty("s3d.hue") != "0") { ground.clear(ByteArray(fe.size) { if (fe[it] > 0f) 1 else 0 }, lo, nn, t.voxel, cyls, keep, log).forEach { fe[it] = min(fe[it], -0.7f * t.voxel * 1000f) }; lap("ground fused") }
+                    ScanField.writeField(t, fe, lo, nn)
                     // v0.129.0：測れていない面のうち、写真どうしで色がそろわない所（葉・枝の間の膜）を外す
-                    if (fused && System.getProperty("s3d.peel") != "0" && ScanPeel.run(fe, lo, nn, t.voxel, floorY, imgs, o.threads, { seenSurface.w[it] >= 15 && seenSurface.dist[it] < 100 }, others) { ScanField.writeField(t, fe, lo, nn); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) } > 0) ScanField.writeField(t, fe, lo, nn)
+                    if (fused && System.getProperty("s3d.peel") != "0" && ScanPeel.run(fe, lo, nn, t.voxel, floorY, imgs, o.threads, { seenSurface.w[it] >= 15 && seenSurface.dist[it] < 100 }, others, if (!fine || System.getProperty("s3d.thru") == "0") null else ScanPeel.Through(dimg, depths, floorY, center)) { ScanField.writeField(t, fe, lo, nn); SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT) } > 0) ScanField.writeField(t, fe, lo, nn)
                     if (fused) lap(ScanPeel.lastLog)
                     m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
                     System.getProperty("s3d.dumpfield")?.let { fn -> java.io.DataOutputStream(java.io.BufferedOutputStream(java.io.FileOutputStream(fn))).use { w ->
@@ -162,6 +166,8 @@ object ScanRefine {
                 }
             } catch (e: OutOfMemoryError) { log.append("edge hull failed: out of memory\n") }
         }
+        // v0.138.0：深度の写真・奥行きはここまで。貼り付けのためにメモリを空ける（岩を 512 MB で流すと、貼り付けで足りなくなった）
+        raw.clear(); futs.clear(); if (fine) { (dimg as MutableList).clear(); (depths as MutableList).clear() }
         // 床の平面で切る（v0.65.0：箱を床の下まで広げたので、床の切れ端が入る）
         var m = ScanFloor.cut(m0, floorY + if (ScanField.lastHull) -0.001f else ScanFloor.CUT_ABOVE_M) // 輪郭の交わりは床より上だけなので底を残す
         lap("mesh verts ${m.vertexCount} tris ${m.triangleCount} (before floor cut ${m0.triangleCount})")

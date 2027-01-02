@@ -859,4 +859,21 @@ class Scan3dTest {
             for (i in 0..10) assertEquals(0.0, off(r.pos[i], at[i]), 0.0)
             if (moved) { assertTrue("${off(r.pos[11], pose[11].t)}", off(r.pos[11], pose[11].t) < 0.003); assertTrue((0 until r.obs3d[11].size / 4).all { r.obs3d[11][it * 4] < nO }); assertEquals(nP, r.sigma.size) } else assertEquals(0.0, off(r.pos[11], at[11]), 0.0) }
     }
+
+    /** v0.137.0：探す範囲（0.5〜1 m）より奥にある壁（2 m）の奥行きが、半分の写真で分かる */
+    @Test fun depthBehindTheObject() {
+        val rnd = java.util.Random(3); val tex = Array(200) { FloatArray(200) { rnd.nextFloat() * 200 + 20 } }
+        fun at(x: Float, y: Float): Float { val u = (x + 2f) * 15; val v = (y + 2f) * 15; val i = u.toInt().coerceIn(0, 198); val j = v.toInt().coerceIn(0, 198); val a = u - i; val b = v - j; return (tex[j][i] * (1 - a) + tex[j][i + 1] * a) * (1 - b) + (tex[j + 1][i] * (1 - a) + tex[j + 1][i + 1] * a) * b }
+        val imgs = List(5) { k -> val t = floatArrayOf((k - 2) * 0.1f, 0f, 0f); val g = FloatArray(160 * 120) { i -> at(t[0] + (i % 160 + 0.5f - 80) / 150 * 2, (i / 160 + 0.5f - 60) / 150 * 2) }
+            ScanImg(160, 120, g, IntArray(g.size) { val c = g[it].toInt(); (c shl 16) or (c shl 8) or c }, Intrinsics(150f, 150f, 80f, 60f, 160, 120), Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), t)) }
+        val nb = listOf(imgs[0], imgs[1], imgs[3], imgs[4]); val d = ScanDepth.sweep(imgs[2], nb, 0.5f, 1f); val n0 = d.first.count { it > 1.5f }
+        ScanDepth.behind(d, 160, ScanDepth.half(imgs[2]), nb.map { ScanDepth.half(it) }, 1f); val ok = d.first.count { abs(it - 2f) < 0.15f }; println("奥の壁 $n0 → $ok / ${d.first.size}"); assertEquals(0, n0); assertTrue(ok > 0.5 * d.first.size) }
+
+    /** v0.139.0：ARCore の平面より 24 cm 上の、2.2° 傾いた床と 12 mm のマット（生け花 095333）。水平に直し、点の少ない床のほうを選ぶ */
+    @Test fun floorUnderRug() { val r = java.util.Random(3); val c = floatArrayOf(0f, 0.4f, 0f); val q = ArrayList<Float>()
+        repeat(7000) { k -> val rug = k % 5 != 0; val x = (if (rug) -1.2f else -0.1f) + r.nextFloat() * 1.2f; val z = r.nextFloat() * 2.2f - 1.1f; q += x; q += 0.24f + 0.01f * x - 0.037f * z + (if (rug) 0.012f else 0f) + r.nextGaussian().toFloat() * 0.001f; q += z }
+        val p = q.toFloatArray(); val f0 = ScanFloor.estimate(p, c, 0.8f, 0f)!!; assertTrue(f0.y in 0.17f..0.32f)
+        val (R, o) = ScanGround.level(p, c, 0.8f, f0.y, StringBuilder())!!; val f = ScanFloor.estimate(ScanGround.turn(R, o, p), c, 0.8f, 0f)!!
+        assertEquals(0.24f, f.y, 0.002f); assertEquals(0.012f, f.layer, 0.0025f)
+        val (bc, bs) = ScanFloor.grownBox(c, 0.8f, f.y, 0.006f); assertEquals(0.8f, bc[1] + bs / 2, 1e-4f); assertEquals(f.y - 0.006f, bc[1] - bs / 2, 1e-4f) }
 }

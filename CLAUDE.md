@@ -9,9 +9,9 @@
 | 2 撮影基本 | 写真・動画・手ブレ・音声・編集・ギャラリー | scan3d 以外の全部 |
 | 3 3D 撮影 | ARCore・追従・AF・シャッター・撮影中の表示・画像審査 | ScanEngine ScanActivity ScanGl ScanSharedCamera ScanTrack ScanOrb ScanGuide ScanShutter ScanFocus ScanLive ScanLiveMap ScanDiag ScanLibrary ScanWorkService YuvCopy |
 | 4 画像認識 | プリミティブ・反射と影・層分け・領域分け | ScanArcs ScanAxis ScanSpine ScanFace ScanSurf ScanForms ScanLathe ScanCylinder ScanBox ScanOuter ScanRound ScanFront ScanCard ScanLattice ScanVeil ScanGloss ScanCut |
-| 5 特徴点・撮影位置 | 抽出・照合・三角点網・位置の調整・床 | ScanSift ScanMatch ScanTri ScanBA ScanJointBA ScanGrade ScanNet ScanStillFix ScanBreath ScanFloor ScanBoard ScanBoardDetect |
+| 5 特徴点・撮影位置 | 抽出・照合・三角点網・位置の調整・床 | ScanSift ScanMatch ScanTri ScanBA ScanJointBA ScanGrade ScanNet ScanStillFix ScanIsland ScanBreath ScanFloor ScanBoard ScanBoardDetect |
 | 6 面づくり・ベクタ化 | 奥行き・輪郭・穴埋め・ポリゴン・連続面 | ScanDepth ScanStereo ScanField Tsdf SurfaceNets ScanSil ScanEdgeHull ScanKrig ScanCap ScanGround ScanPeel ScanObject ScanDetail ScanRelief ScanPlanes ScanSimplify |
-| 7 仕上げ | 写真の貼り付け・色・札の絵・出力 | ScanTexture ScanBake ScanPaint ScanSign ScanPhoto ScanExport |
+| 7 仕上げ | 写真の貼り付け・色・札の絵・出力 | ScanTexture ScanPlate ScanBake ScanPaint ScanSign ScanPhoto ScanExport |
 
 ## 守ること
 1. 持ち場の外のファイルは直さない。必要なら相手のメモの「依頼」に 1 行書く（何を・なぜ・根拠の数値）。急ぐ 1〜2 行の修正だけは統括の了解で可

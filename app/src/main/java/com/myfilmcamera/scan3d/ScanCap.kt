@@ -128,13 +128,13 @@ object ScanCap {
     }
 
     /** 面の法線に沿ったステレオ */
-    fun stereo(m: Mesh, imgs: List<ScanImg>, floorY: Float, threads: Int, progress: (Int, Int) -> Unit = { _, _ -> }): Samples {
-        val p = m.positions; val nrmAll = vertexNormals(m)
-        // 3 mm の升目ごとに 1 頂点
+    fun stereo(m: Mesh, imgs: List<ScanImg>, floorY: Float, threads: Int, voxel: Float = 0f, progress: (Int, Int) -> Unit = { _, _ -> }): Samples {
+        val grid = max(GRID_M, 1.5f * voxel); val p = m.positions; val nrmAll = vertexNormals(m)
+        // 3 mm（大きい物は格子の 1.5 倍）の升目ごとに 1 頂点
         val seen = HashSet<Long>(); val sel = ArrayList<Int>()
         for (v in 0 until m.vertexCount) {
             if (p[v * 3 + 1] < floorY + 0.006f) continue
-            val key = (floor(p[v * 3] / GRID_M).toLong() and 0xFFFFF) or ((floor(p[v * 3 + 1] / GRID_M).toLong() and 0xFFFFF) shl 20) or ((floor(p[v * 3 + 2] / GRID_M).toLong() and 0xFFFFF) shl 40)
+            val key = (floor(p[v * 3] / grid).toLong() and 0xFFFFF) or ((floor(p[v * 3 + 1] / grid).toLong() and 0xFFFFF) shl 20) or ((floor(p[v * 3 + 2] / grid).toLong() and 0xFFFFF) shl 40)
             if (seen.add(key)) sel += v
         }
         val ns = sel.size; val nvw = imgs.size

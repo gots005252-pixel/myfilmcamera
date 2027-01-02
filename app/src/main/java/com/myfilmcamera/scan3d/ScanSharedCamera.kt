@@ -303,8 +303,6 @@ class ScanSharedCamera(
     fun release() { try { reader?.close() } catch (x: Exception) {}; reader = null; saver.shutdown(); thread.quitSafely() }
 
     companion object {
-        /** 静止画の幅の上限（4080×2296 なら約 940 万画素） */
-        const val MAX_STILL_W = 4096
         /** 静止画の ISO の上限（これを超える暗さではシャッターを遅くする） */
         const val STILL_ISO_MAX = 3200
         /** AF で見る画面中央の割合（縦横とも） */

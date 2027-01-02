@@ -236,7 +236,6 @@ class ScanEngine(private val context: Context, @Volatile var onUi: (ScanUi) -> U
     private var lastDepthTs = 0L
 
     private val proj = FloatArray(16); private val view = FloatArray(16); private val mvp = FloatArray(16)
-    private val camM = FloatArray(16)
     private val anchorM = FloatArray(16); private val vm = FloatArray(16)
 
     // ------------------------------------------------------------ 主スレッドからの操作
