@@ -59,3 +59,8 @@
 4. 撮影中の軸・円・面を仕上げの候補に渡す
 5. 相関の核を 1 つに（時間の大半なので最後に慎重に）
 - 前提：手元の Harness で OpenCV を動かす手段。この環境からは Maven Central が遮断。CI なら取れる見込み（未確認）
+
+## 6. 進み（2027-01-02）
+- ① 済み（枝 r1-algo）：ベクトルの計算（cross・unit・len・dist）・凸包 3→1・補間 bil 2→1 を Geometry に、最小固有ベクトル 4→1 を ScanBA.minEigen に
+- ① でまとめなかった物：ぼかし・半分の縮小・広げる縮める（端の扱い・丸めが違い、結果が変わるので ③ で）、ScanPlanes.smallestEig（逆反復。まとめると末尾の桁が変わる）、ScanField の凸包（整数の升）
+- 比べ方：notes/run/five.sh で 5 記録を前後とも流し、cmpr.sh
