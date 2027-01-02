@@ -280,7 +280,7 @@ object ScanFinish {
 
         // 3.4) 床と、写真の輪郭（960 幅。空きが少なければ 640）。外形・部品・回転体の検出で同じ物を使い回す
         val fl = ScanFloor.estimate(xyz, inp.boxCenter, inp.boxSize, inp.tableY, sigma)
-        var floorY = fl?.y ?: inp.tableY
+        var floorY = fl?.y ?: inp.tableY; val layer = fl?.layer ?: 0f; val rise = ScanObject.rough(xyz, floorY)
         shapeLog.append("点の等級：1 級 ${sigma.count { it <= ScanGrade.G1_M }} 2 級 ${sigma.count { it > ScanGrade.G1_M && it <= ScanGrade.G2_M }} 3 級 ${sigma.count { it > ScanGrade.G2_M }}\n")
         // 3.5) 親を先に：外形が直方体なら式で決める（v0.114.0）。深度・積み上げ・輪郭の交わりと、静止画の補正は要らなくなる
         val outer = if (seen == null || System.getProperty("s3d.outer") == "0") null else try { ScanOuter.find(xyz, inp.boxCenter, inp.boxSize, floorY, seen, shapeLog)?.let { ScanBox.of(it) } } catch (e: OutOfMemoryError) { System.gc(); null }
@@ -305,7 +305,7 @@ object ScanFinish {
         // v0.120.0：地面の証拠を 1 回だけ作り、回転体の検査とすき間の処理の両方に使う（別々に決めると、片方が空けた所をもう片方が埋める）
         var ground = if (outer != null || System.getProperty("s3d.ground") == "0") null else try { progress("地面の見える所", 0, 1)
             ScanGround.Seen.of(recs.size, { i -> raw.preview(used[i], 2)?.let { flat(it, ba, posed(i), zoomP(i)) } },
-                ScanGround.plane(ScanGrade.upper(xyz, sigma, inp.boxSize), inp.boxCenter, floorY), inp.boxCenter, min(threads, 4)).also { latheLog.append(it.log) } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("地面：メモリ不足\n"); null }
+                ScanGround.plane(ScanGrade.upper(xyz, sigma, inp.boxSize), inp.boxCenter, floorY, if (layer > 0) 0.002 else 0.006), inp.boxCenter, min(threads, 4), obs3d, inp.boxSize, rise).also { latheLog.append(it.log) } } catch (e: OutOfMemoryError) { System.gc(); latheLog.append("地面：メモリ不足\n"); null }
         // 回転体の検査：1) 中を通る視線に地面が見える部品は誤り 2) 回転体で説明できない物が残っていれば、ふつうの仕上げと合わせる（mixed）
         var mixed = false
         lathe?.let { l0 -> val g = ground ?: return@let; val body = l0.solids.maxOf { g.against(ScanLathe.core(it)) }; val bars = l0.bars.map { g.against(ScanLathe.core(it)) }
@@ -348,7 +348,7 @@ object ScanFinish {
 
         // 5) 床（調整の点から。ARCore の平面は黒い物のまわりで数 cm 浮く）と物のおおよその形（箱を物が入る大きさに）
         val (bc0, bs0) = ScanFloor.grownBox(inp.boxCenter, inp.boxSize, floorY, FLOOR_MARGIN_M)
-        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(xyz, bc0, bs0, floorY)   // 物かもしれない範囲なので、3 級の点も使う（絞るとマグの取っ手が削れた：0.86→0.81）
+        val shape = if (System.getProperty("s3d.prior") == "0") null else ScanPrior.fit(xyz, bc0, bs0, floorY, if (layer > 0) rise + 0.002f else ScanPrior.ABOVE_M)   // 物かもしれない範囲なので、3 級の点も使う（絞るとマグの取っ手が削れた：0.86→0.81）
         val (bc, bs) = shape?.grow(bc0, bs0) ?: (bc0 to bs0)
 
         // 6) 形と貼り付け。貼り付けは元の大きさの写真（静止画は直した姿勢と色の表）

@@ -18,14 +18,24 @@ object ScanFloor {
     const val SEARCH_ABOVE_M = 0.08f // 上はこれだけ
     const val MIN_POINTS = 40
 
-    class Result(val y: Float, val count: Int, val log: String)
+    const val LAYER_MIN_M = 0.006f; const val LAYER_MAX_M = 0.02f; const val LAYER_SHARE = 0.2f   // 敷物の下の床とみなす高さの差と、点の数の割合
+    const val WIDE_GAIN = 10; const val WIDE_MIN = 200
+
+    /** layer：床の上に敷かれた物（マットなど）の厚み。無ければ 0 */
+    class Result(val y: Float, val count: Int, val log: String, val layer: Float = 0f)
 
     /**
      * xyz：点（x, y, z の並び）、center・size：範囲の箱、prior：ARCore の平面の高さ。
      * 箱の中心から水平に size×2 以内の点の高さのうち、一番多い帯を床とする。見つからなければ null
      */
     fun estimate(xyz: FloatArray, center: FloatArray, size: Float, prior: Float, sigma: FloatArray? = null): Result? {
-        val lo = prior - SEARCH_BELOW_M; val hi = prior + SEARCH_ABOVE_M
+        val a = band(xyz, center, size, prior, prior - SEARCH_BELOW_M, prior + SEARCH_ABOVE_M, sigma)
+        // v0.139.0：ARCore の平面が一段低い別の床（玄関の土間）だと、上の床は範囲の外だった（生け花 095333：24 cm 上）。箱の中ほどまで探し、点が桁ちがいに多いときだけ替える
+        val b = if (prior + SEARCH_ABOVE_M >= center[1]) null else band(xyz, center, size, prior, prior + SEARCH_ABOVE_M, center[1], sigma)
+        return if (b != null && b.count >= max(WIDE_MIN, WIDE_GAIN * (a?.count ?: 0))) b else a
+    }
+
+    private fun band(xyz: FloatArray, center: FloatArray, size: Float, prior: Float, lo: Float, hi: Float, sigma: FloatArray?): Result? {
         val nb = ((hi - lo) / BIN_M).toInt() + 1
         val hist = IntArray(nb); val ys = ArrayList<Float>(); val ws = ArrayList<Float>(); val graded = sigma != null && sigma.size * 3 == xyz.size
         val r2 = (size * 2) * (size * 2)
@@ -43,16 +53,23 @@ object ScanFloor {
         var best = -1; var bestN = 0
         for (b in 0 until nb) { var s = 0; for (d in -w..w) { val q = b + d; if (q in 0 until nb) s += hist[q] }; if (s > bestN || s == bestN && best >= 0 && hist[b] > hist[best]) { bestN = s; best = b } }   // 同数なら真ん中に点の多い帯（点の高さがそろうと、帯の端に寄って中が空になった）
         if (best < 0 || bestN < MIN_POINTS) return null
+        // v0.139.0：敷物の模様は床より点が多く、敷物の上面を床としていた。すぐ下に平行な面の山があれば、そちらが床
+        fun sum(b: Int) = (-w..w).sumOf { if (b + it in 0 until nb) hist[b + it] else 0 }
+        val under = (best - round(LAYER_MAX_M / BIN_M).toInt()..best - round(LAYER_MIN_M / BIN_M).toInt()).filter { it >= w && sum(it) >= LAYER_SHARE * bestN && sum(it) >= sum(it - 1) && sum(it) > sum(it + 1) && (it + 1 until best).minOf { hist[it] } < 0.6 * sum(it) / (2 * w + 1) }.maxByOrNull { sum(it) }
+        val layer = if (under == null) 0f else (best - under) * BIN_M; if (under != null) best = under
         val yc = lo + (best + 0.5f) * BIN_M
         // 帯は全部の点の数で選び（確かな点だけでは、点の少ない床を外す）、帯の中の高さは等級の重みをつけた中央値（v0.121.0：箱の底との差 0.20→0.13 mm）
         val near = ys.indices.filter { abs(ys[it] - yc) <= BAND_M }.sortedBy { ys[it] }
         val half = near.sumOf { ws[it].toDouble() } / 2; var acc = 0.0; val y = ys[near.first { acc += ws[it]; acc > half }]
-        return Result(y, near.size, "floor y %.4f (ARCore %.4f, %+.1f mm) points %d of %d\n".format(y, prior, (y - prior) * 1000, near.size, ys.size))
+        return Result(y, near.size, "floor y %.4f (ARCore %.4f, %+.1f mm) points %d of %d\n".format(y, prior, (y - prior) * 1000, near.size, ys.size) + (if (layer > 0) "敷物 厚さ %.0f mm\n".format(layer * 1000) else ""), layer)
     }
 
+    const val SINK_M = 0.08f
     /** 箱の底を床より margin 下まで広げた（中心, 辺）。立方体のまま上は変えない。下げる必要がなければ元のまま */
     fun grownBox(center: FloatArray, size: Float, floorY: Float, margin: Float): Pair<FloatArray, Float> {
         val bottom = center[1] - size / 2; val want = floorY - margin
+        // 床が箱の底よりずっと上なら、床の下を切り詰める（格子が細かくなる）
+        if (want >= bottom + SINK_M) { val s1 = center[1] + size / 2 - want; return floatArrayOf(center[0], want + s1 / 2, center[2]) to s1 }
         if (want >= bottom) return center to size
         val s2 = size + (bottom - want)
         return floatArrayOf(center[0], want + s2 / 2, center[2]) to s2
@@ -129,14 +146,14 @@ object ScanPrior {
         }
     }
 
-    fun fit(xyz: FloatArray, center: FloatArray, size: Float, floorY: Float): Shape? {
+    fun fit(xyz: FloatArray, center: FloatArray, size: Float, floorY: Float, above: Float = ABOVE_M): Shape? {
         val reach = size * 0.75f
         val pts = ArrayList<FloatArray>()
         var i = 0
         while (i + 2 < xyz.size) {
             val x = xyz[i]; val y = xyz[i + 1]; val z = xyz[i + 2]; i += 3
             if (abs(x - center[0]) > reach || abs(z - center[2]) > reach) continue
-            if (y < floorY + ABOVE_M || y > floorY + size * 1.6f) continue
+            if (y < floorY + above || y > floorY + size * 1.6f) continue
             pts += floatArrayOf(x, y, z)
         }
         val r2 = NEAR_M * NEAR_M

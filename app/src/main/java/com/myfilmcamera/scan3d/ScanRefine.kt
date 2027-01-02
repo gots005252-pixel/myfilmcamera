@@ -129,6 +129,7 @@ object ScanRefine {
         val open = if (ground == null || !ScanField.lastHull) null else ScanField.lastField?.let { f -> ground.clear(ByteArray(f.size) { if (f[it] > 0f) 1 else 0 }, ScanField.lastFieldLo, ScanField.lastFieldN, t.voxel, cyls, keep, log) }
         fun clearField(f: FloatArray) { open?.forEach { f[it] = min(f[it], -0.7f * t.voxel * 1000f) } }
         if (open != null && open.isNotEmpty()) { clearField(ScanField.lastField!!); ScanField.writeField(t, ScanField.lastField!!, ScanField.lastFieldLo, ScanField.lastFieldN); lap("ground hull ${open.size}") }
+        if (!ScanField.lastHull && System.getProperty("s3d.hue") != "0") ground?.let { it.clear(t, cyls, keep, log); lap("ground surface") }
         progress("面", 0, 1)
         var m0 = SurfaceNets.extract(t, minWeight = ScanParams.EXTRACT_MIN_WEIGHT)
         // v0.80.0：高い解像度の輪郭で交わりを作り直し、輪郭で決まらない面を実測で削る
