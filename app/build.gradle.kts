@@ -74,7 +74,16 @@ kotlin {
     jvmToolchain(17)
 }
 
+// 単体テストで OpenCV を動かす：PC 用の .so だけを取り出す（APK には入らない。クラスは org.opencv:opencv の物を使う）
+val cvNative: Configuration by configurations.creating { isTransitive = false }
+val cvLib = tasks.register<Copy>("cvLib") {
+    from({ zipTree(cvNative.singleFile) }) { include("nu/pattern/opencv/linux/x86_64/*.so"); eachFile { path = "libopencv_java4.so" } }
+    into(layout.buildDirectory.dir("cvlib")); includeEmptyDirs = false
+}
+tasks.withType<Test>().configureEach { dependsOn(cvLib); systemProperty("java.library.path", layout.buildDirectory.dir("cvlib").get().asFile.path) }
+
 dependencies {
+    cvNative("org.openpnp:opencv:4.9.0-0")
     val composeBom = platform("androidx.compose:compose-bom:2025.06.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
@@ -93,8 +102,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     // 3D スキャン：位置・向き（VIO）と深度。Play 開発者サービス for AR を使う（任意）
     implementation("com.google.ar:core:1.50.0")
-    // 3D スキャンの仕上げの特徴点・照合は Kotlin で書いた（v0.61.0 で OpenCV 21 MB を外した）。
-    // v0.82.0：ChArUco 板の検出（objdetect）だけに OpenCV を戻した（arm64 のみ）
+    // 3D スキャン：撮影中の検出と仕上げ（arm64 のみ）。入口は scan3d/ScanCv.kt
     implementation("org.opencv:opencv:4.10.0")
 
     testImplementation("junit:junit:4.13.2")

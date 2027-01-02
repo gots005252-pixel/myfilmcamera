@@ -1,6 +1,5 @@
 package com.myfilmcamera.scan3d
 
-import org.opencv.android.OpenCVLoader
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint
@@ -10,11 +9,6 @@ import org.opencv.imgproc.Imgproc
 import kotlin.math.PI
 import kotlin.math.max
 import kotlin.math.min
-
-/** OpenCV の用意。撮影中の検出・見張りが全コアを奪って ARCore を待たせないよう、OpenCV の中の並列は切る（v0.100.0） */
-internal object ScanCv {
-    val ready: Boolean by lazy { try { OpenCVLoader.initLocal().also { if (it) org.opencv.core.Core.setNumThreads(1) } } catch (t: Throwable) { false } }
-}
 
 /**
  * v0.92.0：撮影中の部品の 2D 検出（notes/spec_capture_primitives.md の L1）。
