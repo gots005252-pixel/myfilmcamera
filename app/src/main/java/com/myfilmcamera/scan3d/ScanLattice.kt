@@ -1,5 +1,9 @@
 package com.myfilmcamera.scan3d
 
+import org.opencv.core.Core
+import org.opencv.core.Point
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -84,8 +88,7 @@ internal object ScanLattice {
         while (lo < hi) { val m = (lo + hi) / 2; if (ok(m)) hi = m else lo = m + 1 }
         val k = min(t.size - 1, lo + t.size / 16); return k.toDouble() / t.size to t[o[k]].toFloat() }
 
-    private fun blur(g: FloatArray, w: Int, h: Int, r: Int): FloatArray { var a = g
-        repeat(2) { val t = FloatArray(g.size); for (y in 0 until h) { var s = 0.0; for (x in -r until w) { if (x + r < w) s += a[y * w + x + r]; if (x - r - 1 >= 0) s -= a[y * w + x - r - 1]; if (x >= 0) t[y * w + x] = s.toFloat() } }
-            val o = FloatArray(g.size); val c = DoubleArray(w); for (y in -r until h) { if (y + r < h) for (x in 0 until w) c[x] += t[(y + r) * w + x].toDouble(); if (y - r - 1 >= 0) for (x in 0 until w) c[x] -= t[(y - r - 1) * w + x].toDouble(); if (y >= 0) for (x in 0 until w) o[y * w + x] = c[x].toFloat() }; a = o }
-        return a }
+    /** 幅 2r+1 の和を 2 回（外は 0） */
+    private fun blur(g: FloatArray, w: Int, h: Int, r: Int): FloatArray { check(ScanCv.ready) { "OpenCV なし" }; val m = ScanCv.mat(g, w, h)
+        try { repeat(2) { Imgproc.boxFilter(m, m, -1, Size(2.0 * r + 1, 2.0 * r + 1), Point(-1.0, -1.0), false, Core.BORDER_CONSTANT) }; return ScanCv.floats(m) } finally { m.release() } }
 }
