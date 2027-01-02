@@ -189,18 +189,15 @@ object ScanCap {
                                 val iz = 1 / (bz + a[ia] * p2 + a[ib] * q2); val u = fx * (bx + a[ia] * p0 + a[ib] * q0) * iz + ox; val v = fy * (by + a[ia] * p1 + a[ib] * q1) * iz + oy
                                 pt[oi * PP + q++] = bil(im.gray, im.w, im.h, u, v)
                             }
-                            // 正規化
-                            var mean = 0f; for (k in 0 until PP) mean += pt[oi * PP + k]; mean /= PP
-                            var sd = 0f; for (k in 0 until PP) { val e = pt[oi * PP + k] - mean; sd += e * e }; sd = sqrt(sd / PP) + 1e-3f
+                            val sd = ScanDetail.normalize(pt, oi * PP, PP) + 1e-3f
                             if (vi == 0) texH += sd / O
-                            for (k in 0 until PP) pt[oi * PP + k] = (pt[oi * PP + k] - mean) / sd
                         }
                     }
                     val nv1 = js.size - 1
                     val ncc = Array(nv1) { FloatArray(O) }
-                    for (vi in 1 until js.size) for (oi in 0 until O) { var sum = 0f; val r = pats[0]; val q = pats[vi]; for (k in 0 until PP) sum += r[oi * PP + k] * q[oi * PP + k]; ncc[vi - 1][oi] = sum / PP }
+                    for (vi in 1 until js.size) for (oi in 0 until O) ncc[vi - 1][oi] = ScanDetail.corr(pats[0], pats[vi], oi * PP, PP)
                     val kk = max(2, nv1 / 2 + 1); val sc = FloatArray(O); val col = FloatArray(nv1)
-                    for (oi in 0 until O) { for (vi in 0 until nv1) col[vi] = ncc[vi][oi]; col.sort(); var su = 0f; for (q in nv1 - min(kk, nv1) until nv1) su += col[q]; sc[oi] = su / min(kk, nv1) }
+                    for (oi in 0 until O) { for (vi in 0 until nv1) col[vi] = ncc[vi][oi]; sc[oi] = ScanDetail.topMean(col, nv1, min(kk, nv1)) }
                     var bo = 0; for (oi in 1 until O) if (sc[oi] > sc[bo]) bo = oi
                     val scoreH = if (bo == 0 || bo == O - 1) 0f else sc[bo]
                     if (scoreH <= bestScore) continue
@@ -208,10 +205,7 @@ object ScanCap {
                     N[s * 3] = nx; N[s * 3 + 1] = ny; N[s * 3 + 2] = nz
                     var ag = 0; for (vi in 0 until nv1) { var am = 0; for (oi in 1 until O) if (ncc[vi][oi] > ncc[vi][am]) am = oi; if (abs(am - bo) <= 2) ag++ }
                     agree[s] = ag
-                    // 2 番目の山：主の山の裾（両側の谷まで）の外の一番高い値。なだらかな山の肩を 2 番目と見なさない
-                    var lo2 = bo; while (lo2 > 0 && sc[lo2 - 1] <= sc[lo2]) lo2--
-                    var hi2 = bo; while (hi2 < O - 1 && sc[hi2 + 1] <= sc[hi2]) hi2++
-                    var sec = -1f; for (oi in 0 until O) if ((oi < lo2 || oi > hi2) && sc[oi] > sec) sec = sc[oi]; second[s] = sec
+                    second[s] = ScanDetail.second(sc, bo)
                     var off = -DOUT_M + bo * STEP_M
                     if (bo in 1 until O - 1) { val y0 = sc[bo - 1]; val y1 = sc[bo]; val y2 = sc[bo + 1]; val den = y0 - 2 * y1 + y2; if (abs(den) > 1e-9f) off += (0.5f * (y0 - y2) / den).coerceIn(-0.5f, 0.5f) * STEP_M }
                     d[s] = off

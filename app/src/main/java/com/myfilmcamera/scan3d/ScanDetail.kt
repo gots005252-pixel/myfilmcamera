@@ -30,6 +30,16 @@ object ScanDetail {
     private fun at(v: View, x: Float, y: Float): Float { val i = x.toInt(); val j = y.toInt(); val a = x - i; val b = y - j; val o = j * v.w + i; val g = v.g
         return ((g[o].toInt() and 255) * (1 - a) + (g[o + 1].toInt() and 255) * a) * (1 - b) + ((g[o + v.w].toInt() and 255) * (1 - a) + (g[o + v.w + 1].toInt() and 255) * a) * b }
 
+    // 法線に沿って高さを振る照合（ここと [ScanCap.stereo]）の共通の式
+    /** a の from から n 点を平均 0・ばらつき 1 にする。戻り値は元の標準偏差 */
+    internal fun normalize(a: FloatArray, from: Int, n: Int): Float { var mean = 0f; for (i in from until from + n) mean += a[i]; mean /= n; var sd = 0f; for (i in from until from + n) { a[i] -= mean; sd += a[i] * a[i] }; sd = sqrt(sd / n); val d = sd + 1e-3f; for (i in from until from + n) a[i] /= d; return sd }
+    /** [normalize] した 2 つの小片の相関 */
+    internal fun corr(a: FloatArray, b: FloatArray, from: Int, n: Int): Float { var s = 0f; for (i in from until from + n) s += a[i] * b[i]; return s / n }
+    /** 相関 col の先頭 n 個のうち、大きい k 個の平均（col は並べ替わる） */
+    internal fun topMean(col: FloatArray, n: Int, k: Int): Float { java.util.Arrays.sort(col, 0, n); var s = 0f; for (i in n - k until n) s += col[i]; return s / k }
+    /** 2 番目の山：主の山 b の裾（両側の谷まで）の外の一番高い値。なだらかな山の肩を 2 番目と見なさない */
+    internal fun second(sc: FloatArray, b: Int): Float { var lo = b; while (lo > 0 && sc[lo - 1] <= sc[lo]) lo--; var hi = b; while (hi < sc.size - 1 && sc[hi + 1] <= sc[hi]) hi++; var sec = -1f; for (i in sc.indices) if ((i < lo || i > hi) && sc[i] > sec) sec = sc[i]; return sec }
+
     /** 向き（世界）→ カメラの座標 */
     private fun turn(ps: Pose, x: Float, y: Float, z: Float, e: FloatArray) { val m = ps.r; e[0] = m[0] * x + m[3] * y + m[6] * z; e[1] = m[1] * x + m[4] * y + m[7] * z; e[2] = m[2] * x + m[5] * y + m[8] * z }
 
@@ -85,17 +95,17 @@ object ScanDetail {
                     for (q in 0 until np) { val vw = views[pick[q]]; val o = pat[q]
                         // カメラの座標は、高さと小片の縦横について一次式（v0.126.0：1 点ごとの回転の計算を省く）
                         turn(vw.pose, p[v * 3] - vw.pose.t[0], p[v * 3 + 1] - vw.pose.t[1], p[v * 3 + 2] - vw.pose.t[2], c); turn(vw.pose, nx, ny, nz, cn); turn(vw.pose, ax, ay, az, ca); turn(vw.pose, bx, by, bz, cb); val fx = vw.k.fx; val fy = vw.k.fy; val ox = vw.k.cx - vw.k.centerOffset; val oy = vw.k.cy - vw.k.centerOffset
-                        for (h in 0 until nO) { val off = -half + h * ds; var i = h * N * N; var mean = 0f; var good = true
+                        for (h in 0 until nO) { val off = -half + h * ds; var i = h * N * N; var good = true
                             loop@ for (r in 0 until N) for (s in 0 until N) { val a = (r - (N - 1) / 2f) * sp; val b = (s - (N - 1) / 2f) * sp
                                 val c2 = c[2] + off * cn[2] + a * ca[2] + b * cb[2]; val iz = 1 / c2
                                 val u = fx * (c[0] + off * cn[0] + a * ca[0] + b * cb[0]) * iz + ox; val w = fy * (c[1] + off * cn[1] + a * ca[1] + b * cb[1]) * iz + oy; if (c2 < 0.05f || !(u >= 0f && w >= 0f && u < vw.w - 1.01f && w < vw.h - 1.01f)) { good = false; break@loop }
-                                val g = at(vw, u, w); o[i++] = g; mean += g }
-                            ok[q][h] = good; if (!good) continue; mean /= N * N; var sd = 0f; for (i2 in h * N * N until (h + 1) * N * N) { o[i2] -= mean; sd += o[i2] * o[i2] }; sd = sqrt(sd / (N * N)); if (q == 0) tex += sd / nO; sd += 1e-3f; for (i2 in h * N * N until (h + 1) * N * N) o[i2] /= sd } }
+                                o[i++] = at(vw, u, w) }
+                            ok[q][h] = good; if (!good) continue; val sd = normalize(o, h * N * N, N * N); if (q == 0) tex += sd / nO } }
                     if (tex < MIN_TEX) continue
-                    for (h in 0 until nO) { var n = 0; if (ok[0][h]) for (q in 1 until np) if (ok[q][h]) { var s = 0f; val a = pat[0]; val b = pat[q]; for (i in h * N * N until (h + 1) * N * N) s += a[i] * b[i]; col[n++] = s / (N * N) }
-                        if (n < 2) { sc[h] = -1f; continue }; java.util.Arrays.sort(col, 0, n); val k = max(2, (n + 1) / 2 + 1).coerceAtMost(n); var s = 0f; for (i in n - k until n) s += col[i]; sc[h] = s / k }   // 隠れた写真を除くため、よく合う方の半分強の平均
+                    for (h in 0 until nO) { var n = 0; if (ok[0][h]) for (q in 1 until np) if (ok[q][h]) col[n++] = corr(pat[0], pat[q], h * N * N, N * N)
+                        sc[h] = if (n < 2) -1f else topMean(col, n, max(2, (n + 1) / 2 + 1).coerceAtMost(n)) }   // 隠れた写真を除くため、よく合う方の半分強の平均
                     var b = 0; for (h in 1 until nO) if (sc[h] > sc[b]) b = h; if (b == 0 || b == nO - 1 || sc[b] < MIN_SCORE) continue
-                    var lo = b; while (lo > 0 && sc[lo - 1] <= sc[lo]) lo--; var hi = b; while (hi < nO - 1 && sc[hi + 1] <= sc[hi]) hi++; var sec = -1f; for (h in 0 until nO) if (h < lo || h > hi) sec = max(sec, sc[h]); if (sc[b] - sec < MIN_GAP) continue
+                    if (sc[b] - second(sc, b) < MIN_GAP) continue
                     val den = sc[b - 1] - 2 * sc[b] + sc[b + 1]; meas[v] = -half + (b + if (den < -1e-6f) (0.5f * (sc[b - 1] - sc[b + 1]) / den).coerceIn(-0.5f, 0.5f) else 0f) * ds
                     wt[v] = (sc[b] - 0.5f) * 2 }
                 progress(ri * 100 + min(99, done.addAndGet(ch) * 100 / nv), ROUNDS.size * 100) } }.forEach { it.get() }
