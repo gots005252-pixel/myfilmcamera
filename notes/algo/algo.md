@@ -40,7 +40,7 @@
 - 仕上げは ScanOuter（箱）・ScanLathe（回転体）・ScanCylinder（円柱）が写真から探し直す。仕上げが使うのは ScanSurf の unit・crossD と ScanForms.Bar の型だけ
 - 仕様（notes/spec_capture_primitives.md）の狙いは撮影時点で見いだすことなので、軸・円・面を仕上げの候補（最初の仮説）として渡すのが筋。採否は今の検査（輪郭・陰影・地面）で決める
 
-## 4. アルゴリズム毎の区分（案。利用者の返事待ち。決まるまで CLAUDE.md の分担が有効）
+## 4. アルゴリズム毎の区分（2027-01-02 に利用者の承認で決定。正は CLAUDE.md）
 | 番号 | 区分 | ファイル |
 |---|---|---|
 | 1 | 統括・共通の計算 | ScanRefine ScanFinish ScanParams Geometry ScanImg ScanWorkService ＋新しい共通（ぼかし・縮小・補間・形態・最小二乗） |
