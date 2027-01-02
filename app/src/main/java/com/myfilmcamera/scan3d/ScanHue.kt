@@ -22,7 +22,7 @@ internal object ScanHue {
     private const val CELL = 0.006f; private const val G = 500; private const val VIEWS = 24; private const val MIN_VIEWS = 4; private const val MIN_SLOPE = 0.3f
     private val SIG = floatArrayOf(0.05f, 0.07f, 0.08f); private val NORM = (15.75 * SIG[0] * SIG[1] * SIG[2]).toFloat(); private const val BIN_VOL = (1.8f / A) * (2.6f / B) * (1.7f / C)
     private const val PRIOR = 300f; private const val MIN_PX = 1000; private const val LOG_MIN = 0.5f; private const val FAR = 20
-    const val MAX_WRONG = 0.3; const val VOTES = 4; const val SHARE = 0.08; const val STRAY = 0.04   // STRAY：物の縁・位置の誤った点で、本当に床が写っている分
+    const val MAX_WRONG = 0.3; const val VOTES = 3; const val SHARE = 0.1   // 0.08（誤りの分を足さない）にすると生け花の葉がちぎれた
 
     private val LN = FloatArray(260) { ln(it + 4f) }
     /** 色合い 2 つ（赤／緑・青／緑の対数）と明るさ。3×3 でならしてから */

@@ -868,4 +868,12 @@ class Scan3dTest {
             ScanImg(160, 120, g, IntArray(g.size) { val c = g[it].toInt(); (c shl 16) or (c shl 8) or c }, Intrinsics(150f, 150f, 80f, 60f, 160, 120), Pose(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), t)) }
         val nb = listOf(imgs[0], imgs[1], imgs[3], imgs[4]); val d = ScanDepth.sweep(imgs[2], nb, 0.5f, 1f); val n0 = d.first.count { it > 1.5f }
         ScanDepth.behind(d, 160, ScanDepth.half(imgs[2]), nb.map { ScanDepth.half(it) }, 1f); val ok = d.first.count { abs(it - 2f) < 0.15f }; println("奥の壁 $n0 → $ok / ${d.first.size}"); assertEquals(0, n0); assertTrue(ok > 0.5 * d.first.size) }
+
+    /** v0.139.0：ARCore の平面より 24 cm 上の、2.2° 傾いた床と 12 mm のマット（生け花 095333）。水平に直し、点の少ない床のほうを選ぶ */
+    @Test fun floorUnderRug() { val r = java.util.Random(3); val c = floatArrayOf(0f, 0.4f, 0f); val q = ArrayList<Float>()
+        repeat(7000) { k -> val rug = k % 5 != 0; val x = (if (rug) -1.2f else -0.1f) + r.nextFloat() * 1.2f; val z = r.nextFloat() * 2.2f - 1.1f; q += x; q += 0.24f + 0.01f * x - 0.037f * z + (if (rug) 0.012f else 0f) + r.nextGaussian().toFloat() * 0.001f; q += z }
+        val p = q.toFloatArray(); val f0 = ScanFloor.estimate(p, c, 0.8f, 0f)!!; assertTrue(f0.y in 0.17f..0.32f)
+        val (R, o) = ScanGround.level(p, c, 0.8f, f0.y, StringBuilder())!!; val f = ScanFloor.estimate(ScanGround.turn(R, o, p), c, 0.8f, 0f)!!
+        assertEquals(0.24f, f.y, 0.002f); assertEquals(0.012f, f.layer, 0.0025f)
+        val (bc, bs) = ScanFloor.grownBox(c, 0.8f, f.y, 0.006f); assertEquals(0.8f, bc[1] + bs / 2, 1e-4f); assertEquals(f.y - 0.006f, bc[1] - bs / 2, 1e-4f) }
 }
