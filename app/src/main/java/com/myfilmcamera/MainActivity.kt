@@ -1161,6 +1161,8 @@ class MainActivity : ComponentActivity() {
         if (menuOpen || galleryOpen) return
         if (recording) { stopRecording(); return }
         if (recStarting || busy) return
+        // 前の録画を保存している間は始めない（音の録音・ジャイロ・記録を共用していて、新しい録画の分を前の動画が持っていく）
+        if (audioFinishing > 0) { showMessage("前の動画を保存中です"); return }
         // 初めての録画ではマイクの権限を尋ねる（断られたら音なしで録る）
         if (settings.audio && !hasPermission(Manifest.permission.RECORD_AUDIO) && !audioAsked) {
             audioAsked = true
@@ -1183,7 +1185,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRecording() {
-        if (recording) return
+        // カメラを開くのを待つ間に画面を離れたら始めない（裏で録り続けてしまう）
+        if (recording || !resumed) return
         val s = settings
         val audio = s.audio && hasPermission(Manifest.permission.RECORD_AUDIO)
         // 音：待機中のエンジンをそのまま使う（雑音の床・校正がそろっている）。なければここで動かす
@@ -1254,7 +1257,8 @@ class MainActivity : ComponentActivity() {
             syncAudioEngine()
             showMessage(
                 if (result == null) "録画に失敗しました"
-                else "動画を保存しました" + (result.timecode?.let { "（TC $it）" } ?: "") + (if (dropped > 0) "・コマ落ち $dropped" else "")
+                else "動画を保存しました" + (result.timecode?.let { "（TC $it）" } ?: "") + (if (dropped > 0) "・コマ落ち $dropped" else "") +
+                    (if (rec.audioLog.startsWith("error")) "・音は書き込めませんでした" else "")
             )
         }
         applySettings(settings.copy(video = false))   // 写真の設定に戻す
@@ -1276,7 +1280,7 @@ class MainActivity : ComponentActivity() {
         gyro?.let { g ->
             gyro = null
             val readoutMs = controller.rollingShutterNs?.let { it / 1e6f }
-            if (result != null) g.stopAndSave(renderer.encoderFirstFrameTs, readoutMs, result.name) else g.stopAndSave(0, null, "discard")
+            if (result != null) g.stopAndSave(renderer.encoderFirstFrameTs, readoutMs, result.name) else g.stopAndSave(0, null, null)
         }
         if (s.tcMode == TcMode.REC_RUN) {
             val frames = result?.durationFrames ?: ((System.currentTimeMillis() - recStartWallMs) * s.videoFps / 1000)
@@ -1514,7 +1518,8 @@ class MainActivity : ComponentActivity() {
                     renderer.textureAspect = texAspect
                     renderer.textureSize = ps.width to ps.height
                 }
-                .onFailure { showMessage(it.message ?: "カメラを開けません") }
+                // 開き直しで取り消した分は知らせない
+                .onFailure { if (it !is kotlinx.coroutines.CancellationException) showMessage(it.message ?: "カメラを開けません") }
         }
     }
 
