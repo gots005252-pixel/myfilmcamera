@@ -97,7 +97,7 @@ jobs:
           emulator -avd v -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emu.log 2>&1 &
           sleep 40; ls -l /dev/kvm; tail -15 emu.log
           timeout 400 adb wait-for-device shell 'while [ -z "$(getprop sys.boot_completed)" ]; do sleep 2; done' || { echo "::notice::emulator: $(tail -12 emu.log | tr '\n' ' ' | cut -c1-1500)"; echo "::warning::ART の検証を実行できなかった（命令列の検査は済み）"; exit 0; }
-          adb root; sleep 5; adb wait-for-device
+          for i in 1 2 3; do adb root && break; sleep 10; done; sleep 5; adb wait-for-device
           art() { adb push "$1" /data/local/tmp/a.apk > /dev/null; adb logcat -c; adb shell 'cd /data/local/tmp && rm -f a.odex a.vdex; $(ls /apex/com.android.art/bin/dex2oat64 /apex/com.android.art/bin/dex2oat 2>/dev/null | head -1) --dex-file=a.apk --oat-file=a.odex --compiler-filter=verify --instruction-set=x86_64; echo "dex2oat 終了 $?"; ls -l a.odex a.vdex'; adb logcat -d | grep -iE "Verification error|failed to verify|Verifier rejected" | grep -v "Soft" | cut -c1-400; }
           art app/build/outputs/apk/release/app-release.apk | tee art.log
           echo "::notice::$(head -c 600 art.log | tr '\n' ' ')"
