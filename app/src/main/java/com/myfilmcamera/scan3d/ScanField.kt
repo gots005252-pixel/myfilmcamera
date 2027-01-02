@@ -72,9 +72,9 @@ object ScanField {
         }
         lastFree = ByteArray(nv) { if (freeV[it] >= max(3, seen[it] * FREE_HULL_PCT / 100)) 1 else 0 }
         val out = keepFloorComponent(occ, nx, ny, nz, ((floorY + 0.01f) / voxel).toInt() - lo[1])
-        // 2＝空けた視線が少ない（深度の取れた視線で写った回数の 1 割未満、遠い視線は数えない）。
+        // 2＝空けた視線が少ない（深度の取れた視線で写った回数の WEAK_PCT 未満、遠い視線は数えない）。
         // 黒い面の誤った深度や「遠い」判定が突き抜けた所。物の輪郭の内側でだけ中身とみなす（mergeCarve）
-        for (id in 0 until nv) if (out[id].toInt() == 0 && freeV[id] < max(3, seen[id] * FREE_HULL_PCT / 100) && seen[id] >= need && (id / nx % ny + lo[1]) * voxel > floorY + 0.006f) out[id] = 2
+        for (id in 0 until nv) if (out[id].toInt() == 0 && freeV[id] < max(3, seen[id] * WEAK_PCT / 100) && seen[id] >= need && (id / nx % ny + lo[1]) * voxel > floorY + 0.006f) out[id] = 2
         return out
     }
 
@@ -190,6 +190,8 @@ object ScanField {
 
     /** 輪郭の内側で空とみなす、深度の取れた視線で空いた割合 [%]（10 と 50 を比べ、10 の方がウーファーのくぼみが残り、床の板も出なかった） */
     const val FREE_HULL_PCT = 10
+    /** 中身とみなす「空けた視線が少ない」所の上限 [%]。10 だと、裏を見上げた写真が少ない張り出しの下（水飲み場の流し）が 25〜40 mm 膨れた */
+    const val WEAK_PCT = 4
 
     /** 輪郭の内側で、写真の深度による「空」を上書きしてよい重みの上限 */
     const val OVERRIDE_W = 6f
