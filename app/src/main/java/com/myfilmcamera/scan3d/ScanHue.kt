@@ -1,6 +1,10 @@
 package com.myfilmcamera.scan3d
 
 import java.util.BitSet
+import org.opencv.core.Core
+import org.opencv.core.Point
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.hypot
@@ -32,9 +36,8 @@ internal object ScanHue {
     private fun bin(a: Float, b: Float, c: Float) = (((a + 0.9f) * (A / 1.8f)).toInt().coerceIn(0, A - 1) * B + ((b + 1.3f) * (B / 2.6f)).toInt().coerceIn(0, B - 1)) * C + ((c - 0.5f) * (C / 1.7f)).toInt().coerceIn(0, C - 1)
     private fun smooth(h: FloatArray): FloatArray { var a = h; for ((st, len) in listOf(1 to C, C to B, B * C to A)) { val o = FloatArray(N); for (i in 0 until N) { val p = i / st % len; o[i] = 0.5f * a[i] + 0.25f * ((if (p > 0) a[i - st] else 0f) + (if (p < len - 1) a[i + st] else 0f)) }; a = o }; return a }
     /** 幅 2r+1 の平均を縦横 2 回ずつ（端は写っている分だけの合計のまま。重みも同じにならして割る） */
-    private fun blur(s: FloatArray, w: Int, h: Int, r: Int): FloatArray { var a = s; repeat(2) { for (d in 0..1) { val n = if (d == 0) w else h; val st = if (d == 0) 1 else w; val o = FloatArray(a.size)
-        for (l in 0 until (if (d == 0) h else w)) { val z = if (d == 0) l * w else l; var q = 0.0; for (i in 0 until min(r, n)) q += a[z + i * st]
-            for (i in 0 until n) { if (i + r < n) q += a[z + (i + r) * st]; if (i - r - 1 >= 0) q -= a[z + (i - r - 1) * st]; o[z + i * st] = (q / (2 * r + 1)).toFloat() } }; a = o } }; return a }
+    private fun blur(s: FloatArray, w: Int, h: Int, r: Int): FloatArray { check(ScanCv.ready) { "OpenCV なし" }; val m = ScanCv.mat(s, w, h)
+        try { repeat(2) { Imgproc.boxFilter(m, m, -1, Size(2.0 * r + 1, 2.0 * r + 1), Point(-1.0, -1.0), true, Core.BORDER_CONSTANT) }; return ScanCv.floats(m) } finally { m.release() } }
     private fun lin(a: FloatArray, w: Int, x: Float, y: Float): Float { val i = x.toInt(); val j = y.toInt(); val u = x - i; val v = y - j; val q = j * w + i; return (a[q] * (1 - u) + a[q + 1] * u) * (1 - v) + (a[q + w] * (1 - u) + a[q + w + 1] * u) * v }
 
     /** 床の見えている画素 see と、見本があって判定できた画素 can */

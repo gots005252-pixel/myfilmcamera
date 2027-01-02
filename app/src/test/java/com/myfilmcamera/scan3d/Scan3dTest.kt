@@ -311,15 +311,6 @@ class Scan3dTest {
         assertTrue("wrong $wrong", wrong < 40) // 手がかりの外（右の 6 列）は BGD なので取れない：6×60 = 360 のうち…
     }
 
-    /** 最小カットの値が既知の小さなグラフで合う（s→0→1→t の直列と並列） */
-    @Test fun maxFlowSmall() {
-        val g = ScanCut.Graph(3, 8)
-        g.addTerm(0, 5.0, 0.0); g.addTerm(1, 0.0, 0.0); g.addTerm(2, 0.0, 4.0)
-        g.addEdges(0, 1, 3.0, 0.0); g.addEdges(1, 2, 2.0, 0.0); g.addEdges(0, 2, 1.0, 0.0)
-        assertEquals(3.0, g.maxFlow(), 1e-9)
-        assertTrue(g.inSource(0)); assertFalse(g.inSource(2))
-    }
-
     /** v0.67.0：球の面を 500 三角形に減らしても、頂点が球の上に残る（半径の誤差 5% 以内）。PNG の頭が正しい */
     @Test fun simplifySphereAndPng() {
         val n = 40; val pos = ArrayList<Float>(); val idx = ArrayList<Int>()

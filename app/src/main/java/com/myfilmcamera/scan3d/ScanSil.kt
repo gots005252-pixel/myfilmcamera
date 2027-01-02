@@ -1,5 +1,12 @@
 package com.myfilmcamera.scan3d
 
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Point
+import org.opencv.core.Scalar
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -43,31 +50,25 @@ object ScanSil {
         return m
     }
 
-    /** 正方形で広げる（d > 0）・縮める（d < 0）。行と列に分けて O(画素) */
+    /** 正方形で広げる（d > 0）・縮める（d < 0）。写真の外は数えない（OpenCV の既定） */
     fun morph(m: ByteArray, w: Int, h: Int, d: Int): ByteArray {
         if (d == 0) return m.copyOf()
-        val grow = d > 0; val r = kotlin.math.abs(d)
-        val target: Byte = if (grow) 1 else 0
-        val tmp = ByteArray(m.size); val out = ByteArray(m.size)
-        for (y in 0 until h) {
-            var last = -1_000_000
-            val row = y * w
-            // 左から右、右から左で「近くに target があるか」
-            val near = BooleanArray(w)
-            for (x in 0 until w) { if (m[row + x] == target) last = x; if (x - last <= r) near[x] = true }
-            last = 1_000_000
-            for (x in w - 1 downTo 0) { if (m[row + x] == target) last = x; if (last - x <= r) near[x] = true }
-            for (x in 0 until w) tmp[row + x] = if (near[x]) target else (1 - target).toByte()
-        }
-        for (x in 0 until w) {
-            var last = -1_000_000
-            val near = BooleanArray(h)
-            for (y in 0 until h) { if (tmp[y * w + x] == target) last = y; if (y - last <= r) near[y] = true }
-            last = 1_000_000
-            for (y in h - 1 downTo 0) { if (tmp[y * w + x] == target) last = y; if (last - y <= r) near[y] = true }
-            for (y in 0 until h) out[y * w + x] = if (near[y]) target else (1 - target).toByte()
-        }
-        return out
+        check(ScanCv.ready) { "OpenCV なし" }
+        val n = 2.0 * kotlin.math.abs(d) + 1
+        val src = ScanCv.mat(m, w, h); val dst = Mat(); val k = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(n, n))
+        try { if (d > 0) Imgproc.dilate(src, dst, k) else Imgproc.erode(src, dst, k); return ScanCv.bytes(dst) }
+        finally { src.release(); dst.release(); k.release() }
+    }
+
+    /** 縁からつながらない背景（穴）を物にする。m は 0/1 */
+    private fun fillHoles(m: ByteArray, w: Int, h: Int): ByteArray {
+        val a = ScanCv.mat(m, w, h); val p = Mat(); val none = Mat()
+        try {
+            Core.copyMakeBorder(a, p, 1, 1, 1, 1, Core.BORDER_CONSTANT, Scalar(0.0)) // 1 画素の枠で、縁の背景を 1 回で塗る
+            Imgproc.floodFill(p, none, Point(0.0, 0.0), Scalar(2.0))
+            val b = ScanCv.bytes(p)
+            return ByteArray(w * h) { if (b[(it / w + 1) * (w + 2) + it % w + 1].toInt() == 2) 0 else 1 }
+        } finally { a.release(); p.release(); none.release() }
     }
 
     /** 写真から物を切り抜く（0/1）。init は手がかり */
@@ -81,8 +82,7 @@ object ScanSil {
         for (i in 0 until w * h) {
             if (core[i].toInt() == 1) { hf[bin(im.rgb[i])]++; nf++ } else if (outer[i].toInt() == 0) { hb[bin(im.rgb[i])]++; nb++ }
         }
-        val out = ByteArray(w * h)
-        if (nf < 50 || nb < 50) { System.arraycopy(init, 0, out, 0, out.size); return out }
+        if (nf < 50 || nb < 50) return init.copyOf()
         // 近い色の箱にもならす（3×3×3 の平均）
         fun smooth(a: FloatArray): FloatArray {
             val o = FloatArray(4096)
@@ -112,25 +112,17 @@ object ScanSil {
             sm[y * w + x] = if (s * 2 > n) 1 else 0
         }
         for (i in 0 until w * h) if (core[i].toInt() == 1) sm[i] = 1
-        val keep = flood(sm, w, h, core, 1)
-        // 穴埋め：縁からつながる背景だけを背景に
-        val bgSeed = ByteArray(w * h)
-        for (x in 0 until w) { bgSeed[x] = 1; bgSeed[(h - 1) * w + x] = 1 }
-        for (y in 0 until h) { bgSeed[y * w] = 1; bgSeed[y * w + w - 1] = 1 }
-        val inv = ByteArray(w * h) { (1 - keep[it]).toByte() }
-        val bgReach = flood(inv, w, h, bgSeed, 1)
-        for (i in 0 until w * h) out[i] = if (bgReach[i].toInt() == 1) 0 else 1
-        return out
+        return fillHoles(flood(sm, w, h, core), w, h)
     }
 
-    /** a の value の画素のうち、seed（1）からつながるものだけ 1 */
-    private fun flood(a: ByteArray, w: Int, h: Int, seed: ByteArray, value: Int): ByteArray {
+    /** a の 1 の画素のうち、seed（1）からつながるものだけ 1 */
+    private fun flood(a: ByteArray, w: Int, h: Int, seed: ByteArray): ByteArray {
         val out = ByteArray(w * h); val q = IntArray(w * h); var tail = 0
-        for (i in 0 until w * h) if (seed[i].toInt() == 1 && a[i].toInt() == value) { out[i] = 1; q[tail++] = i }
+        for (i in 0 until w * h) if (seed[i].toInt() == 1 && a[i].toInt() == 1) { out[i] = 1; q[tail++] = i }
         var head = 0
         while (head < tail) {
             val i = q[head++]; val x = i % w; val y = i / w
-            fun visit(j: Int) { if (out[j].toInt() == 0 && a[j].toInt() == value) { out[j] = 1; q[tail++] = j } }
+            fun visit(j: Int) { if (out[j].toInt() == 0 && a[j].toInt() == 1) { out[j] = 1; q[tail++] = j } }
             if (x > 0) visit(i - 1); if (x < w - 1) visit(i + 1); if (y > 0) visit(i - w); if (y < h - 1) visit(i + w)
         }
         return out
@@ -233,32 +225,21 @@ object ScanSil {
             grow += max(d, w / 16)
         }
         val fg = ByteArray(w * h) { val t = tri[it].toInt(); if (t == ScanCut.FGD || t == ScanCut.PR_FGD) 1 else 0 }
-        // 一番大きな塊だけ残し、縁からつながらない背景（穴）を埋める
-        val keep = largest(fg, w, h)
-        val bgSeed = ByteArray(w * h)
-        for (x in 0 until w) { bgSeed[x] = 1; bgSeed[(h - 1) * w + x] = 1 }
-        for (y in 0 until h) { bgSeed[y * w] = 1; bgSeed[y * w + w - 1] = 1 }
-        val inv = ByteArray(w * h) { (1 - keep[it]).toByte() }
-        val bgReach = flood(inv, w, h, bgSeed, 1)
-        val res = ByteArray(w * h) { if (bgReach[it].toInt() == 1) 0 else 1 }
+        // 一番大きな塊だけ残し、穴を埋める
+        val res = fillHoles(largest(fg, w, h), w, h)
         // 広げた切り抜きが写真の縁に届いたら、物が全部は写っていない（輪郭に使わない）
         if (grow > d && touchesBorder(res, w, h)) return null
         return res
     }
 
-    private fun largest(a: ByteArray, w: Int, h: Int): ByteArray {
-        val lab = IntArray(w * h); var nl = 0; var best = 0; var bestN = 0; val q = IntArray(w * h)
-        for (s in 0 until w * h) {
-            if (a[s].toInt() != 1 || lab[s] != 0) continue
-            nl++; var head = 0; var tail = 0; q[tail++] = s; lab[s] = nl
-            while (head < tail) {
-                val i = q[head++]; val x = i % w; val y = i / w
-                fun v(j: Int) { if (a[j].toInt() == 1 && lab[j] == 0) { lab[j] = nl; q[tail++] = j } }
-                if (x > 0) v(i - 1); if (x < w - 1) v(i + 1); if (y > 0) v(i - w); if (y < h - 1) v(i + w)
-            }
-            if (tail > bestN) { bestN = tail; best = nl }
-        }
-        return ByteArray(w * h) { if (lab[it] == best && best > 0) 1 else 0 }
+    private fun largest(m: ByteArray, w: Int, h: Int): ByteArray {
+        val a = ScanCv.mat(m, w, h); val lab = Mat(); val st = Mat(); val cen = Mat()
+        try {
+            val n = Imgproc.connectedComponentsWithStats(a, lab, st, cen, 4, CvType.CV_32S)
+            val best = (1 until n).maxByOrNull { st.get(it, Imgproc.CC_STAT_AREA)[0] } ?: return ByteArray(w * h)
+            val l = IntArray(w * h).also { lab.get(0, 0, it) }
+            return ByteArray(w * h) { if (l[it] == best) 1 else 0 }
+        } finally { a.release(); lab.release(); st.release(); cen.release() }
     }
 
     /**
