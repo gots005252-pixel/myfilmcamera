@@ -37,7 +37,6 @@ object ScanLive {
         val back = { v: Double, o: Int -> (v / s + o).toFloat() }
 
         // 直線
-        val lsd = Imgproc.createLineSegmentDetector()
         val lm = Mat(); lsd.detect(im, lm)
         val raw = (0 until lm.rows()).mapNotNull { i -> lm.get(i, 0) }
 
@@ -75,5 +74,7 @@ object ScanLive {
         val out = FloatArray(k.size * 2) { val v = if (it % 2 == 0) k[it / 2].pt.x else k[it / 2].pt.y; ((v + 0.5) / s - 0.5).toFloat() } to LongArray(k.size * 4) { lb.get(it) }
         listOf(im, p, kps, bl, d).forEach { it.release() }; return out
     }
+    /** 使い捨てにしない：計算の途中で GC が本体（C++ 側）を消して、アプリごと落ちることがある */
+    private val lsd by lazy { Imgproc.createLineSegmentDetector() }
     private val orb by lazy { org.opencv.features2d.ORB.create(1800) }
 }
