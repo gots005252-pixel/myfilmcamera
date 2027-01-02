@@ -14,10 +14,11 @@ object ScanField {
      */
     fun carve(imgs: List<ScanImg>, depths: List<FloatArray>, far: List<FloatArray>, voxel: Float, lo: IntArray, n: IntArray, floorY: Float): ByteArray {
         val nx = n[0]; val ny = n[1]; val nz = n[2]; val nv = nx * ny * nz
-        val free = ShortArray(nv); val seen = ShortArray(nv)
+        val free = ByteArray(nv); val seen = ByteArray(nv)   // 写真は 90 枚までなので 1 バイトで数える（モミの 512 MB で、ここが一番苦しかった）
+        require(imgs.size <= 127)
         val mark = BooleanArray(nv)
         // v0.62.1：深度の取れた視線だけで空けた回数。黒い面は「遠い」と判定されやすく、遠い視線は物を突き抜けて空けてしまう
-        val freeV = ShortArray(nv); val markV = BooleanArray(nv)
+        val freeV = ByteArray(nv); val markV = BooleanArray(nv)
         val c = FloatArray(3)
         for ((k, im) in imgs.withIndex()) {
             java.util.Arrays.fill(mark, false); java.util.Arrays.fill(markV, false)
@@ -106,15 +107,15 @@ object ScanField {
     fun keepFloorComponent(occ: ByteArray, nx: Int, ny: Int, nz: Int, floorLayer: Int): ByteArray {
         val nv = occ.size; val lab = IntArray(nv); var next = 0
         val sizes = ArrayList<Int>(); val touch = ArrayList<Boolean>()
-        val queue = IntArray(nv)
+        var queue = IntArray(1 shl 16)   // 積む形（向きは結果に関わらない）なので、升の数だけ用意しなくてよい
         for (s in 0 until nv) {
             if (occ[s].toInt() == 0 || lab[s] != 0) continue
-            next++; var head = 0; var tail = 0; queue[tail++] = s; lab[s] = next; var size = 0; var t = false
-            while (head < tail) {
-                val id = queue[head++]; size++
+            next++; var tail = 0; queue[tail++] = s; lab[s] = next; var size = 0; var t = false
+            while (tail > 0) {
+                val id = queue[--tail]; size++
                 val ix = id % nx; val iy = (id / nx) % ny; val iz = id / (nx * ny)
                 if (iy <= floorLayer) t = true
-                fun visit(j: Int) { if (occ[j].toInt() != 0 && lab[j] == 0) { lab[j] = next; queue[tail++] = j } }
+                fun visit(j: Int) { if (occ[j].toInt() != 0 && lab[j] == 0) { lab[j] = next; if (tail == queue.size) queue = queue.copyOf(tail * 2); queue[tail++] = j } }
                 if (ix > 0) visit(id - 1); if (ix < nx - 1) visit(id + 1)
                 if (iy > 0) visit(id - nx); if (iy < ny - 1) visit(id + nx)
                 if (iz > 0) visit(id - nx * ny); if (iz < nz - 1) visit(id + nx * ny)
