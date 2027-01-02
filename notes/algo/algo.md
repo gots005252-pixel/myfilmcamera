@@ -52,7 +52,7 @@
 | 7 | 領域分け・輪郭 | ScanCut ScanSil ScanEdgeHull ScanHue ScanPeel ScanObject ScanCard ScanLattice ScanGloss |
 | 8 | 立体・貼り付け・出力 | Tsdf SurfaceNets ScanField ScanKrig ScanSimplify ScanTexture ScanPlate ScanBake ScanPaint ScanSign ScanPhoto ScanExport |
 
-## 5. 進める順（案）
+## 5. 進める順（案。2027-01-02 の結果は roles/1.md・4.md・5.md）
 1. 結果を変えない統合：補間・凸包・縮小・平面の核（出力のバイト比較）
 2. SIFT を OpenCV に：2 倍拡大あり・なしを 5 記録で採点。実機の時間とメモリ（拡大した段は Java の 512 MB の外だが、1 枚あたりが大きいので同時に動かす数を絞る）も測る
 3. 切り抜き・線分・ぼかしを OpenCV に（記録ごとに前後を採点）

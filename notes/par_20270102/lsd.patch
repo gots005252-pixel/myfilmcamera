@@ -1,0 +1,70 @@
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/ScanCylinder.kt b/app/src/main/java/com/myfilmcamera/scan3d/ScanCylinder.kt
+index 42b0f14..9fb5984 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/ScanCylinder.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/ScanCylinder.kt
+@@ -12,7 +12,7 @@ import kotlin.math.sin
+ import kotlin.math.sqrt
+ 
+ /**
+- * v0.116.0：軸線を先に見いだして、円柱を認識する（Android・OpenCV に依存しない。入力は写真の輪郭＝勾配の画像だけ）。
++ * v0.116.0：軸線を先に見いだして、円柱を認識する（Android に依存しない。入力は写真の直線（OpenCV の LSD）と輪郭＝勾配の画像だけ）。
+  *
+  * 柱の輪郭・稜・反射の筋・陰影の等しい線は、どれも軸に平行に写る。画像の線とカメラを通る平面（法線 n）は軸の向き d を含む：n·d = 0。
+  *  1) 線分を拾い、平行な 2 本の対を作る。対の二等分面は軸を含み、開き角の半分 α は sinα = r / 軸までの距離 → 写真 2 枚で軸と半径の仮説
+@@ -55,24 +55,11 @@ internal object ScanCylinder {
+ 
+     private fun ray(c: ScanLathe.Cam, u: Double, v: Double): DoubleArray { val x = (u - c.cx) / c.fx; val y = (v - c.cy) / c.fy; return unit(DoubleArray(3) { c.p[it * 3] * x + c.p[it * 3 + 1] * y + c.p[it * 3 + 2] }) }
+ 
+-    /** 勾配の向きがそろう画素をつなげて線分にする（LSD の考え方）。roi の中だけ */
++    /** 写真の直線（ScanLathe.view の LSD）のうち roi に収まる物を、つないで長い順に */
+     private fun segments(s: ScanRound.Seen, roi: IntArray): Segs {
+-        val v = s.v; val w = v.w; val used = BooleanArray(w * v.h); var key = LongArray(4096); var nk = 0
+-        fun m2(i: Int) = v.gx[i] * v.gx[i] + v.gy[i] * v.gy[i]
+-        fun mag(i: Int) = sqrt(m2(i).toDouble())
+-        for (y in max(2, roi[1])..min(v.h - 3, roi[3])) for (x in max(2, roi[0])..min(w - 3, roi[2])) { val i = y * w + x; val m = m2(i); if (m > 196) { if (nk == key.size) key = key.copyOf(nk * 2); key[nk++] = (100000L - m shl 32) or i.toLong() } }   // 強い順（同じ強さは画素の順）。v0.126.0：数を 1 つの鍵にまとめて並べる
+-        java.util.Arrays.sort(key, 0, nk); val q = IntArray(nk + 1); val out = ArrayList<DoubleArray>()
+-        for (h in 0 until nk) { val i0 = key[h].toInt(); if (used[i0]) continue; var cx = v.gx[i0].toDouble(); var cy = v.gy[i0].toDouble(); q[0] = i0; used[i0] = true; var a = 0; var b = 1
+-            while (a < b) { val i = q[a++]; for (dy in -1..1) for (dx in -1..1) { val j = i + dy * w + dx; val x = j % w; val y = j / w; if (x < 2 || y < 2 || x > w - 3 || y > v.h - 3 || used[j] || b >= q.size) continue; val m = mag(j); if (m < 14) continue
+-                val gx = v.gx[j].toDouble(); val gy = v.gy[j].toDouble(); if (gx * cx + gy * cy < 0.96 * m * hypot(cx, cy)) continue; used[j] = true; q[b++] = j; cx += gx; cy += gy } }
+-            if (b < 10) continue
+-            var mx = 0.0; var my = 0.0; var t = 0.0; for (k in 0 until b) { val m = mag(q[k]); mx += m * (q[k] % w); my += m * (q[k] / w); t += m }; mx /= t; my /= t; val l = hypot(cx, cy); val ex = -cy / l; val ey = cx / l
+-            // 向きは画素の散らばりの主軸で決め直す
+-            var xx = 0.0; var xy = 0.0; var yy = 0.0; for (k in 0 until b) { val m = mag(q[k]); val x = q[k] % w - mx; val y = q[k] / w - my; xx += m * x * x; xy += m * x * y; yy += m * y * y }; val th = 0.5 * atan2(2 * xy, xx - yy); val ux = cos(th); val uy = sin(th); if (abs(ux * ex + uy * ey) < 0.98) continue
+-            var lo = 1e9; var hi = -1e9; var sd = 0.0; for (k in 0 until b) { val x = q[k] % w - mx; val y = q[k] / w - my; val p = x * ux + y * uy; lo = min(lo, p); hi = max(hi, p); val e = y * ux - x * uy; sd += e * e }
+-            if (hi - lo < 9 || sqrt(sd / b) > 1.8 || b < 0.8 * (hi - lo)) continue; out += doubleArrayOf(mx + lo * ux, my + lo * uy, mx + hi * ux, my + hi * uy) }
+-        val o = ScanArcs.lines(out, emptyList(), MIN_LEN).take(MAX_SEG).toTypedArray()   // 途切れをつなぎ、長い順
+-       ; val a = Array(o.size) { ray(s.c, o[it][0], o[it][1]) }; val b = Array(o.size) { ray(s.c, o[it][2], o[it][3]) }
++        val l = s.v.lines; val raw = (0 until l.size / 4).map { k -> DoubleArray(4) { l[k * 4 + it].toDouble() } }.filter { min(it[0], it[2]) >= roi[0] && max(it[0], it[2]) <= roi[2] + 1 && min(it[1], it[3]) >= roi[1] && max(it[1], it[3]) <= roi[3] + 1 }
++        val o = ScanArcs.lines(raw, emptyList(), MIN_LEN).take(MAX_SEG).toTypedArray()
++        val a = Array(o.size) { ray(s.c, o[it][0], o[it][1]) }; val b = Array(o.size) { ray(s.c, o[it][2], o[it][3]) }
+         return Segs(a, b, Array(o.size) { unit(cross(a[it], b[it])) }, o)
+     }
+ 
+diff --git a/app/src/main/java/com/myfilmcamera/scan3d/ScanLathe.kt b/app/src/main/java/com/myfilmcamera/scan3d/ScanLathe.kt
+index 30a0ac6..a498bf8 100644
+--- a/app/src/main/java/com/myfilmcamera/scan3d/ScanLathe.kt
++++ b/app/src/main/java/com/myfilmcamera/scan3d/ScanLathe.kt
+@@ -39,7 +39,7 @@ object ScanLathe {
+     class Inside(val top: Double, val wall: Double, val bed: Double)
+ 
+     /** 写真の輪郭：勾配（×4、±127）。w は横の画素数 */
+-    class View(val w: Int, val h: Int, val gx: ByteArray, val gy: ByteArray) { var mask: BooleanArray? = null }
++    class View(val w: Int, val h: Int, val gx: ByteArray, val gy: ByteArray) { var mask: BooleanArray? = null; /** 直線（LSD、x0 y0 x1 y1 の並び）。円柱の軸探しに使う。画像は持たない（1 枚 0.7 MB） */ var lines = FloatArray(0) }
+ 
+     /** RGB の画素から、w まで縮めた勾配（明るさ・赤と青の差のうち強い方）を作る */
+     fun view(px: IntArray, sw: Int, sh: Int, w: Int): View {
+@@ -50,8 +50,13 @@ object ScanLathe {
+             for (yy in y0 until min(y1, sh)) for (xx in x0 until x1) { val p = px[yy * sw + xx]; r += (p shr 16) and 255; g += (p shr 8) and 255; c += p and 255; n++ }
+             if (n > 0) { a[y * w + x] = (0.299f * r + 0.587f * g + 0.114f * c) / n; b[y * w + x] = 0.7f * (r - c) / n }
+         }
+-        return gradient(a, b, w, h)
++        return gradient(a, b, w, h).also { if (ScanCv.ready) it.lines = lines(a, w, h) }
+     }
++    /** 検出器はスレッドごとに使い回す：中に大きな作業域を持ち、毎回作ると GC が呼ばれるまで積もって落ちた（90 枚×3 回で数 GB） */
++    private val lsd: ThreadLocal<org.opencv.imgproc.LineSegmentDetector> = ThreadLocal.withInitial { org.opencv.imgproc.Imgproc.createLineSegmentDetector() }
++    /** 明るさの直線（撮影中の ScanLive と同じ OpenCV の LSD） */
++    internal fun lines(a: FloatArray, w: Int, h: Int): FloatArray { val g = ScanCv.mat(ByteArray(w * h) { a[it].roundToInt().toByte() }, w, h); val l = org.opencv.core.Mat()
++        lsd.get()!!.detect(g, l); val o = if (l.empty()) FloatArray(0) else ScanCv.floats(l); g.release(); l.release(); return o }
+     private fun gradient(a: FloatArray, b: FloatArray, w: Int, h: Int): View {
+         val u = blur(a, w, h); val v = blur(b, w, h); val gx = ByteArray(w * h); val gy = ByteArray(w * h)
+         for (y in 1 until h - 1) for (x in 1 until w - 1) { val i = y * w + x
