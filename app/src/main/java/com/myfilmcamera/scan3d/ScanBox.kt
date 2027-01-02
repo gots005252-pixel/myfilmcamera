@@ -35,7 +35,7 @@ object ScanBox {
         val area = DoubleArray(nt); val c = DoubleArray(nt * 3); val pa = DoubleArray(planes.size); var total = 0.0
         for (t in 0 until nt) {
             val a = F[t * 3]; val b = F[t * 3 + 1]; val e = F[t * 3 + 2]
-            val x = ScanSurf.crossD(DoubleArray(3) { (p[b * 3 + it] - p[a * 3 + it]).toDouble() }, DoubleArray(3) { (p[e * 3 + it] - p[a * 3 + it]).toDouble() })
+            val x = cross(DoubleArray(3) { (p[b * 3 + it] - p[a * 3 + it]).toDouble() }, DoubleArray(3) { (p[e * 3 + it] - p[a * 3 + it]).toDouble() })
             area[t] = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / 2; total += area[t]; if (plane[t] >= 0) pa[plane[t]] += area[t]
             for (k in 0..2) c[t * 3 + k] = (p[a * 3 + k] + p[b * 3 + k] + p[e * 3 + k]) / 3.0
         }
@@ -44,10 +44,10 @@ object ScanBox {
         val order = planes.indices.sortedByDescending { pa[it] }
         // 軸：いちばん広い面と、それに直角ないちばん広い面から始め、同じ向きの面の平均（面積の重み）で直し、直交させる
         val i0 = order[0]; val i1 = order.firstOrNull { abs(dot(n(it), n(i0))) < sinA } ?: return null
-        val ax = arrayOf(n(i0), n(i1), ScanSurf.unit(ScanSurf.crossD(n(i0), n(i1))))
+        val ax = arrayOf(n(i0), n(i1), unit(cross(n(i0), n(i1))))
         repeat(3) {
-            for (k in 0..2) { val s = DoubleArray(3); for (i in planes.indices) { val g = dot(n(i), ax[k]); if (abs(g) > cosA) for (q in 0..2) s[q] += (if (g < 0) -1 else 1) * pa[i] * n(i)[q] }; if (dot(s, s) > 0) ax[k] = ScanSurf.unit(s) }
-            val g = dot(ax[0], ax[1]); ax[1] = ScanSurf.unit(DoubleArray(3) { ax[1][it] - g * ax[0][it] }); ax[2] = ScanSurf.unit(ScanSurf.crossD(ax[0], ax[1])) }
+            for (k in 0..2) { val s = DoubleArray(3); for (i in planes.indices) { val g = dot(n(i), ax[k]); if (abs(g) > cosA) for (q in 0..2) s[q] += (if (g < 0) -1 else 1) * pa[i] * n(i)[q] }; if (dot(s, s) > 0) ax[k] = unit(s) }
+            val g = dot(ax[0], ax[1]); ax[1] = unit(DoubleArray(3) { ax[1][it] - g * ax[0][it] }); ax[2] = unit(cross(ax[0], ax[1])) }
         // 面の位置：向きごとにいちばん広い平面。見つからない面（床に接する底）は頂点の端
         val pos = Array(3) { DoubleArray(2) }; val found = Array(3) { IntArray(2) { -1 } }
         for (k in 0..2) for (s in 0..1) {

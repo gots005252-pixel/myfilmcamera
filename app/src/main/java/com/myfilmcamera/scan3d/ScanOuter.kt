@@ -42,7 +42,7 @@ internal object ScanOuter {
             return s.indices.filter { i -> s[i] >= max(5.0, 0.2 * mx) && s[i] >= (s.getOrNull(i - 1) ?: 0.0) && s[i] > (s.getOrNull(i + 1) ?: 0.0) }.map { (it + a + 0.5) * BIN } }
         class Hyp(val ax: Array<DoubleArray>, val pos: Array<DoubleArray>, val s: Double)
         val hyps = ArrayList<Hyp>(); val tops = peaks(pts.map { it[1] }).takeLast(2)
-        for (t in yaws) { val a0 = doubleArrayOf(cos(t), 0.0, sin(t)); val a1 = doubleArrayOf(0.0, 1.0, 0.0); val a2 = ScanSurf.crossD(a0, a1); val ax = arrayOf(a0, a1, a2)
+        for (t in yaws) { val a0 = doubleArrayOf(cos(t), 0.0, sin(t)); val a1 = doubleArrayOf(0.0, 1.0, 0.0); val a2 = cross(a0, a1); val ax = arrayOf(a0, a1, a2)
             val q = pts.map { p -> DoubleArray(3) { k -> (0..2).sumOf { p[it] * ax[k][it] } } }; val pu = peaks(q.map { it[0] }); val pv = peaks(q.map { it[2] })
             for (u0 in pu.take(3)) for (u1 in pu.takeLast(3)) for (v0 in pv.take(3)) for (v1 in pv.takeLast(3)) for (y1 in tops) { if (u1 - u0 < MIN_SIDE || v1 - v0 < MIN_SIDE || y1 - floorY < MIN_SIDE) continue
                 val pos = arrayOf(doubleArrayOf(u0, u1), doubleArrayOf(floorY.toDouble(), y1), doubleArrayOf(v0, v1)); var on = 0; var out = 0
@@ -66,7 +66,7 @@ internal object ScanOuter {
         for (it0 in 0 until 4) { last = seen.indices.toList().parallelStream().map { observe(b, it, seen[it]) }.collect(java.util.stream.Collectors.toList()).flatten(); if (it0 == 3) break
             // 未知数：向き ω 3（箱の中心まわり）、面の位置 6（外向き）
             val H = DoubleArray(81); val g = DoubleArray(9)
-            for (z in last) { val J = DoubleArray(9); val c = ScanSurf.crossD(z.x, z.n); for (k in 0..2) J[k] = c[k]; J[3 + z.ka] += z.cp; J[3 + z.kb] += z.sp
+            for (z in last) { val J = DoubleArray(9); val c = cross(z.x, z.n); for (k in 0..2) J[k] = c[k]; J[3 + z.ka] += z.cp; J[3 + z.kb] += z.sp
                 val r = z.o / 0.0015; val w = z.w / ((1 + r * r) * (1 + r * r)); for (i in 0 until 9) { g[i] += w * J[i] * z.o; for (j in 0 until 9) H[i * 9 + j] += w * J[i] * J[j] } }
             for (i in 0 until 9) H[i * 9 + i] += 1e-6 * H[80] + 1e-9
             val d = ScanBA.solve(H, g, 9) ?: break; if ((0..2).any { abs(d[it]) > 0.05 }) break
@@ -100,7 +100,7 @@ internal object ScanOuter {
             for (i in 0..2) { for (j in 0..2) o[i * 3 + j] = (0..2).sumOf { R[it * 3 + i] * q[it * 3 + j] }; o[9 + i] = mid[i] + (0..2).sumOf { R[it * 3 + i] * d[it] } }; return o }
         c = c.with(shifted(c.p, ScanBA.rodrigues(0.0, 0.0, 0.0), DoubleArray(3) { (bx * ex[it] + by * ey[it]) / 1000 }))
         repeat(3) { val l = observe(b, 0, ScanRound.Seen(w0.v, c)); if (l.size < 4) return@repeat; val H = DoubleArray(36); val g = DoubleArray(6)
-            for (z in l) { val m = ScanSurf.crossD(z.x, z.n); val J = DoubleArray(6) { if (it < 3) m[it] else z.n[it - 3] }; val q = z.o / 0.0015; val u = z.w / ((1 + q * q) * (1 + q * q)); for (i in 0..5) { g[i] += u * J[i] * z.o; for (j in 0..5) H[i * 6 + j] += u * J[i] * J[j] } }
+            for (z in l) { val m = cross(z.x, z.n); val J = DoubleArray(6) { if (it < 3) m[it] else z.n[it - 3] }; val q = z.o / 0.0015; val u = z.w / ((1 + q * q) * (1 + q * q)); for (i in 0..5) { g[i] += u * J[i] * z.o; for (j in 0..5) H[i * 6 + j] += u * J[i] * J[j] } }
             for (i in 0..2) { H[i * 7] += 0.0005 * 0.0005 / (0.01 * 0.01) * l.size; H[(i + 3) * 7] += 0.0005 * 0.0005 / (0.01 * 0.01) * l.size }   // 測り切れない向き（視線方向など）は動かさない：測定 0.5 mm に対し 10 mrad・10 mm
             val d = ScanBA.solve(H, g, 6) ?: return@repeat; c = c.with(shifted(c.p, ScanBA.rodrigues(d[0], d[1], d[2]), DoubleArray(3) { d[3 + it] })) }
         // 箱の中心の見かけの動き（カメラの座標で）

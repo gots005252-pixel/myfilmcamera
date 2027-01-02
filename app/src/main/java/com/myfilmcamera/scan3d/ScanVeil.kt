@@ -34,7 +34,7 @@ object ScanVeil {
     /** 箱の側面と天面 */
     fun frames(m: Mesh, planes: List<DoubleArray>): List<Frame> {
         val dirs = planes.filter { it[1] > -0.8 }.map { doubleArrayOf(it[0], it[1], it[2]) }
-        return dirs.map { n0 -> val n = ScanSurf.unit(n0); val ex = ScanSurf.unit(if (abs(n[1]) > 0.8) ScanSurf.crossD(n, doubleArrayOf(0.0, 0.0, 1.0)) else ScanSurf.crossD(doubleArrayOf(0.0, 1.0, 0.0), n)); val ey = ScanSurf.crossD(n, ex)
+        return dirs.map { n0 -> val n = unit(n0); val ex = unit(if (abs(n[1]) > 0.8) cross(n, doubleArrayOf(0.0, 0.0, 1.0)) else cross(doubleArrayOf(0.0, 1.0, 0.0), n)); val ey = cross(n, ex)
             val ax = arrayOf(ex, ey, n); val r = ax.map { a -> val v = DoubleArray(m.vertexCount) { m.positions[it * 3] * a[0] + m.positions[it * 3 + 1] * a[1] + m.positions[it * 3 + 2] * a[2] }; v.sort(); val e = v.size / 500; v[e] to v[v.size - 1 - e] }
             val c = r.map { (it.first + it.second) / 2 }; val t = r[2].second - r[2].first
             val z = r[2].second   // 外側の面を基準にする
@@ -392,5 +392,4 @@ object ScanVeil {
             val c = DoubleArray(w); for (i in -r..r) { val b = i.coerceIn(0, h - 1) * w; for (x in 0 until w) c[x] += t[b + x].toDouble() }
             for (y in 0 until h) { val b = y * w; val p = min(h - 1, y + r + 1) * w; val q = max(0, y - r) * w; for (x in 0 until w) { o[b + x] = (c[x] / (2 * r + 1)).toFloat(); c[x] += (t[p + x] - t[q + x]).toDouble() } }
             a = o }; return a }
-    private fun dist(a: DoubleArray, b: DoubleArray) = sqrt((0..2).sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
 }

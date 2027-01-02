@@ -52,7 +52,7 @@ internal object ScanGround {
         val deg = Math.toDegrees(Math.atan(Math.hypot(p[0], p[1]))); val ok = deg >= LEVEL_MIN_DEG && a > LEVEL_SHARE * b
         log.append("床の傾き %.2f° 厚み ±3 mm に入る点 %.0f%% → %s\n".format(deg, 100.0 * a / max(1, b), if (ok) "水平に直す" else "そのまま")); if (!ok) return null
         // 法線 n を真上へ回す：軸 n×y、角度 deg
-        val n = ScanSurf.unit(doubleArrayOf(-p[0], 1.0, -p[1])); val s = sqrt(n[0] * n[0] + n[2] * n[2]); val g = Math.atan2(s, n[1]); val R = ScanBA.rodrigues(-n[2] / s * g, 0.0, n[0] / s * g)
+        val n = unit(doubleArrayOf(-p[0], 1.0, -p[1])); val s = sqrt(n[0] * n[0] + n[2] * n[2]); val g = Math.atan2(s, n[1]); val R = ScanBA.rodrigues(-n[2] / s * g, 0.0, n[0] / s * g)
         return FloatArray(9) { R[it].toFloat() } to floatArrayOf(center[0], (p[0] * center[0] + p[1] * center[2] + p[2]).toFloat(), center[2])
     }
     /**
@@ -167,7 +167,7 @@ internal object ScanGround {
     /** 円柱の写る画素（縁 1 画素も）。そこは地面ではない */
     private fun cover(im: Look, cyls: List<ScanCylinder.Cyl>): java.util.BitSet? { if (cyls.isEmpty()) return null
         val w = im.w; val h = im.h; val t = im.pose.t; val out = java.util.BitSet(w * h); val q = FloatArray(3)
-        for (cy in cyls) { val o = DoubleArray(3) { t[it] - cy.o[it] }; val nn = ScanSurf.unit(ScanSurf.crossD(cy.d, o)); val p = FloatArray(8); var front = true
+        for (cy in cyls) { val o = DoubleArray(3) { t[it] - cy.o[it] }; val nn = unit(cross(cy.d, o)); val p = FloatArray(8); var front = true
             for ((k, e) in arrayOf(cy.lo to -1, cy.hi to -1, cy.hi to 1, cy.lo to 1).withIndex()) { val m = cy.at(e.first); im.pose.toCam((m[0] + e.second * cy.r * nn[0]).toFloat(), (m[1] + e.second * cy.r * nn[1]).toFloat(), (m[2] + e.second * cy.r * nn[2]).toFloat(), q); if (q[2] < 0.1f) { front = false; break }; p[k * 2] = im.k.fx * q[0] / q[2] + im.k.cx - im.k.centerOffset; p[k * 2 + 1] = im.k.fy * q[1] / q[2] + im.k.cy - im.k.centerOffset }
             if (!front) continue; val f = ScanEdgeHull.fillPoly(p, w, h); for (y in 1 until h - 1) for (x in 1 until w - 1) if (f[y * w + x].toInt() != 0) for (dy in -1..1) for (dx in -1..1) out.set((y + dy) * w + x + dx) }
         return out }

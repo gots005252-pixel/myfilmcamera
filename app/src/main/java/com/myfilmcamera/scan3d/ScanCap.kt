@@ -121,11 +121,6 @@ object ScanCap {
         return zb
     }
 
-    private fun bil(a: FloatArray, w: Int, h: Int, x: Float, y: Float): Float {
-        val xx = x.coerceIn(0f, w - 1.001f); val yy = y.coerceIn(0f, h - 1.001f)
-        val x0 = xx.toInt(); val y0 = yy.toInt(); val fx = xx - x0; val fy = yy - y0; val i = y0 * w + x0
-        return (a[i] * (1 - fx) + a[i + 1] * fx) * (1 - fy) + (a[i + w] * (1 - fx) + a[i + w + 1] * fx) * fy
-    }
 
     /** 面の法線に沿ったステレオ */
     fun stereo(m: Mesh, imgs: List<ScanImg>, floorY: Float, threads: Int, voxel: Float = 0f, progress: (Int, Int) -> Unit = { _, _ -> }): Samples {
@@ -258,9 +253,7 @@ object ScanCap {
             val c = DoubleArray(3); for (i in use) for (a in 0..2) c[a] += P[idx[i] * 3 + a].toDouble() / use.size
             val M = DoubleArray(9)
             for (i in use) for (a in 0..2) for (b in 0..2) M[a * 3 + b] += (P[idx[i] * 3 + a] - c[a]) * (P[idx[i] * 3 + b] - c[b])
-            val (ev, vec) = ScanBA.jacobiEigen(M, 3)
-            var mi = 0; for (q in 1..2) if (ev[q] < ev[mi]) mi = q
-            val n = doubleArrayOf(vec[mi], vec[3 + mi], vec[6 + mi])
+            val n = ScanBA.minEigen(M)
             val r = idx.map { i -> abs((P[i * 3] - c[0]) * n[0] + (P[i * 3 + 1] - c[1]) * n[1] + (P[i * 3 + 2] - c[2]) * n[2]) }
             val rs = use.map { r[it] }.sorted(); val mad = 1.4826 * rs[rs.size / 2] + 1e-5
             w = BooleanArray(idx.size) { r[it] < 2.5 * mad + 0.0003 }

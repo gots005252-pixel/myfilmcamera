@@ -8,11 +8,11 @@ object SpineTest {
         /** 芯 f(s)（s は 0〜1）に、半径 r の丸（sq なら四角）の断面。see：見えている面の向きの条件 */
         fun tube(f: (Double) -> DoubleArray, L: Double, r: Double, noise: Double, seed: Int, sq: Boolean = false, see: (DoubleArray) -> Boolean = { true }): Pair<FloatArray, FloatArray> {
             val rnd = java.util.Random(seed.toLong()); val P = ArrayList<Float>(); val N = ArrayList<Float>(); val m = (L / vox).toInt()
-            for (i in 0..m) { val s = i.toDouble() / m; val o = f(s); val u = f(min(1.0, s + 1e-3)); val v = f(max(0.0, s - 1e-3)); val t = ScanSurf.unit(DoubleArray(3) { u[it] - v[it] })
-                val e = ScanSurf.unit(ScanSurf.crossD(t, if (abs(t[2]) < 0.9) doubleArrayOf(0.0, 0.0, 1.0) else doubleArrayOf(1.0, 0.0, 0.0))); val g = ScanSurf.crossD(t, e); val k = max(8, (2 * PI * r / vox).toInt())
+            for (i in 0..m) { val s = i.toDouble() / m; val o = f(s); val u = f(min(1.0, s + 1e-3)); val v = f(max(0.0, s - 1e-3)); val t = unit(DoubleArray(3) { u[it] - v[it] })
+                val e = unit(cross(t, if (abs(t[2]) < 0.9) doubleArrayOf(0.0, 0.0, 1.0) else doubleArrayOf(1.0, 0.0, 0.0))); val g = cross(t, e); val k = max(8, (2 * PI * r / vox).toInt())
                 for (j in 0 until k) { val w = 2 * PI * (j + rnd.nextDouble()) / k; val c = cos(w); val d = sin(w); val z = if (sq) max(abs(c), abs(d)) else 1.0
                     val n = if (!sq) DoubleArray(3) { c * e[it] + d * g[it] } else if (abs(c) > abs(d)) DoubleArray(3) { sign(c) * e[it] } else DoubleArray(3) { sign(d) * g[it] }; if (!see(n)) continue
-                    val nn = ScanSurf.unit(DoubleArray(3) { n[it] + rnd.nextGaussian() * 0.12 })
+                    val nn = unit(DoubleArray(3) { n[it] + rnd.nextGaussian() * 0.12 })
                     for (q in 0..2) { P += (o[q] + r / z * (c * e[q] + d * g[q]) + rnd.nextGaussian() * noise).toFloat(); N += nn[q].toFloat() } } }
             return P.toFloatArray() to N.toFloatArray() }
         fun arc(R: Double, deg: Double) = { s: Double -> val g = Math.toRadians(deg) * s; doubleArrayOf(R * cos(g), R * sin(g), 0.05) }
@@ -31,7 +31,7 @@ object SpineTest {
             println("${if (r.size == 1 && r[0].kind.ja.startsWith(want)) "○" else "×"} $name（$ms ms）→ ${r.joinToString(" | ").take(230)}") }
         println("--- 軸を出してはいけない物")
         fun surf(f: (Double, Double) -> Pair<DoubleArray, DoubleArray>?, n: Int, seed: Int): Pair<FloatArray, FloatArray> { val rnd = java.util.Random(seed.toLong()); val P = ArrayList<Float>(); val N = ArrayList<Float>()
-            repeat(n) { f(rnd.nextDouble(), rnd.nextDouble())?.let { (p, u) -> val m = ScanSurf.unit(DoubleArray(3) { u[it] + rnd.nextGaussian() * 0.12 }); for (k in 0..2) { P += (p[k] + rnd.nextGaussian() * 0.0005).toFloat(); N += m[k].toFloat() } } }; return P.toFloatArray() to N.toFloatArray() }
+            repeat(n) { f(rnd.nextDouble(), rnd.nextDouble())?.let { (p, u) -> val m = unit(DoubleArray(3) { u[it] + rnd.nextGaussian() * 0.12 }); for (k in 0..2) { P += (p[k] + rnd.nextGaussian() * 0.0005).toFloat(); N += m[k].toFloat() } } }; return P.toFloatArray() to N.toFloatArray() }
         fun boxy(x: Double, y: Double, z: Double, seed: Int = 3) = surf({ u, v -> val h = doubleArrayOf(x, y, z); val f = (u * 6).toInt(); val k = f / 2; val s = if (f % 2 == 0) -1.0 else 1.0; val w = (u * 6) % 1.0; val p = DoubleArray(3); p[k] = s * h[k]; p[(k + 1) % 3] = (2 * w - 1) * h[(k + 1) % 3]; p[(k + 2) % 3] = (2 * v - 1) * h[(k + 2) % 3]; p to DoubleArray(3) { if (it == k) s else 0.0 } }, 2500, seed)
         for ((name, d) in listOf("箱 136x190x115" to boxy(0.068, 0.095, 0.0575), "小さい箱 40x50x30" to boxy(0.02, 0.025, 0.015), "薄い板 120x80x8" to boxy(0.06, 0.04, 0.004),
             "球 r25" to surf({ u, v -> val z = 2 * u - 1; val r = sqrt(1 - z * z); val n = doubleArrayOf(r * cos(2 * PI * v), r * sin(2 * PI * v), z); DoubleArray(3) { 0.025 * n[it] } to n }, 1500, 4))) {

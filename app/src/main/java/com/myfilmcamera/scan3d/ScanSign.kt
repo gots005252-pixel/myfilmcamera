@@ -25,7 +25,7 @@ object ScanSign {
             val zb = arrayOfNulls<FloatArray>(imgs.size); val out = ArrayList<View>()
             for ((ci, c) in cards.withIndex()) for (side in 0..1) { val s = if (side == 0) 1.0 else -1.0; val o = DoubleArray(3) { k -> c.p.sumOf { it[k] } / 4 }; val a = imgs[0]
                 // 仮のカメラ：板の正面、板が画面の高さ（幅）の 85% に入る距離
-                val z = DoubleArray(3) { -s * c.n[it] }; val up = if (abs(z[1]) < 0.95) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(0.0, 0.0, 1.0); val x = ScanSurf.unit(ScanSurf.crossD(up, z)).let { u -> DoubleArray(3) { -u[it] } }; val y = ScanSurf.crossD(z, x)
+                val z = DoubleArray(3) { -s * c.n[it] }; val up = if (abs(z[1]) < 0.95) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(0.0, 0.0, 1.0); val x = unit(cross(up, z)).let { u -> DoubleArray(3) { -u[it] } }; val y = cross(z, x)
                 val ex = c.p.maxOf { p -> abs(dot(sub(p, o), x)) }; val ey = c.p.maxOf { p -> abs(dot(sub(p, o), y)) }; val k = a.k; val dist = max(ex * k.fx / (0.42 * k.width), ey * k.fy / (0.42 * k.height))
                 val pose = Pose(FloatArray(9) { (when (it % 3) { 0 -> x; 1 -> y; else -> z })[it / 3].toFloat() }, FloatArray(3) { (o[it] - z[it] * dist).toFloat() })
                 val h = W * k.height / k.width; val kk = k.scaled(W, h)

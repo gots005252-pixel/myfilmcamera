@@ -194,7 +194,7 @@ object ScanPrior {
         if (best.size < MIN_POINTS) return null
         val ys = best.map { it[1] }.sorted()
         val top = ys[((ys.size - 1) * 0.97f).toInt()]
-        val hull = convexHull(best.map { floatArrayOf(it[0], it[2]) })
+        val hull = convexHull(best.map { doubleArrayOf(it[0].toDouble(), it[2].toDouble()) }).map { floatArrayOf(it[0].toFloat(), it[1].toFloat()) }
         if (hull.size < 3) return null
         var x0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var z0 = Float.MAX_VALUE; var z1 = -Float.MAX_VALUE
         for (p in hull) { x0 = minOf(x0, p[0]); x1 = maxOf(x1, p[0]); z0 = minOf(z0, p[1]); z1 = maxOf(z1, p[1]) }
@@ -202,16 +202,4 @@ object ScanPrior {
         return Shape(hull, top, floorY, best.size, log)
     }
 
-    /** 2 次元の凸包（反時計回り、Andrew の方法） */
-    fun convexHull(p0: List<FloatArray>): List<FloatArray> {
-        val p = p0.sortedWith(compareBy<FloatArray>({ it[0] }, { it[1] }))
-        if (p.size < 3) return p
-        fun cross(o: FloatArray, a: FloatArray, b: FloatArray) = (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-        val lower = ArrayList<FloatArray>()
-        for (q in p) { while (lower.size >= 2 && cross(lower[lower.size - 2], lower[lower.size - 1], q) <= 0) lower.removeAt(lower.size - 1); lower += q }
-        val upper = ArrayList<FloatArray>()
-        for (q in p.asReversed()) { while (upper.size >= 2 && cross(upper[upper.size - 2], upper[upper.size - 1], q) <= 0) upper.removeAt(upper.size - 1); upper += q }
-        lower.removeAt(lower.size - 1); upper.removeAt(upper.size - 1)
-        return lower + upper
-    }
 }

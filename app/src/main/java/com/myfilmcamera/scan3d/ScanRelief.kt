@@ -113,7 +113,7 @@ object ScanRelief {
             val n = doubleArrayOf(pl[0], pl[1], pl[2]); val d = pl[3]
             val sd = n[0] * cen[0] + n[1] * cen[1] + n[2] * cen[2] + d; for (q in 0..2) cen[q] -= sd * n[q]
             val a = if (abs(n[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0)
-            val e1 = norm(ScanSurf.crossD(a, n)); val e2 = ScanSurf.crossD(n, e1)
+            val e1 = unit(cross(a, n)); val e2 = cross(n, e1)
             // 面の範囲（平面の座標）
             var u0 = 1e9; var u1 = -1e9; var v0 = 1e9; var v1 = -1e9
             for (t in ts) for (j in 0..2) { val vi = F[t * 3 + j]
@@ -382,7 +382,7 @@ object ScanRelief {
     private fun tri(p: FloatArray, F: IntArray, t: Int): DoubleArray {
         val a = F[t * 3]; val b = F[t * 3 + 1]; val c = F[t * 3 + 2]
         val u = DoubleArray(3) { (p[b * 3 + it] - p[a * 3 + it]).toDouble() }; val v = DoubleArray(3) { (p[c * 3 + it] - p[a * 3 + it]).toDouble() }
-        val x = ScanSurf.crossD(u, v); val ar = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / 2
+        val x = cross(u, v); val ar = sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]) / 2
         return doubleArrayOf((p[a * 3] + p[b * 3] + p[c * 3]) / 3.0, (p[a * 3 + 1] + p[b * 3 + 1] + p[c * 3 + 1]) / 3.0, (p[a * 3 + 2] + p[b * 3 + 2] + p[c * 3 + 2]) / 3.0, ar)
     }
 
@@ -524,5 +524,4 @@ object ScanRelief {
                 a[i] = t / c } }
     }
 
-    private fun norm(a: DoubleArray): DoubleArray { val l = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); return doubleArrayOf(a[0] / l, a[1] / l, a[2] / l) }
 }

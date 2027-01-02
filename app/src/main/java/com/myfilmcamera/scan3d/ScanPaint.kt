@@ -78,8 +78,8 @@ object ScanPaint {
     internal fun bakeParts(ps: List<ScanBake.Patch>, imgs: List<ScanImg>, hiScale: Float, hi: (Int) -> ScanImg?): ScanVeil.Layer {
         val c = DoubleArray(3) { k -> ps.sumOf { q -> (0 until q.rows * q.cols).sumOf { q.p[it * 3 + k] } } / ps.sumOf { it.rows * it.cols } }
         // 部品の表の向き：いちばん広い格子どうしの法線の和（向かい合う壁は打ち消し合い、開いた側が残る）
-        val n = DoubleArray(3); for (q in ps) for (i in 0 until q.rows - 1) for (j in 0 until q.cols - 1) { val x = ScanSurf.crossD(DoubleArray(3) { q.at(i + 1, j, it) - q.at(i, j, it) }, DoubleArray(3) { q.at(i, j + 1, it) - q.at(i, j, it) }); for (k in 0..2) n[k] += x[k] }
-        val u = ScanSurf.unit(n); val pick = imgs.indices.map { k -> val d = ScanSurf.unit(DoubleArray(3) { imgs[k].pose.t[it] - c[it] }); k to (0..2).sumOf { d[it] * u[it] } }.filter { it.second > 0.5 }.sortedByDescending { it.second }.take(BAKE_VIEWS).map { it.first }
+        val n = DoubleArray(3); for (q in ps) for (i in 0 until q.rows - 1) for (j in 0 until q.cols - 1) { val x = cross(DoubleArray(3) { q.at(i + 1, j, it) - q.at(i, j, it) }, DoubleArray(3) { q.at(i, j + 1, it) - q.at(i, j, it) }); for (k in 0..2) n[k] += x[k] }
+        val u = unit(n); val pick = imgs.indices.map { k -> val d = unit(DoubleArray(3) { imgs[k].pose.t[it] - c[it] }); k to (0..2).sumOf { d[it] * u[it] } }.filter { it.second > 0.5 }.sortedByDescending { it.second }.take(BAKE_VIEWS).map { it.first }
         return layer(ScanBake.run(ps, pick.map { imgs[it] }, hiScale, { hi(pick[it]) }, 4))
     }
     internal fun layer(r: ScanTexture.Result): ScanVeil.Layer {

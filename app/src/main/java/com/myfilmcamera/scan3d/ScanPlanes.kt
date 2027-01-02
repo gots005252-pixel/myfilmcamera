@@ -357,18 +357,18 @@ object ScanPlanes {
     private fun curved(p: FloatArray, F: IntArray, seg: IntArray, planes: List<DoubleArray>, ta: DoubleArray): Set<Int> {
         val all = DoubleArray(planes.size); val core = DoubleArray(planes.size)
         for (t in seg.indices) { val i = seg[t]; if (i < 0) continue; all[i] += ta[t]
-            val v = Array(3) { j -> DoubleArray(3) { p[F[t * 3 + j] * 3 + it].toDouble() } }; val n = ScanSurf.crossD(sub(v[1], v[0]), sub(v[2], v[0])); if (dot(n, planes[i]) > CORE_COS * sqrt(dot(n, n))) core[i] += ta[t] }
+            val v = Array(3) { j -> DoubleArray(3) { p[F[t * 3 + j] * 3 + it].toDouble() } }; val n = cross(sub(v[1], v[0]), sub(v[2], v[0])); if (dot(n, planes[i]) > CORE_COS * sqrt(dot(n, n))) core[i] += ta[t] }
         val cand = planes.indices.filter { core[it] < CORE_MIN * all[it] }; val out = if (cand.sumOf { all[it] * bow(it, p, F, seg, planes[it], ta) } < BOW_MIN * cand.sumOf { all[it] }) emptySet() else cand.toSet()
         // 大半が曲面の物では、残った平面（底など）が取り込んだ曲面の縁を返す（平面へ引き伸ばされて、とげになる）
         if (out.sumOf { all[it] } > 0.5 * all.sum()) for (t in seg.indices) { val i = seg[t]; if (i < 0 || i in out) continue; val pl = planes[i]
-            val v = Array(3) { j -> DoubleArray(3) { p[F[t * 3 + j] * 3 + it].toDouble() } }; val n = ScanSurf.crossD(sub(v[1], v[0]), sub(v[2], v[0])); if (dot(n, pl) < Math.cos(Math.toRadians(GROW_DEG)) * sqrt(dot(n, n)) || v.any { abs(dot(it, pl) + pl[3]) > GROW_DIST }) seg[t] = -3 }
+            val v = Array(3) { j -> DoubleArray(3) { p[F[t * 3 + j] * 3 + it].toDouble() } }; val n = cross(sub(v[1], v[0]), sub(v[2], v[0])); if (dot(n, pl) < Math.cos(Math.toRadians(GROW_DEG)) * sqrt(dot(n, n)) || v.any { abs(dot(it, pl) + pl[3]) > GROW_DIST }) seg[t] = -3 }
         lastCurved = if (out.isEmpty()) "" else "曲面とみなして外した平面 ${out.size}/${planes.size}\n"
         return out
     }
     private var lastCurved = ""
     /** 平面 i に集めた範囲の、平面からのずれのうち 2 次曲面で説明できる割合（0〜1） */
     private fun bow(i: Int, p: FloatArray, F: IntArray, seg: IntArray, pl: DoubleArray, ta: DoubleArray): Double {
-        val n = doubleArrayOf(pl[0], pl[1], pl[2]); val e = if (abs(n[1]) < 0.9) doubleArrayOf(-n[2], 0.0, n[0]) else doubleArrayOf(0.0, n[2], -n[1]); val l = sqrt(dot(e, e)); for (k in 0..2) e[k] /= l; val g = ScanSurf.crossD(n, e)
+        val n = doubleArrayOf(pl[0], pl[1], pl[2]); val e = if (abs(n[1]) < 0.9) doubleArrayOf(-n[2], 0.0, n[0]) else doubleArrayOf(0.0, n[2], -n[1]); val l = sqrt(dot(e, e)); for (k in 0..2) e[k] /= l; val g = cross(n, e)
         val ts = seg.indices.filter { seg[it] == i }; val c = DoubleArray(3); var w = 0.0; for (t in ts) for (j in 0..2) { w += ta[t]; for (k in 0..2) c[k] += ta[t] * p[F[t * 3 + j] * 3 + k] }; if (w <= 0) return 0.0; for (k in 0..2) c[k] /= w
         val r = sqrt(w / 3); val A = DoubleArray(36); val b = DoubleArray(6); var s2 = 0.0
         for (t in ts) for (j in 0..2) { val x = DoubleArray(3) { p[F[t * 3 + j] * 3 + it] - c[it] }; val u = dot(x, e) / r; val v = dot(x, g) / r; val h = dot(x, n) / r; val q = doubleArrayOf(1.0, u, v, u * u, u * v, v * v)
@@ -379,8 +379,8 @@ object ScanPlanes {
     /** 点 x と三角形（頂点の位置の番号 a, b, c）の距離の 2 乗 */
     internal fun triDist2(x: DoubleArray, p: FloatArray, a: Int, b: Int, c: Int): Double {
         fun v(i: Int) = DoubleArray(3) { p[i + it].toDouble() }
-        val A = v(a); val B = v(b); val C = v(c); val ab = sub(B, A); val ac = sub(C, A); val ap = sub(x, A); val n = ScanSurf.crossD(ab, ac); val nn = dot(n, n)
-        if (nn > 1e-20) { val g = dot(ScanSurf.crossD(ab, ap), n) / nn; val h = dot(ScanSurf.crossD(ap, ac), n) / nn; if (g >= 0 && h >= 0 && g + h <= 1) return dot(ap, n).let { it * it / nn } }
+        val A = v(a); val B = v(b); val C = v(c); val ab = sub(B, A); val ac = sub(C, A); val ap = sub(x, A); val n = cross(ab, ac); val nn = dot(n, n)
+        if (nn > 1e-20) { val g = dot(cross(ab, ap), n) / nn; val h = dot(cross(ap, ac), n) / nn; if (g >= 0 && h >= 0 && g + h <= 1) return dot(ap, n).let { it * it / nn } }
         fun seg(s: DoubleArray, t: DoubleArray): Double { val d = sub(t, s); val w = (dot(sub(x, s), d) / (dot(d, d) + 1e-18)).coerceIn(0.0, 1.0); return (0..2).sumOf { (s[it] + w * d[it] - x[it]).let { q -> q * q } } }
         return minOf(seg(A, B), seg(B, C), seg(C, A)) }
 

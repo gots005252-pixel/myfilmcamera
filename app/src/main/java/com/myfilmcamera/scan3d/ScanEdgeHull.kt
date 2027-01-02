@@ -112,11 +112,6 @@ object ScanEdgeHull {
     }
 
     // ------------------------------------------------------------ 合わせ直し
-    private fun bil(a: FloatArray, w: Int, h: Int, x: Float, y: Float): Float {
-        val xx = x.coerceIn(0f, w - 1.001f); val yy = y.coerceIn(0f, h - 1.001f)
-        val x0 = xx.toInt(); val y0 = yy.toInt(); val fx = xx - x0; val fy = yy - y0; val i = y0 * w + x0
-        return (a[i] * (1 - fx) + a[i + 1] * fx) * (1 - fy) + (a[i + w] * (1 - fx) + a[i + w + 1] * fx) * fy
-    }
 
     /** 写真 im（高い解像度）と前の形の塗り prior から、合わせ直した輪郭の符号つき距離（+ が物の中、画素）を作る */
     fun snap(im: ScanImg, prior: ByteArray): Snap? {

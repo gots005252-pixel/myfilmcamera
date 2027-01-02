@@ -37,7 +37,7 @@ internal object ScanGloss {
      * 戻り値：（丸い形の最良の誤差, 角柱の最良の誤差, 角の数）。合成 5 本・実物 2 本、軸のずれ 0.5〜2 mm で 70/70 回正しく分かれた
      */
     fun section(c: ScanCylinder.Cyl, s: Rays): Triple<Double, Double, Int> {
-        val ex = ScanSurf.unit(ScanSurf.crossD(c.d, if (abs(c.d[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0))); val ey = ScanSurf.crossD(c.d, ex)
+        val ex = unit(cross(c.d, if (abs(c.d[1]) < 0.9) doubleArrayOf(0.0, 1.0, 0.0) else doubleArrayOf(1.0, 0.0, 0.0))); val ey = cross(c.d, ex)
         fun dot(a: DoubleArray, i: Int, b: DoubleArray) = a[i * 3] * b[0] + a[i * 3 + 1] * b[1] + a[i * 3 + 2] * b[2]
         val oo = dot(c.o, 0, ex); val op = dot(c.o, 0, ey); val R = c.r
         val ax = DoubleArray(s.n) { dot(s.o, it, ex) - oo }; val ay = DoubleArray(s.n) { dot(s.o, it, ey) - op }; val bx = DoubleArray(s.n) { dot(s.d, it, ex) }; val by = DoubleArray(s.n) { dot(s.d, it, ey) }
@@ -77,10 +77,10 @@ internal object ScanGloss {
     /** 円柱 c の写る画素（長さ 14 × 幅 11 か所）を写真から拾う。load(i) は歪みを取った写真（明るさをそろえたもの） */
     fun rays(c: ScanCylinder.Cyl, n: Int, load: (Int) -> ScanImg?, /** 写真・画素の番号・奥行き → 手前の物に隠れているか */ hidden: (Int, Int, Float) -> Boolean = { _, _, _ -> false }): Rays? {
         val o = ArrayList<Double>(); val d = ArrayList<Double>(); val I = ArrayList<Float>(); val f = ArrayList<Int>(); val p = FloatArray(3); var used = 0
-        for (i in 0 until n) { val im = load(i) ?: continue; val t = im.pose.t; val v = DoubleArray(3) { c.at((c.lo + c.hi) / 2)[it] - t[it] }; val x = ScanSurf.unit(ScanSurf.crossD(c.d, v)); val at = o.size; var k = 0
+        for (i in 0 until n) { val im = load(i) ?: continue; val t = im.pose.t; val v = DoubleArray(3) { c.at((c.lo + c.hi) / 2)[it] - t[it] }; val x = unit(cross(c.d, v)); val at = o.size; var k = 0
             for (a in 0 until 14) for (b in 0 until 11) { val q = c.at(c.lo + c.len * (0.1 + 0.8 * a / 13)); val h = c.r * 0.78 * (b / 5.0 - 1); val y = DoubleArray(3) { q[it] + h * x[it] }; im.pose.toCam(y[0].toFloat(), y[1].toFloat(), y[2].toFloat(), p); if (p[2] < 0.05f) continue
                 val u = (im.k.fx * p[0] / p[2] + im.k.cx - im.k.centerOffset + 0.5f).toInt(); val w = (im.k.fy * p[1] / p[2] + im.k.cy - im.k.centerOffset + 0.5f).toInt(); if (u < 3 || w < 3 || u > im.w - 4 || w > im.h - 4 || hidden(i, w * im.w + u, p[2])) continue
-                val e = ScanSurf.unit(DoubleArray(3) { y[it] - t[it] }); for (j in 0..2) { o += t[j].toDouble(); d += e[j] }; for (s in intArrayOf(16, 8, 0)) { var z = 0f; for (dy in -1..1) for (dx in -1..1) z += LIN[(im.rgb[(w + dy) * im.w + u + dx] shr s) and 255]; I += z / 9 }; f += used % FOLD; k++ }
+                val e = unit(DoubleArray(3) { y[it] - t[it] }); for (j in 0..2) { o += t[j].toDouble(); d += e[j] }; for (s in intArrayOf(16, 8, 0)) { var z = 0f; for (dy in -1..1) for (dx in -1..1) z += LIN[(im.rgb[(w + dy) * im.w + u + dx] shr s) and 255]; I += z / 9 }; f += used % FOLD; k++ }
             if (k >= 20) used++ else { while (o.size > at) { o.removeAt(o.size - 1); d.removeAt(d.size - 1); I.removeAt(I.size - 1) }; while (f.size * 3 > at) f.removeAt(f.size - 1) } }
         return if (used < 12) null else Rays(o.toDoubleArray(), d.toDoubleArray(), I.toFloatArray(), f.toIntArray()) }
 }

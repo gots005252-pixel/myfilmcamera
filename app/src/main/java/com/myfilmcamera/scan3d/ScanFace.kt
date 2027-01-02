@@ -14,7 +14,7 @@ object ScanFace {
     class Seg(val p: DoubleArray, val q: DoubleArray)
     /** o：重心、n：面の向き（裏表は不定）、pts：角（一周の順）、segs：辺に使った線の番号 */
     class Face(val o: DoubleArray, val n: DoubleArray, val pts: List<DoubleArray>, val area: Double, val segs: List<Int>) {
-        private val ex = ScanSurf.unit(sub(pts[1], pts[0])); private val ey = ScanSurf.crossD(n, ex)
+        private val ex = unit(sub(pts[1], pts[0])); private val ey = cross(n, ex)
         private val poly = pts.map { val d = sub(it, o); doubleArrayOf(dot(d, ex), dot(d, ey)) }
         fun dist(x: Double, y: Double, z: Double) = (x - o[0]) * n[0] + (y - o[1]) * n[1] + (z - o[2]) * n[2]
         /** 面に下ろした点が輪郭の中か */
@@ -31,12 +31,11 @@ object ScanFace {
     private const val MIN_AREA3 = 0.0015 // 1 辺を補うとき
     private const val COVER = 0.5        // 辺のこの割合以上に線がある
 
-    private fun len(a: DoubleArray) = sqrt(dot(a, a))
 
     private class Corner(val to: Int, val x: DoubleArray, val n: DoubleArray)
 
     fun find(segs: List<Seg>): List<Face> {
-        val m = segs.size; val d = Array(m) { ScanSurf.unit(sub(segs[it].q, segs[it].p)) }; val l = DoubleArray(m) { len(sub(segs[it].q, segs[it].p)) }
+        val m = segs.size; val d = Array(m) { unit(sub(segs[it].q, segs[it].p)) }; val l = DoubleArray(m) { len(sub(segs[it].q, segs[it].p)) }
         val cs = Array(m) { ArrayList<Corner>() }
         for (i in 0 until m) for (j in i + 1 until m) {
             val k = dot(d[i], d[j]); if (abs(k) > 0.9) continue
@@ -46,7 +45,7 @@ object ScanFace {
             if (!nearEnd(s, l[i]) || !nearEnd(t, l[j])) continue
             val a = DoubleArray(3) { segs[i].p[it] + s * d[i][it] }; val b = DoubleArray(3) { segs[j].p[it] + t * d[j][it] }
             if (len(sub(a, b)) > GAP) continue
-            val x = DoubleArray(3) { (a[it] + b[it]) / 2 }; val n = ScanSurf.unit(ScanSurf.crossD(d[i], d[j]))
+            val x = DoubleArray(3) { (a[it] + b[it]) / 2 }; val n = unit(cross(d[i], d[j]))
             cs[i] += Corner(j, x, n); cs[j] += Corner(i, x, n)
         }
         val out = ArrayList<Face>()
@@ -56,12 +55,12 @@ object ScanFace {
         }
         fun emit(path: List<Int>, xs: List<DoubleArray>) {
             val o = DoubleArray(3) { k -> xs.sumOf { it[k] } / xs.size }; var n = DoubleArray(3)
-            for (i in xs.indices) { val c = ScanSurf.crossD(sub(xs[i], o), sub(xs[(i + 1) % xs.size], o)); for (k in 0..2) n[k] += c[k] / 2 }
+            for (i in xs.indices) { val c = cross(sub(xs[i], o), sub(xs[(i + 1) % xs.size], o)); for (k in 0..2) n[k] += c[k] / 2 }
             val area = len(n); if (area < (if (path.size == 3 && xs.size == 4) MIN_AREA3 else MIN_AREA)) return
-            n = ScanSurf.unit(n)
+            n = unit(n)
             if (xs.any { abs(dot(sub(it, o), n)) > GAP }) return
             // 出っ張った形だけ（ねじれた輪を捨てる）
-            for (i in xs.indices) { val a = xs[i]; val b = xs[(i + 1) % xs.size]; val c = xs[(i + 2) % xs.size]; if (dot(ScanSurf.crossD(sub(b, a), sub(c, b)), n) <= 0) return }
+            for (i in xs.indices) { val a = xs[i]; val b = xs[(i + 1) % xs.size]; val c = xs[(i + 2) % xs.size]; if (dot(cross(sub(b, a), sub(c, b)), n) <= 0) return }
             out += Face(o, n, xs, area, path)
         }
         val path = ArrayList<Int>(); val xs = ArrayList<DoubleArray>(); var budget = 20000
