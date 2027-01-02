@@ -24,13 +24,35 @@ object Mp4Timecode {
         fun truncate(length: Long)
     }
 
+    /** moov を書き直す途中で失敗したら（空き容量不足など）元に戻す。戻さないと動画全体が再生できなくなる */
+    private inline fun <T> keepingMoov(io: Io, block: () -> T): T {
+        val top = topLevel(io)
+        val i = top.indexOfFirst { it.type == "moov" }
+        val moov = top.getOrNull(i)?.takeIf { it.size <= MAX_MOOV } ?: return block()
+        val bytes = io.read(moov.start, moov.size.toInt())
+        val atEnd = top.drop(i + 1).all { it.type == "free" || it.type == "skip" }
+        val size = io.size()
+        try {
+            return block()
+        } catch (e: Throwable) {
+            runCatching {
+                // 末尾の moov は上書きされているので書き戻す。前にある moov は印を戻し、足した分を切る
+                if (atEnd) { io.truncate(moov.start); io.write(moov.start, bytes) }
+                else { io.truncate(size); io.write(moov.start + 4, "moov".toByteArray()) }
+            }
+            throw e
+        }
+    }
+
     /**
      * タイムコードを書き足す。
      * @param startFrames 開始タイムコード（00:00:00:00 からのフレーム数）
      * @param fps 1秒あたりのフレーム数（整数。ノンドロップ）
      * @return 動画の長さ [フレーム]。書けなかったら null
      */
-    fun write(io: Io, startFrames: Long, fps: Int): Long? {
+    fun write(io: Io, startFrames: Long, fps: Int): Long? = keepingMoov(io) { writeTimecode(io, startFrames, fps) }
+
+    private fun writeTimecode(io: Io, startFrames: Long, fps: Int): Long? {
         val top = topLevel(io)
         val moovIdx = top.indexOfFirst { it.type == "moov" }
         if (moovIdx < 0) return null
@@ -148,7 +170,11 @@ object Mp4Timecode {
      * @return 書いたフレーム数。書けなければ null
      */
     fun appendLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, enabled: Boolean = true, float32: Boolean = false,
-                   source: (Long, Int) -> ByteArray): Long? {
+                   source: (Long, Int) -> ByteArray): Long? =
+        keepingMoov(io) { addLpcm(io, rate, channels, totalFrames, enabled, float32, source) }
+
+    private fun addLpcm(io: Io, rate: Int, channels: Int, totalFrames: Long, enabled: Boolean, float32: Boolean,
+                        source: (Long, Int) -> ByteArray): Long? {
         val top = topLevel(io)
         val moovIdx = top.indexOfFirst { it.type == "moov" }
         if (moovIdx < 0) return null
@@ -341,7 +367,11 @@ object Mp4Timecode {
      * @return 書いたアクセスユニットの数。書けなければ null
      */
     fun appendAac(io: Io, rate: Int, channels: Int, asc: ByteArray, sizes: IntArray, bitrate: Int, enabled: Boolean,
-                  data: (Long, Int) -> ByteArray): Int? {
+                  data: (Long, Int) -> ByteArray): Int? =
+        keepingMoov(io) { addAac(io, rate, channels, asc, sizes, bitrate, enabled, data) }
+
+    private fun addAac(io: Io, rate: Int, channels: Int, asc: ByteArray, sizes: IntArray, bitrate: Int, enabled: Boolean,
+                       data: (Long, Int) -> ByteArray): Int? {
         val top = topLevel(io)
         val moovIdx = top.indexOfFirst { it.type == "moov" }
         if (moovIdx < 0) return null

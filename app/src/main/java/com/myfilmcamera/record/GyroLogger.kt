@@ -67,16 +67,16 @@ class GyroLogger(private val context: Context) : SensorEventListener {
      * 記録を止め、.gcsv を保存する。
      * @param firstFrameNs 動画の最初のコマの時刻（カメラのタイムスタンプ [ns]）。0 ならセンサーの最初の値を 0 にする
      * @param readoutMs 1コマを読み出す時間（ローリングシャッター）[ms]。不明なら null
-     * @param videoName 対になる動画のファイル名（例 MFC_20261023_123456.mp4）
+     * @param videoName 対になる動画のファイル名（例 MFC_20261023_123456.mp4）。null = 録画に失敗したので保存しない
      */
-    fun stopAndSave(firstFrameNs: Long, readoutMs: Float?, videoName: String): Uri? {
+    fun stopAndSave(firstFrameNs: Long, readoutMs: Float?, videoName: String?): Uri? {
         runCatching { sm?.unregisterListener(this) }
         thread.quitSafely()
         runCatching { thread.join(500) }
         val w = writer ?: return null
         writer = null
         runCatching { w.close() }
-        if (count == 0) { tmp.delete(); return null }
+        if (count == 0 || videoName == null) { tmp.delete(); return null }
         val base = videoName.substringBeforeLast('.')
         val resolver = context.contentResolver
         val values = ContentValues().apply {
